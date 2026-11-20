@@ -233,7 +233,7 @@ function semanticReasons(a, c, held) {
   if(action === 'trim' && (a.target_usd === null || a.target_usd < 0)) {
     reasons.push('trim needs target_usd >= 0');
   }
-  if(action === 'hold' && a.exit_plan !== null) {
+  if((action === 'hold' || action === 'trim') && a.exit_plan !== null) {
     reasons.push(...exitPlanReasons(a.exit_plan));
     reasons.push(...dateWindowReasons(a.exit_plan.review_by, 'review_by', c.today, MAX_REVIEW_DAYS));
   }
@@ -242,8 +242,8 @@ function semanticReasons(a, c, held) {
 
 /**
  * @description Builds a PlanEntry from a validated action. Fields that do not apply to the action (entry on
- *   hold/trim/exit, target_usd on hold/exit, exit_plan on trim/exit) are ignored, not rejected, and noted in
- *   `warnings` as `ignored field X`.
+ *   hold/trim/exit, target_usd on hold/exit, exit_plan on exit) are ignored, not rejected, and noted in
+ *   `warnings` as `ignored field X`. A trim keeps its own exit_plan (the remaining shares stay protected).
  * @param {Object} a
  * @param {Object[]} sources verified sources
  * @param {string} id
@@ -251,7 +251,7 @@ function semanticReasons(a, c, held) {
  * @returns {Object}
  */
 function toEntry(a, sources, id, c) {
-  const keepsPlan = a.action === 'buy' || a.action === 'add' || a.action === 'hold';
+  const keepsPlan = a.action !== 'exit';
   const isBuy = a.action === 'buy' || a.action === 'add';
   const warnings = [];
   if(!isBuy && a.entry !== null) {
@@ -394,10 +394,66 @@ function writePlan(plan, stateDir) {
 }
 
 /**
+ * @description True when an entry can protect a held position: active or filled, with an exitPlan.
+ * @param {Object} e Plan entry.
+ * @returns {boolean} whether it protects
+ */
+function protects(e) {
+  return (e.status === 'active' || e.status === 'filled') && e.exitPlan !== null && e.exitPlan !== undefined;
+}
+
+/**
+ * @description The previous protecting exitPlan for a symbol: the last active entry with one, else the last filled.
+ * @param {Object[]} prevEntries Previous plan entries.
+ * @param {string} symbol Symbol.
+ * @returns {Object|null} the previous entry
+ */
+function previousProtection(prevEntries, symbol) {
+  const mine = prevEntries.filter(e => e.symbol === symbol && protects(e));
+  return mine.filter(e => e.status === 'active').pop() || mine.pop() || null;
+}
+
+/**
+ * @description New hold/trim entries for held symbols that carry no exitPlan inherit the previous protecting entry's
+ *   exitPlan for that symbol (active or filled), so a hold or trim never silently drops a stop/target. Pure.
+ * @param {Object[]} entries New entries.
+ * @param {Object[]} prevEntries Previous plan entries.
+ * @param {Set<string>|null} [heldSymbols] When given, only these symbols inherit (hold/trim already require held).
+ * @returns {Object[]} entries with inherited exit plans
+ */
+function withInheritedExitPlans(entries, prevEntries, heldSymbols = null) {
+  return entries.map((e) => {
+    if(e.exitPlan !== null || (e.action !== 'hold' && e.action !== 'trim')
+      || (heldSymbols && !heldSymbols.has(e.symbol))) {
+      return e;
+    }
+    const prev = previousProtection(prevEntries || [], e.symbol);
+    if(!prev) {
+      return e;
+    }
+    return {...e, exitPlan: {...prev.exitPlan}, warnings: [...e.warnings || [], `exit_plan inherited from ${prev.id}`]};
+  });
+}
+
+/**
+ * @description Held symbols with no protecting exitPlan in the plan (no active/filled entry with one). Symbols with
+ *   an active 'exit' entry are being sold and are not listed.
+ * @param {Object|null} plan Plan.
+ * @param {Iterable<string>} heldSymbols Held symbols.
+ * @returns {string[]} unprotected held symbols
+ */
+function unprotectedHeldSymbols(plan, heldSymbols) {
+  const entries = (plan && plan.entries) || [];
+  return [...heldSymbols].filter(sym => !entries.some(e => e.symbol === sym
+    && (protects(e) || (e.status === 'active' && e.action === 'exit'))));
+}
+
+/**
  * @description Saves a review as the whole plan. For each held symbol the review did not mention, the previous
  *   plan's entry is carried forward only if it is 'active' or 'filled' (a filled buy is what makes the symbol
  *   held) and has an exitPlan; it becomes an active 'hold' (entry and targetUsd null; exitPlan, thesis, id, origin,
- *   sources and confidence kept). Expired/superseded entries and entries with no exitPlan are dropped.
+ *   sources and confidence kept). Expired/superseded entries and entries with no exitPlan are dropped. A new hold/trim
+ *   for a held symbol with no exitPlan inherits the previous protecting one (withInheritedExitPlans).
  * @param {{reviewId: string, createdAt?: string, entries: Object[], marketView: string, notes: string,
  *   researchNext: string[]}} planInput
  * @param {string} stateDir
@@ -406,7 +462,8 @@ function writePlan(plan, stateDir) {
  */
 function savePlan(planInput, stateDir, {heldSymbols = new Set(), previousPlan} = {}) {
   const prev = previousPlan === undefined ? loadPlan(stateDir) : previousPlan;
-  const mentioned = new Set(planInput.entries.map(e => e.symbol));
+  const entries = withInheritedExitPlans(planInput.entries, prev ? prev.entries : [], heldSymbols);
+  const mentioned = new Set(entries.map(e => e.symbol));
   const carried = prev
     ? prev.entries.filter(e => heldSymbols.has(e.symbol) && !mentioned.has(e.symbol) && (e.status === 'active' || e.status === 'filled')
       && e.exitPlan !== null).map(e => ({...e, action: 'hold', entry: null, targetUsd: null, status: 'active'})) : [];
@@ -417,13 +474,14 @@ function savePlan(planInput, stateDir, {heldSymbols = new Set(), previousPlan} =
     marketView: planInput.marketView,
     notes: planInput.notes,
     researchNext: planInput.researchNext,
-    entries: [...planInput.entries, ...carried],
+    entries: [...entries, ...carried],
   }, stateDir);
 }
 
 /**
- * @description Merges check-in entries: replaces entries for the same symbols only. Inputs are validated and the
- *   merged plan must have unique ids (throws otherwise).
+ * @description Merges check-in entries: replaces entries for the same symbols only. A hold/trim with no exitPlan
+ *   inherits the replaced entry's protecting exitPlan. Inputs are validated and the merged plan must have unique ids
+ *   (throws otherwise).
  * @param {Object} plan
  * @param {Object[]} entries
  * @param {string} stateDir
@@ -434,8 +492,9 @@ function mergeCheckIn(plan, entries, stateDir) {
   if(!Array.isArray(entries) || !entries.every(entryOk)) {
     throw new Error('invalid check-in entries');
   }
-  const symbols = new Set(entries.map(e => e.symbol));
-  return writePlan({...plan, entries: [...plan.entries.filter(e => !symbols.has(e.symbol)), ...entries]}, stateDir);
+  const next = withInheritedExitPlans(entries, plan.entries);
+  const symbols = new Set(next.map(e => e.symbol));
+  return writePlan({...plan, entries: [...plan.entries.filter(e => !symbols.has(e.symbol)), ...next]}, stateDir);
 }
 
 /**
@@ -478,4 +537,13 @@ function updateEntries(plan, updates, stateDir) {
   return writePlan({...plan, entries: plan.entries.map(e => byId.get(e.id) || e)}, stateDir);
 }
 
-module.exports = {validatePlanOutput, savePlan, mergeCheckIn, loadPlan, markEntry, updateEntries};
+module.exports = {
+  validatePlanOutput,
+  savePlan,
+  mergeCheckIn,
+  loadPlan,
+  markEntry,
+  updateEntries,
+  withInheritedExitPlans,
+  unprotectedHeldSymbols,
+};

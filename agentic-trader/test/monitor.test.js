@@ -644,3 +644,39 @@ test('cycle command prints replacement message', () => {
   assert.equal(r.status, 2);
   assert.match(r.stdout, /cycle was replaced by monitor/);
 });
+
+test('a held symbol with no stop/target in the plan alerts once per ET day', async () => {
+  const mk = () => new TestBroker({positions: [position('MSFT', 3, 400, 420), position('AAPL', 1, 200, 230)], prices: {MSFT: 420, AAPL: 230}});
+  const {dirs, deps, notes} = setup({broker: mk()});
+  writePlan(dirs.stateDir, [planEntry({symbol: 'MSFT'}), hold('AAPL', 150, 300)]);
+  await runMonitor({dirs, deps});
+  deps.broker = mk();
+  await runMonitor({dirs, deps});
+  const alerts = notes.filter(n => /no stop\/target/.test(n.message));
+  assert.deepEqual(alerts.map(a => a.message), ['Trader: MSFT has no stop/target in the plan'], JSON.stringify(notes));
+});
+
+test('a check-in hold with a null exit_plan inherits the stop, so no alert fires', async () => {
+  const positions = [position('MSFT', 1, 400, 360)];
+  const engine = {
+    kind: 'nulls',
+    checkIn: async () => ({
+      output: {
+        market_view: 'm',
+        actions: [{symbol: 'MSFT', action: 'hold', target_usd: null, entry: null, exit_plan: null, thesis: 'keep', confidence: 0.6, sources: []}],
+        research_next: [],
+        notes_for_next_review: '',
+      },
+      retrievedUrls: [],
+      meta: {},
+    }),
+  };
+  const {dirs, deps, notes} = setup({broker: new TestBroker({positions, prices: {MSFT: 360}}), engine});
+  writePlan(dirs.stateDir, [hold('MSFT', 300, 500)]);
+  await runMonitor({dirs, deps});
+  const saved = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'plan.json'), 'utf8'));
+  const msft = saved.entries.find(e => e.symbol === 'MSFT');
+  assert.equal(msft.thesis, 'keep', 'check-in merged');
+  assert.equal(msft.exitPlan.stopPrice, 300);
+  assert.ok(!notes.some(n => /no stop\/target/.test(n.message)), JSON.stringify(notes));
+});

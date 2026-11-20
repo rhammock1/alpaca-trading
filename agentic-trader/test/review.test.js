@@ -361,3 +361,18 @@ test('offline non-dry review is refused against the real state directory', async
   const {deps} = setup();
   await assert.rejects(runWeeklyReview({dryRun: false, offline: true, deps}), /offline/);
 });
+
+test('after a save, a held symbol left without a stop/target alerts once per day', async () => {
+  const {dirs, deps, notes} = setup();
+  const output = {
+    market_view: 'm',
+    actions: [{symbol: 'MSFT', action: 'hold', target_usd: null, entry: null, exit_plan: null, thesis: 'keep', confidence: 0.6, sources: []}],
+    research_next: [],
+    notes_for_next_review: '',
+  };
+  deps.engine = {kind: 'nulls', review: async () => ({output, retrievedUrls: [], meta: {}})};
+  await runWeeklyReview({dryRun: false, dirs, deps});
+  await runWeeklyReview({dryRun: false, dirs, deps});
+  const alerts = notes.filter(n => /no stop\/target/.test(n.message));
+  assert.deepEqual(alerts.map(a => a.message), ['Trader: MSFT has no stop/target in the plan'], JSON.stringify(notes));
+});

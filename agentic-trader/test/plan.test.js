@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {validatePlanOutput, savePlan, mergeCheckIn, loadPlan, markEntry} = require('../src/plan');
+const {validatePlanOutput, savePlan, mergeCheckIn, loadPlan, markEntry, unprotectedHeldSymbols} = require('../src/plan');
 const {makeLimits} = require('./helpers');
 
 const ID = 'edgar:0000320193-26-000105';
@@ -403,4 +403,78 @@ test('loadPlan rejects bad nested fields and duplicate ids; mergeCheckIn throws 
   const ci = validatePlanOutput(out([buy({symbol: 'AAPL'})]), ctx({reviewId: 'r1', origin: 'checkin'}));
   assert.throws(() => mergeCheckIn(plan, ci.accepted, dir), /duplicate/);
   assert.throws(() => mergeCheckIn(plan, [{}], dir));
+});
+
+/**
+ * @description Saves a first review with a held MSFT buy (stop 160 / target 220) marked filled.
+ * @param {string} dir State directory.
+ * @returns {Object} plan
+ */
+function seedHeldMsft(dir) {
+  const v = validatePlanOutput(out([buy({symbol: 'MSFT'})]), ctx());
+  const plan = savePlan(
+    {reviewId: 'r1', createdAt: 'c', entries: v.accepted, marketView: '', notes: '', researchNext: []},
+    dir,
+    {heldSymbols: new Set(), previousPlan: null},
+  );
+  return markEntry(plan, 'r1-1', 'filled', dir);
+}
+
+test('trim keeps its own exit_plan (stop < target still validated)', () => {
+  const ep = {stop_price: 300, target_price: 500, review_by: '2026-12-20'};
+  const r = validatePlanOutput(out([simple('trim', {exit_plan: ep})]), ctx());
+  assert.equal(r.accepted.length, 1);
+  assert.deepEqual(r.accepted[0].exitPlan, {stopPrice: 300, targetPrice: 500, reviewBy: '2026-12-20'});
+  assert.equal(r.accepted[0].warnings, undefined);
+  const bad = validatePlanOutput(out([simple('trim', {exit_plan: {...ep, stop_price: 600}})]), ctx());
+  assert.equal(bad.accepted.length, 0);
+  assert.match(bad.rejected[0].reasons.join(';'), /stop_price must be below target_price/);
+});
+
+test('a check-in trim with no exit_plan inherits the stop; a later review that skips the symbol keeps it', () => {
+  const dir = tmp();
+  const plan = seedHeldMsft(dir);
+  const ci = validatePlanOutput(out([simple('trim')]), ctx({reviewId: 'c1', origin: 'checkin'}));
+  const merged = mergeCheckIn(plan, ci.accepted, dir);
+  const trim = merged.entries.find(e => e.symbol === 'MSFT');
+  assert.equal(trim.action, 'trim');
+  assert.equal(trim.exitPlan.stopPrice, 160);
+  assert.equal(trim.exitPlan.targetPrice, 220);
+  const next = savePlan(
+    {reviewId: 'r2', createdAt: 'c2', entries: [], marketView: '', notes: '', researchNext: []},
+    dir,
+    {heldSymbols: new Set(['MSFT'])},
+  );
+  const msft = next.entries.find(e => e.symbol === 'MSFT');
+  assert.ok(msft, 'MSFT carried forward');
+  assert.equal(msft.exitPlan.stopPrice, 160);
+  assert.deepEqual(unprotectedHeldSymbols(next, ['MSFT']), []);
+});
+
+test('a review hold with a null exit_plan inherits the previous stop/target', () => {
+  const dir = tmp();
+  seedHeldMsft(dir);
+  const v = validatePlanOutput(out([simple('hold')]), ctx({reviewId: 'r2'}));
+  assert.equal(v.accepted[0].exitPlan, null);
+  const next = savePlan(
+    {reviewId: 'r2', createdAt: 'c2', entries: v.accepted, marketView: '', notes: '', researchNext: []},
+    dir,
+    {heldSymbols: new Set(['MSFT'])},
+  );
+  assert.equal(next.entries.length, 1);
+  assert.equal(next.entries[0].id, 'r2-1');
+  assert.deepEqual(next.entries[0].exitPlan, {stopPrice: 160, targetPrice: 220, reviewBy: '2026-12-20'});
+});
+
+test('no inheritance from expired/superseded entries, or for exits; unprotectedHeldSymbols lists the gaps', () => {
+  const dir = tmp();
+  const plan = markEntry(seedHeldMsft(dir), 'r1-1', 'superseded', dir);
+  const ci = validatePlanOutput(out([simple('hold')]), ctx({reviewId: 'c1', origin: 'checkin'}));
+  const merged = mergeCheckIn(plan, ci.accepted, dir);
+  assert.equal(merged.entries[0].exitPlan, null);
+  assert.deepEqual(unprotectedHeldSymbols(merged, ['MSFT', 'AAPL']), ['MSFT', 'AAPL']);
+  const ex = validatePlanOutput(out([simple('exit')]), ctx({reviewId: 'c2', origin: 'checkin'}));
+  const exiting = mergeCheckIn(seedHeldMsft(tmp()), ex.accepted, dir);
+  assert.equal(exiting.entries[0].exitPlan, null);
+  assert.deepEqual(unprotectedHeldSymbols(exiting, ['MSFT']), [], 'an active exit is not reported as unprotected');
 });

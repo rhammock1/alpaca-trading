@@ -14,7 +14,7 @@ const {loadLimits} = require('./limits');
 const {loadSources} = require('./sources');
 const {acquireLock} = require('./lock');
 const {Journal, redact, redactClip} = require('./journal');
-const {sendNotification} = require('./notify');
+const {sendNotification, notifyOnce} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
 const {enforceAccountConfig} = require('./account-guard');
@@ -22,7 +22,7 @@ const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceC
 const {buildSnapshot, loadAgentConfig} = require('./cycle');
 const {reconcileFillsAndLedger, loadCooldowns} = require('./ledger');
 const {buildCandidates} = require('./universe');
-const {validatePlanOutput, savePlan, loadPlan} = require('./plan');
+const {validatePlanOutput, savePlan, loadPlan, unprotectedHeldSymbols} = require('./plan');
 const {SpendTracker} = require('./spend');
 const {etDate} = require('./time');
 const {STATE_DIR, LOG_DIR, REPORT_DIR, KILL_SWITCH_PATH} = require('./paths');
@@ -253,6 +253,24 @@ function renderReport(r) {
   lines.push('', '## Research next', '', r.result.researchNext.join(', ') || '(none)', '');
   lines.push('## Notes for next review', '', r.result.notes || '(none)', '');
   return `${lines.join('\n')}\n`;
+}
+
+/**
+ * @description Once-per-ET-day alert (alerts-<date>.json, shared with the monitor) for each held symbol whose plan has
+ *   no protecting stop/target. Called after a plan save or merge, and by the monitor on every run with a plan.
+ * @param {Object} ctx {stateDir, journal, isDry, notify}.
+ * @param {Object|null} plan Plan.
+ * @param {string[]} heldSymbols Held symbols.
+ * @param {string} today ET date.
+ * @returns {string[]} unprotected symbols
+ */
+function alertUnprotected(ctx, plan, heldSymbols, today) {
+  const missing = unprotectedHeldSymbols(plan, heldSymbols);
+  for(const symbol of missing) {
+    ctx.journal.write('position_unprotected', {symbol});
+    notifyOnce(ctx, `alerts-${today}.json`, `unprotected:${symbol}`, `Trader: ${symbol} has no stop/target in the plan`, 'Trader alert');
+  }
+  return missing;
 }
 
 /**
@@ -535,6 +553,7 @@ async function reviewBody(run) {
       }, stateDir, {heldSymbols: held, previousPlan});
       journal.write('plan_saved', {entries: saved.entries.length});
       planStatus = `saved (${saved.entries.length} entries)`;
+      alertUnprotected({stateDir, journal, isDry, notify}, saved, heldSymbols, etDate(now()));
     } catch(err) {
       saveError = redactClip(err.message, 150);
       journal.write('plan_save_failed', {error: saveError});
@@ -623,4 +642,4 @@ async function runWeeklyReview({dryRun = false, offline = false, useLlm = false,
   }
 }
 
-module.exports = {runWeeklyReview, collectIds, gatherNews, positionRows};
+module.exports = {runWeeklyReview, collectIds, gatherNews, positionRows, alertUnprotected};

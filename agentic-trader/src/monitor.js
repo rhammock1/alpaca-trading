@@ -45,12 +45,12 @@ const {enforceAccountConfig} = require('./account-guard');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credentials');
 const {buildSnapshot, readDrawdownState, submitApproved, loadAgentConfig} = require('./cycle');
 const {reconcileFillsAndLedger, updateHighWaterMark} = require('./ledger');
-const {loadPlan, validatePlanOutput, mergeCheckIn, updateEntries} = require('./plan');
+const {loadPlan, validatePlanOutput, mergeCheckIn, updateEntries, withInheritedExitPlans} = require('./plan');
 const {planIntents} = require('./executor');
 const {evaluate, maxPositionUsdFor} = require('./risk-gate');
 const {detectTriggers} = require('./triggers');
 const {computeFeatures} = require('./features');
-const {collectIds, gatherNews, positionRows} = require('./review');
+const {collectIds, gatherNews, positionRows, alertUnprotected} = require('./review');
 const {SpendTracker} = require('./spend');
 const {STATE_DIR, LOG_DIR, KILL_SWITCH_PATH} = require('./paths');
 const {DecisionEngine, StubDecisionEngine} = require('../decision-engine');
@@ -444,9 +444,10 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
     return {plan, ran: true};
   }
   if(isDry) {
-    const merged = new Set(accepted.map(e => e.symbol));
+    const next = withInheritedExitPlans(accepted, plan.entries);
+    const merged = new Set(next.map(e => e.symbol));
     journal.write('plan_merge_dry_run', {entries: accepted.length});
-    return {plan: {...plan, entries: [...plan.entries.filter(e => !merged.has(e.symbol)), ...accepted]}, ran: true};
+    return {plan: {...plan, entries: [...plan.entries.filter(e => !merged.has(e.symbol)), ...next]}, ran: true};
   }
   try {
     const updated = mergeCheckIn(plan, accepted, stateDir);
@@ -689,6 +690,8 @@ async function monitorBody(run) {
     journal.write('checkin_error', {error: message});
     notify(`Check-in failed: ${message}. Plan exits still running.`, {title: 'Trader check-in'});
   }
+
+  alertUnprotected(run, plan, snapshot.positions.map(p => p.symbol), today);
 
   // Risk gate against a FRESH snapshot (a check-in can take minutes).
   // The submit deadline is measured from the fresh snapshot, so a slow check-in cannot drop stop orders.
