@@ -3,7 +3,7 @@ import SwiftUI
 @main
 struct SwingTraderApp: App {
     @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
-    @State private var settings = Settings()
+    @State private var settings = Settings.shared
     @State private var state: AppState
     private let fixtureMode: Bool
 
@@ -18,11 +18,11 @@ struct SwingTraderApp: App {
         #endif
         self.fixtureMode = fixtureMode
         _state = State(initialValue: AppState(cache: cache))
-        let settings = _settings.wrappedValue
         PushManager.shared.poster = { token, environment in
-            guard let client = settings.client() else { return false }
+            guard let client = Settings.shared.client() else { return false }
             return (try? await client.registerDevice(token: token, environment: environment)) != nil
         }
+        PushManager.shared.server = { Settings.shared.baseURL?.absoluteString }
     }
 
     var body: some Scene {

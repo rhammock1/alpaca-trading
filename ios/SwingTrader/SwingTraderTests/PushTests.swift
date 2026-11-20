@@ -8,6 +8,7 @@ final class PushTests: XCTestCase {
     private var results: [Bool] = []
     private var authRequests = 0
     private var registerCalls = 0
+    private var server: String? = "http://a"
 
     override func setUp() async throws {
         try await super.setUp()
@@ -16,10 +17,11 @@ final class PushTests: XCTestCase {
         results = []
         authRequests = 0
         registerCalls = 0
+        server = "http://a"
     }
 
     private func makeManager(environment: DeviceEnvironment = .sandbox) -> PushManager {
-        PushManager(
+        let m = PushManager(
             defaults: defaults,
             environment: environment,
             poster: { [unowned self] token, env in
@@ -29,6 +31,8 @@ final class PushTests: XCTestCase {
             system: PushSystem(
                 authorize: { [unowned self] in self.authRequests += 1; return true },
                 register: { [unowned self] in self.registerCalls += 1 }))
+        m.server = { [unowned self] in self.server }
+        return m
     }
 
     func testDeviceTokenHexFormatting() {
@@ -101,5 +105,45 @@ final class PushTests: XCTestCase {
         let router = AppRouter(initialTab: .overview)
         router.handleNotificationTap()
         XCTAssertEqual(router.tab, .activity)
+    }
+
+    func testChangedServerRePostsSameServerDoesNot() async {
+        let push = makeManager()
+        await push.didRegister(tokenData: Data([7]))
+        XCTAssertEqual(posts.count, 1)
+        await push.settingsChanged()
+        XCTAssertEqual(posts.count, 1)
+        server = "http://b"
+        await push.start()
+        await push.settingsChanged()
+        XCTAssertEqual(posts.count, 2)
+        XCTAssertEqual(registerCalls, 2)
+        // A new launch with the same server doesn't post again.
+        let next = makeManager()
+        await next.didRegister(tokenData: Data([7]))
+        XCTAssertEqual(posts.count, 2)
+    }
+
+    func testTokenArrivingDuringPostIsPostedImmediately() async {
+        let push = makeManager()
+        push.poster = { [unowned self] token, env in
+            self.posts.append((token, env))
+            if self.posts.count == 1 { await push.didRegister(tokenData: Data([2])) }
+            return true
+        }
+        await push.didRegister(tokenData: Data([1]))
+        XCTAssertEqual(posts.map(\.0), ["01", "02"])
+    }
+
+    func testFailedRegistrationRetriesOnNextForegroundOnly() async {
+        let push = makeManager()
+        await push.start()
+        XCTAssertEqual(registerCalls, 1)
+        push.didFailToRegister()
+        XCTAssertEqual(registerCalls, 1)
+        await push.appBecameActive()
+        XCTAssertEqual(registerCalls, 2)
+        await push.appBecameActive()
+        XCTAssertEqual(registerCalls, 2)
     }
 }

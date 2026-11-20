@@ -74,6 +74,7 @@ struct RootView: View {
     private func settingsChanged() {
         state.applySettings(server: settings.baseURL)
         Task { await refresh() }
+        if pushReady { Task { await PushManager.shared.settingsChanged() } }
     }
 
     private func refresh() async {

@@ -11,6 +11,7 @@ enum SettingsError: Error, Equatable {
 @MainActor
 @Observable
 final class Settings {
+    static let shared = Settings()
     static let addressKey = "serverAddress"
     nonisolated static let defaultPort = 8787
 

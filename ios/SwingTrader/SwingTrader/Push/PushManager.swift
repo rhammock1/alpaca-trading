@@ -45,6 +45,9 @@ final class PushManager {
     /// POSTs a device; returns true on success. Set at launch to use the saved server (false when none).
     var poster: @MainActor (String, DeviceEnvironment) async -> Bool
 
+    /// The saved server's base URL, read at post time. Part of the marker so a new server learns the device.
+    var server: @MainActor () -> String? = { nil }
+
     private let defaults: UserDefaults
     private let environment: DeviceEnvironment
     private let system: PushSystem
@@ -52,6 +55,7 @@ final class PushManager {
     private var token: String?
     private var settledMarker: String?
     private var posting = false
+    private var registrationFailed = false
 
     init(
         defaults: UserDefaults = .standard,
@@ -79,26 +83,44 @@ final class PushManager {
 
     func didRegister(tokenData: Data) async {
         token = Self.hex(tokenData)
+        registrationFailed = false
         await syncIfNeeded()
     }
 
+    /// The OS couldn't register; try again at the next foreground (not immediately, so no hot loop).
+    func didFailToRegister() {
+        registrationFailed = true
+    }
+
     func appBecameActive() async {
+        if registrationFailed, started {
+            registrationFailed = false
+            system.register()
+        }
+        await syncIfNeeded()
+    }
+
+    /// After Setup or Settings save a (possibly different) server: register again and post to the new server now.
+    func settingsChanged() async {
+        if started { system.register() }
         await syncIfNeeded()
     }
 
     private var marker: String? {
-        token.map { "\($0)|\(environment.rawValue)" }
+        token.map { "\($0)|\(environment.rawValue)|\(server() ?? "")" }
     }
 
     private func syncIfNeeded() async {
-        guard let token, let marker, settledMarker != marker, !posting else { return }
-        if defaults.string(forKey: Self.markerKey) == marker {
-            settledMarker = marker
-            return
-        }
+        guard !posting else { return }
         posting = true
         defer { posting = false }
-        if await poster(token, environment) {
+        // Loops so a token (or server) that changed during a post is posted without waiting for the next foreground.
+        while let token, let marker, settledMarker != marker {
+            if defaults.string(forKey: Self.markerKey) == marker {
+                settledMarker = marker
+                return
+            }
+            guard await poster(token, environment) else { return }
             defaults.set(marker, forKey: Self.markerKey)
             settledMarker = marker
         }

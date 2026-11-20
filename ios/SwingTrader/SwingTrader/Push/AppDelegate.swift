@@ -34,7 +34,8 @@ final class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCent
     }
 
     func application(_ application: UIApplication, didFailToRegisterForRemoteNotificationsWithError error: any Error) {
-        // Retried at the next launch; nothing to show the owner.
+        // Retried at the next foreground; nothing to show the owner.
+        PushManager.shared.didFailToRegister()
     }
 
     nonisolated func userNotificationCenter(
