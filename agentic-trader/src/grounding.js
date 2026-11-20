@@ -68,6 +68,7 @@ function checkGrounding(sources, {contextIds, retrievedUrls, domains}) {
         reasons.push(`unverifiable url ${s.value}: not a valid http(s) URL`);
       } else if(!hostAllowed(norm, domains)) {
         reasons.push(`url ${s.value} is not on the approved source list`);
+      // eslint-disable-next-line no-negated-condition
       } else if(!retrievedUrls.has(norm)) {
         reasons.push(`url ${s.value} was not retrieved in this response`);
       } else {
