@@ -1,0 +1,280 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const {validatePlanOutput, savePlan, mergeCheckIn, loadPlan, markEntry} = require('../src/plan');
+const {makeLimits} = require('./helpers');
+
+const ID = 'edgar:0000320193-26-000105';
+const TODAY = '2026-11-19';
+
+/**
+ * @description Validation context.
+ * @param {Object} [over]
+ * @returns {Object}
+ */
+function ctx(over = {}) {
+  return {
+    contextIds: new Set([ID]),
+    retrievedUrls: new Set(),
+    domains: ['sec.gov'],
+    limits: makeLimits(),
+    today: TODAY,
+    heldSymbols: new Set(['MSFT']),
+    reviewId: 'r1',
+    origin: 'review',
+    now: '2026-11-19T12:00:00.000Z',
+    ...over,
+  };
+}
+
+/**
+ * @description A valid buy action.
+ * @param {Object} [over]
+ * @returns {Object}
+ */
+function buy(over = {}) {
+  return {
+    symbol: 'NVDA',
+    action: 'buy',
+    target_usd: 200,
+    entry: {limit_price_max: 180, valid_until: '2026-11-26'},
+    exit_plan: {stop_price: 160, target_price: 220, review_by: '2026-12-20'},
+    thesis: 'AI demand',
+    confidence: 0.8,
+    sources: [{type: 'id', value: ID}],
+    ...over,
+  };
+}
+
+/**
+ * @description A valid exit/trim/hold action.
+ * @param {string} action
+ * @param {Object} [over]
+ * @returns {Object}
+ */
+function simple(action, over = {}) {
+  return {
+    symbol: 'MSFT',
+    action,
+    target_usd: action === 'trim' ? 100 : null,
+    entry: null,
+    exit_plan: null,
+    thesis: 't',
+    confidence: 0.5,
+    sources: [],
+    ...over,
+  };
+}
+
+/**
+ * @description Wraps actions in a full output.
+ * @param {Object[]} actions
+ * @param {Object} [over]
+ * @returns {Object}
+ */
+function out(actions, over = {}) {
+  return {market_view: 'mv', actions, research_next: [], notes_for_next_review: 'n', ...over};
+}
+
+/**
+ * @description Temp dir.
+ * @returns {string}
+ */
+function tmp() {
+  return fs.mkdtempSync(path.join(os.tmpdir(), 'plan-'));
+}
+
+test('grounded confident buy accepted', () => {
+  const r = validatePlanOutput(out([buy()]), ctx());
+  assert.equal(r.rejected.length, 0);
+  assert.equal(r.accepted.length, 1);
+  assert.equal(r.accepted[0].id, 'r1-1');
+  assert.equal(r.accepted[0].status, 'active');
+  assert.equal(r.accepted[0].exitPlan.stopPrice, 160);
+  assert.equal(r.marketView, 'mv');
+});
+
+test('ungrounded buy rejected with grounding reasons', () => {
+  const r = validatePlanOutput(out([buy({sources: [{type: 'id', value: 'nope'}]})]), ctx());
+  assert.equal(r.accepted.length, 0);
+  assert.match(r.rejected[0].reasons.join(' '), /not in the provided context/);
+});
+
+test('low confidence buy rejected', () => {
+  const r = validatePlanOutput(out([buy({confidence: 0.4})]), ctx());
+  assert.equal(r.accepted.length, 0);
+  assert.match(r.rejected[0].reasons.join(' '), /confidence/);
+});
+
+test('stop above entry rejected', () => {
+  const r = validatePlanOutput(out([buy({exit_plan: {stop_price: 190, target_price: 220, review_by: '2026-12-20'}})]), ctx());
+  assert.equal(r.accepted.length, 0);
+});
+
+test('target below entry rejected', () => {
+  const r = validatePlanOutput(out([buy({exit_plan: {stop_price: 160, target_price: 170, review_by: '2026-12-20'}})]), ctx());
+  assert.equal(r.accepted.length, 0);
+});
+
+test('valid_until too far rejected', () => {
+  const r = validatePlanOutput(out([buy({entry: {limit_price_max: 180, valid_until: '2026-12-04'}})]), ctx());
+  assert.equal(r.accepted.length, 0);
+  const ok = validatePlanOutput(out([buy({entry: {limit_price_max: 180, valid_until: '2026-12-03'}})]), ctx());
+  assert.equal(ok.accepted.length, 1);
+});
+
+test('past or impossible dates rejected', () => {
+  assert.equal(validatePlanOutput(out([buy({entry: {limit_price_max: 180, valid_until: '2026-11-18'}})]), ctx())
+    .accepted.length, 0);
+  assert.equal(validatePlanOutput(out([buy({entry: {limit_price_max: 180, valid_until: '2026-02-30'}})]), ctx())
+    .accepted.length, 0);
+  assert.equal(validatePlanOutput(
+    out([buy({exit_plan: {stop_price: 160, target_price: 220, review_by: '2027-03-01'}})]),
+    ctx(),
+  ).accepted.length, 0);
+});
+
+test('add requires held symbol; buy on held accepted', () => {
+  assert.equal(validatePlanOutput(out([buy({action: 'add'})]), ctx()).accepted.length, 0);
+  assert.equal(validatePlanOutput(out([buy({symbol: 'MSFT', action: 'add'})]), ctx()).accepted.length, 1);
+  assert.equal(validatePlanOutput(out([buy({symbol: 'MSFT'})]), ctx()).accepted.length, 1);
+});
+
+test('trim of unheld symbol rejected', () => {
+  const r = validatePlanOutput(out([simple('trim', {symbol: 'NVDA'})]), ctx());
+  assert.equal(r.accepted.length, 0);
+  assert.match(r.rejected[0].reasons.join(' '), /not held/);
+});
+
+test('exit needs no sources', () => {
+  const r = validatePlanOutput(out([simple('exit')]), ctx());
+  assert.equal(r.accepted.length, 1);
+  assert.equal(r.accepted[0].action, 'exit');
+});
+
+test('hold: unheld rejected, held with exit plan stored, bad exit plan rejected', () => {
+  assert.equal(validatePlanOutput(out([simple('hold', {symbol: 'NVDA'})]), ctx()).accepted.length, 0);
+  const plan = {stop_price: 380, target_price: 500, review_by: '2027-01-10'};
+  const r = validatePlanOutput(out([simple('hold', {exit_plan: plan})]), ctx());
+  assert.equal(r.accepted[0].exitPlan.targetPrice, 500);
+  assert.equal(validatePlanOutput(out([simple('hold', {exit_plan: {...plan, stop_price: 600}})]), ctx())
+    .accepted.length, 0);
+  assert.equal(validatePlanOutput(out([simple('hold')]), ctx()).accepted.length, 1);
+});
+
+test('duplicate symbol keeps first', () => {
+  const r = validatePlanOutput(out([simple('hold'), simple('exit')]), ctx());
+  assert.equal(r.accepted.length, 1);
+  assert.equal(r.accepted[0].action, 'hold');
+  assert.match(r.rejected[0].reasons.join(' '), /duplicate symbol/);
+});
+
+test('research_next capped at 5, valid symbols only; notes truncated', () => {
+  const rn = ['A', 'B', 'C', 'D', 'E', 'F', 'bad!'].map(s => ({symbol: s, why: 'w'}));
+  const r = validatePlanOutput(out([], {research_next: rn, notes_for_next_review: 'x'.repeat(3000)}), ctx());
+  assert.deepEqual(r.researchNext, ['A', 'B', 'C', 'D', 'E']);
+  assert.equal(r.notes.length, 2500);
+});
+
+test('unknown keys and wrong types rejected', () => {
+  assert.equal(validatePlanOutput(out([buy({order_type: 'market'})]), ctx()).accepted.length, 0);
+  assert.equal(validatePlanOutput(out([buy({target_usd: '200'})]), ctx()).accepted.length, 0);
+  assert.equal(validatePlanOutput(out([buy({symbol: 'nvda'})]), ctx()).accepted.length, 0);
+  assert.equal(validatePlanOutput(out([buy({entry: {limit_price_max: 180, valid_until: '2026-11-26', x: 1}})]), ctx())
+    .accepted.length, 0);
+  assert.equal(validatePlanOutput(out([buy({confidence: 1.5})]), ctx()).accepted.length, 0);
+});
+
+test('malformed top level rejects everything', () => {
+  for(const bad of [null, 'x', [], {market_view: 'a'}, out('nope'), out([], {extra: 1})]) {
+    const r = validatePlanOutput(bad, ctx());
+    assert.equal(r.accepted.length, 0);
+    assert.ok(r.rejected.length >= 1);
+  }
+});
+
+test('save/load round trip; loadPlan null when absent and throws when corrupt', () => {
+  const dir = tmp();
+  assert.equal(loadPlan(dir), null);
+  const v = validatePlanOutput(out([buy()]), ctx());
+  savePlan(
+    {reviewId: 'r1', createdAt: 'c', entries: v.accepted, marketView: 'mv', notes: 'n', researchNext: ['A']},
+    dir,
+    {heldSymbols: new Set(), previousPlan: null},
+  );
+  const p = loadPlan(dir);
+  assert.equal(p.version, 1);
+  assert.equal(p.entries.length, 1);
+  fs.writeFileSync(path.join(dir, 'plan.json'), '{"version":1,"entries":"x"}');
+  assert.throws(() => loadPlan(dir));
+  fs.writeFileSync(path.join(dir, 'plan.json'), 'not json');
+  assert.throws(() => loadPlan(dir));
+});
+
+test('review replaces plan but keeps exit plan for unmentioned held symbol', () => {
+  const dir = tmp();
+  const first = validatePlanOutput(out([buy({symbol: 'MSFT'}), buy()]), ctx());
+  savePlan(
+    {reviewId: 'r1', createdAt: 'c', entries: first.accepted, marketView: 'a', notes: '', researchNext: []},
+    dir,
+    {heldSymbols: new Set(), previousPlan: null},
+  );
+  const second = validatePlanOutput(out([simple('hold', {symbol: 'AAPL'})], {}), ctx({
+    reviewId: 'r2',
+    heldSymbols: new Set(['MSFT', 'AAPL']),
+  }));
+  const plan = savePlan({
+    reviewId: 'r2',
+    createdAt: 'c2',
+    entries: second.accepted,
+    marketView: 'b',
+    notes: '',
+    researchNext: [],
+  }, dir, {heldSymbols: new Set(['MSFT', 'AAPL'])});
+  const syms = plan.entries.map(e => e.symbol).sort();
+  assert.deepEqual(syms, ['AAPL', 'MSFT']); // NVDA not held: dropped; AAPL has no previous: nothing carried
+  const msft = plan.entries.find(e => e.symbol === 'MSFT');
+  assert.equal(msft.id, 'r1-1');
+  assert.equal(msft.exitPlan.stopPrice, 160);
+  assert.equal(loadPlan(dir).marketView, 'b');
+});
+
+test('check-in merge replaces only its symbols', () => {
+  const dir = tmp();
+  const first = validatePlanOutput(out([buy({symbol: 'MSFT'}), buy()]), ctx());
+  const plan = savePlan({
+    reviewId: 'r1',
+    createdAt: 'c',
+    entries: first.accepted,
+    marketView: 'a',
+    notes: '',
+    researchNext: [],
+  }, dir, {heldSymbols: new Set()});
+  const ci = validatePlanOutput(out([buy({thesis: 'new'})]), ctx({reviewId: 'c1', origin: 'checkin'}));
+  const merged = mergeCheckIn(plan, ci.accepted, dir);
+  assert.equal(merged.entries.length, 2);
+  assert.equal(merged.entries.find(e => e.symbol === 'NVDA').thesis, 'new');
+  assert.equal(merged.entries.find(e => e.symbol === 'NVDA').origin, 'checkin');
+  assert.equal(merged.entries.find(e => e.symbol === 'MSFT').id, 'r1-1');
+  assert.equal(loadPlan(dir).entries.length, 2);
+});
+
+test('markEntry persists and returns updated plan', () => {
+  const dir = tmp();
+  const first = validatePlanOutput(out([buy()]), ctx());
+  const plan = savePlan({
+    reviewId: 'r1',
+    createdAt: 'c',
+    entries: first.accepted,
+    marketView: 'a',
+    notes: '',
+    researchNext: [],
+  }, dir, {heldSymbols: new Set()});
+  const upd = markEntry(plan, 'r1-1', 'filled', dir);
+  assert.equal(upd.entries[0].status, 'filled');
+  assert.equal(loadPlan(dir).entries[0].status, 'filled');
+  assert.throws(() => markEntry(plan, 'nope', 'filled', dir));
+  assert.throws(() => markEntry(plan, 'r1-1', 'bogus', dir));
+});
