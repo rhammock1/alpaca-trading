@@ -424,7 +424,10 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
   const label = `Check-in: ${symbols.join(', ')}`;
   if(!decision.output) {
     journal.write('checkin_no_output', {error: String(decision.error || 'no model output')});
-    notify(`${label}: no usable output (${redactClip(decision.error || 'none', 100)})`, {title: 'Trader check-in', thread: 'checkin'});
+    notify(
+      `${label}: no usable output (${redactClip(decision.error || 'none', 100)})`,
+      {title: 'Trader check-in', thread: 'checkin'},
+    );
     return {plan, ran: true};
   }
 
@@ -453,7 +456,10 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
   for(const r of result.rejected) {
     journal.write('plan_rejected', {action: r.action, reasons: r.reasons, origin: 'checkin'});
   }
-  notify(`${label}: ${accepted.length} accepted, ${result.rejected.length} rejected`, {title: isDry ? 'Trader check-in (dry run)' : 'Trader check-in', thread: 'checkin'});
+  notify(
+    `${label}: ${accepted.length} accepted, ${result.rejected.length} rejected`,
+    {title: isDry ? 'Trader check-in (dry run)' : 'Trader check-in', thread: 'checkin'},
+  );
   if(result.rejected.some(r => r.action === null) || !accepted.length) {
     return {plan, ran: true};
   }
@@ -469,7 +475,10 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
     return {plan: updated, ran: true};
   } catch(err) {
     journal.write('plan_merge_failed', {error: err.message});
-    notify(`${label}: plan merge failed: ${redactClip(err.message, 100)}`, {title: 'Trader check-in', thread: 'checkin'});
+    notify(
+      `${label}: plan merge failed: ${redactClip(err.message, 100)}`,
+      {title: 'Trader check-in', thread: 'checkin'},
+    );
     return {plan, ran: true};
   }
 }
@@ -663,10 +672,10 @@ async function monitorBody(run) {
   if(planUnreadable !== null) {
     journal.write('plan_unreadable', {error: planUnreadable});
     notifyOnce(
-      run, 
-      `alerts-${today}.json`, 
+      run,
+      `alerts-${today}.json`,
       'plan_unreadable',
-      'Trader: plan.json unreadable; no buys or plan exits until the next weekly review', 
+      'Trader: plan.json unreadable; no buys or plan exits until the next weekly review',
       'Trader',
       {thread: 'ops'},
     );
@@ -693,11 +702,11 @@ async function monitorBody(run) {
   }
   for(const e of events.filter(x => x.type === 'suspected_split_or_bad_tick')) {
     notifyOnce(
-      run, 
-      `alerts-${today}.json`, 
+      run,
+      `alerts-${today}.json`,
       `split:${e.symbol}`,
       `Trader: ${e.symbol} price ${e.detail.ref} is far below previous close ${e.detail.prevClose} `
-      + '(split or bad tick?). Auto-sell suppressed.', 
+      + '(split or bad tick?). Auto-sell suppressed.',
       'Trader alert',
       {thread: 'ops', priority: 'high'},
     );

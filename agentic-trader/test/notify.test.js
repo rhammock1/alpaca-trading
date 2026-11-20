@@ -3,6 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+process.env.NOTIFY_SEND_TIMEOUT_MS = '300'; // the timeout test must not wait 60s
 const {sendNotification, notifyOnce, alertDaily, resetFlagSupport, MAX_MESSAGE} = require('../src/notify');
 const {registerSecret, redact, redactClip, Journal, readJournal} = require('../src/journal');
 const {loadDataSourceConfig} = require('../src/credentials');
@@ -18,22 +19,27 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'notify-'));
 function fakeCli(dir) {
   const bin = path.join(dir, 'notify');
   const out = path.join(dir, 'out.txt');
-  fs.writeFileSync(bin, `#!/bin/sh\nfor a; do m="$a"; done\nprintf '%s' "$m" > '${out}'\n`, {mode: 0o755});
+  const script = '#!/bin/sh\n[ "$1" = --help ] && { echo \'--priority\'; exit 0; }\nfor a; do m="$a"; done\n'
+    + `printf '%s' "$m" > '${out}'\n`;
+  fs.writeFileSync(bin, script, {mode: 0o755});
   return {bin, out};
 }
 
 /**
- * @description Fake notify CLI that appends one line of argv per call to args.txt; with oldVersion it exits 2 when
- *   given --priority or --thread (as a notify binary without those flags does).
+ * @description Fake notify CLI that appends one line of argv per send to args.txt (not for --help). Its --help lists
+ *   --priority unless oldVersion; `failMode` makes sends fail: 'error' exits 1 on the first send only, 'hang' sleeps.
  * @param {string} dir Directory.
- * @param {boolean} [oldVersion] Reject the new flags.
+ * @param {Object} [opts] {oldVersion, failMode, timeoutHelp}.
  * @returns {{bin: string, calls: Function}} bin path and a reader returning the recorded argv lines
  */
-function argvCli(dir, oldVersion = false) {
+function argvCli(dir, {oldVersion = false, failMode = ''} = {}) {
   const bin = path.join(dir, 'notify');
   const log = path.join(dir, 'args.txt');
-  const reject = oldVersion ? 'case "$*" in *--priority*|*--thread*) exit 2;; esac\n' : '';
-  fs.writeFileSync(bin, `#!/bin/sh\n${reject}printf '%s\\n' "$*" >> '${log}'\n`, {mode: 0o755});
+  const flag = path.join(dir, 'failed-once');
+  const help = oldVersion ? 'echo old' : 'echo "[--priority high|normal]"';
+  const fail = failMode === 'error' ? `[ -e '${flag}' ] || { : > '${flag}'; exit 1; }\n` : '';
+  const script = `#!/bin/sh\n[ "$1" = --help ] && { ${help}; exit 0; }\n${fail}printf '%s\\n' "$*" >> '${log}'\n`;
+  fs.writeFileSync(bin, script, {mode: 0o755});
   return {bin, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [])};
 }
 
@@ -52,10 +58,10 @@ test('review summary passes --thread review, normal priority', () => {
   assert.deepEqual(calls(), ['--title Trader review --priority normal --thread review -- Weekly review: ok']);
 });
 
-test('old notify without flags falls back once', () => {
+test('old notify without flags: detected once via --help, sent without flags', () => {
   resetFlagSupport();
   const dir = tmp();
-  const {bin, calls} = argvCli(dir, true);
+  const {bin, calls} = argvCli(dir, {oldVersion: true});
   const logDir = tmp();
   const journal = new Journal({cycleId: 't', dir: logDir, echo: false});
   const ctx = {
@@ -71,6 +77,33 @@ test('old notify without flags falls back once', () => {
   const flagged = readJournal(etDate(), logDir).filter(e => e.event === 'notify_flags_unsupported');
   assert.equal(flagged.length, 1, 'journaled exactly once per process');
   resetFlagSupport();
+});
+
+test('a transient non-flag failure is not retried and keeps the flags for the next call', () => {
+  resetFlagSupport();
+  const {bin, calls} = argvCli(tmp(), {failMode: 'error'});
+  const opts = {paths: [bin], priority: 'high', thread: 'loss'};
+  const first = sendNotification('one', opts);
+  assert.equal(first.sent, false);
+  assert.equal(first.flagsUnsupported, undefined);
+  assert.deepEqual(calls(), [], 'no plain retry');
+  assert.equal(sendNotification('two', opts).sent, true);
+  assert.deepEqual(calls(), ['--title Agentic trader --priority high --thread loss -- two']);
+});
+
+test('a timed-out send is not retried', () => {
+  resetFlagSupport();
+  const dir = tmp();
+  const log = path.join(dir, 'sends.txt');
+  const bin = path.join(dir, 'notify');
+  fs.writeFileSync(
+    bin, 
+    `#!/bin/sh\n[ "$1" = --help ] && { echo '--priority'; exit 0; }\necho x >> '${log}'\nsleep 3\n`,
+    {mode: 0o755},
+  );
+  const res = sendNotification('slow', {paths: [bin], priority: 'high', thread: 'halt'});
+  assert.equal(res.sent, false);
+  assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 1, 'sent exactly once');
 });
 
 test('message is redacted before flags/clip', () => {

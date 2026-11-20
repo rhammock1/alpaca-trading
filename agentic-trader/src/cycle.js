@@ -336,7 +336,10 @@ async function submitApproved({
       if(a.side === 'sell' && notify) {
         // Every failed sell (stop, target, exit, trim) is surfaced, not once per day: the position is unprotected.
         try {
-          notify(`Trader: ${a.kind} sell of ${a.symbol} failed: ${redactClip(err.message, 150)}`, {title: 'Trader alert', thread: 'ops', priority: 'high'});
+          notify(
+            `Trader: ${a.kind} sell of ${a.symbol} failed: ${redactClip(err.message, 150)}`,
+            {title: 'Trader alert', thread: 'ops', priority: 'high'},
+          );
         } catch(e) {
           journal.write('notify_failed', {symbol: a.symbol, error: redactClip(e.message, 200)});
         }

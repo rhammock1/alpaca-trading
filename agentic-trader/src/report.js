@@ -659,8 +659,9 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
 
   let notified = null;
   if(notify) {
-    notified = deps.notify ? deps.notify(redact(phoneSummary), {title: 'Swing trader', thread: 'report'})
-      : sendNotification(phoneSummary, {title: 'Swing trader', thread: 'report', paths: config.notify && config.notify.paths});
+    const phoneOpts = {title: 'Swing trader', thread: 'report'};
+    notified = deps.notify ? deps.notify(redact(phoneSummary), phoneOpts)
+      : sendNotification(phoneSummary, {...phoneOpts, paths: config.notify && config.notify.paths});
     journal.write('notify', notified || {});
   }
   journal.write('report', {day, perf, approved: j.approved, rejected: j.rejected, submitted: j.submitted.length});

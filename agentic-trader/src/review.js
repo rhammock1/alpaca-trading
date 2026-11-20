@@ -615,8 +615,11 @@ async function reviewBody(run) {
     journal.write('review_end', {...summary, planStatus, error: saveError});
     return {...summary, error: `plan not saved: ${saveError}`, reportPath};
   }
-  notify(`Weekly review: ${buys} buys, ${exits} exits/trims, ${result.rejected.length} rejected.\n`
-    + `$${summary.costUsd.toFixed(2)} spent.\nSee reports/${reportName}`, {title: isDry ? 'Trader review (dry run)' : 'Trader review', thread: 'review'});
+  notify(
+    `Weekly review: ${buys} buys, ${exits} exits/trims, ${result.rejected.length} rejected.\n`
+    + `$${summary.costUsd.toFixed(2)} spent.\nSee reports/${reportName}`,
+    {title: isDry ? 'Trader review (dry run)' : 'Trader review', thread: 'review'},
+  );
   journal.write('review_end', {...summary, planStatus});
   return {...summary, reportPath};
 }

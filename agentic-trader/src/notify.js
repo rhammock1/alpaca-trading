@@ -15,17 +15,19 @@ const DEFAULT_PATHS = [
   '/Users/smokeybear/side_projects/notify/notify',
 ];
 const MAX_MESSAGE = 1000;
+const SEND_TIMEOUT_MS = Number(process.env.NOTIFY_SEND_TIMEOUT_MS) || 60000; // env override is for tests
 const THREADS = ['loss', 'halt', 'checkin', 'review', 'ops', 'report'];
 
-// Set once per process when a notify binary rejects --priority/--thread (an old version): later sends skip the flags.
-let flagsUnsupported = false;
+// Per binary: whether `--help` advertises --priority. An old notify does not reject unknown flags (it exits 0 and
+// sends them as message text), so support is probed once per process instead of inferred from a failed send.
+const flagSupport = new Map();
 
 /**
- * @description Test hook: forgets that the notify binary rejected the flags.
+ * @description Test hook: forgets which notify binaries were probed.
  * @returns {void}
  */
 function resetFlagSupport() {
-  flagsUnsupported = false;
+  flagSupport.clear();
 }
 
 /**
@@ -35,7 +37,27 @@ function resetFlagSupport() {
  * @returns {void}
  */
 function run(bin, args) {
-  execFileSync(bin, args, {stdio: ['ignore', 'ignore', 'pipe'], timeout: 60000});
+  execFileSync(bin, args, {stdio: ['ignore', 'ignore', 'pipe'], timeout: SEND_TIMEOUT_MS});
+}
+
+/**
+ * @description Whether the binary supports --priority/--thread, from its `--help` text, probed once per process. A
+ *   failed or timed-out probe is inconclusive: assume supported and do not cache, so it is probed again next time.
+ * @param {string} bin Executable.
+ * @returns {boolean} supported
+ */
+function supportsFlags(bin) {
+  if(flagSupport.has(bin)) {
+    return flagSupport.get(bin);
+  }
+  try {
+    const help = execFileSync(bin, ['--help'], {stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, encoding: 'utf8'});
+    const supported = help.includes('--priority');
+    flagSupport.set(bin, supported);
+    return supported;
+  } catch(err) {
+    return true;
+  }
 }
 
 /**
@@ -47,9 +69,13 @@ function run(bin, args) {
  * @param {string} [opts.priority] 'high' or 'normal' (default).
  * @param {string} [opts.thread] Lock-screen group: loss, halt, checkin, review, ops or report.
  * @returns {{sent: boolean, path?: string, reason?: string, flagsUnsupported?: boolean}} flagsUnsupported is set only
- *   on the send that first discovered the binary lacks --priority/--thread (it was resent without them).
+ *   on the send that first discovered the binary lacks --priority/--thread (the flags are then left off). A failed
+ *   send is never retried (a timeout could duplicate the alert).
  */
-function sendNotification(message, {title = 'Agentic trader', paths = DEFAULT_PATHS, priority = 'normal', thread} = {}) {
+function sendNotification(
+  message,
+  {title = 'Agentic trader', paths = DEFAULT_PATHS, priority = 'normal', thread} = {},
+) {
   const bin = (paths || DEFAULT_PATHS).find((p) => {
     try {
       fs.accessSync(p, fs.constants.X_OK);
@@ -64,21 +90,14 @@ function sendNotification(message, {title = 'Agentic trader', paths = DEFAULT_PA
   const text = redactClip(message, MAX_MESSAGE);
   const base = ['--title', redact(String(title))];
   const tail = ['--', text];
-  const flags = ['--priority', priority === 'high' ? 'high' : 'normal', ...thread ? ['--thread', String(thread)] : []];
+  const known = flagSupport.has(bin);
+  const useFlags = supportsFlags(bin);
+  const flags = useFlags
+    ? ['--priority', priority === 'high' ? 'high' : 'normal', ...thread ? ['--thread', String(thread)] : []]
+    : [];
   try {
-    if(flagsUnsupported) {
-      run(bin, [...base, ...tail]);
-      return {sent: true, path: bin};
-    }
-    try {
-      run(bin, [...base, ...flags, ...tail]);
-      return {sent: true, path: bin};
-    } catch(err) {
-      // Maybe an old notify that rejects unknown flags: retry plain. If that also fails it is a real failure.
-      run(bin, [...base, ...tail]);
-      flagsUnsupported = true;
-      return {sent: true, path: bin, flagsUnsupported: true};
-    }
+    run(bin, [...base, ...flags, ...tail]);
+    return {sent: true, path: bin, ...!useFlags && !known ? {flagsUnsupported: true} : {}};
   } catch(err) {
     return {sent: false, path: bin, reason: `notify failed: ${redactClip(err.message, 200)}`};
   }
