@@ -1,0 +1,14 @@
+<?xml version="1.0"?>
+<ownershipDocument><issuer><issuerTradingSymbol>AAPL</issuerTradingSymbol></issuer>
+<nonDerivativeTable>
+<nonDerivativeTransaction><securityTitle><value>Common Stock</value></securityTitle>
+<transactionDate><value>2026-11-03</value></transactionDate>
+<transactionCoding><transactionFormType>4</transactionFormType><transactionCode>P</transactionCode><equitySwapInvolved>0</equitySwapInvolved></transactionCoding>
+<transactionAmounts><transactionShares><value>100</value></transactionShares><transactionPricePerShare><value>200.50</value></transactionPricePerShare><transactionAcquiredDisposedCode><value>A</value></transactionAcquiredDisposedCode></transactionAmounts></nonDerivativeTransaction>
+<nonDerivativeTransaction><securityTitle><value>Common Stock</value></securityTitle>
+<transactionCoding><transactionCode>M</transactionCode></transactionCoding>
+<transactionAmounts><transactionShares><value>5000</value></transactionShares><transactionPricePerShare><value>10</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction>
+<nonDerivativeTransaction><securityTitle><value>Common Stock</value></securityTitle>
+<transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+<transactionAmounts><transactionShares><value>50</value></transactionShares><transactionPricePerShare><value>210</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction>
+</nonDerivativeTable></ownershipDocument>

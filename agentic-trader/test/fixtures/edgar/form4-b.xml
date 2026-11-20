@@ -1,0 +1,5 @@
+<?xml version="1.0"?>
+<ownershipDocument><nonDerivativeTable>
+<nonDerivativeTransaction><transactionCoding><transactionCode>S</transactionCode></transactionCoding>
+<transactionAmounts><transactionShares><value>200</value></transactionShares><transactionPricePerShare><value>205.25</value></transactionPricePerShare></transactionAmounts></nonDerivativeTransaction>
+</nonDerivativeTable></ownershipDocument>

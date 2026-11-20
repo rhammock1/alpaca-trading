@@ -293,6 +293,24 @@ class PaperBroker {
   }
 
   /**
+   * @description Most active stocks by dollar volume (Alpaca screener, read-only).
+   * @param {number} [top] How many (1-100).
+   * @returns {Promise<Object>} {most_actives: [...]}
+   */
+  getMostActives(top = 20) {
+    return this.data(`/v1beta1/screener/stocks/most-actives?by=dollar_volume&top=${Math.max(1, Math.min(100, Math.trunc(top)))}`);
+  }
+
+  /**
+   * @description Top market movers (gainers/losers) from the Alpaca screener (read-only).
+   * @param {number} [top] How many of each (1-50).
+   * @returns {Promise<Object>} {gainers: [...], losers: [...]}
+   */
+  getMovers(top = 20) {
+    return this.data(`/v1beta1/screener/stocks/movers?top=${Math.max(1, Math.min(50, Math.trunc(top)))}`);
+  }
+
+  /**
    * @description Submits a gate-approved order. Anything not produced by the risk gate is refused.
    * @param {Object} approved
    * @returns {Promise<Object>} Alpaca order

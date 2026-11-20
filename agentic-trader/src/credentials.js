@@ -35,6 +35,27 @@ function loadAlpacaPaperCredentials() {
 }
 
 /**
+ * @description Loads data-source settings (SEC EDGAR User-Agent, FRED key). process.env wins over the project .env;
+ *   nothing is written to process.env. The FRED key is registered for redaction.
+ * @param {Object} [opts] Injection points for tests.
+ * @param {string} [opts.dotenvPath] .env location.
+ * @param {Object} [opts.env] Environment to consult first.
+ * @returns {{secUserAgent: string|null, fredApiKey: string|null}}
+ */
+function loadDataSourceConfig({dotenvPath = DOTENV_PATH, env = process.env} = {}) {
+  let fileVars = {};
+  if(fs.existsSync(dotenvPath)) {
+    fileVars = dotenv.parse(fs.readFileSync(dotenvPath));
+  }
+  const secUserAgent = env.SEC_USER_AGENT || fileVars.SEC_USER_AGENT || null;
+  const fredApiKey = env.FRED_API_KEY || fileVars.FRED_API_KEY || null;
+  if(fredApiKey) {
+    registerSecret(fredApiKey);
+  }
+  return {secUserAgent, fredApiKey};
+}
+
+/**
  * @description Reads the Anthropic API key from the login Keychain. Returns null if absent.
  * @returns {string|null}
  */
@@ -57,4 +78,4 @@ function loadAnthropicKeyFromKeychain() {
   }
 }
 
-module.exports = {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, KEYCHAIN_SERVICE};
+module.exports = {loadAlpacaPaperCredentials, loadDataSourceConfig, loadAnthropicKeyFromKeychain, KEYCHAIN_SERVICE};

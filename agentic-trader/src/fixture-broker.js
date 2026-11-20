@@ -127,6 +127,36 @@ class FixtureBroker {
   }
 
   /**
+   * @description Deterministic most-actives, built from the fixture prices.
+   * @param {number} [top] How many.
+   * @returns {Promise<Object>} {most_actives}
+   */
+  async getMostActives(top = 20) {
+    const rows = Object.entries(this.state.prices).map(([symbol, price], i) => {
+      const n = i + 1;
+      return {symbol, volume: 1000000 * n, trade_count: 10000 * n, price};
+    });
+    return {last_updated: this.state.clock.timestamp, most_actives: rows.slice(0, top)};
+  }
+
+  /**
+   * @description Deterministic movers, built from the fixture prices.
+   * @param {number} [top] How many of each.
+   * @returns {Promise<Object>} {gainers, losers}
+   */
+  async getMovers(top = 20) {
+    const rows = Object.entries(this.state.prices).map(([symbol, price], i) => {
+      const change = Number((price * 0.01).toFixed(2));
+      return {symbol, price, change, percent_change: 1 + i};
+    });
+    return {
+      last_updated: this.state.clock.timestamp,
+      gainers: rows.slice(0, top),
+      losers: rows.slice(0, top).map(r => ({...r, change: -r.change, percent_change: -r.percent_change})),
+    };
+  }
+
+  /**
    * @description Applies the same checks as PaperBroker.submitOrder, then refuses: fixtures never submit.
    * @param {Object} approved Gate-approved order.
    * @returns {Promise<never>} Always rejects.
