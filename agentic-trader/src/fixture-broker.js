@@ -1,7 +1,10 @@
 /*
  * Offline stand-in for PaperBroker, used by --dry-run --offline (or when no Alpaca keys exist) and by tests.
- * It cannot submit orders.
+ * It cannot submit orders. submitOrder mirrors PaperBroker's checks (gate approval, qty invariant) and then refuses.
  */
+
+const {isGateApproved} = require('./risk-gate');
+const {assertSubmittableQty} = require('./broker');
 
 class FixtureBroker {
   constructor(overrides = {}) {
@@ -77,7 +80,7 @@ class FixtureBroker {
   }
 
   async getAsset(symbol) {
-    return {symbol, class: 'us_equity', status: 'active', tradable: true, exchange: 'NASDAQ', fractionable: true};
+    return {symbol, name: symbol, class: 'us_equity', status: 'active', tradable: true, exchange: 'NASDAQ', fractionable: true};
   }
 
   async getOpenOrders() {
@@ -123,8 +126,17 @@ class FixtureBroker {
     return {news: []}; 
   }
 
-  async submitOrder() {
-    throw new Error('fixture broker cannot submit orders'); 
+  /**
+   * @description Applies the same checks as PaperBroker.submitOrder, then refuses: fixtures never submit.
+   * @param {Object} approved Gate-approved order.
+   * @returns {Promise<never>} Always rejects.
+   */
+  async submitOrder(approved) {
+    if(!isGateApproved(approved)) {
+      throw new Error('refusing to submit an order that did not come from the risk gate');
+    }
+    assertSubmittableQty(approved.qty);
+    throw new Error('fixture broker cannot submit orders');
   }
 }
 

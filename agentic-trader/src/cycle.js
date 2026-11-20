@@ -154,7 +154,6 @@ function buildLlmContext(snapshot, limits, {bars, news, politicianSignals, watch
       maxOpenPositions: limits.maxOpenPositions,
       maxProposalsPerCycle: limits.maxProposalsPerCycle,
       maxLimitDeviationPct: limits.maxLimitDeviationPct,
-      allowlist: limits.symbolAllowlist,
     },
     account: {
       equity: Number(snapshot.account.equity),
@@ -183,6 +182,19 @@ function buildLlmContext(snapshot, limits, {bars, news, politicianSignals, watch
     news,
     politicianSignals,
   };
+}
+
+/**
+ * @description TEMPORARY (Task 12 replaces this cycle with the monitor): wraps a legacy LLM proposal into a risk-gate
+ *   intent. Non-objects and unknown fields pass through unchanged so the gate still rejects them.
+ * @param {*} p Raw proposal.
+ * @returns {*} Intent (or the raw value when it is not a plain object).
+ */
+function legacyProposalToIntent(p) {
+  if(!p || typeof p !== 'object' || Array.isArray(p)) {
+    return p;
+  }
+  return {kind: p.side === 'sell' ? 'exit' : 'entry', plan_entry_id: 'legacy-cycle', rationale: '', ...p};
 }
 
 /**
@@ -377,7 +389,8 @@ async function runCycleUnlocked({dryRun, simulateOpen = false, offline = false, 
   }
 
   // 5. Snapshot.
-  const watchlist = config.watchlist.filter(s => limits.symbolAllowlist.includes(s));
+  // symbolAllowlist was removed in limits v2; buys are restricted by the gate's eligibility rules instead.
+  const watchlist = [...config.watchlist];
   const takeSnapshot = async () => {
     const snap = await buildSnapshot(broker, limits, {symbols: watchlist, accountGuard, journal, stateDir, logDir});
     if(simulateOpen) {
@@ -419,7 +432,7 @@ async function runCycleUnlocked({dryRun, simulateOpen = false, offline = false, 
   });
 
   // Don't pay for an LLM call when nothing could be approved anyway.
-  const preHalt = evaluate({proposals: []}, snapshot, limits, {cycleId}).haltReasons;
+  const preHalt = evaluate({intents: []}, snapshot, limits, {cycleId}).haltReasons;
   if(preHalt.length && !isDry) {
     journal.write('skip_llm', {reason: 'batch would be halted', haltReasons: preHalt});
     await reconcileFills(broker, journal, stateDir).catch(err => journal.write('reconcile_error', {error: err.message}));
@@ -486,9 +499,10 @@ async function runCycleUnlocked({dryRun, simulateOpen = false, offline = false, 
     journal.write('abort', {reason: 'pre-gate snapshot failed', error: err.message});
     return {...summary, halted: 'pre-gate snapshot failed'};
   }
-  const result = evaluate(llmOutput, gateSnapshot, limits, {cycleId});
+  const intents = Array.isArray(llmOutput.proposals) ? llmOutput.proposals.map(legacyProposalToIntent) : llmOutput.proposals;
+  const result = evaluate({intents}, gateSnapshot, limits, {cycleId});
   for(const r of result.rejected) {
-    journal.write('gate_rejected', {proposal: r.proposal, reasons: r.reasons});
+    journal.write('gate_rejected', {intent: r.intent, reasons: r.reasons});
   }
   for(const a of result.approved) {
     journal.write('gate_approved', {order: a});
@@ -530,8 +544,8 @@ async function runCycleUnlocked({dryRun, simulateOpen = false, offline = false, 
   if(!(broker instanceof FixtureBroker)) {
     await reconcileFills(broker, journal, stateDir).catch(err => journal.write('reconcile_error', {error: err.message}));
   }
-  journal.write('cycle_end', {...summary, haltReasons: result.haltReasons});
-  return {...summary, haltReasons: result.haltReasons};
+  journal.write('cycle_end', {...summary, haltReasons: result.haltReasons, buyHaltReasons: result.buyHaltReasons});
+  return {...summary, haltReasons: result.haltReasons, buyHaltReasons: result.buyHaltReasons};
 }
 
 module.exports = {

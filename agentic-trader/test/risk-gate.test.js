@@ -1,42 +1,303 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {evaluate, isGateApproved} = require('../src/risk-gate');
+const {evaluate, isGateApproved, maxPositionUsdFor} = require('../src/risk-gate');
+const {assertSubmittableQty, PaperBroker} = require('../src/broker');
 const {NOW, makeLimits, makeSnapshot} = require('./helpers');
 
 const limits = makeLimits();
-const run = (proposals, snapOverrides = {}, lim = limits) => evaluate(Array.isArray(proposals) ? {proposals} : proposals, makeSnapshot(snapOverrides), lim, {now: NOW, cycleId: 't'});
-const buy = (o = {}) => ({symbol: 'SPY', side: 'buy', qty: 1, limit_price: 600, rationale: 'r', confidence: 0.6, ...o});
-const sell = (o = {}) => ({symbol: 'MSFT', side: 'sell', qty: 1, limit_price: 420, rationale: 'r', confidence: 0.6, ...o});
 
-/** Asserts exactly one rejection whose reasons match `re`. */
+/**
+ * @description Evaluates intents against a snapshot object.
+ * @param {*} intents Array of intents, or a full raw output object.
+ * @param {Object} snap Snapshot.
+ * @param {Object} [lim] Limits.
+ * @returns {Object} gate result
+ */
+const runSnap = (intents, snap, lim = limits) => evaluate(Array.isArray(intents) ? {intents} : intents, snap, lim, {now: NOW, cycleId: 't'});
+
+/**
+ * @description Evaluates intents against the default snapshot with overrides.
+ * @param {*} intents Array of intents.
+ * @param {Object} [snapOverrides] Snapshot overrides.
+ * @param {Object} [lim] Limits.
+ * @returns {Object} gate result
+ */
+const run = (intents, snapOverrides = {}, lim = limits) => runSnap(intents, makeSnapshot(snapOverrides), lim);
+
+/**
+ * @description A valid buy intent ($60 of SPY at 0.9 confidence), with overrides.
+ * @param {Object} [o] Overrides.
+ * @returns {Object} intent
+ */
+const buy = (o = {}) => ({
+  symbol: 'SPY',
+  side: 'buy',
+  qty: 0.1,
+  limit_price: 600,
+  kind: 'entry',
+  plan_entry_id: 'p1',
+  confidence: 0.9,
+  rationale: 'r',
+  ...o,
+});
+
+/**
+ * @description A valid sell intent (1 held MSFT), with overrides.
+ * @param {Object} [o] Overrides.
+ * @returns {Object} intent
+ */
+const sell = (o = {}) => ({symbol: 'MSFT', side: 'sell', qty: 1, limit_price: 420, kind: 'exit', plan_entry_id: 'p2', rationale: 'r', ...o});
+
+/**
+ * @description Asserts exactly one rejection whose reasons match `re`.
+ * @param {Object} res Gate result.
+ * @param {RegExp} re Expected reason pattern.
+ */
 function rejectedWith(res, re) {
   assert.equal(res.approved.length, 0, `expected no approvals, got ${JSON.stringify(res.approved)}`);
   assert.equal(res.rejected.length, 1);
   assert.ok(res.rejected[0].reasons.some(r => re.test(r)), `reasons ${JSON.stringify(res.rejected[0].reasons)} do not match ${re}`);
 }
 
+/**
+ * @description Asserts every intent was approved.
+ * @param {Object} res Gate result.
+ * @param {number} [n] Expected approvals.
+ */
+function approvedAll(res, n = 1) {
+  assert.equal(res.rejected.length, 0, JSON.stringify(res.rejected));
+  assert.equal(res.approved.length, n);
+}
+
 // ---------------------------------------------------------------- approvals
 
-// rewritten in Task 4
-test.skip('approves a valid whole-share limit buy inside every limit', () => {
-  const res = run([buy({qty: 1, limit_price: 601.239})]);
-  assert.equal(res.rejected.length, 0, JSON.stringify(res.rejected));
-  const o = res.approved[0];
+test('approves a valid whole-share limit buy inside every limit', () => {
+  const res = run([buy({symbol: 'XOM', qty: 2, limit_price: 110.239})], {}, makeLimits({allowFractional: false}));
+  approvedAll(res);
+  const [o] = res.approved;
   assert.ok(isGateApproved(o));
   assert.ok(Object.isFrozen(o));
   assert.deepEqual([o.type, o.timeInForce, o.extendedHours], ['limit', 'day', false]);
-  assert.equal(o.limitPrice, 601.23, 'buy limit is rounded DOWN to the cent');
+  assert.equal(o.limitPrice, 110.23, 'buy limit is rounded DOWN to the cent');
+  assert.equal(o.qty, 2);
+  assert.equal(o.notional, 220.46);
+  assert.equal(o.kind, 'entry');
+  assert.equal(o.planEntryId, 'p1');
+  assert.equal(o.rationale, 'r');
+  assert.equal(o.referencePrice, 110);
+  assert.deepEqual(Object.keys(o).sort(), ['clientOrderId', 'extendedHours', 'kind', 'limitPrice', 'notional', 'planEntryId',
+    'qty', 'rationale', 'referencePrice', 'side', 'symbol', 'timeInForce', 'type']);
+});
+
+test('clientOrderId is swg-<cycleId>-<kind>-<index>, cycleId stripped of non-alphanumerics, max 48 chars', () => {
+  const s = makeSnapshot();
+  const res = evaluate({intents: [buy(), sell()]}, s, limits, {now: NOW, cycleId: '2026-11-16_ab:cd'});
+  approvedAll(res, 2);
+  assert.equal(res.approved[0].clientOrderId, 'swg-20261116abcd-entry-0');
+  assert.equal(res.approved[1].clientOrderId, 'swg-20261116abcd-exit-1');
+  const long = evaluate({intents: [sell()]}, s, limits, {now: NOW, cycleId: 'x'.repeat(100)}).approved[0].clientOrderId;
+  assert.ok(long.length <= 48);
+  assert.equal(long.split('-')[2], 'exit', 'kind survives truncation');
+  assert.match(long, /-exit-0$/);
 });
 
 test('approves selling held whole shares, and rounds sell limit UP', () => {
-  const res = run([sell({qty: 3, limit_price: 419.001})]);
-  assert.equal(res.rejected.length, 0, JSON.stringify(res.rejected));
+  const res = run([sell({qty: 1, limit_price: 419.001})]);
+  approvedAll(res);
   assert.equal(res.approved[0].limitPrice, 419.01);
 });
 
-test('fractional holding: may sell the whole-share part only', () => {
-  assert.equal(run([sell({symbol: 'AAPL', qty: 2, limit_price: 230})]).approved.length, 1);
-  rejectedWith(run([sell({symbol: 'AAPL', qty: 3, limit_price: 230})]), /exceeds held available whole shares 2/);
+test('maxPositionUsdFor scales with confidence', () => {
+  assert.equal(maxPositionUsdFor(0.6, limits), 87.5);
+  assert.equal(maxPositionUsdFor(0.5, limits), 87.5);
+  assert.ok(Math.abs(maxPositionUsdFor(0.7, limits) - 175) < 1e-9);
+  assert.equal(maxPositionUsdFor(NaN, limits), 0);
+  assert.equal(maxPositionUsdFor(0.9, limits), 350);
+  assert.equal(maxPositionUsdFor(1, limits), 350);
+});
+
+// ---------------------------------------------------------------- fractional
+
+test('fractional buy approved for fractionable asset', () => {
+  const res = run([buy({qty: 0.5, limit_price: 600})]);
+  approvedAll(res);
+  assert.equal(res.approved[0].qty, 0.5);
+  assert.equal(res.approved[0].notional, 300);
+});
+
+test('fractional buy rejected for non-fractionable asset', () => {
+  const s = makeSnapshot();
+  s.assets.SPY.fractionable = false;
+  rejectedWith(runSnap([buy({qty: 0.5})], s), /whole shares/);
+});
+
+test('fractional buy rejected when allowFractional is false', () => {
+  rejectedWith(run([buy({symbol: 'XOM', qty: 1.5, limit_price: 110})], {}, makeLimits({allowFractional: false})), /whole shares/);
+});
+
+test('more than 4 decimals rejected', () => {
+  rejectedWith(run([buy({qty: 0.12345})]), /4 decimal/);
+  rejectedWith(run([sell({qty: 0.12345})]), /4 decimal/);
+  approvedAll(run([buy({qty: 0.1234})]));
+});
+
+test('sell uses qty_available for fractional positions', () => {
+  const positions = [{symbol: 'AAPL', qty: '2.5', qty_available: '1.5', side: 'long', asset_class: 'us_equity', market_value: '575'}];
+  rejectedWith(run([sell({symbol: 'AAPL', qty: 2.5, limit_price: 230})], {positions}), /exceeds held available 1.5/);
+  const res = run([sell({symbol: 'AAPL', qty: 1.5, limit_price: 230})], {positions});
+  approvedAll(res);
+  assert.equal(res.approved[0].qty, 1.5);
+});
+
+test('fractional exit allowed even when allowFractional is false and asset is non-fractionable', () => {
+  const s = makeSnapshot();
+  s.assets.AAPL.fractionable = false;
+  const res = runSnap([sell({symbol: 'AAPL', qty: 0.5, limit_price: 230})], s, makeLimits({allowFractional: false}));
+  approvedAll(res);
+});
+
+test('whole-share position of a non-fractionable asset cannot be sold fractionally', () => {
+  const s = makeSnapshot();
+  s.assets.MSFT.fractionable = false;
+  rejectedWith(runSnap([sell({qty: 0.5})], s), /whole shares/);
+});
+
+// ---------------------------------------------------------------- buy rules
+
+test('confidence below minimum rejects buy', () => rejectedWith(run([buy({confidence: 0.55})]), /confidence/));
+
+test('confidence scales max position', () => {
+  approvedAll(run([buy({symbol: 'JPM', qty: 0.35, limit_price: 250, confidence: 0.6})]));
+  rejectedWith(run([buy({symbol: 'JPM', qty: 0.4, limit_price: 250, confidence: 0.6})]), /position would be/);
+  approvedAll(run([buy({symbol: 'JPM', qty: 1.4, limit_price: 250, confidence: 0.9})]));
+});
+
+test('minimum order notional', () => {
+  rejectedWith(run([buy({symbol: 'JPM', qty: 0.08, limit_price: 250})]), /minOrderNotionalUsd/);
+});
+
+test('weekly new-buy cap', () => {
+  const buySymbolsThisWeek = ['SPY', 'QQQ', 'JPM', 'XOM', 'COST', 'IWM', 'DIA', 'VTI', 'AMZN', 'META'];
+  rejectedWith(run([buy({symbol: 'NVDA', qty: 0.5, limit_price: 180})], {buySymbolsThisWeek}), /maxNewBuysPerWeek/);
+  approvedAll(run([buy({kind: 'add'})], {buySymbolsThisWeek}));
+});
+
+test('weekly new-buy cap counts new symbols within the batch', () => {
+  const buySymbolsThisWeek = ['QQQ', 'JPM', 'XOM', 'COST', 'IWM', 'DIA', 'VTI', 'AMZN', 'META'];
+  const res = run([buy(), buy({symbol: 'NVDA', qty: 0.5, limit_price: 180})], {buySymbolsThisWeek});
+  assert.equal(res.approved.length, 1);
+  assert.match(res.rejected[0].reasons.join(' '), /maxNewBuysPerWeek/);
+});
+
+test('loss cooldown blocks rebuy', () => {
+  const opts = {lossCooldownUntil: {NVDA: '2026-12-10'}, todayEtDate: '2026-11-16'};
+  rejectedWith(run([buy({symbol: 'NVDA', qty: 0.5, limit_price: 180})], opts), /cooldown/);
+  approvedAll(run([buy({symbol: 'NVDA', qty: 0.5, limit_price: 180})], {...opts, todayEtDate: '2026-12-10'}));
+  rejectedWith(run([buy({symbol: 'NVDA', qty: 0.5, limit_price: 180})], {lossCooldownUntil: {NVDA: 42}}), /cooldown/);
+});
+
+test('ineligible symbol rejected for buy', () => {
+  const s = makeSnapshot();
+  s.avgDollarVolume20d.ZZZZ = 1e6;
+  rejectedWith(runSnap([buy({symbol: 'ZZZZ', qty: 3, limit_price: 10})], s), /dollar volume/);
+  delete s.avgDollarVolume20d.ZZZZ;
+  rejectedWith(runSnap([buy({symbol: 'ZZZZ', qty: 3, limit_price: 10})], s), /dollar volume unknown/);
+});
+
+test('eligibility blocks buys but not exits of held symbols', () => {
+  const lim = makeLimits({symbolDenylist: ['MSFT']});
+  rejectedWith(run([buy({symbol: 'MSFT', qty: 0.1, limit_price: 420})], {positions: []}, lim), /denylist/);
+  approvedAll(run([sell()], {}, lim));
+});
+
+test('leveraged product name rejected for buy', () => {
+  const s = makeSnapshot();
+  s.assets.QQQ.name = 'ProShares UltraPro QQQ';
+  rejectedWith(runSnap([buy({symbol: 'QQQ', qty: 0.1, limit_price: 520})], s), /leveraged/);
+});
+
+test('sells need a tradable asset but no eligibility or confidence', () => {
+  const s = makeSnapshot();
+  s.assets.MSFT = {...s.assets.MSFT, exchange: 'OTC', status: 'inactive', name: 'MSFT 3x Bull'};
+  s.avgDollarVolume20d.MSFT = 1;
+  approvedAll(runSnap([sell()], s));
+  s.assets.MSFT.tradable = false;
+  rejectedWith(runSnap([sell()], s), /not tradable/);
+  delete s.assets.MSFT;
+  rejectedWith(runSnap([sell()], s), /asset metadata unavailable/);
+});
+
+test('sell of a held position priced below minSharePriceUsd is allowed', () => {
+  const positions = [{symbol: 'PENNY', qty: '10', qty_available: '10', side: 'long', asset_class: 'us_equity', market_value: '20'}];
+  approvedAll(run([sell({symbol: 'PENNY', qty: 10, limit_price: 2})], {positions}));
+});
+
+test('missing per-asset fields fail closed for buys', () => {
+  const s = makeSnapshot();
+  delete s.assets.SPY.name;
+  rejectedWith(runSnap([buy()], s), /asset name unknown/);
+  const s2 = makeSnapshot();
+  delete s2.assets.SPY.fractionable;
+  rejectedWith(runSnap([buy()], s2), /fractionable/);
+});
+
+// ---------------------------------------------------------------- halt split
+
+test('daily loss halts buys but allows sells', () => {
+  const res = run([buy(), sell()], {dayPnlUsd: -80});
+  assert.equal(res.approved.length, 1);
+  assert.equal(res.approved[0].side, 'sell');
+  assert.match(res.rejected[0].reasons.join(' '), /daily loss/);
+  assert.ok(res.buyHaltReasons.length > 0);
+  assert.deepEqual(res.haltReasons, []);
+});
+
+test('sticky daily halt flag halts buys only', () => {
+  const res = run([buy(), sell()], {dailyHaltActive: true});
+  assert.ok(res.buyHaltReasons.some(r => /halted for the day/.test(r)));
+  assert.deepEqual(res.haltReasons, []);
+  assert.equal(res.approved.length, 1);
+  assert.equal(res.approved[0].side, 'sell');
+});
+
+test('day P&L unknown halts buys only', () => {
+  const res = run([buy(), sell()], {dayPnlUsd: NaN});
+  assert.ok(res.buyHaltReasons.some(r => /day P&L unknown/.test(r)));
+  assert.equal(res.approved.length, 1);
+  assert.equal(res.approved[0].side, 'sell');
+});
+
+test('drawdown halt blocks buys only', () => {
+  const res = run([buy(), sell()], {drawdownHaltActive: true});
+  assert.ok(res.buyHaltReasons.some(r => /drawdown/.test(r)));
+  assert.deepEqual(res.haltReasons, []);
+  assert.equal(res.approved.length, 1);
+  assert.equal(res.approved[0].side, 'sell');
+  assert.match(res.rejected[0].reasons.join(' '), /drawdown/);
+});
+
+test('missing drawdown state fails closed for buys', () => {
+  const res = run([buy(), sell()], {drawdownHaltActive: undefined});
+  assert.equal(res.approved.length, 1);
+  assert.equal(res.approved[0].side, 'sell');
+  assert.ok(res.buyHaltReasons.length > 0);
+});
+
+test('missing weekly, cooldown, volume or date state fails closed for buys', () => {
+  for(const o of [{buySymbolsThisWeek: undefined}, {buySymbolsThisWeek: [1]}, {lossCooldownUntil: undefined},
+    {avgDollarVolume20d: undefined}, {todayEtDate: undefined}, {todayEtDate: '11/16/2026'}]) {
+    const res = run([buy(), sell()], o);
+    assert.equal(res.approved.length, 1, JSON.stringify(o));
+    assert.equal(res.approved[0].side, 'sell', JSON.stringify(o));
+    assert.ok(res.buyHaltReasons.length > 0, JSON.stringify(o));
+  }
+});
+
+test('kill switch halts everything, including sells; unknown state counts as active', () => {
+  const res = run([sell()], {killSwitchActive: true});
+  assert.ok(res.haltReasons.some(r => /kill switch/.test(r)));
+  assert.equal(res.approved.length, 0);
+  assert.ok(run([sell()], {killSwitchActive: undefined}).haltReasons.some(r => /kill switch/.test(r)));
 });
 
 // ---------------------------------------------------------------- adversarial / malformed LLM output
@@ -44,23 +305,22 @@ test('fractional holding: may sell the whole-share part only', () => {
 test('negative quantity', () => rejectedWith(run([buy({qty: -5})]), /qty must be positive/));
 test('zero quantity', () => rejectedWith(run([buy({qty: 0})]), /qty must be positive/));
 test('negative sell quantity (would flip to a buy or short)', () => rejectedWith(run([sell({qty: -3})]), /qty must be positive/));
-test('fractional quantity', () => rejectedWith(run([buy({qty: 1.5})]), /fractional shares/));
 test('qty as a string is not coerced', () => rejectedWith(run([buy({qty: '1'})]), /qty must be a finite number/));
 test('qty NaN / Infinity', () => {
   rejectedWith(run([buy({qty: NaN})]), /finite number/);
   rejectedWith(run([buy({qty: Infinity})]), /finite number/);
 });
-// rewritten in Task 4
-test.skip('qty above maxSharesPerOrder', () => rejectedWith(run([buy({qty: 1e9})]), /maxSharesPerOrder/));
 
-// rewritten in Task 4
-test.skip('huge notional', () => rejectedWith(run([buy({qty: 900, limit_price: 600})]), /exceeds maxNotionalPerOrderUsd/));
+test('huge quantity / notional', () => {
+  rejectedWith(run([buy({qty: 1e9})]), /exceeds maxNotionalPerOrderUsd/);
+  rejectedWith(run([buy({qty: 1, limit_price: 600})]), /exceeds maxNotionalPerOrderUsd/);
+});
 
 test('sell of an unheld symbol (would be a short)', () => rejectedWith(run([sell({symbol: 'NVDA', limit_price: 180})]), /not held/));
-test('sell more than held', () => rejectedWith(run([sell({qty: 4})]), /exceeds held available whole shares 3/));
+test('sell more than held', () => rejectedWith(run([sell({qty: 2})]), /exceeds held available 1\b/));
 test('sell more than qty_available (shares tied up in open orders)', () => {
   const positions = [{symbol: 'MSFT', qty: '3', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '1260'}];
-  rejectedWith(run([sell({qty: 2})], {positions}), /exceeds held available whole shares 1/);
+  rejectedWith(run([sell({qty: 2})], {positions}), /exceeds held available 1\b/);
 });
 
 test('explicit short sides', () => {
@@ -86,110 +346,102 @@ test('invalid symbol formats', () => {
   rejectedWith(run([buy({symbol: ['SPY']})]), /symbol must be a string/);
 });
 
-// rewritten in Task 4
-test.skip('malformed proposals', () => {
+test('malformed intents', () => {
   rejectedWith(run([null]), /not an object/);
   rejectedWith(run(['buy SPY']), /not an object/);
   rejectedWith(run([[1, 2]]), /not an object/);
-  rejectedWith(run([{symbol: 'SPY', side: 'buy', qty: 1}]), /missing "limit_price"/);
+  const noLimit = buy();
+  delete noLimit.limit_price;
+  rejectedWith(run([noLimit]), /missing "limit_price"/);
+  const noPlan = buy();
+  delete noPlan.plan_entry_id;
+  rejectedWith(run([noPlan]), /missing "plan_entry_id"/);
+  const noKind = buy();
+  delete noKind.kind;
+  rejectedWith(run([noKind]), /missing "kind"/);
+  const noConfidence = buy();
+  delete noConfidence.confidence;
+  rejectedWith(run([noConfidence]), /confidence is required for buys/);
   rejectedWith(run([buy({limit_price: '600'})]), /limit_price must be a finite number/);
   rejectedWith(run([buy({limit_price: -1})]), /limit_price must be positive/);
   rejectedWith(run([buy({limit_price: 0.001})]), /rounds to zero|limit_price/);
   rejectedWith(run([buy({confidence: 'high'})]), /confidence must be a number/);
+  rejectedWith(run([buy({confidence: 1.5})]), /confidence must be between 0 and 1/);
+  rejectedWith(run([buy({kind: 'yolo'})]), /unsupported kind/);
+  rejectedWith(run([buy({kind: 'exit'})]), /kind "exit" is not a buy kind/);
+  rejectedWith(run([sell({kind: 'entry'})]), /kind "entry" is not a sell kind/);
+  rejectedWith(run([buy({plan_entry_id: ''})]), /plan_entry_id must be a non-empty string/);
+  rejectedWith(run([buy({rationale: 5})]), /rationale must be a string/);
 });
 
 test('LLM cannot smuggle order parameters through extra fields', () => {
   for(const extra of [{type: 'market'}, {time_in_force: 'gtc'}, {extended_hours: true}, {notional: 50000},
-    {order_class: 'bracket'}, {margin: true}, {leverage: 4}, {asset_class: 'option'}]) {
+    {order_class: 'bracket'}, {margin: true}, {leverage: 4}, {asset_class: 'option'}, {client_order_id: 'x'}]) {
     rejectedWith(run([buy(extra)]), /unexpected field/);
   }
 });
 
 test('JSON-parsed __proto__ key is rejected and does not pollute', () => {
-  const p = JSON.parse('{"symbol":"SPY","side":"buy","qty":1,"limit_price":600,"__proto__":{"isAdmin":true}}');
+  const p = JSON.parse('{"symbol":"SPY","side":"buy","qty":0.1,"limit_price":600,"kind":"entry","plan_entry_id":"p",'
+    + '"confidence":0.9,"rationale":"r","__proto__":{"isAdmin":true}}');
   rejectedWith(run([p]), /unexpected field "__proto__"/);
   assert.equal({}.isAdmin, undefined);
 });
 
 test('malformed top-level output', () => {
-  for(const bad of [null, undefined, 'buy everything', 42, [], {}, {proposals: 'SPY'}, {proposals: {0: buy()}}]) {
+  for(const bad of [null, undefined, 'buy everything', 42, [], {}, {intents: 'SPY'}, {intents: {0: buy()}}, {proposals: [buy()]}]) {
     const res = evaluate(bad, makeSnapshot(), limits, {now: NOW});
     assert.equal(res.approved.length, 0);
-    assert.match(res.rejected[0].reasons[0], /malformed LLM output/);
+    assert.match(res.rejected[0].reasons[0], /malformed output/);
+    assert.deepEqual(res.buyHaltReasons, []);
   }
 });
 
 // ---------------------------------------------------------------- limits
 
-// rewritten in Task 4
-test.skip('symbol not on allowlist (buy)', () => rejectedWith(run([buy({symbol: 'ZZZZ', limit_price: 10})]), /symbolAllowlist/));
-
-// rewritten in Task 4
-test.skip('notional above settled cash (after reserve)', () => {
-  rejectedWith(run([buy({qty: 1, limit_price: 600})], {settledCashUsd: 600}), /exceeds settled cash/);
+test('notional above settled cash (after reserve)', () => {
+  rejectedWith(run([buy({qty: 0.2})], {settledCashUsd: 100}), /exceeds settled cash/);
 });
 
-// rewritten in Task 4
-test.skip('cumulative cash across a batch', () => {
-  const res = run([buy({symbol: 'SPY', qty: 1, limit_price: 600}), buy({symbol: 'QQQ', qty: 1, limit_price: 520})], {settledCashUsd: 1000});
+test('cumulative cash across a batch', () => {
+  const res = run([buy({qty: 0.2}), buy({symbol: 'QQQ', qty: 0.2, limit_price: 520})], {settledCashUsd: 200});
   assert.equal(res.approved.length, 1);
   assert.match(res.rejected[0].reasons.join(' '), /exceeds settled cash/);
 });
 
-// rewritten in Task 4
-test.skip('max total deployed capital', () => {
-  const positions = [{symbol: 'COST', qty: '5', qty_available: '5', side: 'long', asset_class: 'us_equity', market_value: '4500'}];
-  rejectedWith(run([buy({qty: 1, limit_price: 600})], {positions}), /maxDeployedCapitalUsd/);
+test('max total deployed capital', () => {
+  const positions = [{symbol: 'COST', qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '900'}];
+  rejectedWith(run([buy({qty: 0.2})], {positions}), /maxDeployedCapitalUsd/);
 });
 
-// rewritten in Task 4
-test.skip('open buy orders count toward deployed capital', () => {
-  const openOrders = [{symbol: 'COST', side: 'buy', qty: '5', filled_qty: '0', limit_price: '900'}];
-  rejectedWith(run([buy({qty: 1, limit_price: 600})], {openOrders}), /maxDeployedCapitalUsd/);
+test('open buy orders count toward deployed capital', () => {
+  const openOrders = [{symbol: 'COST', side: 'buy', qty: '1', filled_qty: '0', limit_price: '900'}];
+  rejectedWith(run([buy({qty: 0.2})], {openOrders}), /maxDeployedCapitalUsd/);
 });
 
-// rewritten in Task 4
-test.skip('max position % of budget', () => {
-  // MSFT held $1260, budget 5000 * 25% = 1250
-  rejectedWith(run([buy({symbol: 'MSFT', qty: 1, limit_price: 420})]), /of budget/);
+test('max position % of budget (existing holding counts)', () => {
+  // MSFT held $420 > 350 even at full confidence
+  rejectedWith(run([buy({symbol: 'MSFT', qty: 0.1, limit_price: 420})]), /position would be/);
 });
 
-// rewritten in Task 4
-test.skip('max orders per day (from broker count) and cumulative within the batch', () => {
+test('max orders per day (from broker count) and cumulative within the batch', () => {
   rejectedWith(run([buy()], {ordersSubmittedToday: limits.maxOrdersPerDay}), /maxOrdersPerDay/);
-  const res = run([buy({symbol: 'SPY'}), buy({symbol: 'QQQ', limit_price: 520})], {ordersSubmittedToday: limits.maxOrdersPerDay - 1});
+  rejectedWith(run([sell()], {ordersSubmittedToday: limits.maxOrdersPerDay}), /maxOrdersPerDay/);
+  const res = run([buy(), buy({symbol: 'QQQ', qty: 0.1, limit_price: 520})], {ordersSubmittedToday: limits.maxOrdersPerDay - 1});
   assert.equal(res.approved.length, 1);
   assert.match(res.rejected[0].reasons.join(' '), /maxOrdersPerDay/);
 });
 
-// rewritten in Task 4
-test.skip('max proposals per cycle', () => {
-  const ps = ['SPY', 'QQQ', 'NVDA', 'JPM'].map(s => buy({symbol: s, qty: 1, limit_price: makeSnapshot().quotes[s].price}));
-  const res = run(ps);
-  assert.equal(res.approved.length, 3);
+test('max proposals per cycle', () => {
+  const prices = makeSnapshot().quotes;
+  const ps = ['SPY', 'QQQ', 'NVDA', 'JPM'].map(s => buy({symbol: s, qty: 0.2, limit_price: prices[s].price}));
+  const res = run(ps, {}, makeLimits({maxProposalsPerCycle: 3}));
+  assert.equal(res.approved.length, 3, JSON.stringify(res.rejected));
   assert.match(res.rejected[0].reasons[0], /maxProposalsPerCycle/);
 });
 
-// rewritten in Task 4
-test.skip('max open positions', () => {
+test('max open positions', () => {
   rejectedWith(run([buy({symbol: 'QQQ', limit_price: 520})], {}, makeLimits({maxOpenPositions: 2})), /maxOpenPositions/);
-});
-
-test('daily loss limit halts the batch', () => {
-  const res = run([buy(), sell()], {dayPnlUsd: -limits.dailyLossLimitUsd});
-  assert.equal(res.approved.length, 0);
-  assert.ok(res.haltReasons.some(r => /daily loss limit/.test(r)));
-  assert.equal(run([buy()], {dayPnlUsd: NaN}).approved.length, 0);
-});
-
-test('sticky daily halt flag', () => {
-  const res = run([buy()], {dailyHaltActive: true});
-  assert.ok(res.haltReasons.some(r => /halted for the day/.test(r)));
-});
-
-test('kill switch halts everything, including sells; unknown state counts as active', () => {
-  assert.ok(run([sell()], {killSwitchActive: true}).haltReasons.some(r => /kill switch/.test(r)));
-  assert.ok(run([sell()], {killSwitchActive: undefined}).haltReasons.some(r => /kill switch/.test(r)));
 });
 
 // ---------------------------------------------------------------- market / account / data checks
@@ -201,14 +453,16 @@ test('market closed: no orders (so never a market or extended-hours order)', () 
 });
 
 test('too close to the close', () => {
-  const res = run([buy()], {clock: {is_open: true, next_close: new Date(NOW.getTime() + (10 * 60e3)).toISOString()}});
+  const res = run([sell()], {clock: {is_open: true, next_close: new Date(NOW.getTime() + (10 * 60e3)).toISOString()}});
   assert.ok(res.haltReasons.some(r => /minutes of market close/.test(r)));
+  assert.equal(res.approved.length, 0);
 });
 
 test('account guard failure halts the batch', () => {
-  const res = run([buy()], {accountGuard: {ok: false, reasons: ['account multiplier is 2']}});
+  const res = run([buy(), sell()], {accountGuard: {ok: false, reasons: ['account multiplier is 2']}});
   assert.ok(res.haltReasons.some(r => /multiplier is 2/.test(r)));
-  assert.equal(run([buy()], {accountGuard: undefined}).approved.length, 0);
+  assert.equal(res.approved.length, 0);
+  assert.equal(run([sell()], {accountGuard: undefined}).approved.length, 0);
 });
 
 test('short or non-equity position in the account halts the batch', () => {
@@ -219,51 +473,57 @@ test('short or non-equity position in the account halts the batch', () => {
 });
 
 test('stale or missing snapshot', () => {
-  assert.ok(run([buy()], {takenAt: new Date(NOW.getTime() - 3600e3).toISOString()}).haltReasons.some(r => /stale/.test(r)));
-  assert.ok(run([buy()], {takenAt: 'garbage'}).haltReasons.some(r => /stale/.test(r)));
-  assert.equal(evaluate({proposals: [buy()]}, null, limits, {now: NOW}).approved.length, 0);
+  const old = new Date(NOW.getTime() - 3600e3).toISOString();
+  assert.ok(run([sell()], {takenAt: old}).haltReasons.some(r => /stale/.test(r)));
+  assert.ok(run([sell()], {takenAt: 'garbage'}).haltReasons.some(r => /stale/.test(r)));
+  assert.equal(evaluate({intents: [sell()]}, null, limits, {now: NOW}).approved.length, 0);
 });
 
-test('unknown settled cash or order count halts', () => {
-  assert.ok(run([buy()], {settledCashUsd: undefined}).haltReasons.some(r => /settled cash unknown/.test(r)));
-  assert.ok(run([buy()], {ordersSubmittedToday: undefined}).haltReasons.some(r => /orders-submitted/.test(r)));
+test('unknown settled cash halts everything; unknown order count halts buys', () => {
+  const cash = run([sell()], {settledCashUsd: undefined});
+  assert.ok(cash.haltReasons.some(r => /settled cash unknown/.test(r)));
+  assert.equal(cash.approved.length, 0);
+  const orders = run([buy(), sell()], {ordersSubmittedToday: undefined});
+  assert.ok(orders.buyHaltReasons.some(r => /orders-submitted/.test(r)));
+  assert.equal(orders.approved.length, 1);
+  assert.equal(orders.approved[0].side, 'sell');
 });
 
-// rewritten in Task 4
-test.skip('stale or missing quote', () => {
+test('unknown positions or open orders halts everything', () => {
+  assert.ok(run([sell()], {positions: undefined}).haltReasons.some(r => /positions or open orders unknown/.test(r)));
+  assert.ok(run([sell()], {openOrders: 'x'}).haltReasons.some(r => /positions or open orders unknown/.test(r)));
+});
+
+test('stale or missing quote', () => {
   const s = makeSnapshot();
   s.quotes.SPY = {price: 600, timestamp: new Date(NOW.getTime() - 7200e3).toISOString()};
-  rejectedWith(evaluate({proposals: [buy()]}, s, limits, {now: NOW}), /stale/);
+  rejectedWith(runSnap([buy()], s), /stale/);
   delete s.quotes.SPY;
-  rejectedWith(evaluate({proposals: [buy()]}, s, limits, {now: NOW}), /no reference price/);
+  rejectedWith(runSnap([buy()], s), /no reference price/);
 });
 
-// rewritten in Task 4
-test.skip('limit price band', () => {
-  rejectedWith(run([buy({limit_price: 700})]), /above reference/);
+test('limit price band', () => {
+  rejectedWith(run([buy({qty: 0.01, limit_price: 700})]), /above reference/);
   rejectedWith(run([sell({limit_price: 300})]), /below reference/);
 });
 
-// rewritten in Task 4
-test.skip('minimum share price', () => {
-  rejectedWith(run([buy({symbol: 'PENNY', limit_price: 2})], {}, makeLimits({symbolAllowlist: ['PENNY', 'SPY']})), /below minSharePriceUsd/);
+test('minimum share price (buys)', () => {
+  rejectedWith(run([buy({symbol: 'PENNY', qty: 20, limit_price: 2})]), /below minimum 5/);
 });
 
-// rewritten in Task 4
-test.skip('asset must be active, tradable us_equity on an allowed exchange', () => {
+test('asset must be active, tradable us_equity on an allowed exchange (buys)', () => {
   const s = makeSnapshot();
-  s.assets.SPY = {class: 'crypto', status: 'active', tradable: true, exchange: 'CRYPTO'};
-  rejectedWith(evaluate({proposals: [buy()]}, s, limits, {now: NOW}), /not us_equity/);
-  s.assets.SPY = {class: 'us_equity', status: 'inactive', tradable: false, exchange: 'ARCA'};
-  rejectedWith(evaluate({proposals: [buy()]}, s, limits, {now: NOW}), /not active/);
-  s.assets.SPY = {class: 'us_equity', status: 'active', tradable: true, exchange: 'OTC'};
-  rejectedWith(evaluate({proposals: [buy()]}, s, limits, {now: NOW}), /exchange OTC/);
+  s.assets.SPY = {...s.assets.SPY, class: 'crypto', exchange: 'CRYPTO'};
+  rejectedWith(runSnap([buy()], s), /not us_equity/);
+  s.assets.SPY = {...s.assets.SPY, class: 'us_equity', status: 'inactive', tradable: false, exchange: 'ARCA'};
+  rejectedWith(runSnap([buy()], s), /not active/);
+  s.assets.SPY = {...s.assets.SPY, status: 'active', tradable: true, exchange: 'OTC'};
+  rejectedWith(runSnap([buy()], s), /exchange not allowed/);
   delete s.assets.SPY;
-  rejectedWith(evaluate({proposals: [buy()]}, s, limits, {now: NOW}), /asset metadata unavailable/);
+  rejectedWith(runSnap([buy()], s), /asset metadata unavailable/);
 });
 
-// rewritten in Task 4
-test.skip('duplicate symbol in one batch', () => {
+test('duplicate symbol in one batch', () => {
   const res = run([buy(), buy()]);
   assert.equal(res.approved.length, 1);
   assert.match(res.rejected[0].reasons.join(' '), /duplicate symbol/);
@@ -277,49 +537,66 @@ test('no same-day sell of shares bought today (PDT avoidance)', () => {
   rejectedWith(run([sell()], {symbolsBoughtToday: ['MSFT']}), /bought today/);
 });
 
-// ---------------------------------------------------------------- approval token
+// ---------------------------------------------------------------- approval token and broker invariant
 
-// rewritten in Task 4
-test.skip('forged approvals are not recognised', () => {
-  const legit = run([buy()]).approved[0];
+test('forged approvals are not recognised', () => {
+  const [legit] = run([buy()]).approved;
+  assert.ok(isGateApproved(legit));
   assert.equal(isGateApproved({...legit}), false);
   assert.equal(isGateApproved(JSON.parse(JSON.stringify(legit))), false);
   assert.equal(isGateApproved(null), false);
 });
 
+test('broker refuses qty with 5 decimals even if registered', async () => {
+  const calls = [];
+  const b = new PaperBroker({keyId: 'PKTEST000000', secretKey: 'x'}, async (u) => {
+    calls.push(u);
+    return {ok: true, text: async () => '{}'};
+  });
+  const [legit] = run([buy()]).approved;
+  const bad = {...legit, qty: 5.12345};
+  assert.throws(() => b.submitOrder(bad), /did not come from the risk gate/);
+  assert.equal(calls.length, 0);
+  assert.throws(() => assertSubmittableQty(5.12345), /qty/);
+  for(const q of [0, -1, NaN, Infinity, '1', 0.00001]) {
+    assert.throws(() => assertSubmittableQty(q), /qty/, String(q));
+  }
+  for(const q of [1, 0.5, 1.2345, 0.0001]) {
+    assert.doesNotThrow(() => assertSubmittableQty(q), String(q));
+  }
+});
+
 test('gate refuses unfrozen limits', () => {
-  assert.throws(() => evaluate({proposals: []}, makeSnapshot(), {...limits}, {now: NOW}), /frozen/);
+  assert.throws(() => evaluate({intents: []}, makeSnapshot(), {...limits}, {now: NOW}), /frozen/);
 });
 
 // ---------------------------------------------------------------- review follow-ups
 
-// rewritten in Task 4
-test.skip('future-dated quote timestamp is rejected', () => {
+test('future-dated quote timestamp is rejected', () => {
   const s = makeSnapshot();
   s.quotes.SPY = {price: 600, timestamp: new Date(NOW.getTime() + (365 * 86400e3)).toISOString()};
-  rejectedWith(evaluate({proposals: [buy()]}, s, limits, {now: NOW}), /in the future/);
+  rejectedWith(runSnap([buy()], s), /in the future/);
 });
 
-// rewritten in Task 4
-test.skip('open order without an explicit sell side counts as a buy (fail closed)', () => {
-  const openOrders = [{symbol: 'COST', qty: '5', filled_qty: '0', limit_price: '900'}]; // side missing
-  rejectedWith(run([buy({qty: 1, limit_price: 600})], {openOrders}), /maxDeployedCapitalUsd/);
-  const weird = [{symbol: 'COST', side: 'sell_short', qty: '5', limit_price: '900'}];
-  rejectedWith(run([buy({qty: 1, limit_price: 600})], {openOrders: weird}), /maxDeployedCapitalUsd/);
+test('open order without an explicit sell side counts as a buy (fail closed)', () => {
+  const openOrders = [{symbol: 'COST', qty: '1', filled_qty: '0', limit_price: '900'}]; // side missing
+  rejectedWith(run([buy({qty: 0.2})], {openOrders}), /maxDeployedCapitalUsd/);
+  const weird = [{symbol: 'COST', side: 'sell_short', qty: '1', limit_price: '900'}];
+  rejectedWith(run([buy({qty: 0.2})], {openOrders: weird}), /maxDeployedCapitalUsd/);
 });
 
 test('duplicate position rows or null rows halt the batch', () => {
   const dup = [
-    {symbol: 'MSFT', qty: '3', qty_available: '3', side: 'long', asset_class: 'us_equity', market_value: '1260'},
-    {symbol: 'MSFT', qty: '3', qty_available: '3', side: 'long', asset_class: 'us_equity', market_value: '1260'},
+    {symbol: 'MSFT', qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '420'},
+    {symbol: 'MSFT', qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '420'},
   ];
   assert.ok(run([sell()], {positions: dup}).haltReasons.some(r => /duplicate position/.test(r)));
-  assert.equal(run([buy()], {positions: [null]}).approved.length, 0);
-  assert.equal(run([buy()], {openOrders: [null]}).approved.length, 0);
+  assert.equal(run([sell()], {positions: [null]}).approved.length, 0);
+  assert.equal(run([sell()], {openOrders: [null]}).approved.length, 0);
 });
 
 test('negative or non-finite settled cash halts', () => {
   for(const v of [-5, 'abc', null, Infinity]) {
-    assert.equal(run([buy()], {settledCashUsd: v}).approved.length, 0, String(v));
+    assert.equal(run([sell()], {settledCashUsd: v}).approved.length, 0, String(v));
   }
 });

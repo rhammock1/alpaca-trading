@@ -68,8 +68,7 @@ test('broker refuses live-looking keys', () => {
   assert.throws(() => new PaperBroker({keyId: 'AKXXXXXXXXXXXX', secretKey: 'x'}), /LIVE key/);
 });
 
-// rewritten in Task 4
-test.skip('broker only talks to the paper endpoint, and only allows the two write calls', async () => {
+test('broker only talks to the paper endpoint, and only allows the two write calls', async () => {
   const calls = [];
   const fake = async (url, init) => {
     calls.push({url, method: init.method, body: init.body});
@@ -86,20 +85,41 @@ test.skip('broker only talks to the paper endpoint, and only allows the two writ
   assert.throws(() => b.submitOrder({symbol: 'SPY', side: 'buy', qty: 1, limitPrice: 600, type: 'limit'}), /did not come from the risk gate/);
   assert.equal(JSON.stringify(b).includes('secretsecret'), false, 'secret must not serialise');
 
-  const approved = evaluate({proposals: [{symbol: 'SPY', side: 'buy', qty: 1, limit_price: 600}]}, makeSnapshot(), makeLimits(), {now: NOW}).approved[0];
+  const intent = {symbol: 'SPY', side: 'buy', qty: 0.5, limit_price: 600, kind: 'entry', plan_entry_id: 'p1', confidence: 0.9, rationale: 'r'};
+  const [approved] = evaluate({intents: [intent]}, makeSnapshot(), makeLimits(), {now: NOW, cycleId: 'c1'}).approved;
+  assert.ok(approved, 'gate approved the intent');
   await b.submitOrder(approved);
   const body = JSON.parse(calls.at(-1).body);
   assert.equal(calls.at(-1).url, `${PAPER_TRADING_BASE_URL}/v2/orders`);
   assert.deepEqual(body, {
     symbol: 'SPY',
-    qty: '1',
+    qty: '0.5',
     side: 'buy',
     type: 'limit',
     time_in_force: 'day',
     limit_price: '600.00',
     extended_hours: false,
-    client_order_id: approved.clientOrderId,
+    client_order_id: 'swg-c1-entry-0',
   });
+});
+
+test('submitOrder still refuses non-gate objects, including clones of approved orders', () => {
+  const b = new PaperBroker({keyId: 'PKTEST000000', secretKey: 'x'}, async () => ({ok: true, text: async () => '{}'}));
+  const intent = {symbol: 'SPY', side: 'buy', qty: 1, limit_price: 300, kind: 'entry', plan_entry_id: 'p1', confidence: 0.9, rationale: 'r'};
+  const snap = makeSnapshot({quotes: {SPY: {price: 300, timestamp: new Date(NOW.getTime() - 30e3).toISOString()}}});
+  const [approved] = evaluate({intents: [intent]}, snap, makeLimits(), {now: NOW}).approved;
+  assert.ok(approved);
+  for(const bad of [null, undefined, {}, {...approved}, Object.freeze({...approved}), 'order']) {
+    assert.throws(() => b.submitOrder(bad), /did not come from the risk gate/);
+  }
+});
+
+test('fixture broker applies the same gate and qty checks, then refuses to submit', async () => {
+  const fb = new FixtureBroker();
+  await assert.rejects(fb.submitOrder({symbol: 'SPY', side: 'buy', qty: 1, limitPrice: 1}), /did not come from the risk gate/);
+  const intent = {symbol: 'SPY', side: 'buy', qty: 0.5, limit_price: 600, kind: 'entry', plan_entry_id: 'p1', confidence: 0.9, rationale: 'r'};
+  const [approved] = evaluate({intents: [intent]}, makeSnapshot(), makeLimits(), {now: NOW}).approved;
+  await assert.rejects(fb.submitOrder(approved), /fixture broker cannot submit orders/);
 });
 
 // ---------------------------------------------------------------- account guard

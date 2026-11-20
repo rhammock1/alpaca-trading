@@ -6,7 +6,8 @@
  *   (trading) or the market-data constant (read-only quotes/bars/news).
  * - Key IDs starting with "AK" (Alpaca live keys) are refused outright.
  * - submitOrder() accepts only objects produced by the risk gate (isGateApproved) and builds the request
- *   body itself: always type=limit, time_in_force=day, extended_hours=false, whole-share qty.
+ *   body itself: always type=limit, time_in_force=day, extended_hours=false, and a qty that is positive, finite
+ *   and has at most 4 decimal places (assertSubmittableQty).
  *
  * LIVE TRADING IS INTENTIONALLY NOT IMPLEMENTED. See README "Path to live" for what would be required
  * (explicit config flag + separate live key + interactive confirmation). Nothing here reads live keys or
@@ -24,6 +25,19 @@ const CONFIG_WRITE = Symbol('config-write');
 const transports = new WeakMap();
 const ACTIVITIES_PAGE_SIZE = 100;
 const ACTIVITIES_MAX_PAGES = 20;
+
+/**
+ * @description Broker-side qty invariant: a positive, finite number with at most 4 decimal places. Throws otherwise.
+ *   Independent of the risk gate on purpose (defence in depth).
+ * @param {*} qty Quantity from a gate-approved order.
+ * @returns {number} The same qty.
+ */
+function assertSubmittableQty(qty) {
+  if(typeof qty !== 'number' || !Number.isFinite(qty) || !(qty > 0) || Math.round(qty * 1e4) / 1e4 !== qty) {
+    throw new Error(`refusing to submit: qty ${String(qty).slice(0, 30)} is not a positive number with at most 4 decimals`);
+  }
+  return qty;
+}
 
 class BrokerError extends Error {
   constructor(message, status, body) {
@@ -260,7 +274,8 @@ class PaperBroker {
       throw new Error('refusing to submit an order that did not come from the risk gate');
     }
     const {symbol, side, qty, limitPrice, clientOrderId} = approved;
-    if(!(side === 'buy' || side === 'sell') || !Number.isInteger(qty) || qty <= 0 || !(limitPrice > 0)) {
+    assertSubmittableQty(qty);
+    if(!(side === 'buy' || side === 'sell') || !(limitPrice > 0) || typeof clientOrderId !== 'string' || !clientOrderId) {
       throw new Error('refusing to submit: approved order failed broker-side invariant check');
     }
     return this.trading('POST', '/v2/orders', {
@@ -276,4 +291,11 @@ class PaperBroker {
   }
 }
 
-module.exports = {PaperBroker, BrokerError, PAPER_TRADING_BASE_URL, MARKET_DATA_BASE_URL, assertLiveTradingUnavailable};
+module.exports = {
+  PaperBroker,
+  BrokerError,
+  PAPER_TRADING_BASE_URL,
+  MARKET_DATA_BASE_URL,
+  assertLiveTradingUnavailable,
+  assertSubmittableQty,
+};
