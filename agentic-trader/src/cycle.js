@@ -15,6 +15,7 @@ const {reconcileFillsAndLedger} = require('./ledger');
 const {sendNotification} = require('./notify');
 const {Journal, readJournal} = require('./journal');
 const {SpendTracker} = require('./spend');
+const {loadSources} = require('./sources');
 const {etDate, etMidnight} = require('./time');
 const {KILL_SWITCH_PATH, STATE_DIR, LOG_DIR, AGENT_CONFIG_PATH} = require('./paths');
 const {acquireLock} = require('./lock');
@@ -455,7 +456,7 @@ async function runCycleUnlocked({dryRun, simulateOpen = false, offline = false, 
   // 7. Proposals.
   const spend = new SpendTracker({monthlyCapUsd: config.llm.monthlySpendCapUsd, dir: stateDir});
   const engine = anthropicKey && (!isDry || useLlm)
-    ? new DecisionEngine({apiKey: anthropicKey, llmConfig: config.llm, spend})
+    ? new DecisionEngine({apiKey: anthropicKey, llmConfig: config.llm, spend, domains: loadSources().domains})
     : new StubDecisionEngine();
   const decision = await engine.propose(context);
   journal.write('llm_decision', {

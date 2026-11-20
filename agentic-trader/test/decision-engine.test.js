@@ -103,7 +103,18 @@ const message = (content, stop = 'end_turn', usage = USAGE) => ({
   stop_sequence: null,
   usage,
 });
+/**
+ * @description Builds a text content block.
+ * @param {string} t
+ * @returns {Object}
+ */
 const text = t => ({type: 'text', text: t});
+
+/**
+ * @description Builds an end_turn message whose final text block is PLAN as JSON.
+ * @param {Object[]} [extra] - content blocks placed before the plan text
+ * @returns {Object}
+ */
 const planMessage = (extra = []) => message([...extra, text(JSON.stringify(PLAN))]);
 
 /**
@@ -199,6 +210,7 @@ test('retrieved urls extracted and normalized from search and fetch results', as
       content: [
         {type: 'web_search_result', url: 'https://www.Reuters.com/markets/apple/?utm_source=x', title: 'a', encrypted_content: 'e', page_age: null},
         {type: 'web_search_result', url: 'https://cnbc.com/2026/11/18/apple.html', title: 'b', encrypted_content: 'e', page_age: null},
+        {type: 'something_else', url: 'https://wsj.com/not-a-result'},
       ],
     },
     fetchUse,
@@ -283,7 +295,7 @@ test('cap pre-check counts worst-case searches', async () => {
   const withSearches = worstCaseCost(MODEL, 2000, 100, {searches: 3, fetches: 0});
   assert.ok(tokensOnly < 0.05 && withSearches > 0.05);
   const seen2 = [];
-  const ok = await engine([planMessage()], seen2, {cap: 1, llm}).checkIn(CTX);
+  const ok = await engine([planMessage()], seen2, {cap: 5, llm}).checkIn(CTX);
   assert.equal(seen2.length, 1);
   assert.deepEqual(ok.output, PLAN);
 });
@@ -360,11 +372,71 @@ test('submit_plan fallback path parses tool input', async () => {
   assert.ok(seen[2].body.tools.some(t => t.name === 'submit_plan'));
 });
 
-test('submit_plan path without a submit_plan call returns an error', async () => {
+test('an unrelated 400 does not fall back to submit_plan', async () => {
   const seen = [];
-  const res = await engine([{status: 400, message: 'nope'}, message([text('I could not decide.')])], seen).review(CTX);
+  const res = await engine([{status: 400, message: 'nope'}, planMessage()], seen).review(CTX);
+  assert.equal(seen.length, 1, 'no fallback request');
   assert.equal(res.output, null);
-  assert.match(res.error, /submit_plan/);
+  assert.match(res.error, /^bad_request: .*nope/);
+});
+
+test('failed fallback returns both errors and does not switch the output path', async () => {
+  const seen = [];
+  const e = engine([
+    {status: 400, message: 'structured outputs are not supported with web search'},
+    message([text('I could not decide.')]),
+    planMessage(),
+  ], seen);
+  const res = await e.review(CTX);
+  assert.equal(seen.length, 2);
+  assert.equal(res.output, null);
+  assert.match(res.error, /^bad_request: .*structured outputs.*; submit_plan fallback: model did not call submit_plan/);
+  assert.equal(e.outputPath, 'json_schema');
+  const next = await e.review(CTX);
+  assert.ok(seen[2].body.output_config.format, 'the next call tries json_schema again');
+  assert.deepEqual(next.output, PLAN);
+});
+
+test('submit_plan called more than once fails closed', async () => {
+  const twice = message([
+    {type: 'tool_use', id: 'toolu_1', name: 'submit_plan', input: PLAN},
+    {type: 'tool_use', id: 'toolu_2', name: 'submit_plan', input: PLAN},
+  ], 'tool_use');
+  const res = await engine([{status: 400, message: 'citations are incompatible with json_schema'}, twice], []).review(CTX);
+  assert.equal(res.output, null);
+  assert.match(res.error, /submit_plan called more than once/);
+});
+
+test('constructor requires a non-empty list of non-empty domain strings', () => {
+  const base = {
+    apiKey: 'sk-test-not-real',
+    llmConfig: {model: MODEL},
+    spend: new SpendTracker({monthlyCapUsd: 1, dir: fs.mkdtempSync(path.join(os.tmpdir(), 'agt-'))}),
+  };
+  [undefined, null, [], 'sec.gov', [''], ['  '], ['sec.gov', 3]].forEach((bad) => {
+    assert.throws(() => new DecisionEngine({...base, domains: bad}), /domains/);
+  });
+  assert.ok(new DecisionEngine({...base, domains: ['sec.gov']}));
+});
+
+test('check-ins stop before reviews when money runs low', async () => {
+  const llm = {reviewMaxTokens: 16000};
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agt-'));
+  const seen = [];
+  const make = () => new DecisionEngine({
+    apiKey: 'sk-test-not-real',
+    llmConfig: {model: MODEL, ...llm},
+    spend: new SpendTracker({monthlyCapUsd: 1, dir}),
+    domains,
+    clientOptions: {fetch: fakeFetch([planMessage()], seen), maxRetries: 0},
+  });
+  const checkIn = await make().checkIn(CTX);
+  assert.equal(seen.length, 0);
+  assert.equal(checkIn.skipped, true);
+  assert.match(checkIn.error, /reserved for weekly review/);
+  const review = await make().review(CTX);
+  assert.equal(seen.length, 1, 'the review still runs with about $1 left');
+  assert.deepEqual(review.output, PLAN);
 });
 
 test('PLAN_SCHEMA forbids additional properties everywhere', () => {

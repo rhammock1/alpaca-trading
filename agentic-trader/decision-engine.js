@@ -161,6 +161,8 @@ const SUBMIT_PLAN_INSTRUCTION = 'Finish by calling submit_plan exactly once with
   + 'the plan as text.';
 
 const MAX_CONTINUATIONS = 3;
+// A 400 that names structured outputs or citations means json_schema was refused alongside the web tools.
+const STRUCTURED_REFUSAL_RE = /output_config|format|json_schema|structured|citation/i;
 
 /**
  * @description Builds the user message for a weekly review or a check-in.
@@ -210,7 +212,7 @@ function extractRetrievedUrls(content) {
     }
     if(block.type === 'web_search_tool_result' && Array.isArray(block.content)) {
       block.content.forEach((r) => {
-        if(r && typeof r.url === 'string') {
+        if(r && r.type === 'web_search_result' && typeof r.url === 'string') {
           urls.push(r.url);
         }
       });
@@ -345,12 +347,15 @@ class DecisionEngine {
    *   useServerSideFallbacks, monthlySpendCapUsd}; legacy propose() also reads {effort, maxTokens}
    * @param {Object} [opts.webConfig] - {reviewSearchMaxUses, reviewFetchMaxUses, checkInSearchMaxUses}
    * @param {Object} opts.spend - SpendTracker
-   * @param {string[]} [opts.domains] - approved domains from loadSources()
+   * @param {string[]} opts.domains - approved domains from loadSources(); required, non-empty
    * @param {Object} [opts.clientOptions] - extra SDK client options (tests inject `fetch`)
    */
-  constructor({apiKey, llmConfig, webConfig = {}, spend, domains = [], clientOptions = {}}) {
+  constructor({apiKey, llmConfig, webConfig = {}, spend, domains, clientOptions = {}}) {
     if(!apiKey) {
       throw new Error('Anthropic API key is required');
+    }
+    if(!Array.isArray(domains) || domains.length === 0 || !domains.every(d => typeof d === 'string' && d.trim())) {
+      throw new Error('domains must be a non-empty array of non-empty strings (from loadSources())');
     }
     this.client = new Anthropic({apiKey, maxRetries: 2, timeout: 10 * 60 * 1000, ...clientOptions});
     this.cfg = {...LLM_DEFAULTS, ...llmConfig};
@@ -358,7 +363,8 @@ class DecisionEngine {
     this.spend = spend;
     this.domains = [...domains];
     this.kind = 'claude';
-    // 'json_schema' until the API refuses it alongside the web tools, then 'submit_plan' for the rest of the process.
+    // 'json_schema' until the API refuses structured outputs alongside the web tools AND a submit_plan request then
+    // succeeds; from then on 'submit_plan' for the rest of the process.
     this.outputPath = 'json_schema';
   }
 
@@ -458,24 +464,70 @@ class DecisionEngine {
     const s = this.settings(kind);
     const userMessage = buildPlanUserMessage(kind, context);
     const startPath = this.outputPath;
-    let result = await this.run(s, userMessage, startPath);
-    if(result.badRequest && startPath === 'json_schema') {
-      // Structured outputs refused alongside the server tools: fall back to the strict submit_plan tool.
-      this.outputPath = 'submit_plan';
-      result = await this.run(s, userMessage, 'submit_plan');
+    const first = await this.run(kind, s, userMessage, startPath);
+    const {structuredRefused} = first;
+    delete first.structuredRefused;
+    if(!structuredRefused || startPath !== 'json_schema') {
+      return first;
     }
-    delete result.badRequest;
-    return result;
+    // Structured outputs refused alongside the server tools: fall back to the strict submit_plan tool.
+    const second = await this.run(kind, s, userMessage, 'submit_plan');
+    delete second.structuredRefused;
+    if(second.output) {
+      this.outputPath = 'submit_plan';
+      return second;
+    }
+    return {...second, error: `${first.error}; submit_plan fallback: ${second.error}`};
+  }
+
+  /**
+   * @description Whether this request fits under the cap. A check-in must also leave one worst-case review request
+   * in reserve (spec section 9: when money runs low, check-ins stop first). Reviews use the plain cap check.
+   * @param {'review'|'checkIn'} kind
+   * @param {number} worst - worst case of this request
+   * @param {number} estInput - estimated input tokens of this request (also used for the reserved review)
+   * @returns {{allowed: boolean, error?: string}}
+   */
+  budgetCheck(kind, worst, estInput) {
+    const {model} = this.cfg;
+    const budget = this.spend.canSpend(worst);
+    if(!budget.allowed) {
+      return {
+        allowed: false,
+        error: `monthly Anthropic cap would be exceeded (spent $${budget.spentUsd.toFixed(2)} of $${budget.capUsd}, `
+          + `worst case this call $${worst.toFixed(2)})`,
+      };
+    }
+    if(kind !== 'checkIn') {
+      return {allowed: true};
+    }
+    const review = this.settings('review');
+    const reviewReserveUsd = worstCaseCost(model, estInput, review.maxTokens, {
+      searches: review.searches,
+      fetches: review.fetches,
+    });
+    const withReserve = this.spend.canSpend(worst + reviewReserveUsd);
+    if(!withReserve.allowed) {
+      return {
+        allowed: false,
+        error: `check-in skipped: $${reviewReserveUsd.toFixed(2)} reserved for weekly review under the monthly `
+          + `Anthropic cap (spent $${withReserve.spentUsd.toFixed(2)} of $${withReserve.capUsd}, worst case this `
+          + `check-in $${worst.toFixed(2)})`,
+      };
+    }
+    return {allowed: true};
   }
 
   /**
    * @description One request plus up to MAX_CONTINUATIONS pause_turn continuations on a given output path.
+   * @param {'review'|'checkIn'} kind
    * @param {Object} s - settings()
    * @param {string} userMessage
    * @param {'json_schema'|'submit_plan'} outputPath
-   * @returns {Promise<Object>} EngineResult, with badRequest set when the first request got a 400
+   * @returns {Promise<Object>} EngineResult, with structuredRefused set when the first request got a 400 that
+   *   names structured outputs or citations
    */
-  async run(s, userMessage, outputPath) {
+  async run(kind, s, userMessage, outputPath) {
     const {model} = this.cfg;
     const params = this.buildParams(s, userMessage, outputPath);
     const estInput = Math.ceil((JSON.stringify(params.system).length + userMessage.length
@@ -498,13 +550,9 @@ class DecisionEngine {
     for(let attempt = 0; attempt <= MAX_CONTINUATIONS; attempt++) {
       const estThisRequest = estInput + Math.ceil(JSON.stringify(assistantContent).length / 3);
       const worst = worstCaseCost(model, estThisRequest, s.maxTokens, {searches: s.searches, fetches: s.fetches});
-      const budget = this.spend.canSpend(worst);
+      const budget = this.budgetCheck(kind, worst, estThisRequest);
       if(!budget.allowed) {
-        return finish({
-          skipped: true,
-          error: `monthly Anthropic cap would be exceeded (spent $${budget.spentUsd.toFixed(2)} of $${budget.capUsd}, `
-            + `worst case this call $${worst.toFixed(2)} incl. ${s.searches} web searches)`,
-        });
+        return finish({skipped: true, error: budget.error});
       }
       const messages = [{role: 'user', content: userMessage}];
       if(assistantContent.length) {
@@ -516,8 +564,9 @@ class DecisionEngine {
         // eslint-disable-next-line no-await-in-loop
         response = await this.client.beta.messages.stream({...params, messages}).finalMessage();
       } catch(err) {
-        const badRequest = attempt === 0 && err instanceof Anthropic.BadRequestError;
-        return finish({error: describeApiError(err), badRequest});
+        const structuredRefused = attempt === 0 && err instanceof Anthropic.BadRequestError
+          && STRUCTURED_REFUSAL_RE.test(String(err.message));
+        return finish({error: describeApiError(err), structuredRefused});
       }
 
       const usage = response.usage || {};
@@ -559,7 +608,10 @@ class DecisionEngine {
       if(!calls.length) {
         return {error: 'model did not call submit_plan'};
       }
-      return {output: calls[calls.length - 1].input};
+      if(calls.length > 1) {
+        return {error: 'submit_plan called more than once'};
+      }
+      return {output: calls[0].input};
     }
     const output = parseTextPlan(response.content);
     return output ? {output} : {error: 'response was not valid JSON'};
