@@ -329,7 +329,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
       journal.write('fill_invalid', {symbol: f.symbol, side: f.side, qty: f.qty, price: f.price, id: f.id});
       if(!invalid[key]) {
         invalid[key] = true;
-        notify(`Trader: unreadable fill for ${f.symbol}, check the dashboard`, {title: 'Trader'});
+        notify(`Trader: unreadable fill for ${f.symbol}, check the dashboard`, {title: 'Trader', thread: 'ops'});
       }
       continue; // eslint-disable-line no-continue
     }
@@ -351,7 +351,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
       sleeve.realizedUnknown = true;
       // Once per fill: the fill joins `applied` above and is never reprocessed (at-least-once across a crash, like
       // loss alerts). A sale with no known cost could be a loss that would otherwise go unreported.
-      notify(`Trader: sold ${f.symbol} with unknown cost basis \u2014 check the dashboard for P&L`, {title: 'Trader'});
+      notify(`Trader: sold ${f.symbol} with unknown cost basis \u2014 check the dashboard for P&L`, {title: 'Trader', thread: 'ops'});
     }
     if(f.side === 'sell' && known && Number(f.qty) - known.qty > QTY_EPSILON) {
       // The excess had no known cost, so its P&L is missing from the sleeve. The book update stays clamped.
@@ -372,7 +372,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
         // Notifications are at-least-once: a crash before the state write below replays the fill and re-alerts.
         notify(
           `Loss: ${r.symbol} \u2212$${Math.abs(r.pnlUsd).toFixed(2)} (\u2212${Math.abs(r.pnlPct).toFixed(1)}%) \u2014 ${kind}`,
-          {title: 'Trader loss'},
+          {title: 'Trader loss', thread: 'loss', priority: 'high'},
         );
       }
     }
@@ -385,7 +385,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
   if(Object.keys(pending).length && cooldowns === null) {
     if(losses.length) {
       journal.write('loss_sales_unreadable', {pending});
-      notify('Trader: loss-sales.json is unreadable, cooldowns pending. Buys stay blocked until fixed.', {title: 'Trader'});
+      notify('Trader: loss-sales.json is unreadable, cooldowns pending. Buys stay blocked until fixed.', {title: 'Trader', thread: 'ops'});
     }
   } else if(Object.keys(pending).length) {
     for(const [sym, day] of Object.entries(pending)) {
@@ -426,6 +426,7 @@ function updateHighWaterMark({equity, stateDir, limits, journal, notify}) {
       {stateDir, journal, isDry: false, notify},
       'hwm_unreadable',
       'Trader: equity high-water mark unreadable \u2014 buys halted; run resume after checking',
+      {thread: 'halt', priority: 'high'},
     );
     return {hwm: null, drawdownPct: null, drawdownHaltActive: true};
   }
@@ -446,7 +447,7 @@ function updateHighWaterMark({equity, stateDir, limits, journal, notify}) {
     notify(
       `Drawdown halt: equity $${eq.toFixed(2)} is ${(drawdownPct * 100).toFixed(1)}% below high-water $${hwm.toFixed(2)}. `
       + 'Buying stopped until resume.',
-      {title: 'Trader halt'},
+      {title: 'Trader halt', thread: 'halt', priority: 'high'},
     );
     active = true;
   }

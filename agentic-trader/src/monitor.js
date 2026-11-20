@@ -424,7 +424,7 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
   const label = `Check-in: ${symbols.join(', ')}`;
   if(!decision.output) {
     journal.write('checkin_no_output', {error: String(decision.error || 'no model output')});
-    notify(`${label}: no usable output (${redactClip(decision.error || 'none', 100)})`, {title: 'Trader check-in'});
+    notify(`${label}: no usable output (${redactClip(decision.error || 'none', 100)})`, {title: 'Trader check-in', thread: 'checkin'});
     return {plan, ran: true};
   }
 
@@ -453,7 +453,7 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
   for(const r of result.rejected) {
     journal.write('plan_rejected', {action: r.action, reasons: r.reasons, origin: 'checkin'});
   }
-  notify(`${label}: ${accepted.length} accepted, ${result.rejected.length} rejected`, {title: isDry ? 'Trader check-in (dry run)' : 'Trader check-in'});
+  notify(`${label}: ${accepted.length} accepted, ${result.rejected.length} rejected`, {title: isDry ? 'Trader check-in (dry run)' : 'Trader check-in', thread: 'checkin'});
   if(result.rejected.some(r => r.action === null) || !accepted.length) {
     return {plan, ran: true};
   }
@@ -469,7 +469,7 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
     return {plan: updated, ran: true};
   } catch(err) {
     journal.write('plan_merge_failed', {error: err.message});
-    notify(`${label}: plan merge failed: ${redactClip(err.message, 100)}`, {title: 'Trader check-in'});
+    notify(`${label}: plan merge failed: ${redactClip(err.message, 100)}`, {title: 'Trader check-in', thread: 'checkin'});
     return {plan, ran: true};
   }
 }
@@ -631,7 +631,7 @@ async function monitorBody(run) {
   });
   if(snapshot.dailyHaltNew) {
     notify(`Daily loss halt: day P&L $${snapshot.dayPnlUsd.toFixed(2)} (limit -$${limits.dailyLossLimitUsd}). `
-      + 'Buying stopped for today; exits continue.', {title: 'Trader halt'});
+      + 'Buying stopped for today; exits continue.', {title: 'Trader halt', thread: 'halt', priority: 'high'});
   }
 
   if(isDry) {
@@ -668,6 +668,7 @@ async function monitorBody(run) {
       'plan_unreadable',
       'Trader: plan.json unreadable; no buys or plan exits until the next weekly review', 
       'Trader',
+      {thread: 'ops'},
     );
     journal.write('monitor_end', {...summary, plan: 'unreadable'});
     return {...summary, plan: 'unreadable'};
@@ -683,7 +684,7 @@ async function monitorBody(run) {
   if(!anthropicKey && !isDry) {
     journal.write('anthropic_key_missing', {reason: 'Anthropic key not found in Keychain (service anthropic-api-key)'});
     const message = 'Trader: no Anthropic key — check-ins disabled, plan exits still running';
-    notifyOnce(run, `alerts-${today}.json`, 'no_anthropic_key', message, 'Trader');
+    notifyOnce(run, `alerts-${today}.json`, 'no_anthropic_key', message, 'Trader', {thread: 'ops'});
   }
   plan = markEntries(plan, snapshot, {stateDir, journal, isDry, limits, today});
   let {intents, events} = planIntents(plan, snapshot, limits, {today});
@@ -698,6 +699,7 @@ async function monitorBody(run) {
       `Trader: ${e.symbol} price ${e.detail.ref} is far below previous close ${e.detail.prevClose} `
       + '(split or bad tick?). Auto-sell suppressed.', 
       'Trader alert',
+      {thread: 'ops', priority: 'high'},
     );
   }
 
@@ -713,7 +715,7 @@ async function monitorBody(run) {
   } catch(err) {
     const message = redactClip(err && err.message ? err.message : err, 150);
     journal.write('checkin_error', {error: message});
-    alertDaily(run, 'checkin_error', `Check-in failed: ${message}. Plan exits still running.`);
+    alertDaily(run, 'checkin_error', `Check-in failed: ${message}. Plan exits still running.`, {thread: 'checkin'});
   }
 
   alertUnprotected(run, plan, snapshot.positions.map(p => p.symbol), today);
@@ -725,6 +727,7 @@ async function monitorBody(run) {
       `Trader: ${e.symbol} ${e.detail.kind} not sent: an open order is resting on it. `
       + 'Check the dashboard (the trader cannot cancel orders).',
       'Trader alert',
+      {thread: 'ops', priority: 'high'},
     );
   }
 
@@ -740,7 +743,7 @@ async function monitorBody(run) {
   gateSnapshot.drawdownHaltActive = readDrawdownState(stateDir, sleeveEquity(gateSnapshot.sleeve), limits);
   if(gateSnapshot.dailyHaltNew) {
     notify(`Daily loss halt: day P&L $${gateSnapshot.dayPnlUsd.toFixed(2)} (limit -$${limits.dailyLossLimitUsd}). `
-      + 'Buying stopped for today; exits continue.', {title: 'Trader halt'});
+      + 'Buying stopped for today; exits continue.', {title: 'Trader halt', thread: 'halt', priority: 'high'});
   }
   const result = evaluate({intents}, gateSnapshot, limits, {now: new Date(), cycleId: summary.runId});
   for(const r of result.rejected) {
@@ -748,7 +751,14 @@ async function monitorBody(run) {
     const i = r.intent || {};
     if(i.side === 'sell' && EXIT_KINDS.has(i.kind)) {
       const reason = r.reasons.find(x => x !== 'batch halted') || r.reasons[0] || 'unknown';
-      notifyOnce(run, `exit-alerts-${today}.json`, i.symbol, `Couldn't sell ${i.symbol}: ${reason}`, 'Trader alert');
+      notifyOnce(
+        run,
+        `exit-alerts-${today}.json`,
+        i.symbol,
+        `Couldn't sell ${i.symbol}: ${reason}`,
+        'Trader alert',
+        {thread: 'ops', priority: 'high'},
+      );
     }
   }
   for(const a of result.approved) {
@@ -809,7 +819,7 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
     journal.write('monitor_end', {...summary, error: message});
     try {
       const notify = run.notify || fallbackNotify(deps);
-      notify(redact(`Monitor failed: ${message}`), {title: 'Trader'});
+      notify(redact(`Monitor failed: ${message}`), {title: 'Trader', thread: 'ops'});
     } catch(e) {
       // notification is best effort
     }

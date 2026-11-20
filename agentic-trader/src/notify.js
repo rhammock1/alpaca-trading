@@ -15,6 +15,28 @@ const DEFAULT_PATHS = [
   '/Users/smokeybear/side_projects/notify/notify',
 ];
 const MAX_MESSAGE = 1000;
+const THREADS = ['loss', 'halt', 'checkin', 'review', 'ops', 'report'];
+
+// Set once per process when a notify binary rejects --priority/--thread (an old version): later sends skip the flags.
+let flagsUnsupported = false;
+
+/**
+ * @description Test hook: forgets that the notify binary rejected the flags.
+ * @returns {void}
+ */
+function resetFlagSupport() {
+  flagsUnsupported = false;
+}
+
+/**
+ * @description Runs the notify CLI once.
+ * @param {string} bin Executable.
+ * @param {string[]} args Arguments.
+ * @returns {void}
+ */
+function run(bin, args) {
+  execFileSync(bin, args, {stdio: ['ignore', 'ignore', 'pipe'], timeout: 60000});
+}
 
 /**
  * @description Sends a message if an executable notify CLI exists. The message is redacted, then shortened.
@@ -22,9 +44,12 @@ const MAX_MESSAGE = 1000;
  * @param {Object} [opts]
  * @param {string} [opts.title]
  * @param {string[]} [opts.paths]
- * @returns {{sent: boolean, path?: string, reason?: string}}
+ * @param {string} [opts.priority] 'high' or 'normal' (default).
+ * @param {string} [opts.thread] Lock-screen group: loss, halt, checkin, review, ops or report.
+ * @returns {{sent: boolean, path?: string, reason?: string, flagsUnsupported?: boolean}} flagsUnsupported is set only
+ *   on the send that first discovered the binary lacks --priority/--thread (it was resent without them).
  */
-function sendNotification(message, {title = 'Agentic trader', paths = DEFAULT_PATHS} = {}) {
+function sendNotification(message, {title = 'Agentic trader', paths = DEFAULT_PATHS, priority = 'normal', thread} = {}) {
   const bin = (paths || DEFAULT_PATHS).find((p) => {
     try {
       fs.accessSync(p, fs.constants.X_OK);
@@ -37,9 +62,23 @@ function sendNotification(message, {title = 'Agentic trader', paths = DEFAULT_PA
     return {sent: false, reason: 'notify CLI not found; skipped'};
   }
   const text = redactClip(message, MAX_MESSAGE);
+  const base = ['--title', redact(String(title))];
+  const tail = ['--', text];
+  const flags = ['--priority', priority === 'high' ? 'high' : 'normal', ...thread ? ['--thread', String(thread)] : []];
   try {
-    execFileSync(bin, ['--title', redact(String(title)), '--', text], {stdio: ['ignore', 'ignore', 'pipe'], timeout: 60000});
-    return {sent: true, path: bin};
+    if(flagsUnsupported) {
+      run(bin, [...base, ...tail]);
+      return {sent: true, path: bin};
+    }
+    try {
+      run(bin, [...base, ...flags, ...tail]);
+      return {sent: true, path: bin};
+    } catch(err) {
+      // Maybe an old notify that rejects unknown flags: retry plain. If that also fails it is a real failure.
+      run(bin, [...base, ...tail]);
+      flagsUnsupported = true;
+      return {sent: true, path: bin, flagsUnsupported: true};
+    }
   } catch(err) {
     return {sent: false, path: bin, reason: `notify failed: ${redactClip(err.message, 200)}`};
   }
@@ -70,9 +109,10 @@ function readAlertState(file) {
  * @param {string} key Dedupe key.
  * @param {string} message Message.
  * @param {string} title Title.
+ * @param {Object} [extra] {thread, priority} passed through to notify.
  * @returns {boolean} whether the alert was sent now
  */
-function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, title) {
+function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, title, extra = {}) {
   const text = redact(String(message));
   if(isDry) {
     journal.write('alert_dry_run', {key, message: text});
@@ -90,7 +130,10 @@ function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, 
     return false;
   }
   try {
-    notify(text, {title});
+    const res = notify(text, {title, ...extra});
+    if(res && res.flagsUnsupported) {
+      journal.write('notify_flags_unsupported', {key});
+    }
   } catch(err) {
     journal.write('notify_failed', {key, error: redactClip(err.message, 200)});
   }
@@ -111,11 +154,12 @@ function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, 
  * @param {Object} ctx {stateDir, journal, isDry, notify, today?, now?}.
  * @param {string} key Dedupe key.
  * @param {string} message Message.
+ * @param {Object} [extra] {thread, priority} passed through to notify (default thread ops, normal priority).
  * @returns {boolean} whether the alert was sent now
  */
-function alertDaily(ctx, key, message) {
+function alertDaily(ctx, key, message, extra = {thread: 'ops'}) {
   const today = ctx.today || etDate(ctx.now ? ctx.now() : new Date());
-  return notifyOnce(ctx, `alerts-${today}.json`, key, message, 'Trader alert');
+  return notifyOnce(ctx, `alerts-${today}.json`, key, message, 'Trader alert', extra);
 }
 
-module.exports = {sendNotification, notifyOnce, alertDaily, MAX_MESSAGE};
+module.exports = {sendNotification, notifyOnce, alertDaily, resetFlagSupport, MAX_MESSAGE, THREADS};

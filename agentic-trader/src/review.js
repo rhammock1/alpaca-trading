@@ -269,7 +269,14 @@ function alertUnprotected(ctx, plan, heldSymbols, today) {
   const missing = unprotectedHeldSymbols(plan, heldSymbols);
   for(const symbol of missing) {
     ctx.journal.write('position_unprotected', {symbol});
-    notifyOnce(ctx, `alerts-${today}.json`, `unprotected:${symbol}`, `Trader: ${symbol} has no stop/target in the plan`, 'Trader alert');
+    notifyOnce(
+      ctx,
+      `alerts-${today}.json`,
+      `unprotected:${symbol}`,
+      `Trader: ${symbol} has no stop/target in the plan`,
+      'Trader alert',
+      {thread: 'ops', priority: 'high'},
+    );
   }
   return missing;
 }
@@ -305,7 +312,7 @@ function abortReview(ctx, reason, halted, err) {
   const error = err === undefined ? undefined : redactClip(err && err.message ? err.message : err, 300);
   ctx.journal.write('abort', {reason, ...error === undefined ? {} : {error}});
   alertDaily(ctx, `review_abort:${halted}`, `Trader: weekly review stopped: ${reason}`
-    + `${error ? ` (${redactClip(error, 100)})` : ''}. Plan unchanged.`);
+    + `${error ? ` (${redactClip(error, 100)})` : ''}. Plan unchanged.`, {thread: 'review'});
   return {...ctx.summary, halted};
 }
 
@@ -395,7 +402,7 @@ async function reviewBody(run) {
     previousPlan = loadPlan(stateDir);
   } catch(err) {
     journal.write('plan_unreadable', {error: err.message});
-    notify('Trader: plan.json unreadable; weekly review is replacing it', {title: 'Trader'});
+    notify('Trader: plan.json unreadable; weekly review is replacing it', {title: 'Trader', thread: 'review'});
   }
 
   const positions = positionRows(snapshot.positions);
@@ -543,7 +550,7 @@ async function reviewBody(run) {
     const empty = {accepted: [], rejected: [], researchNext: [], notes: '', marketView: ''};
     fs.writeFileSync(reportPath, renderReport({...reportBase, error: reason, result: empty, planStatus: `unchanged (${reason})`}));
     notify(`Weekly review failed: ${redactClip(reason, 150)}. Plan unchanged.\n`
-      + `$${summary.costUsd.toFixed(2)} spent.\nSee reports/${reportName}`, {title: 'Trader review'});
+      + `$${summary.costUsd.toFixed(2)} spent.\nSee reports/${reportName}`, {title: 'Trader review', thread: 'review'});
     journal.write('review_end', {...summary, error: reason});
     return {...summary, error: reason, reportPath};
   };
@@ -604,12 +611,12 @@ async function reviewBody(run) {
   const buys = result.accepted.filter(e => e.action === 'buy' || e.action === 'add').length;
   const exits = result.accepted.filter(e => e.action === 'exit' || e.action === 'trim').length;
   if(saveError) {
-    notify(`Weekly review: plan NOT saved: ${saveError}`, {title: 'Trader review'});
+    notify(`Weekly review: plan NOT saved: ${saveError}`, {title: 'Trader review', thread: 'review'});
     journal.write('review_end', {...summary, planStatus, error: saveError});
     return {...summary, error: `plan not saved: ${saveError}`, reportPath};
   }
   notify(`Weekly review: ${buys} buys, ${exits} exits/trims, ${result.rejected.length} rejected.\n`
-    + `$${summary.costUsd.toFixed(2)} spent.\nSee reports/${reportName}`, {title: isDry ? 'Trader review (dry run)' : 'Trader review'});
+    + `$${summary.costUsd.toFixed(2)} spent.\nSee reports/${reportName}`, {title: isDry ? 'Trader review (dry run)' : 'Trader review', thread: 'review'});
   journal.write('review_end', {...summary, planStatus});
   return {...summary, reportPath};
 }
@@ -653,7 +660,7 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
     journal.write('review_end', {...summary, error: message});
     const notify = fallbackNotify(deps);
     try {
-      notify(redact(`Weekly review failed: ${message}`), {title: 'Trader review'});
+      notify(redact(`Weekly review failed: ${message}`), {title: 'Trader review', thread: 'review'});
     } catch(e) {
       // notification is best effort
     }

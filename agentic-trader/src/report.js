@@ -659,8 +659,8 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
 
   let notified = null;
   if(notify) {
-    notified = deps.notify ? deps.notify(redact(phoneSummary), {title: 'Swing trader'})
-      : sendNotification(phoneSummary, {title: 'Swing trader', paths: config.notify && config.notify.paths});
+    notified = deps.notify ? deps.notify(redact(phoneSummary), {title: 'Swing trader', thread: 'report'})
+      : sendNotification(phoneSummary, {title: 'Swing trader', thread: 'report', paths: config.notify && config.notify.paths});
     journal.write('notify', notified || {});
   }
   journal.write('report', {day, perf, approved: j.approved, rejected: j.rejected, submitted: j.submitted.length});
@@ -706,7 +706,7 @@ async function runReport({notify = true, dirs = {}, deps = {}} = {}) {
     journal.write('report_error', {error: message});
     if(notify) {
       try {
-        send(`Daily report failed: ${message}`, {title: 'Trader'});
+        send(`Daily report failed: ${message}`, {title: 'Trader', thread: 'ops'});
       } catch(e) {
         journal.write('notify_failed', {error: redactClip(e.message, 200)});
       }

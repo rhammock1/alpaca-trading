@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {sendNotification, notifyOnce, MAX_MESSAGE} = require('../src/notify');
+const {sendNotification, notifyOnce, alertDaily, resetFlagSupport, MAX_MESSAGE} = require('../src/notify');
 const {registerSecret, redact, redactClip, Journal, readJournal} = require('../src/journal');
 const {loadDataSourceConfig} = require('../src/credentials');
 const {etDate} = require('../src/time');
@@ -18,9 +18,71 @@ const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'notify-'));
 function fakeCli(dir) {
   const bin = path.join(dir, 'notify');
   const out = path.join(dir, 'out.txt');
-  fs.writeFileSync(bin, `#!/bin/sh\nprintf '%s' "$4" > '${out}'\n`, {mode: 0o755});
+  fs.writeFileSync(bin, `#!/bin/sh\nfor a; do m="$a"; done\nprintf '%s' "$m" > '${out}'\n`, {mode: 0o755});
   return {bin, out};
 }
+
+/**
+ * @description Fake notify CLI that appends one line of argv per call to args.txt; with oldVersion it exits 2 when
+ *   given --priority or --thread (as a notify binary without those flags does).
+ * @param {string} dir Directory.
+ * @param {boolean} [oldVersion] Reject the new flags.
+ * @returns {{bin: string, calls: Function}} bin path and a reader returning the recorded argv lines
+ */
+function argvCli(dir, oldVersion = false) {
+  const bin = path.join(dir, 'notify');
+  const log = path.join(dir, 'args.txt');
+  const reject = oldVersion ? 'case "$*" in *--priority*|*--thread*) exit 2;; esac\n' : '';
+  fs.writeFileSync(bin, `#!/bin/sh\n${reject}printf '%s\\n' "$*" >> '${log}'\n`, {mode: 0o755});
+  return {bin, calls: () => (fs.existsSync(log) ? fs.readFileSync(log, 'utf8').trim().split('\n') : [])};
+}
+
+test('loss alert passes --priority high --thread loss', () => {
+  resetFlagSupport();
+  const {bin, calls} = argvCli(tmp());
+  const res = sendNotification('Loss: ABC', {title: 'Trader loss', paths: [bin], priority: 'high', thread: 'loss'});
+  assert.equal(res.sent, true);
+  assert.deepEqual(calls(), ['--title Trader loss --priority high --thread loss -- Loss: ABC']);
+});
+
+test('review summary passes --thread review, normal priority', () => {
+  resetFlagSupport();
+  const {bin, calls} = argvCli(tmp());
+  sendNotification('Weekly review: ok', {title: 'Trader review', paths: [bin], thread: 'review'});
+  assert.deepEqual(calls(), ['--title Trader review --priority normal --thread review -- Weekly review: ok']);
+});
+
+test('old notify without flags falls back once', () => {
+  resetFlagSupport();
+  const dir = tmp();
+  const {bin, calls} = argvCli(dir, true);
+  const logDir = tmp();
+  const journal = new Journal({cycleId: 't', dir: logDir, echo: false});
+  const ctx = {
+    stateDir: tmp(),
+    journal,
+    isDry: false,
+    today: '2026-11-20',
+    notify: (m, o) => sendNotification(m, {...o, paths: [bin]}),
+  };
+  alertDaily(ctx, 'k1', 'first', {thread: 'halt', priority: 'high'});
+  alertDaily(ctx, 'k2', 'second', {thread: 'halt', priority: 'high'});
+  assert.deepEqual(calls(), ['--title Trader alert -- first', '--title Trader alert -- second']);
+  const flagged = readJournal(etDate(), logDir).filter(e => e.event === 'notify_flags_unsupported');
+  assert.equal(flagged.length, 1, 'journaled exactly once per process');
+  resetFlagSupport();
+});
+
+test('message is redacted before flags/clip', () => {
+  resetFlagSupport();
+  const secret = 'FLAGSECRET-straddle-0003';
+  registerSecret(secret);
+  const {bin, calls} = argvCli(tmp());
+  sendNotification(`${'z'.repeat(MAX_MESSAGE - 5)}${secret}`, {paths: [bin], priority: 'high', thread: 'ops'});
+  const [line] = calls();
+  assert.ok(line.startsWith('--title Agentic trader --priority high --thread ops -- '));
+  assert.ok(!line.includes(secret.slice(0, 5)));
+});
 
 test('sendNotification redacts the whole message before the length limit', () => {
   const secret = 'NOTIFYSECRET-straddle-0001';
