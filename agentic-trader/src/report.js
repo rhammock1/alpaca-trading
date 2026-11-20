@@ -17,7 +17,7 @@ const {etDate} = require('./time');
 const {STATE_DIR, LOG_DIR, REPORT_DIR} = require('./paths');
 const {loadAgentConfig} = require('./cycle');
 const {reconcileFillsAndLedger, loadSleeve, writeFileAtomic} = require('./ledger');
-const {computeSleeve} = require('./sleeve');
+const {computeSleeve, num} = require('./sleeve');
 const {acquireLock} = require('./lock');
 const {loadLimits} = require('./limits');
 const {sendNotification, alertDaily} = require('./notify');
@@ -116,6 +116,18 @@ const HALT_PLAN_EVENTS = ['stop_suppressed_open_order', 'suspected_split_or_bad_
 function clip(text, max) {
   const s = redact(String(text === undefined || text === null ? '' : text)).replace(/\s+/g, ' ').trim();
   return s.length > max ? `${s.slice(0, max - 3)}...` : s;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * @description Short form of a YYYY-MM-DD date ("Nov 23"); anything else is returned as given.
+ * @param {string} day
+ * @returns {string}
+ */
+function shortDate(day) {
+  const m = /^\d{4}-(\d{2})-(\d{2})$/.exec(String(day));
+  return m && MONTHS[Number(m[1]) - 1] ? `${MONTHS[Number(m[1]) - 1]} ${Number(m[2])}` : String(day);
 }
 
 /**
@@ -377,11 +389,13 @@ function buildDailyReport({
   if(sleeve && sleeve.known === false) {
     line1 = `Sleeve ${date}: unknown (${(sleeve.reasons || [])[0] || 'no reason'}); realized ${fmt(realizedTotal)}`;
   } else if(sleeve && sleeve.known) {
-    const daily = perf && Number.isFinite(perf.dayPnl)
-      ? `, day ${fmt(perf.dayPnl)} (${pct(perf.dayRet)}) vs SPY ${pct(perf.spyDayRet)}` : '';
-    const since = perf && perf.baselineDate
-      ? ` (${pct(perf.sinceBaselineRet)} since ${perf.baselineDate}) vs SPY ${pct(perf.spySinceBaselineRet)}` : '';
-    line1 = `Sleeve ${date}: ${usd(sleeve.equityUsd)}${daily || since}`;
+    const parts = [
+      perf && Number.isFinite(perf.dayPnl) ? `day ${fmt(perf.dayPnl)} (${pct(perf.dayRet)})` : null,
+      perf && perf.baselineDate
+        ? `since ${shortDate(perf.baselineDate)} ${pct(perf.sinceBaselineRet)} vs SPY ${pct(perf.spySinceBaselineRet)}`
+        : null,
+    ].filter(Boolean);
+    line1 = `Sleeve ${usd(sleeve.equityUsd)}${parts.length ? `: ${parts.join(', ')}` : ''}`;
   }
   const shown = losses.slice(0, 3).map(r => `${r.symbol} ${fmt(r.pnlUsd)} ${pctUnits(r.pnlPct)}${r.kind ? ` ${r.kind}` : ''}`);
   const more = losses.length > shown.length ? ` +${losses.length - shown.length} more` : '';
@@ -486,18 +500,27 @@ async function sleeveFigures({broker, stateDir, positions}) {
 }
 
 /**
- * @description SPY's daily close on `date` (ET), or null when it isn't available (not yet closed, or no data).
+ * @description SPY's last daily close on or before `date` (ET), so a weekend or holiday start uses the prior session's
+ *   close. Null when none is available (no data in the week before, or the start day not yet closed with no prior bar).
  * @param {Object} broker
  * @param {string} date ET date
  * @returns {Promise<(number|null)>} close
  */
 async function spyCloseOn(broker, date) {
   try {
-    const start = new Date(new Date(`${date}T12:00:00Z`).getTime() - (2 * 86400e3));
+    const start = new Date(new Date(`${date}T12:00:00Z`).getTime() - (7 * 86400e3));
     const res = await broker.getDailyBars(['SPY'], start);
     const bars = (res || {}).SPY || [];
-    const bar = bars.find(b => etDate(new Date(b.t)) === date);
-    return bar && Number.isFinite(Number(bar.c)) ? Number(bar.c) : null;
+    let best = null;
+    for(const b of bars) {
+      const t = new Date(b && b.t);
+      const day = Number.isNaN(t.getTime()) ? '' : etDate(t);
+      const c = num(b && b.c);
+      if(day && day <= date && Number.isFinite(c) && (!best || day >= best.day)) {
+        best = {day, c};
+      }
+    }
+    return best ? best.c : null;
   } catch(err) {
     return null;
   }
@@ -589,7 +612,7 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   const baseline = await ensureSleeveBaseline({broker, stateDir, sleeveState, spyLast, journal, day});
   const perf = sleeve.known && Number.isFinite(spyLast) && Number.isFinite(spyPrevClose) ? computePerformance({
     equity: sleeve.equityUsd,
-    dayChangeUsd: Number(account.equity) - Number(account.last_equity),
+    dayChangeUsd: num(account.equity) - num(account.last_equity),
     spyLast,
     spyPrevClose,
     baseline,

@@ -158,4 +158,4 @@ function sleeveContext(snapshot, limits) {
   };
 }
 
-module.exports = {computeSleeve, openBuyNotional, openBuyNotionalOf, sleeveContext};
+module.exports = {computeSleeve, num, openBuyNotional, openBuyNotionalOf, sleeveContext};

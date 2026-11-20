@@ -285,19 +285,65 @@ test('report shows sleeve not account', async () => {
   assert.match(section, /Sleeve day P&L: \+\$10\.00 \(\+0\.99%\) vs SPY \+0\.\d+% today/); // 10 / (1020 - 10)
   assert.doesNotMatch(section.split('Paper account')[0], /418/);
   const [first] = res.lines;
-  assert.match(first, /\$1,020\.00, day \+\$10\.00 \(\+0\.99%\) vs SPY/);
+  assert.equal(first, 'Sleeve $1,020.00: day +$10.00 (+0.99%), since Nov 18 +2.00% vs SPY +2.00%');
   assert.doesNotMatch(first, /418/);
   assert.match(notes[notes.length - 1].message, /\$1,020\.00/);
 });
 
 test('sleeve day P&L is omitted when an account figure is not finite', async () => {
-  const broker = sleeveBroker({account: {equity: '418205.31', last_equity: 'garbage', cash: '400000'}});
+  const bad = [
+    {equity: '418205.31', last_equity: 'garbage'},
+    {equity: '', last_equity: '418195.31'},
+    {equity: '418205.31', last_equity: ''},
+    {equity: '  ', last_equity: '418195.31'},
+  ];
+  for(const figures of bad) {
+    const broker = sleeveBroker({account: {...figures, cash: '400000'}});
+    const {dirs, deps} = reportSetup({broker});
+    writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 200}});
+    // eslint-disable-next-line no-await-in-loop
+    const res = await runReport({dirs, deps});
+    assert.doesNotMatch(res.md, /day P&L/, JSON.stringify(figures));
+    assert.equal(res.lines[0], 'Sleeve $1,020.00: since Nov 18 +2.00% vs SPY +2.00%', JSON.stringify(figures));
+  }
+});
+
+test('phone line 1 shows the day without a baseline and fits the clip', () => {
+  const sleeve = {known: true, reasons: [], cashUsd: 10, equityUsd: 1012.4};
+  const dayOnly = buildDailyReport({...base, sleeve, perf: {dayPnl: 3.1, dayRet: 0.0031, spyDayRet: 0.001}});
+  assert.equal(dayOnly.phoneSummary.split('\n')[0], 'Sleeve $1,012.40: day +$3.10 (+0.31%)');
+  const perf = {
+    dayPnl: 3.1,
+    dayRet: 0.0031,
+    spyDayRet: 0.001,
+    baselineDate: '2026-11-23',
+    sinceBaselineRet: 0.0124,
+    spySinceBaselineRet: 0.008,
+  };
+  const both = buildDailyReport({...base, sleeve, perf});
+  const [first] = both.phoneSummary.split('\n');
+  assert.equal(first, 'Sleeve $1,012.40: day +$3.10 (+0.31%), since Nov 23 +1.24% vs SPY +0.80%');
+  assert.ok(first.length <= 160);
+});
+
+test('baseline uses the last SPY close on or before a weekend start date', async () => {
+  const broker = sleeveBroker();
+  let asked = null;
+  broker.getDailyBars = async (symbols, start) => {
+    asked = start;
+    const SPY = [
+      {t: '2026-11-19T05:00:00Z', c: 598},
+      {t: '2026-11-20T05:00:00Z', c: 601}, // Friday: the last close on or before Sunday the 22nd
+      {t: '2026-11-23T05:00:00Z', c: 640}, // Monday: after the start date, never used
+    ];
+    return {SPY};
+  };
   const {dirs, deps} = reportSetup({broker});
-  writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 200}});
-  const res = await runReport({dirs, deps});
-  assert.doesNotMatch(res.md, /day P&L/);
-  assert.doesNotMatch(res.lines[0], /day /);
-  assert.match(res.lines[0], /\$1,020\.00 \(\+2\.00% since 2026-11-18\)/);
+  writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 200}}, {startDate: '2026-11-22'});
+  await runReport({dirs, deps});
+  const baseline = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'baseline.json'), 'utf8'));
+  assert.deepEqual(baseline, {date: '2026-11-22', equity: 1000, spyPrice: 601});
+  assert.ok(asked instanceof Date && etDate(asked) <= '2026-11-20', 'the bar window reaches back past the weekend');
 });
 
 test('baseline is the sleeve\'s start', async () => {
