@@ -21,6 +21,7 @@ const {enforceAccountConfig} = require('./account-guard');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credentials');
 const {buildSnapshot, loadAgentConfig} = require('./cycle');
 const {reconcileFillsAndLedger, loadCooldowns} = require('./ledger');
+const {sleeveContext} = require('./sleeve');
 const {buildCandidates} = require('./universe');
 const {validatePlanOutput, savePlan, loadPlan, unprotectedHeldSymbols} = require('./plan');
 const {SpendTracker} = require('./spend');
@@ -456,9 +457,8 @@ async function reviewBody(run) {
       minConfidenceForBuy: limits.minConfidenceForBuy,
       lossRebuyCooldownDays: limits.lossRebuyCooldownDays,
     },
-    account: {
-      equity: Number(snapshot.account.equity),
-      settledCashAvailable: Number(snapshot.settledCashUsd.toFixed(2)),
+    sleeve: {
+      ...sleeveContext(snapshot, limits),
       deployedUsd: Number(deployed.toFixed(2)),
       budgetRemainingUsd: Number(Math.max(limits.maxDeployedCapitalUsd - deployed, 0).toFixed(2)),
     },

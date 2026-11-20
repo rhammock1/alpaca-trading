@@ -124,4 +124,38 @@ function computeSleeve({sleeve, book, positions, openOrders}) {
   return {known: reasons.length === 0, reasons, cashUsd, equityUsd, investedCostUsd, openBuyUsd, marketValueUsd};
 }
 
-module.exports = {computeSleeve, openBuyNotional, openBuyNotionalOf};
+/**
+ * @description The sleeve figures Claude's contexts carry in place of account equity and cash (the paper account's
+ *   own figures are never sent). Cash available = min(sleeve cash, settled cash) - cashReserveUsd, floored at 0. An
+ *   unknown sleeve gives sleeveKnown false, the reasons and 0 cash, so Claude proposes no buys.
+ * @param {Object} snapshot - buildSnapshot result (sleeve, settledCashUsd)
+ * @param {Object} limits - validated limits (cashReserveUsd, sleeveStartingCapitalUsd)
+ * @returns {{sleeveKnown: boolean, reasons: string[], sleeveEquityUsd: (number|null), sleeveCashAvailableUsd: number,
+ *   sleeveStartingCapitalUsd: number}}
+ */
+function sleeveContext(snapshot, limits) {
+  const s = snapshot && snapshot.sleeve;
+  const known = !!s && s.known === true && Number.isFinite(s.equityUsd) && Number.isFinite(s.cashUsd);
+  const startingCapital = limits.sleeveStartingCapitalUsd;
+  if(!known) {
+    const reasons = s && Array.isArray(s.reasons) && s.reasons.length ? s.reasons : ['sleeve figures unavailable'];
+    return {
+      sleeveKnown: false,
+      reasons,
+      sleeveEquityUsd: null,
+      sleeveCashAvailableUsd: 0,
+      sleeveStartingCapitalUsd: startingCapital,
+    };
+  }
+  const settled = Number(snapshot.settledCashUsd);
+  const spendable = Math.min(s.cashUsd, Number.isFinite(settled) ? settled : 0) - limits.cashReserveUsd;
+  return {
+    sleeveKnown: true,
+    reasons: [],
+    sleeveEquityUsd: s.equityUsd,
+    sleeveCashAvailableUsd: Math.max(Math.round(spendable * 100) / 100, 0),
+    sleeveStartingCapitalUsd: startingCapital,
+  };
+}
+
+module.exports = {computeSleeve, openBuyNotional, openBuyNotionalOf, sleeveContext};

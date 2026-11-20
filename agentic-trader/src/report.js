@@ -16,7 +16,8 @@ const {SpendTracker} = require('./spend');
 const {etDate} = require('./time');
 const {STATE_DIR, LOG_DIR, REPORT_DIR} = require('./paths');
 const {loadAgentConfig} = require('./cycle');
-const {reconcileFillsAndLedger} = require('./ledger');
+const {reconcileFillsAndLedger, loadSleeve} = require('./ledger');
+const {computeSleeve} = require('./sleeve');
 const {acquireLock} = require('./lock');
 const {loadLimits} = require('./limits');
 const {sendNotification, alertDaily} = require('./notify');
@@ -69,20 +70,19 @@ const fmt = x => (Number.isFinite(x) ? `${x >= 0 ? '+' : '-'}$${Math.abs(x).toFi
 const pct = x => (Number.isFinite(x) ? `${x >= 0 ? '+' : ''}${(x * 100).toFixed(2)}%` : 'n/a');
 
 /**
- * @description Pure P&L comparison against SPY buy-and-hold.
+ * @description Pure P&L comparison against SPY buy-and-hold. `equity` is the sleeve's equity; the day figures are
+ *   omitted when `lastEquity` isn't a positive number (the sleeve has no broker-side previous close).
  * @param {Object} p
  * @returns {Object}
  */
 function computePerformance({equity, lastEquity, spyLast, spyPrevClose, baseline, budget}) {
-  const dayPnl = equity - lastEquity;
   const spyDayRet = (spyLast / spyPrevClose) - 1;
-  const out = {
-    dayPnl,
-    dayRet: dayPnl / lastEquity,
-    spyDayRet,
-    spyDayPnlOnEquity: lastEquity * spyDayRet,
-    spyDayPnlOnBudget: budget * spyDayRet,
-  };
+  const out = {spyDayRet, spyDayPnlOnBudget: budget * spyDayRet};
+  if(Number.isFinite(lastEquity) && lastEquity > 0) {
+    out.dayPnl = equity - lastEquity;
+    out.dayRet = out.dayPnl / lastEquity;
+    out.spyDayPnlOnEquity = lastEquity * spyDayRet;
+  }
   if(baseline) {
     out.sinceBaselinePnl = equity - baseline.equity;
     out.sinceBaselineRet = (equity / baseline.equity) - 1;
@@ -123,7 +123,7 @@ function clip(text, max) {
  */
 function usd(x) {
   const n = Number(x);
-  return Number.isFinite(n) ? `$${n.toFixed(2)}` : 'n/a';
+  return Number.isFinite(n) ? `$${n.toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}` : 'n/a';
 }
 
 /**
@@ -257,6 +257,37 @@ function positionLines({positions, plan, costBasis, unknownBasis}) {
 }
 
 /**
+ * @description The Performance section lines: the sleeve first (the trader's money), then the paper account.
+ * @param {Object} p {perf, sleeve, equity}
+ * @returns {string[]} markdown lines
+ */
+function performanceLines({perf, sleeve, equity}) {
+  if(!sleeve) {
+    return ['- n/a'];
+  }
+  const lines = [];
+  if(!sleeve.known) {
+    lines.push(`- Sleeve: unknown (${clip((sleeve.reasons || []).join('; ') || 'no reason given', 200)})`);
+  } else if(perf && perf.baselineDate) {
+    lines.push(`- Sleeve: ${usd(sleeve.equityUsd)} (${pct(perf.sinceBaselineRet)} since ${perf.baselineDate}) `
+      + `vs SPY ${pct(perf.spySinceBaselineRet)}`);
+  } else {
+    lines.push(`- Sleeve: ${usd(sleeve.equityUsd)} (baseline not yet recorded)`);
+  }
+  if(sleeve.known && perf && perf.baselineDate) {
+    lines.push(`- Since ${perf.baselineDate}: sleeve ${fmt(perf.sinceBaselinePnl)} vs SPY on the same capital `
+      + `${fmt(perf.spySinceBaselinePnlOnEquity)}`);
+  }
+  if(perf) {
+    lines.push(`- SPY buy-and-hold today: ${pct(perf.spyDayRet)}`);
+  }
+  if(Number.isFinite(equity)) {
+    lines.push(`- Paper account: ${usd(equity)} (not the trader's money)`);
+  }
+  return lines;
+}
+
+/**
  * @description Builds the daily report text and the 3-line phone summary. Pure.
  * @param {Object} input
  * @param {Object[]} input.records - today's journal records
@@ -266,7 +297,8 @@ function positionLines({positions, plan, costBasis, unknownBasis}) {
  * @param {Object|null} input.spend - month spend ({totalUsd, calls})
  * @param {string} input.date - ET date
  * @param {Object} [input.perf] - computePerformance() result (adds the benchmark and account day P&L)
- * @param {number} [input.equity] - account equity
+ * @param {number} [input.equity] - paper account equity (shown as not the trader's money)
+ * @param {Object} [input.sleeve] - {known, reasons, equityUsd} from computeSleeve (null: not computed)
  * @param {number} [input.spendCapUsd] - monthly cap
  * @param {string[]} [input.lockLines] - extra lines for "Halts and alerts"
  * @param {string} [input.lockPhone] - short lock note for the phone summary
@@ -274,7 +306,8 @@ function positionLines({positions, plan, costBasis, unknownBasis}) {
  * @returns {{md: string, phoneSummary: string}}
  */
 function buildDailyReport({
-  records, plan, positions, costBasis, spend, date, perf = null, equity = null, spendCapUsd = SPEND_CAP_DEFAULT_USD,
+  records, plan, positions, costBasis, spend, date, perf = null, equity = null, sleeve = null,
+  spendCapUsd = SPEND_CAP_DEFAULT_USD,
   lockLines = [], lockPhone = '', reviewFile = null,
 }) {
   const j = summariseJournal(records || []);
@@ -287,6 +320,9 @@ function buildDailyReport({
   const active = entries.filter(e => e.status === 'active');
   const expired = uniq([...entries.filter(e => e.status === 'expired').map(e => e.symbol), ...j.expiredToday]);
   const spendMonth = spend ? Number(spend.totalUsd) || 0 : 0;
+
+  const sleeveAlert = sleeve && sleeve.known === false
+    ? [`- Sleeve unknown: ${clip((sleeve.reasons || []).join('; ') || 'no reason given', 200)} (buys are blocked)`] : [];
 
   const md = [
     `# Swing trader report ${date} (PAPER)`,
@@ -319,24 +355,27 @@ function buildDailyReport({
       + `${j.triggersSuppressed ? `, triggers suppressed: ${j.triggersSuppressed}` : ''}`,
     '',
     '## Halts and alerts',
-    ...j.alerts.length || lockLines.length ? [...j.alerts.map(alertLine), ...lockLines] : ['- none'],
+    ...j.alerts.length || lockLines.length || sleeveAlert.length
+      ? [...j.alerts.map(alertLine), ...sleeveAlert, ...lockLines] : ['- none'],
     '',
     '## Spend',
     `- Today: $${j.llmCostUsd.toFixed(4)}; month to date: $${spendMonth.toFixed(4)} of $${spendCapUsd}`
       + `${spend && spend.calls !== undefined ? ` (${spend.calls} calls)` : ''}`,
     '',
-    '## Benchmark',
-    ...perf ? [
-      `- Account day P&L: ${fmt(perf.dayPnl)} (${pct(perf.dayRet)})${Number.isFinite(equity) ? `; equity ${usd(equity)}` : ''}`,
-      `- SPY buy-and-hold today: ${pct(perf.spyDayRet)} = ${fmt(perf.spyDayPnlOnEquity)} on the same equity`,
-      perf.baselineDate ? `- Since ${perf.baselineDate}: account ${fmt(perf.sinceBaselinePnl)} (${pct(perf.sinceBaselineRet)}) `
-        + `vs SPY ${pct(perf.spySinceBaselineRet)} (${fmt(perf.spySinceBaselinePnlOnEquity)} on same equity)` : '- Baseline: not yet recorded',
-    ] : ['- n/a'],
+    '## Performance',
+    ...performanceLines({perf, sleeve, equity}),
     '',
   ].filter(l => l !== null).join('\n');
 
   const dayPnl = perf && Number.isFinite(perf.dayPnl) ? perf.dayPnl : realizedTotal;
-  const line1 = `Paper ${date}: day P&L ${fmt(dayPnl)}${perf ? ` (${pct(perf.dayRet)}) vs SPY ${pct(perf.spyDayRet)}` : ' (realized)'}`;
+  let line1 = `Paper ${date}: day P&L ${fmt(dayPnl)}${perf && Number.isFinite(perf.dayRet)
+    ? ` (${pct(perf.dayRet)}) vs SPY ${pct(perf.spyDayRet)}` : ' (realized)'}`;
+  if(sleeve && sleeve.known === false) {
+    line1 = `Sleeve ${date}: unknown (${(sleeve.reasons || [])[0] || 'no reason'}); realized ${fmt(realizedTotal)}`;
+  } else if(sleeve && sleeve.known) {
+    line1 = `Sleeve ${date}: ${usd(sleeve.equityUsd)}${perf && perf.baselineDate
+      ? ` (${pct(perf.sinceBaselineRet)} since ${perf.baselineDate}) vs SPY ${pct(perf.spySinceBaselineRet)}` : ''}`;
+  }
   const shown = losses.slice(0, 3).map(r => `${r.symbol} ${fmt(r.pnlUsd)} ${pctUnits(r.pnlPct)}${r.kind ? ` ${r.kind}` : ''}`);
   const more = losses.length > shown.length ? ` +${losses.length - shown.length} more` : '';
   const line2 = losses.length ? `Losses: ${shown.join('; ')}${more}` : 'No realized losses';
@@ -409,6 +448,106 @@ async function reconcileLocked({broker, journal, stateDir, limits, alertCtx}) {
 }
 
 /**
+ * @description The sleeve's figures for the report, from the ledger plus the positions and open orders. A corrupt or
+ *   missing ledger makes the sleeve unknown.
+ * @param {Object} p {broker, stateDir, positions}
+ * @returns {Promise<{sleeve: Object, sleeveState: (Object|null)}>} sleeve ({known, reasons, equityUsd, cashUsd}) and
+ *   the ledger's sleeve record (startDate, startingCapitalUsd, ...) or null
+ */
+async function sleeveFigures({broker, stateDir, positions}) {
+  const unknown = reason => ({known: false, reasons: [reason], cashUsd: null, equityUsd: null});
+  let loaded = null;
+  try {
+    loaded = loadSleeve(stateDir);
+  } catch(err) {
+    return {sleeve: unknown('sleeve state unreadable'), sleeveState: null};
+  }
+  const sleeveState = loaded && loaded.sleeve;
+  let openOrders;
+  try {
+    openOrders = await broker.getOpenOrders();
+  } catch(err) {
+    return {sleeve: unknown('open orders unreadable'), sleeveState};
+  }
+  const {known, reasons, cashUsd, equityUsd} = computeSleeve({
+    sleeve: sleeveState || null,
+    book: loaded ? loaded.book : {},
+    positions,
+    openOrders,
+  });
+  return {sleeve: {known, reasons, cashUsd, equityUsd}, sleeveState};
+}
+
+/**
+ * @description SPY's daily close on `date` (ET), or null when it isn't available (not yet closed, or no data).
+ * @param {Object} broker
+ * @param {string} date ET date
+ * @returns {Promise<(number|null)>} close
+ */
+async function spyCloseOn(broker, date) {
+  try {
+    const start = new Date(new Date(`${date}T12:00:00Z`).getTime() - (2 * 86400e3));
+    const res = await broker.getDailyBars(['SPY'], start);
+    const bars = (res || {}).SPY || [];
+    const bar = bars.find(b => etDate(new Date(b.t)) === date);
+    return bar && Number.isFinite(Number(bar.c)) ? Number(bar.c) : null;
+  } catch(err) {
+    return null;
+  }
+}
+
+/**
+ * @description Makes state/baseline.json the sleeve's: {date: startDate, equity: startingCapitalUsd, spyPrice}. Written
+ *   when the sleeve has started and the baseline is absent; an older baseline (the whole account's) is kept as
+ *   baseline.account-<date>.json and replaced (journaled baseline_replaced_for_sleeve). An approximate SPY price
+ *   (latest price, spyPriceApprox: true) is refined once the start date's close is available.
+ * @param {Object} p {broker, stateDir, sleeveState, spyLast, journal, day}
+ * @returns {Promise<(Object|null)>} the baseline in force, or null
+ */
+async function ensureSleeveBaseline({broker, stateDir, sleeveState, spyLast, journal, day}) {
+  const file = path.join(stateDir, 'baseline.json');
+  const present = fs.existsSync(file);
+  const existing = present ? readJsonOrNull(file) : null;
+  if(!sleeveState) {
+    return existing;
+  }
+  const mine = !!existing && existing.equity === sleeveState.startingCapitalUsd
+    && existing.date === sleeveState.startDate;
+  if(mine && !existing.spyPriceApprox) {
+    return existing;
+  }
+  const close = await spyCloseOn(broker, sleeveState.startDate);
+  if(mine) {
+    if(close === null) {
+      return existing;
+    }
+    const refined = {date: existing.date, equity: existing.equity, spyPrice: close};
+    fs.writeFileSync(file, JSON.stringify(refined, null, 2));
+    return refined;
+  }
+  if(close === null && !Number.isFinite(spyLast)) {
+    return null;
+  }
+  if(present) {
+    const keep = path.join(stateDir, `baseline.account-${(existing && existing.date) || day}.json`);
+    fs.copyFileSync(file, keep);
+    journal.write('baseline_replaced_for_sleeve', {
+      kept: path.basename(keep),
+      oldEquity: existing ? existing.equity : null,
+      sleeveStartingCapitalUsd: sleeveState.startingCapitalUsd,
+    });
+  }
+  const baseline = {
+    date: sleeveState.startDate,
+    equity: sleeveState.startingCapitalUsd,
+    spyPrice: close === null ? spyLast : close,
+    ...close === null ? {spyPriceApprox: true} : {},
+  };
+  fs.writeFileSync(file, JSON.stringify(baseline, null, 2));
+  return baseline;
+}
+
+/**
  * @description Builds and writes the report (see runReport).
  * @param {Object} r {day, journal, stateDir, logDir, reportDir, deps, notify, send}.
  * @returns {Promise<Object>} {md, lines, notified}
@@ -439,23 +578,16 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   const spyPrevClose = (spy.prevDailyBar || {}).c;
 
   fs.mkdirSync(stateDir, {recursive: true});
-  const baselineFile = path.join(stateDir, 'baseline.json');
-  let baseline = null;
-  if(fs.existsSync(baselineFile)) {
-    baseline = JSON.parse(fs.readFileSync(baselineFile, 'utf8'));
-  } else if(Number.isFinite(Number(account.equity)) && Number.isFinite(spyLast)) {
-    baseline = {date: day, equity: Number(account.equity), spyPrice: spyLast};
-    fs.writeFileSync(baselineFile, JSON.stringify(baseline, null, 2));
-  }
-
-  const perf = computePerformance({
-    equity: Number(account.equity),
-    lastEquity: Number(account.last_equity),
+  const {sleeve, sleeveState} = await sleeveFigures({broker, stateDir, positions});
+  const baseline = await ensureSleeveBaseline({broker, stateDir, sleeveState, spyLast, journal, day});
+  const perf = sleeve.known && Number.isFinite(spyLast) && Number.isFinite(spyPrevClose) ? computePerformance({
+    equity: sleeve.equityUsd,
+    lastEquity: NaN,
     spyLast,
     spyPrevClose,
     baseline,
     budget: limits.maxDeployedCapitalUsd,
-  });
+  }) : null;
   const records = readJournal(day, logDir);
   let plan = null;
   try {
@@ -474,6 +606,7 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
     date: day,
     perf,
     equity: Number(account.equity),
+    sleeve,
     spendCapUsd: cap,
     lockLines: lock.mdLines,
     lockPhone: lock.phone,
@@ -486,6 +619,7 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   const summary = {
     day,
     perf,
+    sleeveEquityUsd: sleeve.known ? sleeve.equityUsd : null,
     realizedUsd: j.realized.reduce((a, r) => a + (Number(r.pnlUsd) || 0), 0),
     submitted: j.submitted.length,
     fills: j.fills.length,

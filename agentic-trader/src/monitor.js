@@ -46,6 +46,7 @@ const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceC
 const {buildSnapshot, readDrawdownState, submitApproved, loadAgentConfig} = require('./cycle');
 const {snapshotSleeve, sleeveEquity} = require('./cycle');
 const {reconcileFillsAndLedger, updateHighWaterMark} = require('./ledger');
+const {sleeveContext} = require('./sleeve');
 const {loadPlan, validatePlanOutput, mergeCheckIn, updateEntries, withInheritedExitPlans} = require('./plan');
 const {planIntents} = require('./executor');
 const {evaluate, maxPositionUsdFor} = require('./risk-gate');
@@ -383,10 +384,7 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
       minOrderNotionalUsd: limits.minOrderNotionalUsd,
       minConfidenceForBuy: limits.minConfidenceForBuy,
     },
-    account: {
-      equity: Number(snapshot.account.equity),
-      settledCashAvailable: Number(Number(snapshot.settledCashUsd).toFixed(2)),
-    },
+    sleeve: sleeveContext(snapshot, limits),
     positions: positionRows(snapshot.positions.filter(p => symbols.includes(p.symbol))),
     symbolData: symbols.map(s => ({
       symbol: s,

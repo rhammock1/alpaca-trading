@@ -454,3 +454,51 @@ test('dry review never reconciles the ledger (no sleeve or cost-basis state is c
   await runWeeklyReview({dryRun: false, dirs, deps});
   assert.equal(JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'cost-basis.json'), 'utf8')).sleeve.startingCapitalUsd, 1000);
 });
+
+/**
+ * @description Runs a dry weekly review on a $418k account and returns the context Claude was sent.
+ * @param {Object} [ledger] cost-basis.json contents to seed, if any.
+ * @returns {Promise<Object>} context
+ */
+async function reviewContext(ledger = null) {
+  const {dirs, deps} = setup({broker: new FixtureBroker({account: {equity: '418205.31', cash: '400000'}})});
+  if(ledger) {
+    fs.writeFileSync(path.join(dirs.stateDir, 'cost-basis.json'), JSON.stringify(ledger));
+  }
+  let seen = null;
+  const stub = new StubDecisionEngine();
+  deps.engine = {
+    kind: 'capture',
+    review: async (ctx) => {
+      seen = ctx;
+      return stub.review(ctx);
+    },
+  };
+  await runWeeklyReview({dryRun: true, dirs, deps});
+  assert.ok(seen);
+  return seen;
+}
+
+test('review context carries sleeve figures, never the account equity', async () => {
+  const ctx = await reviewContext({
+    book: {MSFT: {qty: 3, avgCost: 400}},
+    applied: {},
+    invalid: {},
+    pendingCooldowns: {},
+    sleeve: {startDate: '2026-11-16', startingCapitalUsd: 1000, realizedPnlUsd: 0, realizedUnknown: false},
+  });
+  assert.equal(ctx.sleeve.sleeveKnown, true);
+  assert.equal(ctx.sleeve.sleeveEquityUsd, 1060); // cash -200 + MSFT 1260
+  assert.equal(ctx.sleeve.sleeveCashAvailableUsd, 0, 'negative sleeve cash is floored at 0');
+  assert.equal(ctx.sleeve.sleeveStartingCapitalUsd, 1000);
+  assert.equal(ctx.account, undefined);
+  assert.doesNotMatch(JSON.stringify(ctx), /418205|400000/);
+});
+
+test('review context with no sleeve started says unknown and offers no cash', async () => {
+  const ctx = await reviewContext();
+  assert.equal(ctx.sleeve.sleeveKnown, false);
+  assert.match(ctx.sleeve.reasons.join(' '), /sleeve not started/);
+  assert.equal(ctx.sleeve.sleeveCashAvailableUsd, 0);
+  assert.doesNotMatch(JSON.stringify(ctx), /418205|400000/);
+});

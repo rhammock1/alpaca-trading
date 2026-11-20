@@ -228,3 +228,117 @@ test('halts and alerts section lists every alert event the producers emit', () =
   }
   assert.match(section, /- stop_suppressed_open_order: AAA/);
 });
+
+/**
+ * @description Writes a ledger (cost-basis.json) with a started sleeve and the given book.
+ * @param {string} stateDir State directory.
+ * @param {Object} held {SYMBOL: {qty, avgCost}}.
+ * @param {Object} [sleeve] Sleeve overrides.
+ */
+function writeLedger(stateDir, held, sleeve = {}) {
+  fs.writeFileSync(path.join(stateDir, 'cost-basis.json'), JSON.stringify({
+    book: held,
+    applied: {},
+    invalid: {},
+    pendingCooldowns: {},
+    sleeve: {startDate: '2026-11-18', startingCapitalUsd: 1000, realizedPnlUsd: -10, realizedUnknown: false, ...sleeve},
+  }));
+}
+
+/**
+ * @description A fixture broker on a $418k paper account holding 1 MSFT worth $230, with SPY bars (600 on the
+ *   sleeve's start date, 612 now). No network.
+ * @param {Object} [over] FixtureBroker overrides.
+ * @returns {FixtureBroker} broker
+ */
+function sleeveBroker(over = {}) {
+  const broker = new FixtureBroker({
+    account: {equity: '418205.31', last_equity: '418000', cash: '400000'},
+    positions: [{
+      symbol: 'MSFT',
+      qty: '1',
+      qty_available: '1',
+      side: 'long',
+      asset_class: 'us_equity',
+      market_value: '230',
+      avg_entry_price: '200',
+      current_price: '230',
+      unrealized_plpc: '0.15',
+    }],
+    ...over,
+  });
+  broker.getSnapshots = async () => {
+    const t = new Date().toISOString();
+    return {SPY: {latestTrade: {p: 612, t}, dailyBar: {c: 612, t}, prevDailyBar: {c: 610}}};
+  };
+  broker.getDailyBars = async () => ({SPY: [{t: '2026-11-18T05:00:00Z', c: 600}, {t: '2026-11-19T05:00:00Z', c: 605}]});
+  return broker;
+}
+
+test('report shows sleeve not account', async () => {
+  const {dirs, deps, notes} = reportSetup({broker: sleeveBroker()});
+  writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 200}});
+  const res = await runReport({dirs, deps});
+  const section = res.md.slice(res.md.indexOf('## Performance'));
+  assert.match(section, /Sleeve: \$1,020\.00 \(\+2\.00% since 2026-11-18\) vs SPY \+2\.00%/);
+  assert.match(section, /Paper account: \$418,205\.31 \(not the trader's money\)/);
+  assert.doesNotMatch(section.split('Paper account')[0], /418/);
+  const [first] = res.lines;
+  assert.match(first, /\$1,020\.00/);
+  assert.doesNotMatch(first, /418/);
+  assert.match(notes[notes.length - 1].message, /\$1,020\.00/);
+});
+
+test('baseline is the sleeve\'s start', async () => {
+  const {dirs, deps} = reportSetup({broker: sleeveBroker()});
+  writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 200}});
+  await runReport({dirs, deps});
+  const baseline = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'baseline.json'), 'utf8'));
+  assert.deepEqual(baseline, {date: '2026-11-18', equity: 1000, spyPrice: 600});
+});
+
+test('baseline falls back to the latest SPY price, marked approximate, when the start-date close is missing', async () => {
+  const broker = sleeveBroker();
+  broker.getDailyBars = async () => ({SPY: []});
+  const {dirs, deps} = reportSetup({broker});
+  writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 200}});
+  await runReport({dirs, deps});
+  const baseline = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'baseline.json'), 'utf8'));
+  assert.deepEqual(baseline, {date: '2026-11-18', equity: 1000, spyPrice: 612, spyPriceApprox: true});
+});
+
+test('old account baseline is replaced and kept', async () => {
+  const {dirs, deps} = reportSetup({broker: sleeveBroker()});
+  writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 200}});
+  const old = {date: '2026-11-10', equity: 418000, spyPrice: 590};
+  fs.writeFileSync(path.join(dirs.stateDir, 'baseline.json'), JSON.stringify(old));
+  await runReport({dirs, deps});
+  const baseline = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'baseline.json'), 'utf8'));
+  assert.equal(baseline.equity, 1000);
+  assert.equal(baseline.date, '2026-11-18');
+  const kept = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'baseline.account-2026-11-10.json'), 'utf8'));
+  assert.deepEqual(kept, old);
+  assert.ok(readJournal(etDate(), dirs.logDir).some(e => e.event === 'baseline_replaced_for_sleeve'));
+});
+
+test('a matching sleeve baseline is left alone', async () => {
+  const {dirs, deps} = reportSetup({broker: sleeveBroker()});
+  writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 200}});
+  const mine = {date: '2026-11-18', equity: 1000, spyPrice: 599};
+  fs.writeFileSync(path.join(dirs.stateDir, 'baseline.json'), JSON.stringify(mine));
+  await runReport({dirs, deps});
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'baseline.json'), 'utf8')), mine);
+});
+
+test('unknown sleeve reported', async () => {
+  const {dirs, deps} = reportSetup({broker: sleeveBroker()});
+  writeLedger(dirs.stateDir, {}); // MSFT is held but has no cost-basis entry
+  const res = await runReport({dirs, deps});
+  const perfSection = res.md.slice(res.md.indexOf('## Performance'));
+  assert.match(perfSection, /Sleeve: unknown \(.*MSFT has no cost-basis entry/);
+  assert.match(perfSection, /Paper account: \$418,205\.31/);
+  const alerts = res.md.slice(res.md.indexOf('## Halts and alerts'), res.md.indexOf('## Spend'));
+  assert.match(alerts, /[Ss]leeve unknown.*MSFT has no cost-basis entry/);
+  assert.match(res.lines[0], /unknown/);
+  assert.doesNotMatch(res.lines[0], /418/);
+});

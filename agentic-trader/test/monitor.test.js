@@ -918,3 +918,45 @@ test('monitor reconcile_error alerts once per day', async () => {
   assert.equal(events(dirs.logDir).filter(e => e.event === 'reconcile_error').length, 2);
   assert.equal(notes.filter(n => /reconcile failed/.test(n.message)).length, 1, JSON.stringify(notes));
 });
+
+test('check-in context carries sleeve figures, never the account equity', async () => {
+  const broker = new TestBroker({
+    positions: [position('MSFT', 1, 400, 360)],
+    prices: {MSFT: 360},
+    account: {equity: '418205.31', last_equity: '418000', cash: '400000'},
+  });
+  const engine = counting(new StubDecisionEngine());
+  const {dirs, deps} = setup({broker, engine});
+  writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 400}}); // sleeve cash 600, equity 960
+  writePlan(dirs.stateDir, [hold('MSFT', 300, 500)]);
+  await runMonitor({dirs, deps});
+  assert.equal(engine.calls.length, 1);
+  const [{sleeve}] = engine.calls;
+  const {limits} = deps.limits;
+  assert.equal(sleeve.sleeveKnown, true);
+  assert.equal(sleeve.sleeveEquityUsd, 960);
+  assert.equal(sleeve.sleeveStartingCapitalUsd, limits.sleeveStartingCapitalUsd);
+  assert.ok(sleeve.sleeveCashAvailableUsd <= 600 - limits.cashReserveUsd + 1e-9);
+  assert.ok(sleeve.sleeveCashAvailableUsd >= 0);
+  assert.equal(engine.calls[0].account, undefined);
+  assert.doesNotMatch(JSON.stringify(engine.calls[0]), /418205|418000|400000/);
+});
+
+test('check-in context with an unknown sleeve says so and offers no cash', async () => {
+  const broker = new TestBroker({
+    positions: [position('MSFT', 1, 400, 360)],
+    prices: {MSFT: 360},
+    account: {equity: '418205.31', last_equity: '418000', cash: '400000'},
+  });
+  const engine = counting(new StubDecisionEngine());
+  const {dirs, deps} = setup({broker, engine});
+  writeLedger(dirs.stateDir, {}); // MSFT held without a cost-basis entry
+  writePlan(dirs.stateDir, [hold('MSFT', 300, 500)]);
+  await runMonitor({dirs, deps});
+  assert.equal(engine.calls.length, 1);
+  const [{sleeve}] = engine.calls;
+  assert.equal(sleeve.sleeveKnown, false);
+  assert.match(sleeve.reasons.join(' '), /MSFT has no cost-basis entry/);
+  assert.equal(sleeve.sleeveCashAvailableUsd, 0);
+  assert.doesNotMatch(JSON.stringify(engine.calls[0]), /418205|418000|400000/);
+});

@@ -4,8 +4,8 @@ Claude writes a weekly plan. Plain code executes it. A deterministic risk gate d
 gate-approved limit orders reach Alpaca's **paper** API. Live trading is not implemented (see
 [Path to live](#path-to-live)).
 
-The target is a small account (the paper account is reset to $1,000) holding a handful of positions for days to
-weeks. Claude is called once a week, plus a few capped check-ins when a trigger fires.
+The trader acts on a **$1,000 sleeve** of the paper account (see [The sleeve](#the-sleeve)), holding a handful of
+positions for days to weeks. Claude is called once a week, plus a few capped check-ins when a trigger fires.
 
 ## Architecture
 
@@ -110,8 +110,8 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 
 Key state files: `state/plan.json` (the plan), `state/cost-basis.json` (per-symbol quantity and average
 cost), `state/anthropic-usage-<YYYY-MM>.json` (spend), `state/checkins-<ISO week>.json` (check-in counts),
-`state/halt-<date>.json` and the drawdown halt and high-water-mark files, `state/baseline.json` (benchmark
-start).
+`state/halt-<date>.json` and the drawdown halt and high-water-mark files, `state/baseline.json` (the sleeve's start
+and SPY's price then, for the benchmark).
 
 ## Setup
 
@@ -119,12 +119,21 @@ start).
    ```sh
    cp agentic-trader/config.example.json agentic-trader/config.json
    ```
-2. **Reset the Alpaca paper account to $1,000** in the Alpaca dashboard (this erases paper history; the older
-   strategies are retired, so nothing else uses the account). Do this **before** the first non-dry `monitor` or
-   `report` run: those record the equity high-water mark (`state/equity-hwm.json`) and the benchmark start
-   (`state/baseline.json`) from the account as it is. If anything ran before the reset, delete
-   `state/equity-hwm.json`, `state/baseline.json`, `state/drawdown-halt.json` and `state/cost-basis.json`
-   (whichever exist), then run `npm run agent:resume`.
+2. **No reset needed: the trader uses a $1,000 sleeve of the paper account.** The first non-dry `monitor`,
+   `review` or `report` run reconciles fills and starts the sleeve (`state/cost-basis.json` records its start
+   date and $1,000 starting capital, from `risk-limits.json` `sleeveStartingCapitalUsd`). Until then, buys fail
+   closed with "sleeve not started", including in dry runs on a fresh state directory. If
+   `state/equity-hwm.json` ever holds an account-sized value (for example from an older build that measured the
+   whole account), run `npm run agent:resume` before trading so the high-water mark restarts on the sleeve.
+   An older `state/baseline.json` that holds the account's equity is replaced by the sleeve's on the next report
+   (the old one is kept as `state/baseline.account-<date>.json`).
+
+   **Why the paper account isn't reset:** Alpaca only lets you delete the paper account and create a new one
+   (new keys, a fresh balance of your choosing), and the old paper history goes with it. A $1,000 sleeve
+   avoids that churn and keeps the history; the cost is that the trader must never see or use the rest of the
+   account's money, which the code enforces (see [The sleeve](#the-sleeve)). If you do recreate the account
+   later, delete `state/equity-hwm.json`, `state/baseline.json`, `state/drawdown-halt.json` and
+   `state/cost-basis.json` (whichever exist), update the keys in `.env`, and run `npm run agent:resume`.
 3. **Lower the paper account's options level to 0** in the dashboard. The configurations API has no field for
    it, and the gate rejects options regardless.
 4. Alpaca **paper** keys go in the project `.env` as `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`.
@@ -173,6 +182,23 @@ start).
     `~/.volta/tools/image/node/24.21.0/bin/node`; update them if Node changes. To unload:
     `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.monitor` (and `.review`, `.report`).
 
+## The sleeve
+
+The paper account holds about $418k, but the trader behaves as if it had a $1,000 account of its own. The sleeve
+is computed from the cost-basis ledger and the broker's positions and open orders, never from account equity:
+
+- **Cash** = starting capital + realized P&L - cost of held positions - open buy orders. **Equity** = cash +
+  open buys + market value of positions.
+- Buys are capped by sleeve cash (and by settled cash, whichever is lower), by the $1,000 deployment budget
+  and by the other gate limits. The drawdown halt measures sleeve equity.
+- If the sleeve can't be computed (a position with no cost basis, a corrupt ledger, an unknown realized P&L),
+  it is "unknown": every buy is rejected and the daily report shows `Sleeve: unknown (<reason>)` under Halts and
+  alerts. Sells still work.
+- Claude's contexts carry the sleeve's equity, available cash and starting capital, never the account's.
+- The daily report's Performance section shows the sleeve against SPY since its start date, plus a separate
+  line for the paper account ("not the trader's money"). `state/baseline.json` is the sleeve's start: its date,
+  $1,000, and SPY's close that day (`spyPriceApprox: true` until that close is available).
+
 ## Operating
 
 - **Kill switch**: `touch agentic-trader/KILL_SWITCH` stops the monitor and the review before any network call.
@@ -182,7 +208,7 @@ start).
   the preset name, and replaces `risk-limits.json` with the preset (chmod 444). The change is journaled.
   Editing by hand still works: `chmod 644`, edit, `chmod 444`.
 - **Resume after a halt**: the drawdown halt keeps buying off until `npm run agent:resume`
-  (`cli.js resume`), which clears the halt and resets the equity high-water mark. Review what happened first.
+  (`cli.js resume`), which clears the halt and resets the equity high-water mark (to the sleeve's equity). Review what happened first.
   The daily-loss halt clears itself the next ET day.
 - **Spend**: `config.json` `llm.monthlySpendCapUsd` is $50 a month, tracked in
   `state/anthropic-usage-<YYYY-MM>.json` (tokens and web-search fees). Every call is pre-checked against its

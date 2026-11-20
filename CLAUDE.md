@@ -66,6 +66,9 @@ Strategies 1-4 are RETIRED (2026-11-19); `node index.js 1`-`4` exits with an err
 See `agentic-trader/README.md`. Invariants to preserve when editing:
 - Every order goes through `src/risk-gate.js`. `src/broker.js` only submits gate-approved objects, and only to the hardcoded paper URL.
 - Intents (from plan execution, exits or check-ins) only reach the broker through `evaluate()` in `src/risk-gate.js`. Never call the broker's order method with anything else.
+- The trader acts on a sleeve, not the account. Buys are capped by sleeve cash (`src/sleeve.js`, min with settled cash), and
+  `sleeveStartingCapitalUsd` lives in `risk-limits.json`. Never send account equity or cash to Claude or to the gate's
+  budget math; an unknown sleeve rejects every buy.
 - `agentic-trader/risk-limits.json` stays chmod 444. Don't make limits configurable from `config.json` or env.
 - `agentic-trader/sources.json` (the domain allowlist for Claude's web search and grounding) stays chmod 444. Claude's output never edits it.
 - Never auto-load the launchd jobs. `agentic-trader/launchd/*.plist` are templates the owner copies and loads by hand; no script, hook or agent runs `launchctl` or copies them into `~/Library/LaunchAgents`.
