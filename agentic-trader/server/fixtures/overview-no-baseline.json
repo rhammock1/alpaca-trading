@@ -1,0 +1,103 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "stale": false,
+  "sleeve": {
+    "state": "ok",
+    "reasons": [],
+    "message": null,
+    "startingCapitalUsd": 1000,
+    "equityUsd": 1008.15,
+    "cashUsd": 88.49,
+    "investedUsd": 919.66,
+    "openBuyUsd": 0
+  },
+  "today": {
+    "changeUsd": 6.4,
+    "changePct": 0.64
+  },
+  "sinceStart": {
+    "state": "no_baseline",
+    "message": "Starts after the first daily report",
+    "startDate": null,
+    "traderPct": null,
+    "spyPct": null
+  },
+  "series": [],
+  "status": {
+    "mode": "paper",
+    "killSwitch": false,
+    "halts": [],
+    "lastMonitorRun": {
+      "at": "2026-12-02T15:46:40.000Z",
+      "mode": "paper",
+      "ok": true,
+      "halted": null,
+      "error": null,
+      "submitted": 1
+    }
+  },
+  "invested": {
+    "valueUsd": 919.66,
+    "positions": 5,
+    "maxPositions": 6
+  },
+  "cash": {
+    "sleeveCashUsd": 88.49,
+    "reserveUsd": 10,
+    "availableUsd": 78.49
+  },
+  "spend": {
+    "month": "2026-12",
+    "spentUsd": 6.2,
+    "capUsd": 50,
+    "unreadable": false
+  },
+  "buysThisWeek": {
+    "count": 2,
+    "cap": 10,
+    "symbols": [
+      "COST",
+      "NVDA"
+    ],
+    "weekStart": "2026-11-30"
+  },
+  "allocation": [
+    {
+      "label": "SPY",
+      "kind": "position",
+      "valueUsd": 218.41,
+      "pct": 21.66
+    },
+    {
+      "label": "NVDA",
+      "kind": "position",
+      "valueUsd": 212.33,
+      "pct": 21.06
+    },
+    {
+      "label": "COST",
+      "kind": "position",
+      "valueUsd": 182.11,
+      "pct": 18.06
+    },
+    {
+      "label": "MSFT",
+      "kind": "position",
+      "valueUsd": 175.81,
+      "pct": 17.44
+    },
+    {
+      "label": "XLE",
+      "kind": "position",
+      "valueUsd": 131,
+      "pct": 12.99
+    },
+    {
+      "label": "Cash",
+      "kind": "cash",
+      "valueUsd": 88.49,
+      "pct": 8.78
+    }
+  ],
+  "paperAccountEquity": 418342.55
+}

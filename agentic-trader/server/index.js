@@ -22,6 +22,7 @@ const {STATE_DIR, LOG_DIR, REPORT_DIR, AGENT_CONFIG_PATH} = require('../src/path
 const {loadServerConfig, loadServerToken, TOKEN_KEYCHAIN_SERVICE, MIN_TOKEN_LENGTH} = require('./config');
 const {createApp} = require('./app');
 const {createAlpacaRead} = require('./alpaca-read');
+const {createStateRoutes} = require('./routes');
 
 const BIND_RETRY_MS = 30e3;
 const DEVICES_FILE = path.join(os.homedir(), '.config', 'notify', 'apns-devices.json');
@@ -113,15 +114,17 @@ function addressIsOwned(addr, listInterfaces) {
  * @param {Function} [opts.listInterfaces] Defaults to os.networkInterfaces.
  * @param {number} [opts.retryMs] Defaults to 30 s.
  * @param {Object} [opts.journal] {write(event, data)}.
+ * @param {string} [opts.killSwitchPath] Kill switch path for the state routes (tests only).
  * @returns {Promise<{ready: Promise<void>, address: Function, close: Function}>}
  */
 async function startServer({
-  bindAddress, port, allowLoopback = false, app, journal,
+  bindAddress, port, allowLoopback = false, app, journal, killSwitchPath,
   listInterfaces = os.networkInterfaces, retryMs = BIND_RETRY_MS, ...deps
 }) {
   validateBindAddress(bindAddress, {allowLoopback});
   const log = journal || new Journal({cycleId: 'app-server', dir: path.join(deps.logDir || LOG_DIR, 'app-server'), echo: true});
-  const server = http.createServer(app || createApp({...deps, journal: log}));
+  const routes = {...createStateRoutes(killSwitchPath ? {killSwitchPath} : {}), ...deps.routes};
+  const server = http.createServer(app || createApp({...deps, routes, journal: log}));
   server.requestTimeout = 15e3;
   server.headersTimeout = 10e3;
   server.keepAliveTimeout = 5e3;

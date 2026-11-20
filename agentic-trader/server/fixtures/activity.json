@@ -1,0 +1,98 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "days": 7,
+  "kind": null,
+  "items": [
+    {
+      "id": "2026-12-02-00011",
+      "time": "2026-12-02T15:46:30.000Z",
+      "kind": "info",
+      "title": "brand_new_event",
+      "body": "Journal event brand_new_event"
+    },
+    {
+      "id": "2026-12-02-00010",
+      "time": "2026-12-02T15:46:01.000Z",
+      "kind": "alert",
+      "title": "Loss: XLE −$9.84 (−7.0%) · stop",
+      "body": "1.4 sh at $86.10 · avg cost $93.13 · no buying back until Jan 2"
+    },
+    {
+      "id": "2026-12-02-00008",
+      "time": "2026-12-02T15:46:00.000Z",
+      "kind": "order",
+      "title": "Sold XLE · stop",
+      "body": "1.4 sh at $86.10 · $120.54"
+    },
+    {
+      "id": "2026-12-02-00005",
+      "time": "2026-12-02T15:15:20.000Z",
+      "kind": "checkin",
+      "title": "Check-in · NVDA",
+      "body": "Trigger: new 8-K. HOLD NVDA · stop $168.00 · target $215.00. 1 search · $0.21"
+    },
+    {
+      "id": "2026-12-02-00003",
+      "time": "2026-12-02T14:46:40.000Z",
+      "kind": "order",
+      "title": "Bought COST · entry",
+      "body": "0.195 sh at $931.20 · $181.58"
+    },
+    {
+      "id": "2026-12-02-00002",
+      "time": "2026-12-02T14:46:02.000Z",
+      "kind": "order",
+      "title": "Order placed · buy COST",
+      "body": "0.195 sh, limit $932.00 · entry"
+    },
+    {
+      "id": "2026-12-02-00000",
+      "time": "2026-12-02T14:46:00.000Z",
+      "kind": "rejected",
+      "title": "Gate rejected · AMD buy",
+      "body": "Confidence 0.55 below minimum 0.6"
+    },
+    {
+      "id": "2026-11-30-00004",
+      "time": "2026-11-30T15:00:05.000Z",
+      "kind": "info",
+      "title": "JPM entry not reached",
+      "body": "Price $247.10 is above the $245.00 limit, so it's not chasing"
+    },
+    {
+      "id": "2026-11-30-00003",
+      "time": "2026-11-30T14:45:30.000Z",
+      "kind": "order",
+      "title": "Bought NVDA · entry",
+      "body": "1.09 sh at $182.40 · $198.82"
+    },
+    {
+      "id": "2026-11-30-00002",
+      "time": "2026-11-30T14:45:06.000Z",
+      "kind": "order",
+      "title": "Order placed · buy NVDA",
+      "body": "1.09 sh, limit $182.60 · entry"
+    },
+    {
+      "id": "2026-11-29-00006",
+      "time": "2026-11-29T23:04:02.000Z",
+      "kind": "checkin",
+      "title": "Weekly review",
+      "body": "5 accepted, 2 rejected · $1.12"
+    },
+    {
+      "id": "2026-11-29-00004",
+      "time": "2026-11-29T23:04:00.000Z",
+      "kind": "rejected",
+      "title": "Plan rejected · (unreadable action)",
+      "body": "Malformed action"
+    },
+    {
+      "id": "2026-11-29-00003",
+      "time": "2026-11-29T23:04:00.000Z",
+      "kind": "rejected",
+      "title": "Plan rejected · AMD buy",
+      "body": "Confidence 0.55 below minimum 0.6; url https://not-approved.example/amd is not on the approved source list"
+    }
+  ]
+}

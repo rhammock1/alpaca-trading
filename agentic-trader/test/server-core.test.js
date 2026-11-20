@@ -393,8 +393,9 @@ test('bind addresses are canonical; ownership compares normalised forms', () => 
 test('no server source requires a trading module (static, catches lazy requires)', () => {
   const dir = path.join(__dirname, '..', 'server');
   const banned = /(^|\/)(cycle|monitor|review|report|executor|broker)(\.js)?$/;
-  const files = fs.readdirSync(dir).filter(f => f.endsWith('.js'));
-  assert.ok(files.length >= 5);
+  const files = fs.readdirSync(dir, {recursive: true}).filter(f => f.endsWith('.js'));
+  assert.ok(files.length >= 12);
+  assert.ok(files.includes(path.join('routes', 'overview.js')), 'subdirectories are scanned');
   for(const f of files) {
     const src = fs.readFileSync(path.join(dir, f), 'utf8');
     const specs = [...src.matchAll(/\b(?:require|import)\s*\(\s*([^)]*?)\s*\)/g)].map(m => m[1]);
@@ -444,8 +445,8 @@ test('alpaca-read exposes GET only and refuses AK keys', async () => {
     return {ok: true, status: 200, json: async () => (url.includes('/bars') ? {bars: {SPY: [{c: 1}]}} : {})};
   };
   const client = createAlpacaRead({keyId: 'PKTEST123', secretKey: 'sssss', fetchImpl});
-  assert.deepEqual(Object.keys(client).sort(), ['getAccount', 'getActivities', 'getBars', 'getLatestTrades',
-    'getOpenOrders', 'getPortfolioHistory', 'getPositions', 'getSnapshots']);
+  assert.deepEqual(Object.keys(client).sort(), ['getAccount', 'getActivities', 'getAsset', 'getBars', 'getLatestTrades',
+    'getNews', 'getOpenOrders', 'getPortfolioHistory', 'getPositions', 'getSnapshots']);
   assert.ok(Object.isFrozen(client));
   await client.getAccount();
   await client.getPositions();
@@ -456,7 +457,13 @@ test('alpaca-read exposes GET only and refuses AK keys', async () => {
   assert.deepEqual(bars, {SPY: [{c: 1}]});
   await client.getLatestTrades(['SPY', 'BRK.B']);
   await client.getSnapshots(['SPY']);
-  assert.equal(calls.length, 8);
+  await client.getAsset('BRK.B');
+  await client.getNews({symbols: ['MSFT'], start: '2026-11-20T00:00:00Z', limit: 50});
+  await assert.rejects(client.getAsset('../orders'), /symbol/);
+  await assert.rejects(client.getNews({symbols: ['MSFT'], limit: 50, sort: 'x', extra: 'y'}), /news parameter/);
+  assert.equal(calls.length, 10);
+  assert.equal(calls[8].url, `${PAPER_TRADING_BASE_URL}/v2/assets/BRK.B`);
+  assert.equal(calls[9].url, `${MARKET_DATA_BASE_URL}/v1beta1/news?symbols=MSFT&start=2026-11-20T00%3A00%3A00Z&limit=50`);
   for(const c of calls) {
     assert.equal(c.opts.method, 'GET');
     assert.equal(c.opts.body, undefined);

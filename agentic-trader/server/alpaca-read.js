@@ -12,6 +12,7 @@ const MARKET_DATA_BASE_URL = 'https://data.alpaca.markets';
 const REQUEST_TIMEOUT_MS = 10000;
 const SYMBOL_PATTERN = /^[A-Z][A-Z0-9.]{0,9}$/;
 const MAX_BAR_PAGES = 20;
+const NEWS_PARAMS = Object.freeze(['symbols', 'start', 'end', 'limit']);
 
 /**
  * @description Builds a query string from plain values, skipping null/undefined.
@@ -57,7 +58,7 @@ function symbolList(symbols) {
  * @param {Function} [opts.fetchImpl] fetch-compatible function (tests).
  * @param {number} [opts.timeoutMs]
  * @returns {Readonly<Object>} client with getAccount, getPositions, getOpenOrders, getPortfolioHistory,
- *   getActivities, getBars, getLatestTrades, getSnapshots
+ *   getActivities, getBars, getLatestTrades, getSnapshots, getAsset, getNews
  */
 function createAlpacaRead({keyId, secretKey, fetchImpl = globalThis.fetch, timeoutMs = REQUEST_TIMEOUT_MS} = {}) {
   if(!keyId || !secretKey) {
@@ -120,6 +121,30 @@ function createAlpacaRead({keyId, secretKey, fetchImpl = globalThis.fetch, timeo
     return out;
   }
 
+  /**
+   * @description One asset (for its display name).
+   * @param {string} symbol
+   * @returns {Promise<Object>} Alpaca asset
+   */
+  async function getAsset(symbol) {
+    symbolList([symbol]);
+    return trading(`/v2/assets/${symbol}`);
+  }
+
+  /**
+   * @description Alpaca news (headlines for `news:<id>` sources). Only symbols, start, end and limit are accepted.
+   * @param {{symbols: string[], start?: string, end?: string, limit?: number}} params
+   * @returns {Promise<{news: Object[]}>}
+   */
+  async function getNews(params = {}) {
+    const extra = Object.keys(params).filter(k => !NEWS_PARAMS.includes(k));
+    if(extra.length) {
+      throw new Error(`unsupported news parameter ${extra[0]}`);
+    }
+    const {symbols, start, end, limit} = params;
+    return data('/v1beta1/news', {symbols: symbolList(symbols), start, end, limit});
+  }
+
   return Object.freeze({
     getAccount: () => trading('/v2/account'),
     getPositions: () => trading('/v2/positions'),
@@ -129,6 +154,8 @@ function createAlpacaRead({keyId, secretKey, fetchImpl = globalThis.fetch, timeo
     getBars,
     getLatestTrades: async symbols => data('/v2/stocks/trades/latest', {symbols: symbolList(symbols), feed: 'iex'}),
     getSnapshots: async symbols => data('/v2/stocks/snapshots', {symbols: symbolList(symbols), feed: 'iex'}),
+    getAsset,
+    getNews,
   });
 }
 

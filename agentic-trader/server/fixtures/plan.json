@@ -1,0 +1,238 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "state": "ok",
+  "message": null,
+  "review": {
+    "id": "rv20261129230400a1b2",
+    "createdAt": "2026-11-29T23:04:00.000Z",
+    "date": "2026-11-29",
+    "costUsd": 1.12
+  },
+  "marketView": "Breadth improved as rate-cut odds rose after a cooler CPI print. Energy is weak with crude near its 6-month low. Favor quality large caps and avoid adding cyclicals until the next jobs report.",
+  "notes": "Watch the jobs report before adding cyclicals.",
+  "researchNext": [
+    "LLY",
+    "UNH",
+    "AVGO"
+  ],
+  "actions": [
+    {
+      "entryId": "rv20261129230400a1b2-1",
+      "symbol": "COST",
+      "action": "buy",
+      "status": "filled",
+      "origin": "review",
+      "createdAt": "2026-11-29T23:04:00.000Z",
+      "targetUsd": 180,
+      "confidence": 0.72,
+      "thesis": "Membership-fee growth plus November comps (8-K).",
+      "entry": {
+        "limitPrice": 932,
+        "validUntil": "2026-12-05"
+      },
+      "exitPlan": {
+        "stop": 868,
+        "target": 1040,
+        "reviewBy": "2026-12-18"
+      },
+      "sources": [
+        {
+          "id": "edgar:0000909832-26-000101",
+          "type": "sec",
+          "label": "SEC filing 0000909832-26-000101",
+          "title": null,
+          "url": "https://www.sec.gov/Archives/edgar/data/909832/000090983226000101/0000909832-26-000101-index.htm"
+        }
+      ]
+    },
+    {
+      "entryId": "rv20261129230400a1b2-2",
+      "symbol": "JPM",
+      "action": "buy",
+      "status": "active",
+      "origin": "review",
+      "createdAt": "2026-11-29T23:04:00.000Z",
+      "targetUsd": 232,
+      "confidence": 0.64,
+      "thesis": "Net interest income guide raised.",
+      "entry": {
+        "limitPrice": 245,
+        "validUntil": "2026-12-05"
+      },
+      "exitPlan": {
+        "stop": 228,
+        "target": 270,
+        "reviewBy": "2026-12-31"
+      },
+      "sources": [
+        {
+          "id": "https://www.reuters.com/business/finance/jpmorgan-raises-nii-guidance",
+          "type": "web",
+          "label": "reuters.com",
+          "title": null,
+          "url": "https://www.reuters.com/business/finance/jpmorgan-raises-nii-guidance"
+        }
+      ]
+    },
+    {
+      "entryId": "rv20261129230400a1b2-3",
+      "symbol": "XLE",
+      "action": "trim",
+      "status": "active",
+      "origin": "review",
+      "createdAt": "2026-11-29T23:04:00.000Z",
+      "targetUsd": 90,
+      "confidence": 0.6,
+      "thesis": "Crude weakness; lower exposure and keep the stop at $86.10.",
+      "entry": null,
+      "exitPlan": {
+        "stop": 86.1,
+        "target": 104,
+        "reviewBy": "2026-12-11"
+      },
+      "sources": [
+        {
+          "id": "fred:DCOILWTICO@2026-11-27",
+          "type": "fred",
+          "label": "FRED DCOILWTICO (Nov 27)",
+          "title": null,
+          "url": "https://fred.stlouisfed.org/series/DCOILWTICO"
+        }
+      ]
+    },
+    {
+      "entryId": "rv20261129230400a1b2-4",
+      "symbol": "MSFT",
+      "action": "hold",
+      "status": "active",
+      "origin": "review",
+      "createdAt": "2026-11-29T23:04:00.000Z",
+      "targetUsd": null,
+      "confidence": 0.78,
+      "thesis": "Azure growth re-accelerated in the latest 10-Q, and gross margin held at 69% while capex rose. Price reclaimed its 50-day average on rising volume. Risk: AI capex guidance in the next 8-K.",
+      "entry": null,
+      "exitPlan": {
+        "stop": 396,
+        "target": 482,
+        "reviewBy": "2026-12-12"
+      },
+      "sources": [
+        {
+          "id": "edgar:0000950170-26-104512",
+          "type": "sec",
+          "label": "SEC filing 0000950170-26-104512",
+          "title": null,
+          "url": "https://www.sec.gov/Archives/edgar/data/789019/000095017026104512/0000950170-26-104512-index.htm"
+        },
+        {
+          "id": "https://www.reuters.com/technology/microsoft-cloud-revenue-beats-2026-10-29",
+          "type": "web",
+          "label": "reuters.com",
+          "title": null,
+          "url": "https://www.reuters.com/technology/microsoft-cloud-revenue-beats-2026-10-29"
+        },
+        {
+          "id": "edgar:facts:MSFT@2026-11-29",
+          "type": "sec",
+          "label": "SEC company facts (Nov 29)",
+          "title": null,
+          "url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000789019"
+        },
+        {
+          "id": "edgar:form4:MSFT@2026-11-29",
+          "type": "sec",
+          "label": "SEC insider trades, Form 4 (Nov 29)",
+          "title": null,
+          "url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000789019&type=4"
+        },
+        {
+          "id": "fred:DGS10@2026-11-27",
+          "type": "fred",
+          "label": "FRED DGS10 (Nov 27)",
+          "title": null,
+          "url": "https://fred.stlouisfed.org/series/DGS10"
+        },
+        {
+          "id": "news:41234567",
+          "type": "news",
+          "label": "News",
+          "title": "Microsoft signs multi-year cloud deal",
+          "url": null
+        }
+      ]
+    },
+    {
+      "entryId": "rv20261129230400a1b2-5",
+      "symbol": "SPY",
+      "action": "hold",
+      "status": "active",
+      "origin": "review",
+      "createdAt": "2026-11-29T23:04:00.000Z",
+      "targetUsd": null,
+      "confidence": 0.7,
+      "thesis": "Core market exposure.",
+      "entry": null,
+      "exitPlan": {
+        "stop": 588,
+        "target": 655,
+        "reviewBy": "2026-12-20"
+      },
+      "sources": [
+        {
+          "id": "fred:DGS10@2026-11-27",
+          "type": "fred",
+          "label": "FRED DGS10 (Nov 27)",
+          "title": null,
+          "url": "https://fred.stlouisfed.org/series/DGS10"
+        }
+      ]
+    },
+    {
+      "entryId": "ci20261202151500c3d4-1",
+      "symbol": "NVDA",
+      "action": "hold",
+      "status": "active",
+      "origin": "checkin",
+      "createdAt": "2026-12-02T15:15:00.000Z",
+      "targetUsd": null,
+      "confidence": 0.7,
+      "thesis": "New 8-K (results of operations) confirms data-center demand; raise the stop.",
+      "entry": null,
+      "exitPlan": {
+        "stop": 168,
+        "target": 215,
+        "reviewBy": "2026-12-16"
+      },
+      "sources": [
+        {
+          "id": "edgar:0001045810-26-000201",
+          "type": "sec",
+          "label": "SEC filing 0001045810-26-000201",
+          "title": null,
+          "url": "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000201/0001045810-26-000201-index.htm"
+        }
+      ]
+    }
+  ],
+  "rejected": [
+    {
+      "symbol": "AMD",
+      "action": "buy",
+      "confidence": 0.55,
+      "targetUsd": 150,
+      "reasons": [
+        "confidence 0.55 below minimum 0.6",
+        "url https://not-approved.example/amd is not on the approved source list"
+      ]
+    },
+    {
+      "symbol": null,
+      "action": null,
+      "confidence": null,
+      "targetUsd": null,
+      "reasons": [
+        "malformed action"
+      ]
+    }
+  ]
+}
