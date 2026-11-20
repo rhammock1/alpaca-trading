@@ -41,19 +41,28 @@ struct RootView: View {
         Group {
             switch route {
             case .setup(let reason):
-                SetupView(settings: settings, reason: reason) {
-                    state.resetConnection()
-                    Task { await refresh() }
-                }
+                SetupView(settings: settings, reason: reason) { settingsChanged() }
             case .main:
-                MainTabs(state: state, refresh: refresh)
+                MainTabs(settings: settings, state: state, refresh: refresh, settingsChanged: settingsChanged)
             }
         }
+        .environment(\.apiClient, client)
         .background(Theme.page)
-        .task { await refresh() }
+        .task {
+            // Drops a cache that belongs to a different server than the saved one.
+            if !fixtureMode { state.applySettings(server: settings.baseURL) }
+            await refresh()
+        }
         .onChange(of: scenePhase) { _, phase in
             if phase == .active { Task { await refresh() } }
         }
+    }
+
+    /// After Setup or Settings save or clear the server: clear another server's data, ignore in-flight requests,
+    /// then load from the new one.
+    private func settingsChanged() {
+        state.applySettings(server: settings.baseURL)
+        Task { await refresh() }
     }
 
     private func refresh() async {
@@ -62,53 +71,49 @@ struct RootView: View {
     }
 }
 
-/// The four tabs. Task 7 replaces the placeholder contents with the real screens.
+/// The four tabs, with Settings from the Overview toolbar.
 struct MainTabs: View {
+    let settings: Settings
     let state: AppState
     let refresh: () async -> Void
+    let settingsChanged: () -> Void
 
-    var body: some View {
-        TabView {
-            Tab("Overview", systemImage: "chart.line.uptrend.xyaxis") {
-                placeholder("Overview") {
-                    LabeledContent("Account value", value: Formatters.currency(state.overview?.sleeve.equityUsd))
-                    LabeledContent("Today", value: Formatters.signedPercent(state.overview?.today.changePct))
-                }
-            }
-            Tab("Holdings", systemImage: "list.bullet") {
-                placeholder("Holdings") {
-                    ForEach(state.holdings?.positions ?? []) { p in
-                        LabeledContent(p.symbol, value: Formatters.signedPercent(p.unrealizedPct))
-                    }
-                }
-            }
-            Tab("Activity", systemImage: "bell") {
-                placeholder("Activity") {
-                    ForEach(state.activity?.items ?? []) { item in
-                        LabeledContent(item.title, value: Formatters.etClock(item.date))
-                    }
-                }
-            }
-            Tab("Plan", systemImage: "doc.text") {
-                placeholder("Plan") {
-                    ForEach(state.plan?.actions ?? []) { a in
-                        LabeledContent(a.symbol, value: a.action.uppercased())
-                    }
-                }
-            }
-        }
+    @State private var showSettings = false
+    @State private var tab = MainTabs.initialTab
+
+    enum TabID: String, Hashable {
+        case overview, holdings, activity, plan
     }
 
-    private func placeholder(_ title: String, @ViewBuilder rows: () -> some View) -> some View {
-        NavigationStack {
-            List {
-                OfflineBanner(state: state)
-                rows()
+    /// Debug screenshots: `-UITestTab holdings` opens on that tab.
+    private static var initialTab: TabID {
+        #if DEBUG
+        let args = ProcessInfo.processInfo.arguments
+        if let i = args.firstIndex(of: "-UITestTab"), i + 1 < args.count, let tab = TabID(rawValue: args[i + 1]) {
+            return tab
+        }
+        #endif
+        return .overview
+    }
+
+    var body: some View {
+        TabView(selection: $tab) {
+            Tab("Overview", systemImage: "house", value: TabID.overview) {
+                OverviewView(state: state, refresh: refresh) { showSettings = true }
             }
-            .scrollContentBackground(.hidden)
-            .background(Theme.page)
-            .refreshable { await refresh() }
-            .navigationTitle(title)
+            Tab("Holdings", systemImage: "chart.bar.xaxis", value: TabID.holdings) {
+                HoldingsView(state: state, refresh: refresh)
+            }
+            Tab("Activity", systemImage: "waveform.path.ecg", value: TabID.activity) {
+                ActivityView(state: state, refresh: refresh)
+            }
+            Tab("Plan", systemImage: "doc.text", value: TabID.plan) {
+                PlanView(state: state, refresh: refresh)
+            }
+        }
+        .tint(Theme.trader)
+        .sheet(isPresented: $showSettings) {
+            SettingsView(settings: settings, state: state, onChanged: settingsChanged)
         }
     }
 }
@@ -125,6 +130,10 @@ struct OfflineBanner: View {
                 Image(systemName: "wifi.slash").foregroundStyle(Theme.warning)
             }
             .font(.footnote)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Theme.cardRaised, in: .rect(cornerRadius: 10))
             .accessibilityIdentifier("offlineBanner")
         }
     }

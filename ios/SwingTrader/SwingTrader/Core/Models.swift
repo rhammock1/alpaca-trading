@@ -133,7 +133,7 @@ struct Overview: Codable, Sendable, Hashable {
 
     struct Invested: Codable, Sendable, Hashable {
         let valueUsd: Double?
-        let positions: Int
+        let positions: Int?
         let maxPositions: Int?
     }
 
@@ -151,7 +151,7 @@ struct Overview: Codable, Sendable, Hashable {
     }
 
     struct BuysThisWeek: Codable, Sendable, Hashable {
-        let count: Int
+        let count: Int?
         let cap: Int?
         let symbols: [String]
         let weekStart: String?
@@ -365,7 +365,7 @@ struct ActivityItem: Codable, Sendable, Hashable, Identifiable {
 
 struct Activity: Codable, Sendable, Hashable {
     let asOf: String
-    let days: Int
+    let days: Int?
     let kind: ActivityKind?
     let items: [ActivityItem]
 }
@@ -382,10 +382,10 @@ enum BarRange: String, CaseIterable, Codable, Sendable {
 
 struct Bar: Codable, Sendable, Hashable {
     let t: String
-    let o: Double
-    let h: Double
-    let l: Double
-    let c: Double
+    let o: Double?
+    let h: Double?
+    let l: Double?
+    let c: Double?
     let v: Double?
 
     var date: Date? { ISOTime.parse(t) }

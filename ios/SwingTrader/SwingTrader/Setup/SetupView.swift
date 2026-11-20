@@ -63,6 +63,8 @@ final class SetupModel {
             "The trader answered with an error (HTTP \(code)). Try again in a minute."
         case .decoding:
             "The trader answered, but the app couldn't read it. The app and server may be out of date."
+        case .badRequest:
+            "The app built a request the trader can't accept."
         }
     }
 }

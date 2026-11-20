@@ -57,6 +57,40 @@ final class APIClientTests: XCTestCase {
         XCTAssertEqual(StubURLProtocol.requests.last?.url?.path, "/v1/plan")
     }
 
+    func testSymbolIsOneEncodedPathSegment() async throws {
+        ok("symbol-MSFT")
+        _ = try await client.symbol("BRK.B")
+        XCTAssertEqual(StubURLProtocol.requests.last?.url?.absoluteString, "http://10.8.0.1:8787/v1/symbols/BRK.B")
+        ok("bars-MSFT-1M")
+        _ = try await client.bars("BRK.B", range: .oneYear)
+        XCTAssertEqual(
+            StubURLProtocol.requests.last?.url?.absoluteString, "http://10.8.0.1:8787/v1/bars/BRK.B?range=1Y")
+
+        // Anything outside ^[A-Z0-9.]+$ (or only dots) is refused before any request is made.
+        StubURLProtocol.respond { _ in (200, Fixture.data("symbol-MSFT")) }
+        for bad in ["../health", "A/B", "MSFT?x=1", "msft", "", ".", "..", "MS FT", "%2F"] {
+            do {
+                _ = try await client.symbol(bad)
+                XCTFail("expected badRequest for \(bad)")
+            } catch {
+                XCTAssertEqual(error, .badRequest, bad)
+            }
+            do {
+                _ = try await client.bars(bad, range: .oneDay)
+                XCTFail("expected badRequest for \(bad)")
+            } catch {
+                XCTAssertEqual(error, .badRequest, bad)
+            }
+        }
+        do {
+            _ = try await client.quotes(["MSFT", "A,B"])
+            XCTFail("expected badRequest")
+        } catch {
+            XCTAssertEqual(error, .badRequest)
+        }
+        XCTAssertTrue(StubURLProtocol.requests.isEmpty, "no request for a refused symbol")
+    }
+
     func testBaseURLWithTrailingSlash() async throws {
         let c = APIClient(baseURL: URL(string: "http://10.8.0.1:8787/")!, token: "x", session: StubURLProtocol.session())
         ok("plan")

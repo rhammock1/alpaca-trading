@@ -7,6 +7,8 @@ enum APIError: Error, Equatable, Sendable {
     case unreachable
     case server(Int)
     case decoding
+    /// Refused before sending: a symbol outside `^[A-Z0-9.]+$`. Nothing reached the server.
+    case badRequest
 }
 
 /// Client for the read-only app server on the owner's Mac (agentic-trader/server/API.md), reached over WireGuard.
@@ -38,15 +40,28 @@ struct APIClient: Sendable {
     func holdings() async throws(APIError) -> Holdings { try await get("v1/holdings") }
 
     func symbol(_ symbol: String) async throws(APIError) -> SymbolDetail {
-        try await get("v1/symbols/\(symbol)")
+        try await get(["v1", "symbols", Self.checked(symbol)])
     }
 
     func bars(_ symbol: String, range: BarRange) async throws(APIError) -> Bars {
-        try await get("v1/bars/\(symbol)", query: [URLQueryItem(name: "range", value: range.rawValue)])
+        try await get(
+            ["v1", "bars", Self.checked(symbol)], query: [URLQueryItem(name: "range", value: range.rawValue)])
     }
 
     func quotes(_ symbols: [String]) async throws(APIError) -> Quotes {
-        try await get("v1/quotes", query: [URLQueryItem(name: "symbols", value: symbols.joined(separator: ","))])
+        let checked = try symbols.map { symbol throws(APIError) in try Self.checked(symbol) }
+        let list = checked.joined(separator: ",")
+        return try await get("v1/quotes", query: [URLQueryItem(name: "symbols", value: list)])
+    }
+
+    /// A symbol goes into the URL only if it matches `^[A-Z0-9.]+$` and has a letter or digit, so it can't add a path
+    /// segment (`/`), a query (`?`) or a dot segment (`..`). It's still appended as one encoded path component.
+    static func checked(_ symbol: String) throws(APIError) -> String {
+        let allowed = symbol.unicodeScalars.allSatisfy {
+            ("A"..."Z").contains($0) || ("0"..."9").contains($0) || $0 == "."
+        }
+        guard !symbol.isEmpty, allowed, symbol.contains(where: { $0 != "." }) else { throw .badRequest }
+        return symbol
     }
 
     func activity(days: Int = 7, kind: ActivityKind? = nil) async throws(APIError) -> Activity {
@@ -72,11 +87,24 @@ struct APIClient: Sendable {
 
     private func get<T: Decodable>(_ path: String, query: [URLQueryItem] = [], authenticated: Bool = true)
         async throws(APIError) -> T {
-        try await send(makeRequest(path, query: query, authenticated: authenticated))
+        try await get(path.split(separator: "/").map(String.init), query: query, authenticated: authenticated)
+    }
+
+    private func get<T: Decodable>(_ components: [String], query: [URLQueryItem] = [], authenticated: Bool = true)
+        async throws(APIError) -> T {
+        try await send(makeRequest(components, query: query, authenticated: authenticated))
     }
 
     private func makeRequest(_ path: String, query: [URLQueryItem], authenticated: Bool) -> URLRequest {
-        var url = baseURL.appending(path: path)
+        makeRequest(path.split(separator: "/").map(String.init), query: query, authenticated: authenticated)
+    }
+
+    /// Each component is appended as one percent-encoded path segment.
+    private func makeRequest(_ components: [String], query: [URLQueryItem], authenticated: Bool) -> URLRequest {
+        var url = baseURL
+        for component in components {
+            url = url.appending(component: component, directoryHint: .notDirectory)
+        }
         if !query.isEmpty {
             url.append(queryItems: query)
         }

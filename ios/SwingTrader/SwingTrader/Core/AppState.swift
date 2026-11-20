@@ -34,13 +34,20 @@ struct ResponseCache: Sendable {
         guard let data = try? Data(contentsOf: url(name)) else { return nil }
         return try? JSONDecoder().decode(type, from: data)
     }
+
+    func remove(name: String) {
+        try? FileManager.default.removeItem(at: url(name))
+    }
 }
 
 /// Shared app data: the last good response per screen, when it arrived, and whether the server is reachable.
 ///
 /// Failures never clear data. Off the VPN (or with the Mac asleep) `connection` becomes `.unreachable` and the screens
 /// keep showing the last data under `bannerText`. A 401 becomes `.unauthorized`, which routes to Setup; the token,
-/// address and cached data all stay.
+/// address and cached data all stay. `.unauthorized` stays until a request succeeds or `resetConnection()`.
+///
+/// Every refresh is tagged with a generation. Saving or clearing Settings bumps it, so a request that was in flight
+/// with the old address or token can't overwrite data or connection state for the new one.
 @MainActor
 @Observable
 final class AppState {
@@ -62,10 +69,17 @@ final class AppState {
 
     @ObservationIgnored private let cache: ResponseCache?
     @ObservationIgnored private let now: @Sendable () -> Date
+    /// Bumped by `resetConnection()` (and so by `applySettings`); results from older generations are dropped.
+    @ObservationIgnored private var generation = 0
+    /// The server the cached data came from (normalized base URL), persisted beside `lastUpdated`.
+    @ObservationIgnored private var server: URL?
 
     private struct Meta: Codable {
         let lastUpdated: Date?
+        var server: URL?
     }
+
+    private static let screenNames = ["overview", "holdings", "activity", "plan"]
 
     init(cache: ResponseCache?, now: @escaping @Sendable () -> Date = { Date() }) {
         self.cache = cache
@@ -75,9 +89,49 @@ final class AppState {
             holdings = cache.load(Holdings.self, name: "holdings")
             activity = cache.load(Activity.self, name: "activity")
             plan = cache.load(Plan.self, name: "plan")
-            lastUpdated = cache.load(Meta.self, name: "meta")?.lastUpdated
+            let meta = cache.load(Meta.self, name: "meta")
+            lastUpdated = meta?.lastUpdated
+            server = meta?.server
         }
     }
+
+    // MARK: Settings
+
+    /// Call after Settings are saved or cleared, and at launch, with `settings.baseURL`.
+    ///
+    /// A different server (or none) drops every cached response and `lastUpdated`, in memory and on disk, so one
+    /// server's data is never shown as another's. Either way the connection is reset and in-flight requests are
+    /// ignored.
+    func applySettings(server newServer: URL?) {
+        if newServer != server || newServer == nil {
+            overview = nil
+            holdings = nil
+            activity = nil
+            plan = nil
+            lastUpdated = nil
+            lastError = nil
+            if let cache {
+                for name in Self.screenNames { cache.remove(name: name) }
+            }
+            server = newServer
+            saveMeta()
+        }
+        resetConnection()
+    }
+
+    private func saveMeta() {
+        cache?.save(Meta(lastUpdated: lastUpdated, server: server), name: "meta")
+    }
+
+    #if DEBUG
+    /// Previews only: show these responses without a server.
+    func seedForPreview(overview: Overview?, holdings: Holdings?, activity: Activity?, plan: Plan?) {
+        self.overview = overview
+        self.holdings = holdings
+        self.activity = activity
+        self.plan = plan
+    }
+    #endif
 
     // MARK: Banner
 
@@ -132,23 +186,28 @@ final class AppState {
 
     /// Runs any request (symbol detail, bars, quotes) through the same connection bookkeeping.
     /// Returns `nil` on failure; the caller keeps whatever it showed before.
+    /// A result (or error) from before the latest `resetConnection()` is dropped and returns `nil`.
     @discardableResult
     func perform<T: Sendable>(_ operation: () async throws(APIError) -> T) async -> T? {
+        let started = generation
         do {
             let value = try await operation()
+            guard started == generation else { return nil }
             connection = .ok
             lastError = nil
             lastUpdated = now()
-            cache?.save(Meta(lastUpdated: lastUpdated), name: "meta")
+            saveMeta()
             return value
         } catch {
+            guard started == generation else { return nil }
             record(error)
             return nil
         }
     }
 
-    /// After Setup saves a new address or token.
+    /// After Setup or Settings save a new address or token. Requests already in flight are ignored when they finish.
     func resetConnection() {
+        generation += 1
         connection = .ok
         lastError = nil
     }
@@ -156,11 +215,13 @@ final class AppState {
     private func record(_ error: APIError) {
         switch error {
         case .unreachable:
+            // A rejected token stays rejected until a request succeeds or Settings change.
+            if connection == .unauthorized { return }
             if case .unreachable = connection { return }
             connection = .unreachable(since: now())
         case .unauthorized:
             connection = .unauthorized
-        case .server, .decoding:
+        case .server, .decoding, .badRequest:
             // The server answered, so it's reachable; keep the data and note the error.
             if case .unreachable = connection { connection = .ok }
             lastError = error

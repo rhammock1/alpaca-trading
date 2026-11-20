@@ -32,6 +32,13 @@ enum Theme {
     static let warning = Color(hex: 0xfab219)
     static let serious = Color(hex: 0xec835a)
     static let critical = Color(hex: 0xd03b3b)
+    /// Critical as text (a loss amount next to its ▼): lighter, for contrast on dark surfaces.
+    static let criticalText = Color(hex: 0xe66767)
+
+    // Controls
+    static let meterTrack = Color(hex: 0x184f95)
+    static let segmentOn = Color(hex: 0x3a3a37)
+    static let chipOnText = Color(hex: 0x0b0b0b)
 
     /// The color of an allocation slot: cash is always `cashSlot`; positions cycle through the five series colors.
     static func allocationColor(index: Int, kind: Overview.AllocationSlot.Kind) -> Color {
