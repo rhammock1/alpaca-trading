@@ -4,12 +4,18 @@
   "description": "A stock and crypto trading node app to make money for me",
   "main": "index.js",
   "scripts": {
-    "test": "NODE_ENV=testing node index.js 1"
+    "test": "NODE_ENV=testing node index.js 1",
+    "agent:test": "node --test agentic-trader/test/*.test.js",
+    "agent:check": "node agentic-trader/cli.js check",
+    "agent:dry-run": "node agentic-trader/cli.js cycle --dry-run",
+    "agent:cycle": "node agentic-trader/cli.js cycle",
+    "agent:report": "node agentic-trader/cli.js report"
   },
   "author": "smokeybear",
   "license": "ISC",
   "dependencies": {
     "@alpacahq/alpaca-trade-api": "^2.16.1",
+    "@anthropic-ai/sdk": "^1.8.0",
     "dotenv": "^16.0.3"
   },
   "devDependencies": {

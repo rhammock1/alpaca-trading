@@ -1,0 +1,131 @@
+/*
+ * Offline stand-in for PaperBroker, used by --dry-run --offline (or when no Alpaca keys exist) and by tests.
+ * It cannot submit orders.
+ */
+
+class FixtureBroker {
+  constructor(overrides = {}) {
+    const now = new Date();
+    this.mode = 'fixture';
+    this.state = {
+      config: {max_margin_multiplier: '1', no_shorting: true, suspend_trade: false, ...overrides.config || {}},
+      account: {
+        status: 'ACTIVE',
+        currency: 'USD',
+        cash: '10000',
+        buying_power: '10000',
+        non_marginable_buying_power: '10000',
+        equity: '10500',
+        last_equity: '10480',
+        multiplier: '1',
+        shorting_enabled: false,
+        pattern_day_trader: false,
+        trading_blocked: false,
+        account_blocked: false,
+        trade_suspended_by_user: false,
+        daytrade_count: 0,
+        short_market_value: '0',
+        ...overrides.account || {},
+      },
+      clock: {
+        is_open: false,
+        timestamp: now.toISOString(),
+        next_close: new Date(now.getTime() + 3600e3).toISOString(),
+        next_open: new Date(now.getTime() + 7200e3).toISOString(),
+        ...overrides.clock || {},
+      },
+      positions: overrides.positions || [{
+        symbol: 'MSFT',
+        qty: '3',
+        qty_available: '3',
+        side: 'long',
+        asset_class: 'us_equity',
+        market_value: '1260',
+        avg_entry_price: '400',
+        current_price: '420',
+        unrealized_plpc: '0.05',
+      }],
+      prices: {SPY: 600, QQQ: 520, AAPL: 230, MSFT: 420, NVDA: 180, ...overrides.prices || {}},
+    };
+  }
+
+  async getAccount() {
+    return {...this.state.account}; 
+  }
+
+  async getAccountConfigurations() {
+    return {...this.state.config}; 
+  }
+
+  async patchAccountConfigurations(patch) {
+    Object.assign(this.state.config, patch);
+    if(patch.max_margin_multiplier) {
+      this.state.account.multiplier = patch.max_margin_multiplier;
+    }
+    if(patch.no_shorting) {
+      this.state.account.shorting_enabled = false;
+    }
+    return {...this.state.config};
+  }
+
+  async getClock() {
+    return {...this.state.clock}; 
+  }
+
+  async getPositions() {
+    return this.state.positions.map(p => ({...p})); 
+  }
+
+  async getAsset(symbol) {
+    return {symbol, class: 'us_equity', status: 'active', tradable: true, exchange: 'NASDAQ', fractionable: true};
+  }
+
+  async getOpenOrders() {
+    return []; 
+  }
+
+  async getOrdersSince() {
+    return []; 
+  }
+
+  async getOrder() {
+    throw new Error('fixture broker has no orders'); 
+  }
+
+  async getFillActivitiesSince() {
+    return []; 
+  }
+
+  async getSnapshots(symbols) {
+    const t = new Date(Date.now() - 60e3).toISOString();
+    const out = {};
+    for(const s of symbols) {
+      const p = this.state.prices[s];
+      if(p) {
+        out[s] = {latestTrade: {p, t}, prevDailyBar: {c: p * 0.99}};
+      }
+    }
+    return out;
+  }
+
+  async getDailyBars(symbols) {
+    const out = {};
+    for(const s of symbols) {
+      const p = this.state.prices[s];
+      if(p) {
+        out[s] = Array.from({length: 20}, (_, i) => ({c: Number((p * (0.95 + (i * 0.0025))).toFixed(2))}));
+      }
+    }
+    return out;
+  }
+
+  async getNews() {
+    return {news: []}; 
+  }
+
+  async submitOrder() {
+    throw new Error('fixture broker cannot submit orders'); 
+  }
+}
+
+module.exports = {FixtureBroker};

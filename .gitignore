@@ -2,3 +2,8 @@
 node_modules/
 NOTES.txt
 config.json
+# agentic-trader runtime output
+agentic-trader/logs/
+agentic-trader/state/
+agentic-trader/reports/
+agentic-trader/KILL_SWITCH

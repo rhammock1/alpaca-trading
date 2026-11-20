@@ -6,12 +6,14 @@ const longShortExample = require('./examples/long-short-example');
 const meanRevisionExample = require('./examples/mean-revision-example');
 const politicianTracker = require('./politician-tracking');
 const cryptoTrader = require('./crypto');
+const agenticTrader = require('./agentic-trader');
 
 const programs = {
   1: longShortExample,
   2: meanRevisionExample,
   3: politicianTracker,
   4: cryptoTrader,
+  5: agenticTrader,
 };
 
 const works_in_progress = {
@@ -24,6 +26,12 @@ const works_in_progress = {
  * @param {string} input_val 
  */
 const validateInput = (input_val) => {
+  // Fence: the legacy programs (1-4) bypass the agentic risk gate, so never run them with a live key.
+  // Alpaca live key IDs start with "AK"; paper key IDs start with "PK".
+  if(['1', '2', '3', '4'].includes(String(input_val)) && /^AK/i.test(process.env.APCA_API_KEY_ID || '')) {
+    log('error', 'Refusing to run: APCA_API_KEY_ID looks like a LIVE key. Legacy programs are paper-only.');
+    process.exit(1);
+  }
   if(programs[input_val]) {
     if(works_in_progress[input_val]) {
       log('warn', 'This program is a work in progress and is not ready for use.');

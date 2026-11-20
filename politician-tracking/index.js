@@ -13,10 +13,16 @@ const USE_POLYGON = false;
 
 class PoliticianTracker {
   constructor({keyId, secretKey, paper = true}) {
+    // Fence: paper only. Refuse live keys (Alpaca live key IDs start with "AK") and pin the paper URL
+    // explicitly, because the SDK otherwise lets APCA_API_BASE_URL override `paper: true`.
+    if(/^AK/i.test(keyId || process.env.APCA_API_KEY_ID || '')) {
+      throw new Error('Refusing to start: live Alpaca key detected. This legacy strategy is paper-only.');
+    }
     this.alpaca = new Alpaca({
       keyId,
       secretKey,
-      paper,
+      paper: true, // fenced: never live, whatever the caller passes
+      baseUrl: 'https://paper-api.alpaca.markets',
       usePolygon: USE_POLYGON,
     });
 
@@ -45,7 +51,7 @@ const run = async () => {
   const politicianTracker = new PoliticianTracker({
     keyId: APCA_API_KEY_ID,
     secretKey: APCA_API_SECRET_KEY,
-    paper: NODE_ENV === 'development',
+    paper: true, // fenced: paper only (was NODE_ENV === 'development', i.e. live by default)
   });
   log('info', 'Tracking stock trades made by politicians');
   politicianTracker.run();

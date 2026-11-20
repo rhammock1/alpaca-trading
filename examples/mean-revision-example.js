@@ -19,12 +19,30 @@ const USE_POLYGON = false;
 
 const AVERAGE_DIVISOR = 20;
 
+/**
+ * @description Helper function used to turn the result of getBarsV2 into an array
+ * @param {object} response
+ */
+const generatorToArray = async (response) => {
+  const result = [];
+  for await (const x of response) {
+    result.push(x);
+  }
+  return result;
+};
+
 class MeanRevision {
   constructor({keyId, secretKey, paper = true}) {
+    // Fence: paper only. Refuse live keys (Alpaca live key IDs start with "AK") and pin the paper URL
+    // explicitly, because the SDK otherwise lets APCA_API_BASE_URL override `paper: true`.
+    if(/^AK/i.test(keyId || process.env.APCA_API_KEY_ID || '')) {
+      throw new Error('Refusing to start: live Alpaca key detected. This legacy strategy is paper-only.');
+    }
     this.alpaca = new Alpaca({
       keyId,
       secretKey,
-      paper,
+      paper: true, // fenced: never live, whatever the caller passes
+      baseUrl: 'https://paper-api.alpaca.markets',
       usePolygon: USE_POLYGON,
     });
 
@@ -40,11 +58,11 @@ class MeanRevision {
 
   async run() {
     // First cancel any existing orders so they don't impact our buying power.
-    await cancelExistingOrders(this.alpaca);
+    await cancelExistingOrders();
 
     // Wait for market to open.
     log('info', 'Waiting for market to open.');
-    this.time_to_close = await awaitMarketOpen(this.alpaca, this.time_to_close);
+    this.time_to_close = await awaitMarketOpen(this.time_to_close);
     log('info', 'Market opened.');
     
     log('info', 'Getting running average.');
@@ -61,20 +79,26 @@ class MeanRevision {
   async getRunningAverage(stock) {
     const bar_checker = setInterval(async () => {
       try {
-        const response = await this.alpaca.getCalendar(Date.now());
-        const market_open = response[0].open;
-        const resp = await this.alpaca.getBars('minute', this.stock, {start: market_open, limit: AVERAGE_DIVISOR});
-        const bars = resp[stock];
+        const today = new Date().toISOString().split('T')[0];
+        const response = await this.alpaca.getCalendar({start: today});
+        const [first_day] = response;
+        const market_open = first_day.open;
+        const resp = await this.alpaca.getBarsV2(stock, {
+          timeframe: '1Min',
+          start: market_open,
+          limit: AVERAGE_DIVISOR,
+        });
+        const bars = await generatorToArray(resp);
         if(bars.length >= AVERAGE_DIVISOR) {
           log('debug', {stock}, 'Got bars.');
-          this.runningAverage[stock] = 0;
-          this.current_price[stock] = bars[bars.length - 1].closePrice;
+          this.running_average[stock] = 0;
+          this.current_price[stock] = bars[bars.length - 1].ClosePrice;
           for(const bar of bars) {
-            this.runningAverage[stock] += bar.closePrice;
+            this.running_average[stock] += bar.ClosePrice;
           }
           clearInterval(bar_checker);
-          this.runningAverage[stock] /= AVERAGE_DIVISOR;
-          log('debug', {stock}, `Running average for ${stock} is ${this.runningAverage[stock]}`);
+          this.running_average[stock] /= AVERAGE_DIVISOR;
+          log('debug', {stock}, `Running average for ${stock} is ${this.running_average[stock]}`);
         }
       } catch(err) {
         log('error', {stock}, 'Error while getting bars for running average.', err);
@@ -100,11 +124,11 @@ class MeanRevision {
 
     await Promise.all(positions.map(async (position) => {
       const {symbol: stock, qty, market_value} = position;
-      if(this.current_price[stock] > this.runningAverage[stock]) {
+      if(this.current_price[stock] > this.running_average[stock]) {
         // Sell our position if the price is above the running average
         if(qty > 0) {
           log('info', {stock}, 'Price is above running average. Selling position.');
-          await submitOrder({quantity: qty, stock, type: 'limit', side: 'sell'});
+          await submitOrder({quantity: qty, stock, type: 'market', side: 'sell'});
         } else {
           log('info', {stock}, 'No position in the stock. No action taken.');
         }
@@ -130,13 +154,13 @@ class MeanRevision {
             amount_to_add = buying_power;
           }
           const quantity_to_buy = expression(amount_to_add);
-          await submitOrder({qty: quantity_to_buy, stock, type: 'limit', side: 'buy'});
+          await submitOrder({quantity: quantity_to_buy, stock, type: 'market', side: 'buy'});
         } else {
           amount_to_add *= -1;
           const quantity_to_sell = expression(amount_to_add) > qty
             ? qty
             : expression(amount_to_add);
-          await submitOrder({quantity: quantity_to_sell, stock, type: 'limit', side: 'sell'});
+          await submitOrder({quantity: quantity_to_sell, stock, type: 'market', side: 'sell'});
         }
       }
     }));
@@ -153,7 +177,7 @@ const run = () => {
   const meanRevisionExample = new MeanRevision({
     keyId: APCA_API_KEY_ID,
     secretKey: APCA_API_SECRET_KEY,
-    paper: NODE_ENV !== 'production', // only use live trading in production
+    paper: true, // fenced: paper only (was live when NODE_ENV=production)
   });
   meanRevisionExample.run();
 };
