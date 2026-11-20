@@ -262,9 +262,64 @@ final class ViewModelTests: XCTestCase {
         XCTAssertEqual(
             m.actions[6].reason,
             "Confidence 0.55 below minimum 0.6 · url https://not-approved.example/amd is not on the approved source list")
-        XCTAssertEqual(m.researchNext, "LLY · UNH · AVGO")
+        XCTAssertEqual(m.researchNext, ["LLY", "UNH", "AVGO"])
+        // Every row with a real symbol taps through to the symbol detail; the unreadable rejection doesn't.
+        XCTAssertEqual(m.actions.map(\.link), ["COST", "JPM", "XLE", "MSFT", "SPY", "NVDA", "AMD", nil])
         XCTAssertNil(m.message)
         XCTAssertEqual(PlanTag(action: "exit"), .exit)
         XCTAssertEqual(PlanTag(action: "add"), .buy)
+    }
+
+    func test_plan_link_refuses_symbols_the_client_would_reject() {
+        XCTAssertEqual(PlanModel.link("LLY"), "LLY")
+        XCTAssertEqual(PlanModel.link("BRK.B"), "BRK.B")
+        XCTAssertNil(PlanModel.link("../x"))
+        XCTAssertNil(PlanModel.link(""))
+        XCTAssertNil(PlanModel.link(nil))
+    }
+
+    // MARK: Detail for a symbol that isn't held (Plan tap-through)
+
+    private func notHeldDetail(plan: PlanEntry?) -> SymbolDetail {
+        SymbolDetail(
+            asOf: "2026-12-02T15:47:00.000Z", stale: false, symbol: plan?.symbol ?? "LLY", name: "Eli Lilly",
+            position: nil, plan: plan, fills: [], sources: plan?.sources ?? [])
+    }
+
+    func test_detail_for_a_planned_symbol_without_a_position() throws {
+        let entry = try XCTUnwrap(try Fixture.decode(Plan.self, "plan").actions.first { $0.symbol == "JPM" })
+        let bars = try Fixture.decode(Bars.self, "bars-MSFT-1M")
+        let m = HoldingDetailModel(symbol: "JPM", detail: notHeldDetail(plan: entry), holding: nil, bars: bars)
+        XCTAssertFalse(m.isHeld)
+        XCTAssertEqual(m.price, Formatters.currency(bars.bars.last?.c), "last close, with no position")
+        XCTAssertNil(m.positionChange)
+        XCTAssertEqual(m.pricePoints.count, 22)
+        XCTAssertEqual(m.ruleLines.map(\.kind), [.target, .stop])
+        XCTAssertFalse(m.ruleLines.contains { $0.kind == .cost }, "no cost line without a position")
+        XCTAssertEqual(m.facts.map(\.label), ["Buy up to", "Valid until", "Stop", "Target", "Review by"])
+        XCTAssertEqual(m.facts.map(\.value), ["$245.00", "Dec 5", "$228.00", "$270.00", "Dec 31"])
+        XCTAssertEqual(m.thesis, "Net interest income guide raised.")
+        XCTAssertEqual(m.thesisTitle, "Claude's thesis · confidence 0.64")
+        XCTAssertEqual(m.sources, entry.sources)
+        XCTAssertNotNil(m.feedNote)
+    }
+
+    func test_detail_for_a_research_symbol_with_nothing_but_bars() throws {
+        let bars = try Fixture.decode(Bars.self, "bars-MSFT-1M")
+        let m = HoldingDetailModel(symbol: "LLY", detail: notHeldDetail(plan: nil), holding: nil, bars: bars)
+        XCTAssertFalse(m.isHeld)
+        XCTAssertEqual(m.title, "LLY")
+        XCTAssertEqual(m.name, "Eli Lilly")
+        XCTAssertTrue(m.ruleLines.isEmpty)
+        XCTAssertTrue(m.fillMarks.isEmpty)
+        XCTAssertEqual(m.facts.map(\.label), ["Stop", "Target", "Review by"])
+        XCTAssertEqual(m.facts.map(\.value), ["—", "—", "—"])
+        XCTAssertNil(m.thesis)
+        XCTAssertTrue(m.sources.isEmpty)
+        XCTAssertTrue(m.yDomain.lowerBound.isFinite && m.yDomain.upperBound.isFinite)
+
+        let held = HoldingDetailModel(
+            symbol: "MSFT", detail: try Fixture.decode(SymbolDetail.self, "symbol-MSFT"), holding: nil, bars: bars)
+        XCTAssertTrue(held.isHeld, "the detail's own position counts")
     }
 }

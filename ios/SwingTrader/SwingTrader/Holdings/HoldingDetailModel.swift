@@ -42,9 +42,13 @@ struct Fact: Equatable, Identifiable, Sendable {
     var id: String { label }
 }
 
-/// One holding's detail: header, price chart (with cost/stop/target lines and fill markers), facts, thesis, sources.
+/// One symbol's detail: header, price chart (with cost/stop/target lines and fill markers), facts, thesis, sources.
 /// Built from the symbol detail, the holdings row (for the stop/target the trader acts on) and the selected bars.
+/// Also used for symbols that aren't held (Plan actions and the research list): then there's no position, so the
+/// price is the last close, there's no cost line, and the facts are the plan entry's instead of the position's.
 struct HoldingDetailModel: Equatable, Sendable {
+    /// A position exists (from the holdings row or the symbol detail).
+    let isHeld: Bool
     let title: String
     let name: String?
     let price: String
@@ -61,6 +65,7 @@ struct HoldingDetailModel: Equatable, Sendable {
 
     init(symbol: String, detail: SymbolDetail?, holding: Position?, bars: Bars?) {
         let position = holding ?? detail?.position
+        isHeld = position != nil
         title = symbol
         name = detail?.name ?? position?.name
 
@@ -104,14 +109,26 @@ struct HoldingDetailModel: Equatable, Sendable {
             yDomain = 0...1
         }
 
-        facts = [
-            Fact(label: "Shares", value: Formatters.quantity(position?.qty)),
-            Fact(label: "Avg cost", value: Formatters.currency(position?.avgCost)),
-            Fact(label: "Value", value: Formatters.currency(position?.valueUsd)),
+        var facts: [Fact] = []
+        if let position {
+            facts += [
+                Fact(label: "Shares", value: Formatters.quantity(position.qty)),
+                Fact(label: "Avg cost", value: Formatters.currency(position.avgCost)),
+                Fact(label: "Value", value: Formatters.currency(position.valueUsd)),
+            ]
+        } else if let plan = detail?.plan, plan.status != "filled", let limit = plan.entry?.limitPrice {
+            // Not bought yet: the entry the trader is waiting for.
+            facts.append(Fact(label: "Buy up to", value: Formatters.currency(limit)))
+            if let until = plan.entry?.validUntil {
+                facts.append(Fact(label: "Valid until", value: Formatters.shortDate(until)))
+            }
+        }
+        facts += [
             Fact(label: "Stop", value: Formatters.currency(stop)),
             Fact(label: "Target", value: Formatters.currency(target)),
             Fact(label: "Review by", value: reviewBy.map(Formatters.shortDate) ?? Formatters.dash),
         ]
+        self.facts = facts
 
         let confidence = holding?.plan?.confidence ?? detail?.plan?.confidence
         thesisTitle = confidence.map { "Claude's thesis · confidence \(Formatters.confidence($0))" }

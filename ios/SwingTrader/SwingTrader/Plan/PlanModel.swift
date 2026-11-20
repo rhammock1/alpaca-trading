@@ -33,6 +33,8 @@ struct PlanActionRow: Equatable, Identifiable, Sendable {
     /// `conf 0.72 · $180`.
     let detail: String
     let reason: String
+    /// The symbol to open in the detail view, or `nil` when there's no usable symbol (an unreadable rejection).
+    let link: String?
 }
 
 /// The latest weekly review: market view, actions (accepted, then the ones the code rejected), research list.
@@ -42,7 +44,8 @@ struct PlanModel: Equatable, Sendable {
     let message: String?
     let marketView: String?
     let actions: [PlanActionRow]
-    let researchNext: String?
+    /// Symbols being researched next week; each opens the symbol detail.
+    let researchNext: [String]
 
     init(_ plan: Plan) {
         if let review = plan.review {
@@ -74,7 +77,8 @@ struct PlanModel: Equatable, Sendable {
             if let extra { reason = reason.isEmpty ? extra : "\(reason) \(extra)" }
             return PlanActionRow(
                 id: entry.entryId, tag: PlanTag(action: entry.action), symbol: entry.symbol,
-                detail: Self.detail(confidence: entry.confidence, targetUsd: entry.targetUsd), reason: reason)
+                detail: Self.detail(confidence: entry.confidence, targetUsd: entry.targetUsd), reason: reason,
+                link: Self.link(entry.symbol))
         }
         for (index, rejected) in plan.rejected.enumerated() {
             var reasons = rejected.reasons
@@ -82,10 +86,16 @@ struct PlanModel: Equatable, Sendable {
             rows.append(PlanActionRow(
                 id: "rejected-\(index)", tag: .rejected, symbol: rejected.symbol ?? "Unreadable action",
                 detail: Self.detail(confidence: rejected.confidence, targetUsd: rejected.targetUsd),
-                reason: reasons.joined(separator: " · ")))
+                reason: reasons.joined(separator: " · "), link: Self.link(rejected.symbol)))
         }
         actions = rows
-        researchNext = plan.researchNext.isEmpty ? nil : plan.researchNext.joined(separator: " · ")
+        researchNext = plan.researchNext
+    }
+
+    /// A symbol the API client will accept in a URL, else `nil` (then the row isn't tappable).
+    static func link(_ symbol: String?) -> String? {
+        guard let symbol, (try? APIClient.checked(symbol)) != nil else { return nil }
+        return symbol
     }
 
     private static func detail(confidence: Double?, targetUsd: Double?) -> String {

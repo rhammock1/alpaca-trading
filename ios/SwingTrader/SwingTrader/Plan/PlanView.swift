@@ -16,6 +16,9 @@ struct PlanView: View {
                 }
             }
             .navigationTitle("Plan")
+            .navigationDestination(for: String.self) { symbol in
+                HoldingDetailView(symbol: symbol, state: state)
+            }
         }
     }
 
@@ -48,7 +51,15 @@ struct PlanView: View {
             Card(title: "Actions") {
                 VStack(spacing: 0) {
                     ForEach(Array(m.actions.enumerated()), id: \.element.id) { index, row in
-                        PlanActionRowView(row: row)
+                        if let symbol = row.link {
+                            NavigationLink(value: symbol) {
+                                PlanActionRowView(row: row, showsChevron: true)
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityIdentifier("plan-\(row.id)")
+                        } else {
+                            PlanActionRowView(row: row)
+                        }
                         if index < m.actions.count - 1 {
                             Divider().overlay(Theme.grid)
                         }
@@ -57,18 +68,51 @@ struct PlanView: View {
             }
         }
 
-        if let next = m.researchNext {
+        if !m.researchNext.isEmpty {
             Card(title: "Researching next week") {
-                Text(next)
-                    .font(.caption)
-                    .foregroundStyle(Theme.textSecondary)
+                FlowLayout(spacing: 6, lineSpacing: 6) {
+                    ForEach(m.researchNext, id: \.self) { symbol in
+                        if let link = PlanModel.link(symbol) {
+                            NavigationLink(value: link) { ResearchChip(symbol: symbol, tappable: true) }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("research-\(symbol)")
+                        } else {
+                            ResearchChip(symbol: symbol, tappable: false)
+                        }
+                    }
+                }
             }
         }
     }
 }
 
+/// A symbol on the research list; tappable ones show a chevron.
+struct ResearchChip: View {
+    let symbol: String
+    let tappable: Bool
+
+    var body: some View {
+        HStack(spacing: 3) {
+            Text(symbol)
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(Theme.textPrimary)
+            if tappable {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 8, weight: .bold))
+                    .foregroundStyle(Theme.textMuted)
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 4)
+        .background(Theme.cardRaised, in: .capsule)
+        .overlay(Capsule().strokeBorder(Theme.border))
+        .contentShape(.capsule)
+    }
+}
+
 struct PlanActionRowView: View {
     let row: PlanActionRow
+    var showsChevron = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -88,6 +132,11 @@ struct PlanActionRowView: View {
                     .font(.caption2)
                     .monospacedDigit()
                     .foregroundStyle(Theme.textSecondary)
+                if showsChevron {
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(Theme.textMuted)
+                }
             }
             if !row.reason.isEmpty {
                 Text(row.reason)
@@ -97,6 +146,7 @@ struct PlanActionRowView: View {
             }
         }
         .padding(.vertical, 9)
+        .contentShape(.rect)
         .accessibilityElement(children: .combine)
     }
 }

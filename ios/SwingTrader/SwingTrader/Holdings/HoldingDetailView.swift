@@ -4,7 +4,8 @@ extension BarRange: Identifiable {
     var id: String { rawValue }
 }
 
-/// One holding: price and P&L, the price chart with cost/stop/target, facts, Claude's thesis and its sources.
+/// One symbol: price and P&L, the price chart with cost/stop/target, facts, Claude's thesis and its sources.
+/// Opened from Holdings and from Plan; for a symbol that isn't held the position parts are simply absent.
 struct HoldingDetailView: View {
     let symbol: String
     let state: AppState
@@ -51,7 +52,7 @@ struct HoldingDetailView: View {
                 }
             }
             Card(title: m.thesisTitle) {
-                Text(m.thesis ?? "No thesis recorded.")
+                Text(m.thesis ?? (m.isHeld ? "No thesis recorded." : "Not in the current plan."))
                     .font(.footnote)
                     .lineSpacing(2)
                     .foregroundStyle(m.thesis == nil ? Theme.textSecondary : Theme.textPrimary)
