@@ -161,4 +161,48 @@ final class OfflineStateTests: XCTestCase {
         XCTAssertNotNil(state.overview)
         XCTAssertEqual(state.lastError, .decoding)
     }
+
+    func testServerErrorShowsErrorBannerUntilASuccess() async {
+        let state = makeState()
+        serveFixtures()
+        await state.refreshOverview(client)
+        XCTAssertNil(state.errorBannerText)
+
+        StubURLProtocol.respond { _ in (502, Data(#"{"error":"upstream"}"#.utf8)) }
+        await state.refreshOverview(client)
+        XCTAssertNotNil(state.overview, "keeps the last data")
+        XCTAssertEqual(state.errorBannerText, "The trader answered with an error (HTTP 502). Showing last data.")
+
+        StubURLProtocol.respond { _ in (200, Data("not json".utf8)) }
+        await state.refreshOverview(client)
+        XCTAssertEqual(
+            state.errorBannerText, "The trader answered, but the app couldn't read it. Showing last data.")
+
+        serveFixtures()
+        await state.refreshOverview(client)
+        XCTAssertNil(state.errorBannerText, "cleared on success")
+    }
+
+    func testErrorBannerHiddenWhileUnreachableOrUnauthorized() async {
+        let state = makeState()
+        StubURLProtocol.respond { _ in (500, Data(#"{"error":"internal"}"#.utf8)) }
+        await state.refreshOverview(client)
+        XCTAssertEqual(state.errorBannerText, "The trader answered with an error (HTTP 500). Showing last data.")
+
+        StubURLProtocol.failUnreachable()
+        await state.refreshOverview(client)
+        XCTAssertNotNil(state.bannerText)
+        XCTAssertNil(state.errorBannerText, "the offline banner wins")
+
+        StubURLProtocol.respond { _ in (401, Data(#"{"error":"unauthorized"}"#.utf8)) }
+        await state.refreshOverview(client)
+        XCTAssertEqual(state.connection, .unauthorized)
+        XCTAssertNil(state.errorBannerText)
+    }
+
+    func testErrorBannerSharesSetupWording() {
+        XCTAssertTrue(SetupModel.message(for: .server(503)).hasPrefix(APIError.server(503).summary))
+        XCTAssertTrue(SetupModel.message(for: .decoding).hasPrefix(APIError.decoding.summary))
+        XCTAssertEqual(APIError.server(503).summary, "The trader answered with an error (HTTP 503).")
+    }
 }

@@ -130,23 +130,30 @@ struct MainTabs: View {
     }
 }
 
-/// "Last updated 10:47 AM · can't reach the trader". Shown on every tab while the server is unreachable.
+/// "Last updated 10:47 AM · can't reach the trader" while the server is unreachable, or "The trader answered with an
+/// error (HTTP 502). Showing last data." while it answers with errors. Shown on every tab; at most one at a time.
 struct OfflineBanner: View {
     let state: AppState
 
     var body: some View {
         if let text = state.bannerText {
-            Label {
-                Text(text).foregroundStyle(Theme.textPrimary)
-            } icon: {
-                Image(systemName: "wifi.slash").foregroundStyle(Theme.warning)
-            }
-            .font(.footnote)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Theme.cardRaised, in: .rect(cornerRadius: 10))
-            .accessibilityIdentifier("offlineBanner")
+            banner(text, icon: "wifi.slash", identifier: "offlineBanner")
+        } else if let text = state.errorBannerText {
+            banner(text, icon: "exclamationmark.triangle.fill", identifier: "errorBanner")
         }
+    }
+
+    private func banner(_ text: String, icon: String, identifier: String) -> some View {
+        Label {
+            Text(text).foregroundStyle(Theme.textPrimary)
+        } icon: {
+            Image(systemName: icon).foregroundStyle(Theme.warning)
+        }
+        .font(.footnote)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Theme.cardRaised, in: .rect(cornerRadius: 10))
+        .accessibilityIdentifier(identifier)
     }
 }

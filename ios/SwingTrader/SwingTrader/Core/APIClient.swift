@@ -11,6 +11,19 @@ enum APIError: Error, Equatable, Sendable {
     case badRequest
 }
 
+extension APIError {
+    /// One sentence saying what went wrong, shared by Setup's connection test and the in-app error banner.
+    var summary: String {
+        switch self {
+        case .unreachable: "Can't reach the trader."
+        case .unauthorized: "The trader is reachable, but it rejected this token."
+        case .server(let code): "The trader answered with an error (HTTP \(code))."
+        case .decoding: "The trader answered, but the app couldn't read it."
+        case .badRequest: "The app built a request the trader can't accept."
+        }
+    }
+}
+
 /// Client for the read-only app server on the owner's Mac (agentic-trader/server/API.md), reached over WireGuard.
 struct APIClient: Sendable {
     let baseURL: URL

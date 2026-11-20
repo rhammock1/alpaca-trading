@@ -56,15 +56,13 @@ final class SetupModel {
     static func message(for error: APIError) -> String {
         switch error {
         case .unreachable:
-            "Can't reach the trader. Check that WireGuard is on and the address is right."
-        case .unauthorized:
-            "The trader is reachable, but it rejected this token."
-        case .server(let code):
-            "The trader answered with an error (HTTP \(code)). Try again in a minute."
+            "\(error.summary) Check that WireGuard is on and the address is right."
+        case .unauthorized, .badRequest:
+            error.summary
+        case .server:
+            "\(error.summary) Try again in a minute."
         case .decoding:
-            "The trader answered, but the app couldn't read it. The app and server may be out of date."
-        case .badRequest:
-            "The app built a request the trader can't accept."
+            "\(error.summary) The app and server may be out of date."
         }
     }
 }

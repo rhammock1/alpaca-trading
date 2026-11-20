@@ -64,7 +64,8 @@ final class AppState {
     /// When the last good response arrived (any endpoint).
     private(set) var lastUpdated: Date?
     private(set) var connection: Connection = .ok
-    /// The last `.server` or `.decoding` failure since the last success. The server was reachable, so no banner.
+    /// The last `.server` or `.decoding` failure since the last success. The server was reachable, so no offline
+    /// banner; `errorBannerText` shows it instead.
     private(set) var lastError: APIError?
 
     @ObservationIgnored private let cache: ResponseCache?
@@ -142,6 +143,13 @@ final class AppState {
         let when = Formatters.sameETDay(lastUpdated, now())
             ? Formatters.etTime(lastUpdated) : Formatters.etWeekdayTime(lastUpdated)
         return "Last updated \(when) · can't reach the trader"
+    }
+
+    /// "The trader answered with an error (HTTP 502). Showing last data." while the last request failed with an
+    /// answer from the server. `nil` after a success, and while unreachable or unauthorized (those have their own UI).
+    var errorBannerText: String? {
+        guard connection == .ok, let lastError else { return nil }
+        return "\(lastError.summary) Showing last data."
     }
 
     // MARK: Refresh
