@@ -31,8 +31,8 @@
   "barsLookbackDays": 380,
   "notify": {
     "paths": [
-      "/Users/smokeybear/side_projects/notify/bin/notify",
-      "/Users/smokeybear/side_projects/notify/notify"
+      "/path/to/notify/bin/notify",
+      "/path/to/notify/notify"
     ]
   },
   "watchlist": [

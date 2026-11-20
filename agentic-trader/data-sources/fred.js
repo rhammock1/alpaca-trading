@@ -80,9 +80,11 @@ function cpiYoY(obs) {
  * @param {Object} opts Options.
  * @param {string|null} opts.apiKey FRED key; without one returns [].
  * @param {Function} [opts.fetchImpl] fetch.
+ * @param {Function} [opts.onSeriesError] (series, err) => void. When given, a failed series is reported and skipped
+ *   (partial results); without it the first failure throws.
  * @returns {Promise<Array<{id: string, series: string, date: string, value: number, prior: number}>>} Rows.
  */
-async function fetchMacro({apiKey, fetchImpl = globalThis.fetch} = {}) {
+async function fetchMacro({apiKey, fetchImpl = globalThis.fetch, onSeriesError} = {}) {
   if(!apiKey) {
     return [];
   }
@@ -90,8 +92,17 @@ async function fetchMacro({apiKey, fetchImpl = globalThis.fetch} = {}) {
   const out = [];
   for(const series of SERIES) {
     const isCpi = series === 'CPIAUCSL';
-    // eslint-disable-next-line no-await-in-loop
-    const obs = await fetchSeries(series, isCpi ? 30 : 10, apiKey, fetchImpl);
+    let obs;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      obs = await fetchSeries(series, isCpi ? 30 : 10, apiKey, fetchImpl);
+    } catch(err) {
+      if(!onSeriesError) {
+        throw err;
+      }
+      onSeriesError(series, err);
+      continue; // eslint-disable-line no-continue
+    }
     let row = null;
     if(isCpi) {
       row = cpiYoY(obs);

@@ -263,14 +263,98 @@ test('corrupt plan.json is reported and replaced by the review', async () => {
   assert.equal(plan.reviewId, res.reviewId);
 });
 
+/**
+ * @description Runs a normal review so plan.json exists, then clears notifications.
+ * @param {Object} dirs Dirs.
+ * @param {Object} deps Deps.
+ * @param {Object[]} notes Notification sink.
+ * @returns {Promise<Buffer>} plan.json bytes
+ */
+async function seedPlan(dirs, deps, notes) {
+  await runWeeklyReview({dryRun: false, dirs, deps});
+  notes.length = 0;
+  return fs.readFileSync(path.join(dirs.stateDir, 'plan.json'));
+}
+
 test('engine failure keeps the previous plan', async () => {
   const {dirs, deps, notes} = setup();
+  const before = await seedPlan(dirs, deps, notes);
   deps.engine = {kind: 'broken', review: async () => ({output: null, error: 'boom', meta: {costUsd: 0.5}})};
   const res = await runWeeklyReview({dryRun: false, dirs, deps});
   assert.equal(res.costUsd, 0.5);
-  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'plan.json')));
+  assert.match(res.error, /boom/);
+  assert.ok(fs.readFileSync(path.join(dirs.stateDir, 'plan.json')).equals(before));
   assert.ok(events(dirs.logDir).some(e => e.event === 'review_no_output'));
   assert.ok(notes.length === 1 && /failed/i.test(notes[0].message));
+});
+
+test('malformed model output keeps the previous plan byte for byte', async () => {
+  const {dirs, deps, notes} = setup();
+  const before = await seedPlan(dirs, deps, notes);
+  deps.engine = {kind: 'bad', review: async () => ({output: {proposals: []}, retrievedUrls: [], meta: {costUsd: 0.25}})};
+  const res = await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.match(res.error, /malformed/);
+  assert.ok(fs.readFileSync(path.join(dirs.stateDir, 'plan.json')).equals(before));
+  const ev = events(dirs.logDir);
+  assert.ok(ev.some(e => e.event === 'review_malformed_output'));
+  assert.ok(!ev.some(e => e.event === 'plan_saved' && e.cycleId === res.reviewId));
+  assert.equal(notes.length, 1);
+  assert.match(notes[0].message, /^Weekly review failed: malformed model output/);
+});
+
+test('a failed plan save is reported, not summarised as success', async () => {
+  const {dirs, deps, notes} = setup();
+  // A non-empty directory where plan.json should be: the atomic rename onto it fails.
+  fs.mkdirSync(path.join(dirs.stateDir, 'plan.json', 'blocker'), {recursive: true});
+  const res = await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.match(res.error, /^plan not saved: /);
+  assert.ok(events(dirs.logDir).some(e => e.event === 'plan_save_failed'));
+  const last = notes[notes.length - 1];
+  assert.match(last.message, /^Weekly review: plan NOT saved: .+/);
+  assert.ok(last.message.length <= 'Weekly review: plan NOT saved: '.length + 150);
+  assert.ok(!notes.some(n => /buys, .* exits\/trims/.test(n.message)));
+});
+
+test('unexpected error is journaled, notified and releases the lock', async () => {
+  const {dirs, deps, notes} = setup();
+  deps.engine = {
+    kind: 'throws',
+    review: async () => {
+      throw new Error('kaboom');
+    },
+  };
+  const res = await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(res.halted, 'error');
+  assert.equal(res.error, 'kaboom');
+  const ev = events(dirs.logDir);
+  assert.ok(ev.some(e => e.event === 'review_error' && e.error === 'kaboom'));
+  assert.ok(ev.some(e => e.event === 'review_end' && e.error === 'kaboom'));
+  assert.deepEqual(notes.map(n => n.message), ['Weekly review failed: kaboom']);
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'cycle.lock')));
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'plan.json')));
+});
+
+test('one failed FRED series does not drop the other macro rows', async () => {
+  const {dirs, deps} = setup();
+  deps.fetchImpl = fakeFetch({
+    'series_id=DFF': fx('fred', 'dff.json'),
+    'series_id=UNRATE': fx('fred', 'dff.json'),
+    'series_id=CPIAUCSL': fx('fred', 'cpiaucsl.json'),
+  });
+  deps.dataSourceConfig = {secUserAgent: null, fredApiKey: 'fredtestkey000000000000000000001'};
+  let seen = null;
+  const stub = new StubDecisionEngine();
+  deps.engine = {
+    kind: 'capture',
+    review: async (ctx) => {
+      seen = ctx;
+      return stub.review(ctx);
+    },
+  };
+  await runWeeklyReview({dryRun: true, dirs, deps});
+  assert.deepEqual(seen.macro.map(r => r.series), ['DFF', 'CPIAUCSL', 'UNRATE']);
+  const failed = events(dirs.logDir).filter(e => e.event === 'fred_series_failed');
+  assert.deepEqual(failed.map(e => e.series), ['DGS10']);
 });
 
 test('offline non-dry review is refused against the real state directory', async () => {

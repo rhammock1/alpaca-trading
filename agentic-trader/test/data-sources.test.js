@@ -354,3 +354,19 @@ test('fixture broker bars and news are deterministic and rich enough for eligibi
   assert.ok(news.length >= 2);
   assert.ok(news.every(n => n.id && n.headline && n.created_at && Array.isArray(n.symbols)));
 });
+
+test('fred onSeriesError skips a failed series and keeps the rest', async () => {
+  const KEY = 'fredsecretkey1234567890abcdef55';
+  const f = fakeFetch({
+    'series_id=DFF': fx('fred', 'dff.json'),
+    'series_id=CPIAUCSL': fx('fred', 'cpiaucsl.json'),
+    'series_id=UNRATE': fx('fred', 'dff.json'),
+  });
+  const failed = [];
+  const onSeriesError = (series, err) => failed.push([series, err.message]);
+  const rows = await fetchMacro({apiKey: KEY, fetchImpl: f, onSeriesError});
+  assert.deepEqual(rows.map(r => r.series), ['DFF', 'CPIAUCSL', 'UNRATE']);
+  assert.deepEqual(failed.map(x => x[0]), ['DGS10']);
+  assert.ok(!failed[0][1].includes(KEY));
+  await assert.rejects(() => fetchMacro({apiKey: KEY, fetchImpl: f}), /DGS10/);
+});

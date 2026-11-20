@@ -256,23 +256,15 @@ function renderReport(r) {
 }
 
 /**
- * @description The review body; only called while holding the lock.
- * @param {Object} opts {dryRun, offline, useLlm}
- * @param {Object} dirs {stateDir, logDir, reportDir}
- * @param {Object} deps See runWeeklyReview.
+ * @description Everything after review_start; unexpected throws are caught by reviewUnlocked.
+ * @param {Object} r Run state: {dryRun, offline, useLlm, stateDir, logDir, reportDir, deps, now, reviewId, journal,
+ *   summary, limits, domains}. `summary` is mutated (mode, counts, cost).
  * @returns {Promise<Object>} summary
  */
-async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, reportDir}, deps) {
-  const now = deps.now || (() => new Date());
-  const reviewId = newReviewId(now());
-  const journal = new Journal({cycleId: reviewId, dir: logDir});
-  let mode = dryRun ? 'dry-run' : 'paper';
-  const summary = {reviewId, mode, accepted: 0, rejected: 0, costUsd: 0};
-
-  const {limits, sha256: limitsSha256} = deps.limits || loadLimits();
-  const {domains, sha256: sourcesSha256} = deps.sources || loadSources();
-  journal.write('review_start', {mode, limitsSha256, sourcesSha256, offline, useLlm});
-
+async function reviewBody(run) {
+  const {dryRun, offline, useLlm, stateDir, logDir, reportDir, deps, now} = run;
+  const {reviewId, journal, summary, limits, domains} = run;
+  let {mode} = summary;
   const killSwitchPath = deps.killSwitchPath || KILL_SWITCH_PATH;
   if(fs.existsSync(killSwitchPath)) {
     journal.write('halt', {reason: 'kill switch file present', path: killSwitchPath});
@@ -378,7 +370,11 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
     journal.write('fred_skipped', {reason: 'offline mode'});
   } else if(dataCfg.fredApiKey) {
     try {
-      macro = await fetchMacro({apiKey: dataCfg.fredApiKey, fetchImpl: deps.fetchImpl});
+      macro = await fetchMacro({
+        apiKey: dataCfg.fredApiKey,
+        fetchImpl: deps.fetchImpl,
+        onSeriesError: (series, err) => journal.write('fred_series_failed', {series, error: err.message}),
+      });
     } catch(err) {
       journal.write('context_error', {source: 'fred', error: err.message});
     }
@@ -483,14 +479,17 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
   fs.mkdirSync(reportDir, {recursive: true});
   const reportPath = path.join(reportDir, reportName);
 
-  if(!decision.output) {
-    journal.write('review_no_output', {error: decision.error, skipped: decision.skipped});
+  const keepPlan = (event, reason) => {
+    journal.write(event, {error: reason, skipped: decision.skipped});
     const empty = {accepted: [], rejected: [], researchNext: [], notes: '', marketView: ''};
-    fs.writeFileSync(reportPath, renderReport({...reportBase, result: empty, planStatus: 'unchanged (no model output)'}));
-    notify(`Weekly review failed: ${String(decision.error || 'no output').slice(0, 200)}. Plan unchanged.\n`
+    fs.writeFileSync(reportPath, renderReport({...reportBase, error: reason, result: empty, planStatus: `unchanged (${reason})`}));
+    notify(`Weekly review failed: ${reason.slice(0, 150)}. Plan unchanged.\n`
       + `$${summary.costUsd.toFixed(2)} spent.\nSee reports/${reportName}`, {title: 'Trader review'});
-    journal.write('review_end', {...summary, error: decision.error});
-    return {...summary, error: decision.error || 'no output', reportPath};
+    journal.write('review_end', {...summary, error: reason});
+    return {...summary, error: reason, reportPath};
+  };
+  if(!decision.output) {
+    return keepPlan('review_no_output', String(decision.error || 'no model output'));
   }
 
   const result = validatePlanOutput(decision.output, {
@@ -504,6 +503,10 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
     origin: 'review',
     now: now().toISOString(),
   });
+  const malformed = result.rejected.find(r => r.action === null);
+  if(malformed) {
+    return keepPlan('review_malformed_output', `malformed model output: ${malformed.reasons.join('; ')}`);
+  }
   summary.accepted = result.accepted.length;
   summary.rejected = result.rejected.length;
   for(const e of result.accepted) {
@@ -514,6 +517,7 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
   }
 
   let planStatus;
+  let saveError = null;
   if(isDry) {
     journal.write('plan_dry_run', {accepted: result.accepted.length});
     planStatus = 'not saved (dry run)';
@@ -530,18 +534,59 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
       journal.write('plan_saved', {entries: saved.entries.length});
       planStatus = `saved (${saved.entries.length} entries)`;
     } catch(err) {
-      journal.write('plan_save_failed', {error: err.message});
-      planStatus = `SAVE FAILED: ${err.message}`;
+      saveError = String(err.message).slice(0, 150);
+      journal.write('plan_save_failed', {error: saveError});
+      planStatus = `SAVE FAILED: ${saveError}`;
     }
   }
 
   fs.writeFileSync(reportPath, renderReport({...reportBase, result, planStatus}));
   const buys = result.accepted.filter(e => e.action === 'buy' || e.action === 'add').length;
   const exits = result.accepted.filter(e => e.action === 'exit' || e.action === 'trim').length;
+  if(saveError) {
+    notify(`Weekly review: plan NOT saved: ${saveError}`, {title: 'Trader review'});
+    journal.write('review_end', {...summary, planStatus, error: saveError});
+    return {...summary, error: `plan not saved: ${saveError}`, reportPath};
+  }
   notify(`Weekly review: ${buys} buys, ${exits} exits/trims, ${result.rejected.length} rejected.\n`
     + `$${summary.costUsd.toFixed(2)} spent.\nSee reports/${reportName}`, {title: isDry ? 'Trader review (dry run)' : 'Trader review'});
   journal.write('review_end', {...summary, planStatus});
   return {...summary, reportPath};
+}
+
+/**
+ * @description The review body; only called while holding the lock.
+ * @param {Object} opts {dryRun, offline, useLlm}
+ * @param {Object} dirs {stateDir, logDir, reportDir}
+ * @param {Object} deps See runWeeklyReview.
+ * @returns {Promise<Object>} summary
+ */
+async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, reportDir}, deps) {
+  const now = deps.now || (() => new Date());
+  const reviewId = newReviewId(now());
+  const journal = new Journal({cycleId: reviewId, dir: logDir});
+  const mode = dryRun ? 'dry-run' : 'paper';
+  const summary = {reviewId, mode, accepted: 0, rejected: 0, costUsd: 0};
+
+  const {limits, sha256: limitsSha256} = deps.limits || loadLimits();
+  const {domains, sha256: sourcesSha256} = deps.sources || loadSources();
+  journal.write('review_start', {mode, limitsSha256, sourcesSha256, offline, useLlm});
+
+  try {
+    const run = {dryRun, offline, useLlm, stateDir, logDir, reportDir, deps, now, reviewId, journal, summary};
+    return await reviewBody({...run, limits, domains});
+  } catch(err) {
+    const message = String(err && err.message ? err.message : err).slice(0, 150);
+    journal.write('review_error', {error: message});
+    journal.write('review_end', {...summary, error: message});
+    const notify = deps.notify || sendNotification;
+    try {
+      notify(`Weekly review failed: ${message}`, {title: 'Trader review'});
+    } catch(e) {
+      // notification is best effort
+    }
+    return {...summary, error: message, halted: 'error'};
+  }
 }
 
 /**
