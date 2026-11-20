@@ -114,6 +114,20 @@ test('submitOrder still refuses non-gate objects, including clones of approved o
   }
 });
 
+test('broker sends a 9-decimal sell qty as a plain decimal string', async () => {
+  const calls = [];
+  const b = new PaperBroker({keyId: 'PKTEST000000', secretKey: 'x'}, async (url, init) => {
+    calls.push({url, body: init.body});
+    return {ok: true, text: async () => '{}'};
+  });
+  const positions = [{symbol: 'MSFT', qty: '0.123456789', qty_available: '0.123456789', side: 'long', asset_class: 'us_equity', market_value: '51.85'}];
+  const intent = {symbol: 'MSFT', side: 'sell', qty: 0.123456789, limit_price: 420, kind: 'exit', plan_entry_id: 'p1', rationale: 'r'};
+  const [approved] = evaluate({intents: [intent]}, makeSnapshot({positions}), makeLimits(), {now: NOW}).approved;
+  assert.ok(approved);
+  await b.submitOrder(approved);
+  assert.equal(JSON.parse(calls.at(-1).body).qty, '0.123456789');
+});
+
 test('fixture broker applies the same gate and qty checks, then refuses to submit', async () => {
   const fb = new FixtureBroker();
   await assert.rejects(fb.submitOrder({symbol: 'SPY', side: 'buy', qty: 1, limitPrice: 1}), /did not come from the risk gate/);

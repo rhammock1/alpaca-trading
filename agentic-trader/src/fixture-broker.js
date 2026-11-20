@@ -135,7 +135,7 @@ class FixtureBroker {
     if(!isGateApproved(approved)) {
       throw new Error('refusing to submit an order that did not come from the risk gate');
     }
-    assertSubmittableQty(approved.qty);
+    assertSubmittableQty(approved.qty, approved.side);
     throw new Error('fixture broker cannot submit orders');
   }
 }

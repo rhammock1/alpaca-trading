@@ -7,7 +7,7 @@
  * - Key IDs starting with "AK" (Alpaca live keys) are refused outright.
  * - submitOrder() accepts only objects produced by the risk gate (isGateApproved) and builds the request
  *   body itself: always type=limit, time_in_force=day, extended_hours=false, and a qty that is positive, finite
- *   and has at most 4 decimal places (assertSubmittableQty).
+ *   and has at most 4 (buy) or 9 (sell) decimal places (assertSubmittableQty), sent as a plain decimal string.
  *
  * LIVE TRADING IS INTENTIONALLY NOT IMPLEMENTED. See README "Path to live" for what would be required
  * (explicit config flag + separate live key + interactive confirmation). Nothing here reads live keys or
@@ -26,17 +26,45 @@ const transports = new WeakMap();
 const ACTIVITIES_PAGE_SIZE = 100;
 const ACTIVITIES_MAX_PAGES = 20;
 
+// Broker-side copy of the per-side qty decimal limits (independent of the gate on purpose: defence in depth).
+const MAX_QTY_DECIMALS = Object.freeze({buy: 4, sell: 9});
+
 /**
- * @description Broker-side qty invariant: a positive, finite number with at most 4 decimal places. Throws otherwise.
- *   Independent of the risk gate on purpose (defence in depth).
- * @param {*} qty Quantity from a gate-approved order.
- * @returns {number} The same qty.
+ * @description Formats a qty as a plain decimal string (never exponent notation), trailing zeros trimmed.
+ *   Throws if the string would not round-trip to exactly the same number.
+ * @param {number} qty Quantity.
+ * @param {string} side 'buy' or 'sell'.
+ * @returns {string} e.g. 1e-7 -> "0.0000001", 3 -> "3".
  */
-function assertSubmittableQty(qty) {
-  if(typeof qty !== 'number' || !Number.isFinite(qty) || !(qty > 0) || Math.round(qty * 1e4) / 1e4 !== qty) {
-    throw new Error(`refusing to submit: qty ${String(qty).slice(0, 30)} is not a positive number with at most 4 decimals`);
+function formatQty(qty, side) {
+  const dp = MAX_QTY_DECIMALS[side === 'sell' ? 'sell' : 'buy'];
+  let s = qty.toFixed(dp);
+  if(s.includes('.')) {
+    s = s.replace(/0+$/, '').replace(/\.$/, '');
   }
-  return qty;
+  if(!/^\d+(\.\d+)?$/.test(s) || Number(s) !== qty) {
+    throw new Error(`refusing to submit: qty ${String(qty).slice(0, 30)} cannot be formatted as a plain decimal`);
+  }
+  return s;
+}
+
+/**
+ * @description Broker-side qty invariant: side is buy or sell, and qty is a positive, finite number with at most
+ *   4 (buy) or 9 (sell) decimal places. Throws otherwise. Independent of the risk gate on purpose (defence in depth).
+ * @param {*} qty Quantity from a gate-approved order.
+ * @param {string} side 'buy' or 'sell'.
+ * @returns {string} The qty formatted for the order body (see formatQty).
+ */
+function assertSubmittableQty(qty, side) {
+  if(side !== 'buy' && side !== 'sell') {
+    throw new Error(`refusing to submit: side ${String(side).slice(0, 20)} is not buy or sell (qty check)`);
+  }
+  const dp = MAX_QTY_DECIMALS[side];
+  const scale = 10 ** dp;
+  if(typeof qty !== 'number' || !Number.isFinite(qty) || !(qty > 0) || Math.round(qty * scale) / scale !== qty) {
+    throw new Error(`refusing to submit: qty ${String(qty).slice(0, 30)} is not a positive number with at most ${dp} decimals`);
+  }
+  return formatQty(qty, side);
 }
 
 class BrokerError extends Error {
@@ -274,13 +302,13 @@ class PaperBroker {
       throw new Error('refusing to submit an order that did not come from the risk gate');
     }
     const {symbol, side, qty, limitPrice, clientOrderId} = approved;
-    assertSubmittableQty(qty);
+    const qtyString = assertSubmittableQty(qty, side);
     if(!(side === 'buy' || side === 'sell') || !(limitPrice > 0) || typeof clientOrderId !== 'string' || !clientOrderId) {
       throw new Error('refusing to submit: approved order failed broker-side invariant check');
     }
     return this.trading('POST', '/v2/orders', {
       symbol,
-      qty: String(qty),
+      qty: qtyString,
       side,
       type: 'limit',
       time_in_force: 'day',
@@ -298,4 +326,5 @@ module.exports = {
   MARKET_DATA_BASE_URL,
   assertLiveTradingUnavailable,
   assertSubmittableQty,
+  formatQty,
 };

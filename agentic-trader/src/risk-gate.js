@@ -10,7 +10,8 @@
  *          only from estimated settled, non-margin cash, within all budget limits. Fractional quantity (at most
  *          4 decimals) only when limits.allowFractional and the asset is fractionable; otherwise whole shares.
  *          Position size is scaled by confidence (maxPositionUsdFor).
- *   - SELL of shares already held long, up to min(qty, qty_available), at most 4 decimals. No eligibility or
+ *   - SELL of shares already held long, up to min(qty, qty_available), at most 9 decimals (Alpaca's maximum, so a
+ *          full exit leaves no dust). qty_available and the bought-today list must be known. No eligibility or
  *          confidence check: we must always be able to exit a position we hold.
  * Rejected: everything else (shorting, options, crypto, margin, notional orders, market orders, extended hours,
  *          unknown fields, malformed values...).
@@ -67,19 +68,19 @@ const floorCents = x => Math.floor((x * 100) + 1e-9) / 100;
  */
 const ceilCents = x => Math.ceil((x * 100) - 1e-9) / 100;
 
-/**
- * @description Rounds to 4 decimals (used only to test whether a qty already has at most 4 decimals).
- * @param {number} x Quantity.
- * @returns {number} Rounded quantity.
- */
-const round4 = x => Math.round(x * 1e4) / 1e4;
+// Maximum qty decimal places per side: buys 4, sells 9 (Alpaca's maximum, so a whole fractional position can exit).
+const QTY_DECIMALS = Object.freeze({buy: 4, sell: 9});
 
 /**
- * @description True when qty is a positive finite number with at most 4 decimals.
+ * @description True when qty is a finite number with at most `dp` decimal places. Never rounds the qty itself.
  * @param {*} qty Quantity.
- * @returns {boolean} Whether the quantity is submittable.
+ * @param {number} dp Maximum decimal places.
+ * @returns {boolean} Whether the quantity has at most dp decimals.
  */
-const hasAtMost4Decimals = qty => typeof qty === 'number' && Number.isFinite(qty) && round4(qty) === qty;
+function hasAtMostDecimals(qty, dp) {
+  const scale = 10 ** dp;
+  return typeof qty === 'number' && Number.isFinite(qty) && Math.round(qty * scale) / scale === qty;
+}
 
 /**
  * @description Parses a numeric string/number from the broker. Returns NaN on garbage.
@@ -285,8 +286,11 @@ function shapeReasons(p) {
     reasons.push('malformed intent: qty must be a finite number');
   } else if(qty <= 0) {
     reasons.push('qty must be positive');
-  } else if(!hasAtMost4Decimals(qty)) {
-    reasons.push(`qty ${qty} has more than 4 decimal places`);
+  } else {
+    const dp = side === 'sell' ? QTY_DECIMALS.sell : QTY_DECIMALS.buy;
+    if(!hasAtMostDecimals(qty, dp)) {
+      reasons.push(`qty ${qty} has more than ${dp} decimal places`);
+    }
   }
 
   if(typeof limitPrice !== 'number' || !Number.isFinite(limitPrice)) {
@@ -380,7 +384,8 @@ function initialState(snapshot) {
     newPositionsInBatch: 0,
     buySymbolsThisWeek: new Set(week),
     newWeeklySymbolsInBatch: new Set(),
-    boughtToday: new Set(Array.isArray(snapshot.symbolsBoughtToday) ? snapshot.symbolsBoughtToday : []),
+    // null = unknown: sells fail closed (sellReasons); buys do not depend on it.
+    boughtToday: Array.isArray(snapshot.symbolsBoughtToday) ? new Set(snapshot.symbolsBoughtToday) : null,
   };
 }
 
@@ -483,12 +488,16 @@ function sellReasons({symbol, qty, asset, limits, state}) {
   if(held) {
     const heldQty = num(held.qty);
     const avail = num(held.qty_available);
-    const available = Number.isFinite(avail) ? Math.min(avail, heldQty) : heldQty;
     if(held.side && held.side !== 'long') {
       reasons.push('position is not long');
     }
-    if(!(qty <= available)) {
-      reasons.push(`sell qty ${qty} exceeds held available ${Math.max(available, 0)}`);
+    if(Number.isFinite(avail)) {
+      const available = Math.min(avail, heldQty);
+      if(!(qty <= available)) {
+        reasons.push(`sell qty ${qty} exceeds held available ${Math.max(available, 0)}`);
+      }
+    } else {
+      reasons.push('position qty_available unknown');
     }
     const positionFractional = !Number.isInteger(heldQty);
     const assetFractional = limits.allowFractional === true && !!asset && asset.fractionable === true;
@@ -499,7 +508,9 @@ function sellReasons({symbol, qty, asset, limits, state}) {
   } else {
     reasons.push('cannot sell a symbol that is not held (no shorting)');
   }
-  if(limits.blockSameDaySells && state.boughtToday.has(symbol)) {
+  if(state.boughtToday === null) {
+    reasons.push('bought-today state unknown');
+  } else if(limits.blockSameDaySells && state.boughtToday.has(symbol)) {
     reasons.push('shares bought today cannot be sold today (day-trade / PDT avoidance)');
   }
   return reasons;
@@ -651,5 +662,7 @@ module.exports = {
   shapeReasons,
   maxPositionUsdFor,
   buildClientOrderId,
+  hasAtMostDecimals,
+  QTY_DECIMALS,
   OPTION_SYMBOL_RE,
 };

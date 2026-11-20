@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const {evaluate, isGateApproved, maxPositionUsdFor} = require('../src/risk-gate');
-const {assertSubmittableQty, PaperBroker} = require('../src/broker');
+const {assertSubmittableQty, formatQty, PaperBroker} = require('../src/broker');
 const {NOW, makeLimits, makeSnapshot} = require('./helpers');
 
 const limits = makeLimits();
@@ -135,10 +135,38 @@ test('fractional buy rejected when allowFractional is false', () => {
   rejectedWith(run([buy({symbol: 'XOM', qty: 1.5, limit_price: 110})], {}, makeLimits({allowFractional: false})), /whole shares/);
 });
 
-test('more than 4 decimals rejected', () => {
+test('more than 4 decimals rejected for buys', () => {
   rejectedWith(run([buy({qty: 0.12345})]), /4 decimal/);
-  rejectedWith(run([sell({qty: 0.12345})]), /4 decimal/);
   approvedAll(run([buy({qty: 0.1234})]));
+});
+
+test('sells allow up to 9 decimals (no dust left behind), 10 decimals rejected', () => {
+  const positions = [{symbol: 'MSFT', qty: '0.123456789', qty_available: '0.123456789', side: 'long', asset_class: 'us_equity', market_value: '51.85'}];
+  const res = run([sell({qty: 0.123456789})], {positions});
+  approvedAll(res);
+  assert.equal(res.approved[0].qty, 0.123456789);
+  const tenDp = [{...positions[0], qty: '0.1234567891', qty_available: '0.1234567891'}];
+  rejectedWith(run([sell({qty: 0.1234567891})], {positions: tenDp}), /9 decimal/);
+  approvedAll(run([sell({qty: 0.12345})]));
+});
+
+test('sell with missing or garbage qty_available fails closed', () => {
+  for(const qa of [undefined, null, '', 'abc', 'NaN', 'Infinity']) {
+    const pos = {symbol: 'MSFT', qty: '1', side: 'long', asset_class: 'us_equity', market_value: '420'};
+    if(qa !== undefined) {
+      pos.qty_available = qa;
+    }
+    rejectedWith(run([sell()], {positions: [pos]}), /qty_available unknown/);
+  }
+});
+
+test('missing symbolsBoughtToday fails closed for sells, buys continue', () => {
+  for(const v of [undefined, null, 'MSFT', {}]) {
+    const res = run([buy(), sell()], {symbolsBoughtToday: v});
+    assert.equal(res.approved.length, 1, String(v));
+    assert.equal(res.approved[0].side, 'buy');
+    assert.match(res.rejected[0].reasons.join(' '), /bought-today state unknown/);
+  }
 });
 
 test('sell uses qty_available for fractional positions', () => {
@@ -557,13 +585,24 @@ test('broker refuses qty with 5 decimals even if registered', async () => {
   const bad = {...legit, qty: 5.12345};
   assert.throws(() => b.submitOrder(bad), /did not come from the risk gate/);
   assert.equal(calls.length, 0);
-  assert.throws(() => assertSubmittableQty(5.12345), /qty/);
+  assert.throws(() => assertSubmittableQty(5.12345, 'buy'), /qty/);
+  assert.throws(() => assertSubmittableQty(1, 'short'), /side/);
+  assert.throws(() => assertSubmittableQty(1), /side/);
   for(const q of [0, -1, NaN, Infinity, '1', 0.00001]) {
-    assert.throws(() => assertSubmittableQty(q), /qty/, String(q));
+    assert.throws(() => assertSubmittableQty(q, 'buy'), /qty/, String(q));
+  }
+  for(const q of [0, -1, NaN, Infinity, '1', 0.1234567891, 1e-10]) {
+    assert.throws(() => assertSubmittableQty(q, 'sell'), /qty/, String(q));
   }
   for(const q of [1, 0.5, 1.2345, 0.0001]) {
-    assert.doesNotThrow(() => assertSubmittableQty(q), String(q));
+    assert.doesNotThrow(() => assertSubmittableQty(q, 'buy'), String(q));
   }
+  assert.equal(assertSubmittableQty(5.12345, 'sell'), '5.12345');
+  assert.equal(assertSubmittableQty(1e-7, 'sell'), '0.0000001');
+  assert.equal(assertSubmittableQty(0.123456789, 'sell'), '0.123456789');
+  assert.equal(assertSubmittableQty(3, 'buy'), '3');
+  assert.equal(formatQty(1e-7, 'sell'), '0.0000001');
+  assert.equal(formatQty(0.5, 'buy'), '0.5');
 });
 
 test('gate refuses unfrozen limits', () => {
