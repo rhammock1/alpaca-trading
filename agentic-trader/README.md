@@ -12,7 +12,7 @@ weeks. Claude is called once a week, plus a few capped check-ins when a trigger 
 | Job | When (ET) | Calls Claude? | What it does |
 |---|---|---|---|
 | `cli.js review` | Sunday 18:00 | Yes (deep, `effort: high`) | Gathers data, asks Claude for a plan, validates it in code, saves `state/plan.json`. Places no orders. Writes `reports/review-<date>.md` and a 3-line phone summary. |
-| `cli.js monitor` | Mon-Fri 09:45, then every 30 min to 15:30 | Only on a trigger | Executes the plan in code through the gate and submits approved limit orders. May fire one capped check-in. |
+| `cli.js monitor` | Mon-Fri every 30 min from 9:45 to 15:15, plus 15:30 | Only on a trigger | Executes the plan in code through the gate and submits approved limit orders. May fire one capped check-in. |
 | `cli.js report` | Mon-Fri 16:20 | No | `reports/<date>.md` plus a 3-line phone summary. |
 
 ```
@@ -64,7 +64,7 @@ output, stale data, unknown state, duplicate symbols and symbols with an open or
 Halts come in two kinds. A **full halt** (kill switch, failed account checks, stale snapshot, market closed,
 settled cash or positions unknown) stops everything. A **buy halt** (daily loss limit, sticky
 `state/halt-<date>.json`, drawdown halt, unknown day P&L) rejects buys but lets sells and exits continue.
-The drawdown halt triggers when equity falls `drawdownPct` below the high-water mark and stays until you run
+The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-water mark and stays until you run
 `resume`.
 
 ### Why Claude has no path around the gate
@@ -115,9 +115,16 @@ start).
 
 ## Setup
 
-1. `npm install`.
+1. `npm install`, then create your config and edit its `notify.paths` to point at your `notify` CLI:
+   ```sh
+   cp agentic-trader/config.example.json agentic-trader/config.json
+   ```
 2. **Reset the Alpaca paper account to $1,000** in the Alpaca dashboard (this erases paper history; the older
-   strategies are retired, so nothing else uses the account).
+   strategies are retired, so nothing else uses the account). Do this **before** the first non-dry `monitor` or
+   `report` run: those record the equity high-water mark (`state/equity-hwm.json`) and the benchmark start
+   (`state/baseline.json`) from the account as it is. If anything ran before the reset, delete
+   `state/equity-hwm.json`, `state/baseline.json`, `state/drawdown-halt.json` and `state/cost-basis.json`
+   (whichever exist), then run `npm run agent:resume`.
 3. **Lower the paper account's options level to 0** in the dashboard. The configurations API has no field for
    it, and the gate rejects options regardless.
 4. Alpaca **paper** keys go in the project `.env` as `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`.
@@ -161,8 +168,8 @@ start).
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.monitor.plist
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.report.plist
     ```
-    Times are local; this Mac runs US Eastern. Review Sunday 18:00. Monitor Mon-Fri 09:45, 10:15 ... 15:15 and
-    15:30. Report Mon-Fri 16:20. The plists pin the Volta node binary
+    Times are local; this Mac runs US Eastern. Review Sunday 18:00. Monitor Mon-Fri every 30 min from 9:45 to
+    15:15, plus 15:30. Report Mon-Fri 16:20. The plists pin the Volta node binary
     `~/.volta/tools/image/node/24.21.0/bin/node`; update them if Node changes. To unload:
     `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.monitor` (and `.review`, `.report`).
 
@@ -187,7 +194,31 @@ start).
   `config.json` `triggers`.
 - **Alerts**: every realized loss, a drawdown or daily-loss halt, an unreadable fill, a missing Anthropic key
   and suspected bad ticks go to the phone immediately. The weekly review sends 3 lines, and the daily report
-  sends 3 lines (day P&L and losses first). The full text is in `reports/`.
+  sends 3 lines (day P&L and losses first). The full text is in `reports/`. Every alert is redacted (keys,
+  tokens and the SEC User-Agent never reach the phone or the journal). Also:
+  - Sent every time: a failed sell order (`Trader: stop sell of MSFT failed: ...`, also for target, exit and
+    trim), and each sale whose cost basis is unknown (`Trader: sold MSFT with unknown cost basis — check the
+    dashboard for P&L`, once per fill).
+  - Once per ET day (deduped in `state/alerts-<date>.json`): a monitor or review run that stopped trading
+    (`Trader: monitor stopped: ...` / `Trader: weekly review stopped: ...` for missing credentials, a failed
+    account-config check, a failed snapshot or pre-gate snapshot, or a `risk-limits.json` / `sources.json` that
+    is writable or invalid), no plan (`Trader: no plan ...`), a run skipped because `state/cycle.lock` is held,
+    a failed fill reconcile (monitor, review or report), a failed check-in, an unreadable equity high-water mark
+    (`Trader: equity high-water mark unreadable — buys halted; run resume after checking`), a held symbol with
+    no stop or target in the plan (`Trader: MSFT has no stop/target in the plan`), and a stop or target that
+    could not be sent because an order is already resting on the symbol (the trader never cancels orders;
+    cancel it in the dashboard).
+  - A failed daily report sends `Daily report failed: ...` and the command exits non-zero.
+  Dry runs journal these as `alert_dry_run` instead of sending them.
+- **Exit pricing and order cap**: stop and target sells are both limit orders at the quote less
+  `maxLimitDeviationPct`, so they fill rather than rest. Sells are exempt from `maxOrdersPerDay` (they still
+  count toward it, so later buys can hit the cap).
+- **Stops survive holds and trims**: a `hold` with no `exit_plan`, or a `trim`, keeps the previous stop and
+  target for that symbol (a trim can also set its own). The report takes `state/cycle.lock` while it reconciles
+  fills; if the lock is held it skips the reconcile (journaled `reconcile_skipped_locked`) and still renders.
+- **Spend file**: an unreadable `state/anthropic-usage-<YYYY-MM>.json` counts as the cap reached (no Claude
+  calls) until you repair it (deleting it resets the month's tally to $0); it is journaled as
+  `spend_file_unreadable`.
 - **Daily report** (`reports/<date>.md`): positions with losers first (quantity, average cost, price,
   unrealized P&L, stop, target, thesis, review_by), realized P&L, orders and top rejection reasons, plan
   status, check-ins, halts and alerts, spend, and the benchmark against SPY since the first report. Symbols
