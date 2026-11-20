@@ -27,11 +27,12 @@ Each trading strategy is a self-contained module that exports:
 - `run()`: Main execution function
 - `name()`: Human-readable strategy name
 
-Current strategies:
-1. Long-Short Equity (ready)
-2. Mean Revision (ready) 
-3. Politician Tracking (WIP)
-4. Crypto Trading (WIP)
+Strategies 1-4 are RETIRED (2026-11-19); `node index.js 1`-`4` exits with an error before any Alpaca client is built. Use the swing trader (`node agentic-trader/cli.js --help`).
+1. Long-Short Equity (retired)
+2. Mean Revision (retired)
+3. Politician Tracking (retired)
+4. Crypto Trading (retired)
+5. Agentic Trader (active)
 
 ### Key Shared Utilities
 

@@ -247,3 +247,21 @@ test('symbolsBoughtToday comes from today\'s buy fill activities', async () => {
   const snap = await buildSnapshot(b, makeLimits(), {symbols: ['SPY'], accountGuard: {reasons: []}, journal, stateDir: tmp(), logDir: tmp()});
   assert.deepEqual(snap.symbolsBoughtToday, ['MSFT']);
 });
+
+// ---------------------------------------------------------------- retired legacy programs
+
+test('root index.js refuses retired programs 1-4', () => {
+  const {spawnSync} = require('child_process');
+  const root = path.join(__dirname, '..', '..');
+  for(const n of ['1', '2', '3', '4']) {
+    const r = spawnSync(process.execPath, ['index.js', n], {
+      cwd: root,
+      env: {...process.env, APCA_API_KEY_ID: 'PKTEST', APCA_API_SECRET_KEY: 'x'},
+      encoding: 'utf8',
+      timeout: 15000,
+      input: '',
+    });
+    assert.notEqual(r.status, 0, `program ${n} should exit non-zero`);
+    assert.match(`${r.stdout}${r.stderr}`, /retired/, `program ${n}`);
+  }
+});

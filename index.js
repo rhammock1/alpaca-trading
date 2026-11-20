@@ -26,10 +26,9 @@ const works_in_progress = {
  * @param {string} input_val 
  */
 const validateInput = (input_val) => {
-  // Fence: the legacy programs (1-4) bypass the agentic risk gate, so never run them with a live key.
-  // Alpaca live key IDs start with "AK"; paper key IDs start with "PK".
-  if(['1', '2', '3', '4'].includes(String(input_val)) && /^AK/i.test(process.env.APCA_API_KEY_ID || '')) {
-    log('error', 'Refusing to run: APCA_API_KEY_ID looks like a LIVE key. Legacy programs are paper-only.');
+  // Legacy programs 1-4 are retired: exit before any Alpaca client is constructed.
+  if(['1', '2', '3', '4'].includes(String(input_val).trim())) {
+    log('error', `Program ${String(input_val).trim()} is retired (2026-11-19). Use the swing trader: node agentic-trader/cli.js --help`);
     process.exit(1);
   }
   if(programs[input_val]) {
