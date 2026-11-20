@@ -11,11 +11,20 @@
  * The plan file is read just before the first snapshot (not after the reconcile) only so the snapshot can quote
  * the plan's unheld symbols; nothing between the two steps changes the plan.
  *
- * Plan entry status:
- *   - expired: an active buy/add whose entry.validUntil is before today (executor event entry_expired).
+ * Plan entry updates (before intents are computed, so a just-filled entry cannot buy in the same run):
  *   - filled: an active buy/add whose held position's market value is >= 95% of
  *     min(targetUsd, maxPositionUsdFor(confidence)). A filled entry's exitPlan keeps protecting the position
  *     (the executor evaluates stops/targets/review dates for active AND filled entries).
+ *   - buy window closed (validUntil < today): an active 'hold' (same exitPlan) when the symbol is held, so a partly
+ *     filled position keeps its stop; 'expired' when it is not held.
+ *
+ * Check-ins: each (type, symbol) trigger, and each new filing accession, fires at most one check-in per ET day
+ * (state/triggers-seen-<date>.json); repeats are journaled trigger_suppressed. Caps: state/checkins-<ISO week>.json.
+ * A failure anywhere in the trigger/check-in phase is journaled (checkin_error) and the run continues with the
+ * pre-check-in plan, so exits still reach the gate. The submit deadline is measured from the fresh pre-gate snapshot.
+ *
+ * No Anthropic key: paper mode stays paper (code-only entries and exits still submit); check-ins are skipped
+ * (checkin_skipped_no_key) with a once-per-day phone alert. The stub engine is used only in dry runs.
  *
  * Dry run: never calls submitOrder and writes no state that changes trading behaviour (plan, check-in caps,
  * high-water mark, daily halt, ledger, alert and EDGAR-seen files). Journal only; once-per-day phone alerts are
@@ -36,7 +45,7 @@ const {enforceAccountConfig} = require('./account-guard');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credentials');
 const {buildSnapshot, readDrawdownState, submitApproved, loadAgentConfig} = require('./cycle');
 const {reconcileFillsAndLedger, updateHighWaterMark} = require('./ledger');
-const {loadPlan, validatePlanOutput, mergeCheckIn, markEntry} = require('./plan');
+const {loadPlan, validatePlanOutput, mergeCheckIn, updateEntries} = require('./plan');
 const {planIntents} = require('./executor');
 const {evaluate, maxPositionUsdFor} = require('./risk-gate');
 const {detectTriggers} = require('./triggers');
@@ -208,43 +217,113 @@ async function newFilings(edgar, held, {stateDir, journal, isDry}) {
 }
 
 /**
- * @description Marks expired and filled buy/add entries (no-op in dry-run). Failures are journaled, not thrown.
+ * @description Updates active buy/add entries BEFORE intents are computed (so a just-filled entry cannot buy again):
+ *   - filled: the held position's market value is >= 95% of min(targetUsd, maxPositionUsdFor(confidence));
+ *   - buy window closed (entry.validUntil < today) and the symbol is held: becomes an active 'hold' (entry and
+ *     targetUsd null, same exitPlan), so a partly filled position keeps its stop/target protection;
+ *   - buy window closed and not held: expired.
+ *   Changes apply in memory always and are persisted (one atomic write) unless dry. A failed write is journaled and
+ *   the in-memory plan is still used for this run.
  * @param {Object} plan Plan.
  * @param {Object} snapshot Snapshot.
- * @param {Object[]} events Executor events.
  * @param {Object} run {stateDir, journal, isDry, limits, today}.
- * @returns {Object} the (possibly updated) plan
+ * @returns {Object} the updated plan
  */
-function markEntries(plan, snapshot, events, {stateDir, journal, isDry, limits, today}) {
-  const expiredSymbols = new Set(events.filter(e => e.type === 'entry_expired').map(e => e.symbol));
+function markEntries(plan, snapshot, {stateDir, journal, isDry, limits, today}) {
   const positions = new Map((snapshot.positions || []).map(p => [p.symbol, p]));
-  let current = plan;
+  const updates = [];
   for(const e of plan.entries) {
     if(e.status !== 'active' || (e.action !== 'buy' && e.action !== 'add') || !e.entry) {
       continue; // eslint-disable-line no-continue
     }
-    let status = null;
     const pos = positions.get(e.symbol);
     const goal = Math.min(e.targetUsd, maxPositionUsdFor(e.confidence, limits));
+    let next = null;
     if(pos && Number(pos.market_value) >= FILLED_FRACTION * goal) {
-      status = 'filled';
-    } else if(expiredSymbols.has(e.symbol) && e.entry.validUntil < today) {
-      status = 'expired';
+      next = {...e, status: 'filled'};
+    } else if(e.entry.validUntil < today) {
+      next = pos ? {...e, action: 'hold', entry: null, targetUsd: null} : {...e, status: 'expired'};
     }
-    if(status) {
-      if(isDry) {
-        journal.write('plan_entry_mark_dry_run', {id: e.id, symbol: e.symbol, status});
-      } else {
-        try {
-          current = markEntry(current, e.id, status, stateDir);
-          journal.write('plan_entry_marked', {id: e.id, symbol: e.symbol, status});
-        } catch(err) {
-          journal.write('plan_mark_failed', {id: e.id, status, error: err.message});
-        }
-      }
+    if(next) {
+      updates.push(next);
+      const change = next.status === 'active' ? 'converted_to_hold' : next.status;
+      journal.write(isDry ? 'plan_entry_mark_dry_run' : 'plan_entry_marked', {id: e.id, symbol: e.symbol, change});
     }
   }
-  return current;
+  if(!updates.length) {
+    return plan;
+  }
+  const byId = new Map(updates.map(u => [u.id, u]));
+  const inMemory = {...plan, entries: plan.entries.map(e => byId.get(e.id) || e)};
+  if(isDry) {
+    return inMemory;
+  }
+  try {
+    return updateEntries(plan, updates, stateDir);
+  } catch(err) {
+    journal.write('plan_mark_failed', {ids: updates.map(u => u.id), error: err.message});
+    return inMemory;
+  }
+}
+
+/**
+ * @description Dedupe keys of a trigger: `type:symbol`, or one key per accession for new_filing.
+ * @param {Object} t Trigger.
+ * @returns {string[]} keys
+ */
+function triggerKeys(t) {
+  if(t.type === 'new_filing') {
+    return ((t.detail && t.detail.filings) || []).map(f => `new_filing:${f.id}`);
+  }
+  return t.symbols.map(s => `${t.type}:${s}`);
+}
+
+/**
+ * @description Splits triggers into those not yet used for a check-in today and those already seen
+ *   (state/triggers-seen-<ET date>.json). An unreadable file is journaled and treated as empty.
+ * @param {Object[]} triggers Triggers.
+ * @param {Object} run {stateDir, journal, today}.
+ * @returns {{fresh: Object[], seen: Object}} result
+ */
+function filterSeenTriggers(triggers, {stateDir, journal, today}) {
+  let seen;
+  try {
+    seen = readState(path.join(stateDir, `triggers-seen-${today}.json`), {});
+  } catch(err) {
+    journal.write('triggers_seen_unreadable', {error: err.message});
+    seen = {};
+  }
+  const fresh = [];
+  for(const t of triggers) {
+    const keys = triggerKeys(t);
+    if(keys.length && keys.every(k => seen[k])) {
+      journal.write('trigger_suppressed', {type: t.type, symbols: t.symbols, reason: 'already checked in today'});
+    } else {
+      fresh.push(t);
+    }
+  }
+  return {fresh, seen};
+}
+
+/**
+ * @description Records triggers as used for a check-in today (not in dry-run).
+ * @param {Object[]} triggers Triggers that went to a check-in.
+ * @param {Object} seen Current seen map.
+ * @param {Object} run {stateDir, today, isDry}.
+ * @returns {void}
+ */
+function recordSeenTriggers(triggers, seen, {stateDir, today, isDry}) {
+  if(isDry || !triggers.length) {
+    return;
+  }
+  const at = new Date().toISOString();
+  const next = {...seen};
+  for(const t of triggers) {
+    for(const k of triggerKeys(t)) {
+      next[k] = at;
+    }
+  }
+  writeState(path.join(stateDir, `triggers-seen-${today}.json`), next);
 }
 
 /**
@@ -411,13 +490,61 @@ function notifyOnce(run, fileName, key, message, title) {
 }
 
 /**
+ * @description EDGAR new filings, trigger detection and dedupe, and at most one combined check-in.
+ * @param {Object} run Run state.
+ * @param {Object} p {plan, intents, events, snapshot, anthropicKey, dataCfg}.
+ * @returns {Promise<{plan: Object}>} the plan to execute (unchanged unless a check-in merged entries)
+ */
+async function triggerPhase(run, {plan, intents, events, snapshot, anthropicKey, dataCfg}) {
+  const {journal, deps, offline, stateDir, isDry, broker, now, config, today, summary} = run;
+  const held = snapshot.positions.map(p => p.symbol);
+  let edgarNew = {};
+  if(offline) {
+    journal.write('edgar_skipped', {reason: 'offline mode'});
+  } else if(!deps.edgar && !dataCfg.secUserAgent) {
+    journal.write('edgar_skipped', {reason: 'SEC_USER_AGENT not set'});
+  } else if(held.length) {
+    const cacheDir = path.join(stateDir, 'cache');
+    const edgar = deps.edgar || new EdgarClient({userAgent: dataCfg.secUserAgent, fetchImpl: deps.fetchImpl, cacheDir});
+    edgarNew = await newFilings(edgar, held, {stateDir, journal, isDry});
+  }
+  const buySymbols = [...new Set(intents.filter(i => i.side === 'buy').map(i => i.symbol))];
+  const news = buySymbols.length ? await gatherNews(broker, buySymbols, now(), journal) : {};
+  const triggers = detectTriggers({snapshot, plan, events, edgarNew, intents, news, config, today});
+  for(const t of triggers) {
+    journal.write('trigger', t);
+  }
+  const {fresh, seen} = filterSeenTriggers(triggers, run);
+  if(!fresh.length) {
+    return {plan};
+  }
+  if(!anthropicKey && !isDry) {
+    journal.write('checkin_skipped_no_key', {symbols: [...new Set(fresh.flatMap(t => t.symbols))]});
+    return {plan};
+  }
+  const symbols = [...new Set(fresh.flatMap(t => t.symbols))];
+  const contextNews = {...news, ...await gatherNews(broker, symbols.filter(s => !news[s]), now(), journal)};
+  run.engine = deps.engine || (isDry ? new StubDecisionEngine() : new DecisionEngine({
+    apiKey: anthropicKey,
+    llmConfig: config.llm,
+    webConfig: config.web,
+    spend: new SpendTracker({monthlyCapUsd: config.llm.monthlySpendCapUsd, dir: stateDir}),
+    domains: run.domains,
+  }));
+  const res = await maybeCheckIn({...run, summary}, plan, fresh, snapshot, contextNews, edgarNew);
+  if(res.ran) {
+    recordSeenTriggers(fresh, seen, run);
+  }
+  return {plan: res.plan};
+}
+
+/**
  * @description Everything after monitor_start; unexpected throws are caught by monitorUnlocked.
  * @param {Object} run Run state (mutated: mode/isDry, engine, notify, ...).
  * @returns {Promise<Object>} summary
  */
 async function monitorBody(run) {
-  const {dryRun, simulateOpen, offline, stateDir, logDir, deps, now, journal, summary, limits} = run;
-  const startedAt = Date.now();
+  const {simulateOpen, offline, stateDir, logDir, deps, journal, summary, limits} = run;
   const killSwitchPath = deps.killSwitchPath || KILL_SWITCH_PATH;
   if(fs.existsSync(killSwitchPath)) {
     journal.write('halt', {reason: 'kill switch file present', path: killSwitchPath});
@@ -430,11 +557,9 @@ async function monitorBody(run) {
   run.notify = (msg, o) => rawNotify(redact(String(msg)), o);
   const {notify} = run;
 
+  // No Anthropic key: paper mode keeps running code-only plan entries and exits; only check-ins are disabled
+  // (the stub engine is for dry runs only, so no fake plan data can reach the real plan).
   const anthropicKey = 'anthropicKey' in deps ? deps.anthropicKey : loadAnthropicKeyFromKeychain();
-  if(!anthropicKey && !dryRun) {
-    journal.write('degrade_to_dry_run', {reason: 'Anthropic key not found in Keychain (service anthropic-api-key)'});
-    summary.mode = 'dry-run';
-  }
   const isDry = summary.mode === 'dry-run';
   run.isDry = isDry;
   const dataCfg = deps.dataSourceConfig || loadDataSourceConfig();
@@ -559,6 +684,12 @@ async function monitorBody(run) {
     return {...summary, plan: 'none'};
   }
 
+  if(!anthropicKey && !isDry) {
+    journal.write('anthropic_key_missing', {reason: 'Anthropic key not found in Keychain (service anthropic-api-key)'});
+    const message = 'Trader: no Anthropic key — check-ins disabled, plan exits still running';
+    notifyOnce(run, `alerts-${today}.json`, 'no_anthropic_key', message, 'Trader');
+  }
+  plan = markEntries(plan, snapshot, {stateDir, journal, isDry, limits, today});
   let {intents, events} = planIntents(plan, snapshot, limits, {today});
   for(const e of events) {
     journal.write('plan_event', e);
@@ -573,46 +704,25 @@ async function monitorBody(run) {
       'Trader alert',
     );
   }
-  plan = markEntries(plan, snapshot, events, {stateDir, journal, isDry, limits, today});
 
-  // Triggers -> maybe one combined check-in.
-  const held = snapshot.positions.map(p => p.symbol);
-  let edgarNew = {};
-  if(offline) {
-    journal.write('edgar_skipped', {reason: 'offline mode'});
-  } else if(!deps.edgar && !dataCfg.secUserAgent) {
-    journal.write('edgar_skipped', {reason: 'SEC_USER_AGENT not set'});
-  } else if(held.length) {
-    const edgar = deps.edgar || new EdgarClient({userAgent: dataCfg.secUserAgent, fetchImpl: deps.fetchImpl, cacheDir: path.join(stateDir, 'cache')});
-    edgarNew = await newFilings(edgar, held, {stateDir, journal, isDry});
-  }
-  const buySymbols = [...new Set(intents.filter(i => i.side === 'buy').map(i => i.symbol))];
-  const news = buySymbols.length ? await gatherNews(broker, buySymbols, now(), journal) : {};
-  const triggers = detectTriggers({snapshot, plan, events, edgarNew, intents, news, config, today});
-  for(const t of triggers) {
-    journal.write('trigger', t);
-  }
-  if(triggers.length) {
-    const symbols = [...new Set(triggers.flatMap(t => t.symbols))];
-    const contextNews = {...news, ...await gatherNews(broker, symbols.filter(s => !news[s]), now(), journal)};
-    run.engine = deps.engine || (anthropicKey && !isDry
-      ? new DecisionEngine({
-        apiKey: anthropicKey,
-        llmConfig: config.llm,
-        webConfig: config.web,
-        spend: new SpendTracker({monthlyCapUsd: config.llm.monthlySpendCapUsd, dir: stateDir}),
-        domains: run.domains,
-      })
-      : new StubDecisionEngine());
-    const res = await maybeCheckIn({...run, summary}, plan, triggers, snapshot, contextNews, edgarNew);
+  // Triggers -> maybe one combined check-in. Any failure here keeps the pre-check-in plan and intents, so exits
+  // still reach the gate.
+  try {
+    const res = await triggerPhase(run, {plan, intents, events, snapshot, anthropicKey, dataCfg});
     if(res.plan !== plan) {
       ({plan} = res);
       ({intents, events} = planIntents(plan, snapshot, limits, {today}));
       journal.write('plan_recomputed', {intents: intents.length, events: events.length});
     }
+  } catch(err) {
+    const message = String(err && err.message ? err.message : err).slice(0, 150);
+    journal.write('checkin_error', {error: message});
+    notify(`Check-in failed: ${message}. Plan exits still running.`, {title: 'Trader check-in'});
   }
 
   // Risk gate against a FRESH snapshot (a check-in can take minutes).
+  // The submit deadline is measured from the fresh snapshot, so a slow check-in cannot drop stop orders.
+  const gateStartedAt = Date.now();
   let gateSnapshot;
   try {
     gateSnapshot = await takeSnapshot();
@@ -647,7 +757,7 @@ async function monitorBody(run) {
   } else {
     const {approved} = result;
     const {errors} = summary;
-    const cycleStartedAt = startedAt;
+    const cycleStartedAt = gateStartedAt;
     const submitted = await submitApproved({approved, broker, journal, cycleStartedAt, errors, killSwitchPath});
     summary.submitted = submitted.length;
   }

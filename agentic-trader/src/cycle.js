@@ -60,7 +60,7 @@ function etWeekStart(now) {
 
 /**
  * @description Drawdown halt state read from stored files only (never writes, never notifies): active when
- *   state/drawdown-halt.json exists, when the stored high-water mark is unreadable, or when equity is at or below
+ *   state/drawdown-halt.json exists, when the stored high-water mark or the equity is unreadable, or when equity is at or below
  *   hwm x (1 - drawdownHaltPct). Used by dry runs and for the fresh pre-gate snapshot.
  * @param {string} stateDir State directory.
  * @param {*} equity Account equity.
@@ -81,11 +81,11 @@ function readDrawdownState(stateDir, equity, limits) {
   } catch(err) {
     return true;
   }
-  const eq = Number(equity);
-  if(!Number.isFinite(hwm) || hwm <= 0) {
-    return true;
+  const eq = typeof equity === 'string' && equity.trim() === '' ? NaN : Number(equity);
+  if(!Number.isFinite(hwm) || hwm <= 0 || !Number.isFinite(eq)) {
+    return true; // unknown high-water mark or equity: fail closed for buys
   }
-  return Number.isFinite(eq) && eq <= hwm * (1 - limits.drawdownHaltPct);
+  return eq <= hwm * (1 - limits.drawdownHaltPct);
 }
 
 /**

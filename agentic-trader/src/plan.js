@@ -456,4 +456,26 @@ function markEntry(plan, id, status, stateDir) {
   return writePlan({...plan, entries: plan.entries.map(e => (e.id === id ? {...e, status} : e))}, stateDir);
 }
 
-module.exports = {validatePlanOutput, savePlan, mergeCheckIn, loadPlan, markEntry};
+/**
+ * @description Replaces entries by id (same ids, new contents), validates and persists. Used by the monitor to mark
+ *   entries filled/expired and to turn an expired buy of a held symbol into an active hold.
+ * @param {Object} plan
+ * @param {Object[]} updates entries whose ids already exist in the plan
+ * @param {string} stateDir
+ * @returns {Object} the updated plan
+ */
+function updateEntries(plan, updates, stateDir) {
+  assertPlanShape(plan);
+  if(!Array.isArray(updates) || !updates.every(entryOk)) {
+    throw new Error('invalid entry updates');
+  }
+  const byId = new Map(updates.map(e => [e.id, e]));
+  for(const id of byId.keys()) {
+    if(!plan.entries.some(e => e.id === id)) {
+      throw new Error(`no plan entry with id ${id}`);
+    }
+  }
+  return writePlan({...plan, entries: plan.entries.map(e => byId.get(e.id) || e)}, stateDir);
+}
+
+module.exports = {validatePlanOutput, savePlan, mergeCheckIn, loadPlan, markEntry, updateEntries};

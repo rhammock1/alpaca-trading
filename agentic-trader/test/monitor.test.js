@@ -298,16 +298,122 @@ test('trigger fires one combined check-in and respects daily cap', async () => {
   const ev1 = events(dirs.logDir);
   assert.equal(ev1.filter(e => e.event === 'trigger').length, 3);
 
-  deps.broker = new TestBroker({positions, prices});
+  // Distinct new triggers on later runs (JPM, then XOM drop) still respect the daily cap of 2.
+  const jpm = [...positions, position('JPM', 1, 250, 225)];
+  deps.broker = new TestBroker({positions: jpm, prices: {...prices, JPM: 225}});
   const r2 = await runMonitor({dirs, deps});
   assert.equal(r2.checkIns, 1);
   assert.equal(engine.calls.length, 2);
+  assert.deepEqual(engine.calls[1].symbols, ['JPM'], 'already-seen triggers are not re-sent');
 
-  deps.broker = new TestBroker({positions, prices});
+  const xom = [...jpm, position('XOM', 1, 110, 99)];
+  deps.broker = new TestBroker({positions: xom, prices: {...prices, JPM: 225, XOM: 99}});
   const r3 = await runMonitor({dirs, deps});
   assert.equal(r3.checkIns, 0);
   assert.equal(engine.calls.length, 2, 'daily cap of 2 reached');
   assert.ok(events(dirs.logDir).some(e => e.event === 'checkin_deferred' && e.cycleId === r3.runId));
+});
+
+test('the same persistent drop fires only one check-in per ET day', async () => {
+  const positions = [position('MSFT', 1, 400, 360)];
+  const engine = counting(new StubDecisionEngine());
+  const {dirs, deps} = setup({broker: new TestBroker({positions, prices: {MSFT: 360}}), engine});
+  writePlan(dirs.stateDir, [hold('MSFT', 300, 500)]);
+  const r1 = await runMonitor({dirs, deps});
+  deps.broker = new TestBroker({positions, prices: {MSFT: 360}});
+  const r2 = await runMonitor({dirs, deps});
+  assert.equal(engine.calls.length, 1);
+  assert.equal(r1.checkIns + r2.checkIns, 1);
+  const ev = events(dirs.logDir);
+  assert.ok(ev.some(e => e.event === 'trigger_suppressed' && e.cycleId === r2.runId && e.type === 'drop_from_entry'));
+  assert.ok(fs.existsSync(path.join(dirs.stateDir, `triggers-seen-${TODAY}.json`)));
+});
+
+test('dry-run does not persist seen triggers', async () => {
+  const positions = [position('MSFT', 1, 400, 360)];
+  const engine = counting(new StubDecisionEngine());
+  const {dirs, deps} = setup({broker: new TestBroker({positions, prices: {MSFT: 360}}), engine});
+  writePlan(dirs.stateDir, [hold('MSFT', 300, 500)]);
+  await runMonitor({dryRun: true, dirs, deps});
+  assert.equal(engine.calls.length, 1);
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, `triggers-seen-${TODAY}.json`)));
+});
+
+test('expired, partly filled buy becomes an active hold and its stop still fires', async () => {
+  // Probe from review: targetUsd 200, $90 held, validUntil yesterday; next run price falls below the stop.
+  const expiredBuy = planEntry({
+    symbol: 'NVDA',
+    action: 'buy',
+    targetUsd: 200,
+    entry: {limitPriceMax: 185, validUntil: addDays(TODAY, -1)},
+    exitPlan: {stopPrice: 170, targetPrice: 220, reviewBy: addDays(TODAY, 10)},
+    sources: [{type: 'id', value: 'news:1'}],
+  });
+  // Average entry 175 so the 165 price is not a drop_from_entry trigger (a check-in would replace the plan entry).
+  const mk = price => new TestBroker({positions: [position('NVDA', 0.5, 175, price)], prices: {NVDA: price}});
+  const {dirs, deps} = setup({broker: mk(180)});
+  writePlan(dirs.stateDir, [expiredBuy]);
+  await runMonitor({dirs, deps});
+  const plan = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'plan.json'), 'utf8'));
+  assert.equal(plan.entries.length, 1);
+  assert.deepEqual([plan.entries[0].action, plan.entries[0].status, plan.entries[0].entry], ['hold', 'active', null]);
+  assert.deepEqual(plan.entries[0].exitPlan, expiredBuy.exitPlan);
+  assert.equal(deps.broker.submitted.length, 0, 'no buy after the window closed');
+
+  deps.broker = mk(165);
+  await runMonitor({dirs, deps});
+  assert.deepEqual(deps.broker.submitted.map(o => [o.symbol, o.kind]), [['NVDA', 'stop']]);
+});
+
+test('expired buy of an unheld symbol is marked expired', async () => {
+  const {dirs, deps} = setup({broker: new TestBroker({prices: {NVDA: 180}})});
+  const e = buy('NVDA', 185, 200);
+  e.entry.validUntil = addDays(TODAY, -1);
+  writePlan(dirs.stateDir, [e]);
+  await runMonitor({dirs, deps});
+  const plan = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'plan.json'), 'utf8'));
+  assert.equal(plan.entries[0].status, 'expired');
+});
+
+test('a check-in that throws does not stop exits from being submitted', async () => {
+  const engine = {
+    kind: 'test',
+    checkIn: async () => {
+      throw new Error('engine exploded sk-test-not-a-real-key');
+    },
+  };
+  // Down 10% from entry (trigger) and below the stop.
+  const broker = new TestBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360}});
+  const {dirs, deps, notes} = setup({broker, engine});
+  writePlan(dirs.stateDir, [hold('MSFT', 370, 500)]);
+  const res = await runMonitor({dirs, deps});
+  assert.equal(res.halted, undefined);
+  assert.deepEqual(broker.submitted.map(o => [o.symbol, o.kind]), [['MSFT', 'stop']]);
+  assert.ok(events(dirs.logDir).some(e => e.event === 'checkin_error'));
+  assert.ok(notes.some(n => /Check-in failed/.test(n.message)), JSON.stringify(notes));
+});
+
+test('an entry marked filled this run places no buy in the same run', async () => {
+  // minOrderNotionalUsd 5 so the $10 remainder (300 target - 290 held) would otherwise be bought.
+  const broker = new TestBroker({positions: [position('NVDA', 1, 290, 290)], prices: {NVDA: 290}});
+  const {dirs, deps} = setup({broker, limits: {limits: makeLimits({minOrderNotionalUsd: 5}), sha256: 'x'}});
+  writePlan(dirs.stateDir, [buy('NVDA', 295, 300)]);
+  await runMonitor({dirs, deps});
+  const plan = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'plan.json'), 'utf8'));
+  assert.equal(plan.entries[0].status, 'filled');
+  assert.equal(broker.submitted.length, 0);
+});
+
+test('readDrawdownState fails closed on non-numeric equity when a high-water mark exists', () => {
+  const {readDrawdownState} = require('../src/cycle'); // eslint-disable-line global-require
+  const dir = tmp();
+  const limits = makeLimits();
+  assert.equal(readDrawdownState(dir, 'garbage', limits), false, 'no hwm yet: nothing to compare');
+  fs.writeFileSync(path.join(dir, 'equity-hwm.json'), JSON.stringify({hwm: 1000}));
+  assert.equal(readDrawdownState(dir, 'garbage', limits), true);
+  assert.equal(readDrawdownState(dir, '', limits), true);
+  assert.equal(readDrawdownState(dir, '990', limits), false);
+  assert.equal(readDrawdownState(dir, '800', limits), true);
 });
 
 test('check-in result is grounded-validated before merging', async () => {
@@ -396,14 +502,35 @@ test('dry-run never calls submitOrder', async () => {
   assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'equity-hwm.json')), 'no hwm state written in dry-run');
 });
 
-test('without an Anthropic key the monitor degrades to dry run and submits nothing', async () => {
-  const broker = new TestBroker({positions: [position('MSFT', 3, 400, 390)], prices: {MSFT: 390}});
-  const {dirs, deps} = setup({broker, anthropicKey: null});
-  writePlan(dirs.stateDir, [hold('MSFT', 395, 500)]);
+test('without an Anthropic key the monitor stays in paper mode: exits submit, check-ins skipped', async () => {
+  const engine = counting(new StubDecisionEngine());
+  // Down 10% from entry (a trigger) and below the stop.
+  const mk = () => new TestBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360}});
+  const {dirs, deps, notes} = setup({broker: mk(), anthropicKey: null, engine});
+  const planPath = writePlan(dirs.stateDir, [hold('MSFT', 370, 500)]);
+  const before = fs.readFileSync(planPath, 'utf8');
   const res = await runMonitor({dirs, deps});
+  assert.equal(res.mode, 'paper');
+  assert.deepEqual(deps.broker.submitted.map(o => [o.symbol, o.kind]), [['MSFT', 'stop']]);
+  assert.equal(engine.calls.length, 0, 'no check-in, not even the stub, in paper mode without a key');
+  assert.equal(res.checkIns, 0);
+  assert.equal(fs.readFileSync(planPath, 'utf8'), before, 'no stub data merged into the real plan');
+  assert.ok(events(dirs.logDir).some(e => e.event === 'checkin_skipped_no_key'));
+  assert.ok(!events(dirs.logDir).some(e => e.event === 'degrade_to_dry_run'));
+  deps.broker = mk();
+  await runMonitor({dirs, deps});
+  const alerts = notes.filter(n => n.message === 'Trader: no Anthropic key — check-ins disabled, plan exits still running');
+  assert.equal(alerts.length, 1, JSON.stringify(notes));
+});
+
+test('dry-run without an Anthropic key still uses the stub check-in', async () => {
+  const engine = counting(new StubDecisionEngine());
+  const broker = new TestBroker({positions: [position('MSFT', 1, 400, 360)], prices: {MSFT: 360}});
+  const {dirs, deps} = setup({broker, anthropicKey: null, engine});
+  writePlan(dirs.stateDir, [hold('MSFT', 300, 500)]);
+  const res = await runMonitor({dryRun: true, dirs, deps});
   assert.equal(res.mode, 'dry-run');
-  assert.equal(broker.submitted.length, 0);
-  assert.ok(events(dirs.logDir).some(e => e.event === 'degrade_to_dry_run'));
+  assert.equal(engine.calls.length, 1);
 });
 
 test('kill switch stops the monitor before any network call', async () => {
