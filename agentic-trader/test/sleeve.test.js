@@ -139,3 +139,28 @@ test('non-finite numbers are unknown', () => {
     assert.ok(r.reasons.length > 0);
   }
 });
+
+test('book entry with no matching position is unknown', () => {
+  const r = computeSleeve({sleeve: sleeve(), book: {NVDA: {qty: 2, avgCost: 100}}, positions: [], openOrders: []});
+  assert.equal(r.known, false);
+  assert.equal(r.cashUsd, null);
+  assert.ok(r.reasons.includes('book holds NVDA but no position'), r.reasons.join());
+  const dustBook = {NVDA: {qty: 1e-7, avgCost: 100}};
+  const dust = computeSleeve({sleeve: sleeve(), book: dustBook, positions: [], openOrders: []});
+  assert.equal(dust.known, true);
+});
+
+test('cash and equity are rounded to cents', () => {
+  const r = computeSleeve({
+    sleeve: sleeve({realizedPnlUsd: 0.1}),
+    book: {AAPL: {qty: 0.3, avgCost: 0.1}, MSFT: {qty: 0.1234567, avgCost: 413.37}},
+    positions: [pos('AAPL', '0.3', '0.07'), pos('MSFT', '0.1234567', '51.2')],
+    openOrders: [{symbol: 'XOM', side: 'buy', qty: '0.7', limit_price: '0.1'}],
+  });
+  assert.equal(r.known, true);
+  const rawCash = 1000 + 0.1 - ((0.3 * 0.1) + (0.1234567 * 413.37)) - (0.7 * 0.1);
+  assert.notEqual(rawCash, Math.round(rawCash * 100) / 100, 'fixture must produce float noise');
+  assert.equal(r.cashUsd, Math.round(rawCash * 100) / 100);
+  assert.equal(r.cashUsd, 948.97);
+  assert.equal(r.equityUsd, 1000.31);
+});

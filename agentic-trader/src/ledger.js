@@ -223,6 +223,16 @@ function addDays(day, days) {
 }
 
 /**
+ * @description ET date of a fill's transaction_time, or '' when it is unparseable (never counts as pre-start).
+ * @param {Object} fill
+ * @returns {string}
+ */
+function fillEtDate(fill) {
+  const t = new Date(fill.transaction_time);
+  return Number.isNaN(t.getTime()) ? '' : etDate(t);
+}
+
+/**
  * @description Extracts the order kind from a client order id (`swg-<cycle>-<kind>-<n>`). Never throws.
  * @param {Object} broker
  * @param {string} orderId
@@ -296,6 +306,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
   if(!state.sleeve && !(Number.isFinite(limits.sleeveStartingCapitalUsd) && limits.sleeveStartingCapitalUsd > 0)) {
     throw new Error('limits.sleeveStartingCapitalUsd is missing; cannot start the sleeve');
   }
+  const sleeveStartsNow = !state.sleeve;
   const sleeve = state.sleeve || {
     startDate: etDate(now()),
     startingCapitalUsd: limits.sleeveStartingCapitalUsd,
@@ -334,9 +345,18 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
       // loss alerts). A sale with no known cost could be a loss that would otherwise go unreported.
       notify(`Trader: sold ${f.symbol} with unknown cost basis \u2014 check the dashboard for P&L`, {title: 'Trader'});
     }
+    if(f.side === 'sell' && known && Number(f.qty) - known.qty > QTY_EPSILON) {
+      // The excess had no known cost, so its P&L is missing from the sleeve. The book update stays clamped.
+      journal.write('sell_exceeds_book', {symbol: f.symbol, excessQty: Number(f.qty) - known.qty, orderId: f.order_id});
+      sleeve.realizedUnknown = true;
+    }
     if(res.realized) {
       const r = res.realized;
-      sleeve.realizedPnlUsd = Math.round((sleeve.realizedPnlUsd + r.pnlUsd) * 100) / 100;
+      // On the run that starts the sleeve, fills from before its start date update the book but not its P&L.
+      const day = fillEtDate(f);
+      if(!(sleeveStartsNow && day && day < sleeve.startDate)) {
+        sleeve.realizedPnlUsd = Math.round((sleeve.realizedPnlUsd + r.pnlUsd) * 100) / 100;
+      }
       // eslint-disable-next-line no-await-in-loop
       const kind = await orderKind(broker, f.order_id);
       journal.write('realized_pnl', {...r, kind, orderId: f.order_id});

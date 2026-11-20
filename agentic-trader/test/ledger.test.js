@@ -315,12 +315,13 @@ const saved = dir => JSON.parse(fs.readFileSync(path.join(dir, 'cost-basis.json'
  * @description Runs one paper reconcile against an existing state dir.
  * @param {string} dir
  * @param {Object[]} fills
- * @param {Function} [now]
+ * @param {Function} [now] - defaults to 09:00 ET on 2026-11-16, the fills' day, so a new sleeve counts them
+ * @param {Object} [journal]
  * @returns {Promise<Object>}
  */
-const paperRun = (dir, fills, now = () => new Date()) => reconcileFillsAndLedger({
+const paperRun = (dir, fills, now = () => new Date('2026-11-16T14:00:00Z'), journal = makeJournal()) => reconcileFillsAndLedger({
   broker: makeBroker(fills),
-  journal: makeJournal(),
+  journal,
   stateDir: dir,
   limits: makeLimits(),
   notify: () => {},
@@ -396,7 +397,8 @@ test('legacy file without sleeve migrates', async () => {
     // eslint-disable-next-line no-await-in-loop
     await paperRun(dir, [fill()], () => new Date('2026-11-20T15:00:00Z'));
     const s = saved(dir);
-    assert.deepEqual(s.sleeve, {startDate: '2026-11-20', startingCapitalUsd: 1000, realizedPnlUsd: -10, realizedUnknown: false});
+    // The sell (2026-11-16) predates the sleeve's start (2026-11-20): the book updates, the sleeve P&L does not.
+    assert.deepEqual(s.sleeve, {startDate: '2026-11-20', startingCapitalUsd: 1000, realizedPnlUsd: 0, realizedUnknown: false});
     assert.deepEqual(s.book, {});
     assert.equal(s.applied['act:a1'], true);
   }
@@ -421,4 +423,40 @@ test('malformed sleeve in cost-basis.json throws', async () => {
     // eslint-disable-next-line no-await-in-loop
     await assert.rejects(paperRun(dir, []), /corrupt/);
   }
+});
+
+test('fills before the start date update the book but not sleeve P&L on the run that starts it', async () => {
+  const dir = tmpDir();
+  const fills = [
+    buyFill({transaction_time: '2026-11-18T15:00:00Z'}),
+    buyFill({id: 'b2', transaction_time: '2026-11-18T15:01:00Z'}),
+    fill({transaction_time: '2026-11-19T15:00:00Z'}), // pre-start sell: -10, not counted
+    fill({id: 's2', price: '95', transaction_time: '2026-11-20T15:00:00Z'}), // start-day sell: -5, counted
+  ];
+  await paperRun(dir, fills, () => new Date('2026-11-20T16:00:00Z'));
+  const s = saved(dir);
+  assert.equal(s.sleeve.startDate, '2026-11-20');
+  assert.equal(s.sleeve.realizedPnlUsd, -5);
+  assert.deepEqual(s.book, {});
+  // Once the sleeve exists, every newly applied fill counts, whatever its date.
+  await paperRun(dir, [buyFill({id: 'b3', transaction_time: '2026-11-19T15:00:00Z'}),
+    fill({id: 's3', price: '98', transaction_time: '2026-11-19T15:01:00Z'})], () => new Date('2026-11-21T16:00:00Z'));
+  assert.equal(saved(dir).sleeve.realizedPnlUsd, -7);
+});
+
+test('a sell larger than the book qty marks the sleeve unknown and journals the excess', async () => {
+  const dir = tmpDir();
+  const journal = makeJournal();
+  await paperRun(dir, [buyFill(), fill({qty: '1.5'})], undefined, journal);
+  const s = saved(dir);
+  assert.equal(s.sleeve.realizedUnknown, true);
+  assert.equal(s.sleeve.realizedPnlUsd, -10);
+  assert.deepEqual(s.book, {});
+  const ev = journal.events.find(e => e.event === 'sell_exceeds_book');
+  assert.equal(ev.data.symbol, 'NVDA');
+  assert.equal(ev.data.excessQty, 0.5);
+  // A sell within float noise of the book qty is not an excess.
+  const dir2 = tmpDir();
+  await paperRun(dir2, [buyFill(), fill({qty: '1.0000000001'})]);
+  assert.equal(saved(dir2).sleeve.realizedUnknown, false);
 });

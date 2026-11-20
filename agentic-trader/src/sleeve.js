@@ -77,6 +77,12 @@ function computeSleeve({sleeve, book, positions, openOrders}) {
       marketValueUsd += mv;
     }
   }
+  const held = new Set((positions || []).map(p => p && p.symbol));
+  for(const [symbol, entry] of Object.entries(ledger)) {
+    if(!held.has(symbol) && !(entry && Math.abs(entry.qty) <= QTY_EPSILON)) {
+      reasons.push(`book holds ${symbol} but no position`);
+    }
+  }
   const openBuyUsd = openBuyNotional(openOrders);
   if(!Number.isFinite(openBuyUsd)) {
     reasons.push('an open buy order has no usable notional');
@@ -94,8 +100,10 @@ function computeSleeve({sleeve, book, positions, openOrders}) {
   let cashUsd = null;
   let equityUsd = null;
   if(!reasons.length) {
-    cashUsd = sleeve.startingCapitalUsd + sleeve.realizedPnlUsd - investedCostUsd - openBuyUsd;
-    equityUsd = cashUsd + openBuyUsd + marketValueUsd;
+    const cents = v => Math.round(v * 100) / 100;
+    const rawCash = sleeve.startingCapitalUsd + sleeve.realizedPnlUsd - investedCostUsd - openBuyUsd;
+    cashUsd = cents(rawCash);
+    equityUsd = cents(rawCash + openBuyUsd + marketValueUsd);
     if(!Number.isFinite(cashUsd) || !Number.isFinite(equityUsd)) {
       reasons.push('sleeve cash or equity is non-finite');
       cashUsd = null;
