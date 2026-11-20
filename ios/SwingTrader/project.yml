@@ -47,6 +47,9 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.smokeybear.swingtrader
         PRODUCT_NAME: SwingTrader
         TARGETED_DEVICE_FAMILY: "1"
+        # SwingTrader/Resources/Assets.xcassets/AppIcon.appiconset, a single 1024 px icon made by
+        # scripts/make_icon.swift. actool writes CFBundleIconName into the built Info.plist.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: YES
       configs:
