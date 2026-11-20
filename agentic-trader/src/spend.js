@@ -69,35 +69,83 @@ class SpendTracker {
    * @param {Object} opts
    * @param {number} opts.monthlyCapUsd
    * @param {string} [opts.dir]
+   * @param {Object} [opts.journal] - receives spend_file_unreadable; without one it is logged to stderr
    */
-  constructor({monthlyCapUsd, dir = STATE_DIR}) {
+  constructor({monthlyCapUsd, dir = STATE_DIR, journal = null}) {
     this.cap = monthlyCapUsd;
     this.dir = dir;
+    this.journal = journal;
     fs.mkdirSync(dir, {recursive: true});
   }
 
+  /**
+   * @description Usage file path for a month.
+   * @param {string} [month] YYYY-MM (ET).
+   * @returns {string} path
+   */
   file(month = etMonth()) {
     return path.join(this.dir, `anthropic-usage-${month}.json`);
   }
 
   /**
-   * @returns {{month: string, totalUsd: number, calls: number}}
+   * @description Month's usage. Missing file => zero. A corrupt file (bad JSON, or a non-numeric total) is journaled
+   *   (or logged) and returned with `unreadable: true`; canSpend() then refuses every call (fail closed).
+   * @param {string} [month] YYYY-MM (ET).
+   * @returns {{month: string, totalUsd: number, calls: number, unreadable?: boolean}}
    */
   read(month = etMonth()) {
+    const empty = {month, totalUsd: 0, calls: 0, inputTokens: 0, outputTokens: 0};
+    let text;
     try {
-      return JSON.parse(fs.readFileSync(this.file(month), 'utf8'));
+      text = fs.readFileSync(this.file(month), 'utf8');
     } catch(err) {
-      return {month, totalUsd: 0, calls: 0, inputTokens: 0, outputTokens: 0};
+      if(err.code === 'ENOENT') {
+        return empty;
+      }
+      return this.unreadable(empty, err.message);
     }
+    try {
+      const v = JSON.parse(text);
+      if(!v || typeof v !== 'object' || !Number.isFinite(v.totalUsd) || v.totalUsd < 0) {
+        return this.unreadable(empty, 'totalUsd is missing or not a non-negative number');
+      }
+      return v;
+    } catch(err) {
+      return this.unreadable(empty, err.message);
+    }
+  }
+
+  /**
+   * @description Records that the usage file could not be trusted and returns a fail-closed reading.
+   * @param {Object} empty Zero reading for the month.
+   * @param {string} error Why.
+   * @returns {Object} reading with unreadable: true
+   */
+  unreadable(empty, error) {
+    const file = path.basename(this.file(empty.month));
+    if(this.journal) {
+      this.journal.write('spend_file_unreadable', {file, error, effect: 'treated as monthly cap reached'});
+    } else {
+      console.error(`spend: ${file} unreadable (${error}); treating the monthly Anthropic cap as reached`);
+    }
+    return {...empty, unreadable: true};
   }
 
   /**
    * @description Whether a call with this worst-case cost fits under the cap.
    * @param {number} worstCaseUsd
-   * @returns {{allowed: boolean, spentUsd: number, capUsd: number}}
+   * @returns {{allowed: boolean, spentUsd: number, capUsd: number, reason?: string}}
    */
   canSpend(worstCaseUsd) {
     const s = this.read();
+    if(s.unreadable) {
+      return {
+        allowed: false,
+        spentUsd: 0,
+        capUsd: this.cap,
+        reason: `usage file ${path.basename(this.file())} is unreadable; treating the monthly cap as reached`,
+      };
+    }
     return {allowed: s.totalUsd + worstCaseUsd <= this.cap, spentUsd: s.totalUsd, capUsd: this.cap};
   }
 
@@ -110,6 +158,9 @@ class SpendTracker {
   record(usage, models) {
     const cost = costOf(usage, models);
     const s = this.read();
+    if(s.unreadable) {
+      return cost; // never overwrite a corrupt file with a smaller total: it stays fail-closed until repaired
+    }
     s.totalUsd = Number((s.totalUsd + cost).toFixed(6));
     s.calls += 1;
     const inputTokens = (usage.input_tokens || 0) + (usage.cache_creation_input_tokens || 0)

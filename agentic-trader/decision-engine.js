@@ -436,6 +436,9 @@ class DecisionEngine {
   budgetCheck(kind, worst, estInput) {
     const {model} = this.cfg;
     const budget = this.spend.canSpend(worst);
+    if(!budget.allowed && budget.reason) {
+      return {allowed: false, error: `monthly Anthropic cap check failed: ${budget.reason}`};
+    }
     if(!budget.allowed) {
       return {
         allowed: false,

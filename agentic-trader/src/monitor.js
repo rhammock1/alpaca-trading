@@ -514,7 +514,7 @@ async function triggerPhase(run, {plan, intents, events, snapshot, anthropicKey,
     apiKey: anthropicKey,
     llmConfig: config.llm,
     webConfig: config.web,
-    spend: new SpendTracker({monthlyCapUsd: config.llm.monthlySpendCapUsd, dir: stateDir}),
+    spend: new SpendTracker({monthlyCapUsd: config.llm.monthlySpendCapUsd, dir: stateDir, journal}),
     domains: run.domains,
   }));
   const res = await maybeCheckIn({...run, summary}, plan, fresh, snapshot, contextNews, edgarNew);

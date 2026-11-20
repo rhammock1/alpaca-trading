@@ -508,7 +508,7 @@ async function reviewBody(run) {
         apiKey: anthropicKey,
         llmConfig: config.llm,
         webConfig: config.web,
-        spend: new SpendTracker({monthlyCapUsd: config.llm.monthlySpendCapUsd, dir: stateDir}),
+        spend: new SpendTracker({monthlyCapUsd: config.llm.monthlySpendCapUsd, dir: stateDir, journal}),
         domains,
       })
       : new StubDecisionEngine();
