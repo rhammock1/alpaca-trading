@@ -12,6 +12,7 @@ module.exports = Object.freeze({
   AGENT_DIR,
   PROJECT_ROOT,
   RISK_LIMITS_PATH: path.join(AGENT_DIR, 'risk-limits.json'),
+  SOURCES_PATH: path.join(AGENT_DIR, 'sources.json'),
   AGENT_CONFIG_PATH: path.join(AGENT_DIR, 'config.json'),
   KILL_SWITCH_PATH: path.join(AGENT_DIR, 'KILL_SWITCH'),
   LOG_DIR: path.join(AGENT_DIR, 'logs'),

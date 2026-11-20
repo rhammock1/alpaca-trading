@@ -1,0 +1,5 @@
+{
+  "_comment": "Approved news/data domains Claude may cite for trade recommendations. Read-only (chmod 444); edit deliberately.",
+  "version": 1,
+  "domains": ["sec.gov", "federalreserve.gov", "fred.stlouisfed.org", "bls.gov", "bea.gov", "treasury.gov", "reuters.com", "apnews.com", "bloomberg.com", "wsj.com", "ft.com", "barrons.com", "cnbc.com", "marketwatch.com"]
+}
