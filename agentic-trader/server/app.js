@@ -4,12 +4,14 @@
  *
  * Order, per request:
  *   1. GET /v1/health -> {ok: true}, no auth
- *   2. any method other than GET -> 405, except POST /v1/devices
- *   3. Authorization: Bearer <token>, constant-time compare -> 401 {error: "unauthorized"}
- *   4. per-IP 60 requests/minute -> 429 {error: "rate_limited"}
+ *   2. per-IP 60 requests/minute on every other request, before auth so failed attempts count -> 429
+ *   3. any method other than GET -> 405, except POST /v1/devices
+ *   4. Authorization: Bearer <token> (scheme case-insensitive), constant-time compare -> 401 {error: "unauthorized"}
  *   5. routes (unknown path -> 404 {error: "not_found"})
  *   6. every JSON body passes through redact()
- *   7. a thrown error -> 500 {error: "internal"}; the detail goes to the journal only
+ *   7. a thrown error -> 500 {error: "internal"}; the detail goes to the journal only. Errors tagged
+ *      `clientError` (body reader, router validation) keep their 400/413; errors carrying `upstreamStatus`
+ *      (alpaca-read) become 502 {error: "upstream"}.
  */
 
 const crypto = require('crypto');
@@ -21,7 +23,7 @@ const RATE_LIMIT_PER_MINUTE = 60;
 const RATE_WINDOW_MS = 60e3;
 const MAX_BODY_BYTES = 16 * 1024;
 const SERVER_JOURNAL_SUBDIR = 'app-server';
-// Body-reading failures that are the client's fault; everything else is a 500 with no detail.
+// Statuses an error may keep when it is tagged `clientError: true`; anything else is a 500 (or 502 upstream).
 const CLIENT_ERRORS = Object.freeze({400: 'bad_request', 413: 'too_large'});
 
 /*
@@ -99,18 +101,37 @@ function routesForPath(pathname) {
  * @returns {boolean}
  */
 function tokenMatches(header, expectedDigest) {
-  const m = typeof header === 'string' ? /^Bearer (\S+)$/.exec(header) : null;
+  const m = typeof header === 'string' ? /^Bearer (\S+)$/i.exec(header) : null;
   const presented = crypto.createHash('sha256').update(m ? m[1] : '').digest();
   return crypto.timingSafeEqual(presented, expectedDigest) && !!m;
 }
 
 /**
+ * @description An error the client caused; the response keeps its status (400 or 413).
+ * @param {number} status
+ * @param {string} message
+ * @returns {Error}
+ */
+function clientError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  err.clientError = true;
+  return err;
+}
+
+/**
  * @description Reads a JSON request body, capped at MAX_BODY_BYTES. For handlers (POST /v1/devices).
  * @param {import('http').IncomingMessage} req
- * @returns {Promise<*>} parsed body; rejects with err.status 413 or 400
+ * @returns {Promise<*>} parsed body; rejects with err.status 413 or 400 and err.clientError = true
  */
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
+    const declared = Number(req.headers['content-length']);
+    if(Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+      req.resume();
+      reject(clientError(413, 'body too large'));
+      return;
+    }
     const chunks = [];
     let size = 0;
     let failed = false;
@@ -118,9 +139,7 @@ function readJsonBody(req) {
       size += chunk.length;
       if(size > MAX_BODY_BYTES && !failed) {
         failed = true;
-        const err = new Error('body too large');
-        err.status = 413;
-        reject(err);
+        reject(clientError(413, 'body too large'));
         req.resume();
       } else if(!failed) {
         chunks.push(chunk);
@@ -133,9 +152,7 @@ function readJsonBody(req) {
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString('utf8') || 'null'));
       } catch(e) {
-        const err = new Error('invalid JSON');
-        err.status = 400;
-        reject(err);
+        reject(clientError(400, 'invalid JSON'));
       }
     });
     req.on('error', reject);
@@ -213,6 +230,11 @@ function createApp(deps = {}) {
       sendJson(res, 200, {ok: true});
       return;
     }
+    const {limited, retryAfterS} = rateLimit(req.socket.remoteAddress || 'unknown');
+    if(limited) {
+      sendJson(res, 429, {error: 'rate_limited'}, {'retry-after': String(retryAfterS)});
+      return;
+    }
     const candidates = routesForPath(pathname);
     const isDevicesPost = req.method === 'POST' && candidates.some(c => c.route.name === 'devices');
     if(req.method !== 'GET' && !isDevicesPost) {
@@ -221,11 +243,6 @@ function createApp(deps = {}) {
     }
     if(!tokenMatches(req.headers.authorization, tokenDigest)) {
       sendJson(res, 401, {error: 'unauthorized'});
-      return;
-    }
-    const {limited, retryAfterS} = rateLimit(req.socket.remoteAddress || 'unknown');
-    if(limited) {
-      sendJson(res, 429, {error: 'rate_limited'}, {'retry-after': String(retryAfterS)});
       return;
     }
     const match = candidates.find(c => c.route.method === req.method);
@@ -244,7 +261,12 @@ function createApp(deps = {}) {
         log.write('server_error', {
           method: req.method,
           path: String(req.url).split('?')[0].slice(0, 200),
-          error: {name: err && err.name, message: String(err && err.message).slice(0, 500), status: err && err.status},
+          error: {
+            name: err && err.name,
+            message: String(err && err.message).slice(0, 500),
+            status: err && err.status,
+            upstreamStatus: err && err.upstreamStatus,
+          },
         });
       } catch(e) {
         // journal unavailable; the response below still hides the detail
@@ -253,10 +275,16 @@ function createApp(deps = {}) {
         res.destroy();
         return;
       }
-      const client = CLIENT_ERRORS[err && err.status];
-      sendJson(res, client ? err.status : 500, {error: client || 'internal'});
+      const client = err && err.clientError === true ? CLIENT_ERRORS[err.status] : undefined;
+      if(client) {
+        sendJson(res, err.status, {error: client});
+      } else if(err && err.upstreamStatus !== undefined) {
+        sendJson(res, 502, {error: 'upstream'});
+      } else {
+        sendJson(res, 500, {error: 'internal'});
+      }
     });
   };
 }
 
-module.exports = {createApp, readJsonBody, ROUTES, RATE_LIMIT_PER_MINUTE, MAX_BODY_BYTES};
+module.exports = {createApp, readJsonBody, clientError, ROUTES, RATE_LIMIT_PER_MINUTE, MAX_BODY_BYTES};

@@ -69,7 +69,8 @@ function createAlpacaRead({keyId, secretKey, fetchImpl = globalThis.fetch, timeo
   const headers = Object.freeze({'APCA-API-KEY-ID': keyId, 'APCA-API-SECRET-KEY': secretKey, 'accept': 'application/json'});
 
   /**
-   * @description GETs base + path + query and returns parsed JSON. Non-2xx throws an Error carrying `status`.
+   * @description GETs base + path + query and returns parsed JSON. Non-2xx throws an Error carrying `upstreamStatus`
+   *   (never `status`, so the app maps it to 502, not to a client error).
    * @param {string} base One of the two fixed base URLs.
    * @param {string} p Path starting with '/'.
    * @param {Object} [params] Query parameters.
@@ -86,7 +87,7 @@ function createAlpacaRead({keyId, secretKey, fetchImpl = globalThis.fetch, timeo
     const res = await fetchImpl(url, {method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs)});
     if(!res.ok) {
       const err = new Error(`alpaca GET ${p} failed with HTTP ${res.status}`);
-      err.status = res.status;
+      err.upstreamStatus = res.status;
       throw err;
     }
     return res.json();

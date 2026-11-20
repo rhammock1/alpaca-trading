@@ -46,6 +46,19 @@ function isWildcard(addr) {
 }
 
 /**
+ * @description Canonical text form of an IP: IPv4 as given (net.isIPv4 already rejects leading zeros), IPv6
+ *   lower-cased and compressed per WHATWG URL serialisation.
+ * @param {string} addr A valid IP.
+ * @returns {string}
+ */
+function canonicalIp(addr) {
+  if(net.isIPv4(addr)) {
+    return addr;
+  }
+  return new URL(`http://[${addr}]`).hostname.slice(1, -1);
+}
+
+/**
  * @description Throws unless `addr` is a concrete IP the server may bind to.
  * @param {*} addr Configured bind address.
  * @param {{allowLoopback?: boolean}} [opts]
@@ -58,8 +71,14 @@ function validateBindAddress(addr, {allowLoopback = false} = {}) {
   if(!net.isIP(addr)) {
     throw new Error(`refusing to bind: server.bindAddress ${JSON.stringify(addr)} is not an IP address`);
   }
+  if(/^::ffff:/i.test(addr) || /^(0{1,4}:){5}ffff:/i.test(addr)) {
+    throw new Error(`refusing to bind to IPv4-mapped ${addr}: write the plain IPv4 address`);
+  }
   if(isWildcard(addr)) {
     throw new Error(`refusing to bind to ${addr}: the server must bind only to the WireGuard address`);
+  }
+  if(net.isIPv6(addr) && canonicalIp(addr) !== addr) {
+    throw new Error(`refusing to bind to ${addr}: write the IPv6 address in canonical form (${canonicalIp(addr)})`);
   }
   if(isLoopback(addr) && !allowLoopback) {
     throw new Error(`refusing to bind to loopback ${addr} (only with serve --allow-loopback-for-test)`);
@@ -74,9 +93,13 @@ function validateBindAddress(addr, {allowLoopback = false} = {}) {
  * @returns {boolean}
  */
 function addressIsOwned(addr, listInterfaces) {
-  const want = addr.toLowerCase();
+  const want = canonicalIp(addr);
+  const same = (a) => {
+    const text = String(a).replace(/%.*$/, ''); // drop an IPv6 zone id such as %utun4
+    return net.isIP(text) !== 0 && canonicalIp(text) === want;
+  };
   const lists = Object.values(listInterfaces() || {});
-  return lists.some(list => (list || []).some(i => String(i.address).toLowerCase() === want));
+  return lists.some(list => (list || []).some(i => same(i.address)));
 }
 
 /**
@@ -106,7 +129,7 @@ async function startServer({
   let closed = false;
   let resolveReady;
   const ready = new Promise((resolve) => {
-    resolveReady = resolve; 
+    resolveReady = resolve;
   });
 
   /**
@@ -203,11 +226,11 @@ async function runServe({allowLoopback = false} = {}) {
     devicesFile: DEVICES_FILE,
   });
   const shutdown = () => {
-    handle.close().then(() => process.exit(0)); 
+    handle.close().then(() => process.exit(0));
   };
   process.once('SIGTERM', shutdown);
   process.once('SIGINT', shutdown);
   return handle;
 }
 
-module.exports = {startServer, validateBindAddress, addressIsOwned, runServe, BIND_RETRY_MS, DEVICES_FILE};
+module.exports = {startServer, validateBindAddress, addressIsOwned, canonicalIp, runServe, BIND_RETRY_MS, DEVICES_FILE};

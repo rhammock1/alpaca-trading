@@ -7,7 +7,7 @@ const os = require('os');
 const path = require('path');
 const {spawnSync} = require('child_process');
 const {createApp} = require('../server/app');
-const {startServer, validateBindAddress} = require('../server/index');
+const {startServer, validateBindAddress, addressIsOwned} = require('../server/index');
 const {createAlpacaRead, PAPER_TRADING_BASE_URL, MARKET_DATA_BASE_URL} = require('../server/alpaca-read');
 const {registerSecret} = require('../src/journal');
 const {main} = require('../cli');
@@ -46,7 +46,7 @@ async function listen(overrides = {}) {
   });
   const server = http.createServer(app);
   await new Promise((resolve) => {
-    server.listen(0, '127.0.0.1', resolve); 
+    server.listen(0, '127.0.0.1', resolve);
   });
   return {base: `http://127.0.0.1:${server.address().port}`, server, journal};
 }
@@ -150,10 +150,10 @@ test('500 hides detail', async () => {
   const {base, server, journal} = await listen({
     routes: {
       plan: () => {
-        throw new Error(`boom at /Users/x/.env ${secret}`); 
+        throw new Error(`boom at /Users/x/.env ${secret}`);
       },
       holdings: async () => {
-        throw new Error('async boom'); 
+        throw new Error('async boom');
       },
     },
   });
@@ -183,6 +183,98 @@ test('responses are redacted', async () => {
     assert.ok(!text.includes(TOKEN));
     assert.equal(r.body.apiKey, '[REDACTED]');
     assert.equal(r.body.nested[0].token, '[REDACTED]');
+  } finally {
+    server.close();
+  }
+});
+
+test('upstream errors are 502; only tagged client errors keep 400/413', async () => {
+  const {base, server, journal} = await listen({
+    routes: {
+      plan: () => {
+        const err = new Error('alpaca GET /v2/account failed with HTTP 400');
+        err.upstreamStatus = 400;
+        throw err;
+      },
+      holdings: () => {
+        const err = new Error('untagged');
+        err.status = 413;
+        throw err;
+      },
+      devices: async ({req, readJsonBody}) => ({body: {got: await readJsonBody(req)}}),
+    },
+  });
+  try {
+    const up = await call(`${base}/v1/plan`, {token: TOKEN});
+    assert.equal(up.status, 502);
+    assert.deepEqual(up.body, {error: 'upstream'});
+    assert.ok(journal.events.some(e => e.event === 'server_error' && e.error.upstreamStatus === 400));
+    const untagged = await call(`${base}/v1/holdings`, {token: TOKEN});
+    assert.equal(untagged.status, 500);
+    assert.deepEqual(untagged.body, {error: 'internal'});
+    const auth = {'authorization': `Bearer ${TOKEN}`, 'content-type': 'application/json'};
+    const big = await fetch(`${base}/v1/devices`, {method: 'POST', headers: auth, body: 'x'.repeat(20 * 1024)});
+    assert.equal(big.status, 413);
+    assert.deepEqual(await big.json(), {error: 'too_large'});
+    const bad = await fetch(`${base}/v1/devices`, {method: 'POST', headers: auth, body: '{nope'});
+    assert.equal(bad.status, 400);
+    assert.deepEqual(await bad.json(), {error: 'bad_request'});
+    const ok = await fetch(`${base}/v1/devices`, {method: 'POST', headers: auth, body: '{"a":1}'});
+    assert.deepEqual(await ok.json(), {got: {a: 1}});
+  } finally {
+    server.close();
+  }
+});
+
+// The client declares 1 MB but sends one byte and never ends the body; only an up-front content-length check can
+// answer before the 2 s test timeout.
+test('oversized content-length is refused before the body is read', {timeout: 2000}, async () => {
+  const devices = async ({req, readJsonBody}) => ({body: await readJsonBody(req)});
+  const {base, server} = await listen({routes: {devices}});
+  try {
+    const port = Number(new URL(base).port);
+    const status = await new Promise((resolve, reject) => {
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        method: 'POST',
+        path: '/v1/devices',
+        headers: {'authorization': `Bearer ${TOKEN}`, 'content-length': String(1024 * 1024)},
+      }, (res) => {
+        res.resume(); resolve(res.statusCode);
+      });
+      req.on('error', reject);
+      req.write('{');
+    });
+    assert.equal(status, 413);
+  } finally {
+    server.closeAllConnections();
+    server.close();
+  }
+});
+
+test('bearer scheme is case-insensitive', async () => {
+  const {base, server} = await listen({routes: {plan: () => ({body: {ok: 1}})}});
+  try {
+    for(const scheme of ['bearer', 'BEARER', 'Bearer']) {
+      assert.equal((await call(`${base}/v1/plan`, {headers: {authorization: `${scheme} ${TOKEN}`}})).status, 200);
+    }
+    assert.equal((await call(`${base}/v1/plan`, {headers: {authorization: `Basic ${TOKEN}`}})).status, 401);
+  } finally {
+    server.close();
+  }
+});
+
+test('failed auth counts toward the rate limit', async () => {
+  const {base, server} = await listen({routes: {plan: () => ({body: {}})}});
+  try {
+    for(let i = 0; i < 60; i++) {
+      assert.equal((await call(`${base}/v1/plan`, {token: 'wrong-token'})).status, 401, `request ${i}`);
+    }
+    const r = await call(`${base}/v1/plan`, {token: 'wrong-token'});
+    assert.equal(r.status, 429);
+    assert.equal((await call(`${base}/v1/plan`, {token: TOKEN})).status, 429);
+    assert.equal((await call(`${base}/v1/health`)).status, 200);
   } finally {
     server.close();
   }
@@ -229,8 +321,8 @@ test('loopback only with --allow-loopback-for-test', async () => {
   const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config.example.json'), 'utf8'));
   assert.deepEqual(cfg.server, {bindAddress: '10.0.0.X', port: 8787});
   const plist = fs.readFileSync(path.join(
-    __dirname, 
-    '..', 
+    __dirname,
+    '..',
     'launchd',
     'com.alpaca-trading.agentic-trader.app-server.plist',
   ), 'utf8');
@@ -253,7 +345,7 @@ test('unowned address retries instead of exiting', async () => {
   try {
     assert.equal(handle.address(), null);
     await new Promise((resolve) => {
-      setTimeout(resolve, 70); 
+      setTimeout(resolve, 70);
     });
     const waits = journal.events.filter(e => e.event === 'server_bind_waiting');
     assert.ok(waits.length >= 2, `waits ${waits.length}`);
@@ -274,12 +366,45 @@ test('close() while waiting stops the retries', async () => {
   await handle.close();
   const n = journal.events.length;
   await new Promise((resolve) => {
-    setTimeout(resolve, 40); 
+    setTimeout(resolve, 40);
   });
   assert.equal(journal.events.length, n);
 });
 
+test('bind addresses are canonical; ownership compares normalised forms', () => {
+  for(const addr of ['::ffff:10.0.0.5', '::FFFF:127.0.0.1', '0:0:0:0:0:ffff:a00:5']) {
+    assert.throws(() => validateBindAddress(addr, {allowLoopback: true}), /IPv4-mapped/, addr);
+  }
+  for(const addr of ['FD00::5', 'fd00:0:0::5', 'fd00:0000::5']) {
+    assert.throws(() => validateBindAddress(addr), /canonical form \(fd00::5\)/, addr);
+  }
+  assert.equal(validateBindAddress('fd00::5'), 'fd00::5');
+  assert.equal(validateBindAddress('10.0.0.5'), '10.0.0.5');
+  assert.throws(() => validateBindAddress('010.0.0.5'), /not an IP/);
+  const ifaces = () => ({utun4: [{address: 'FD00:0:0::5%utun4'}, {address: '10.0.0.5'}]});
+  assert.equal(addressIsOwned('fd00::5', ifaces), true);
+  assert.equal(addressIsOwned('10.0.0.5', ifaces), true);
+  assert.equal(addressIsOwned('10.0.0.6', ifaces), false);
+  assert.equal(addressIsOwned('fd00::6', () => ({x: [{address: 'garbage'}]})), false);
+});
+
 // ---------------------------------------------------------------- module graph
+
+test('no server source requires a trading module (static, catches lazy requires)', () => {
+  const dir = path.join(__dirname, '..', 'server');
+  const banned = /(^|\/)(cycle|monitor|review|report|executor|broker)(\.js)?$/;
+  const files = fs.readdirSync(dir).filter(f => f.endsWith('.js'));
+  assert.ok(files.length >= 5);
+  for(const f of files) {
+    const src = fs.readFileSync(path.join(dir, f), 'utf8');
+    const specs = [...src.matchAll(/\b(?:require|import)\s*\(\s*([^)]*?)\s*\)/g)].map(m => m[1]);
+    for(const spec of specs) {
+      assert.match(spec, /^'[^']+'$/, `${f}: require argument must be a string literal, got ${spec}`);
+      assert.ok(!banned.test(spec.slice(1, -1)), `${f} requires ${spec}`);
+    }
+    assert.ok(!/from\s+'[^']*(cycle|monitor|review|report|executor|broker)'/.test(src), `${f} imports a trading module`);
+  }
+});
 
 test('server module graph never loads broker.js', () => {
   const agentDir = path.join(__dirname, '..');
@@ -346,6 +471,8 @@ test('alpaca-read exposes GET only and refuses AK keys', async () => {
   assert.ok(!/require\([^)]*broker/.test(src));
   const failing = createAlpacaRead({keyId: 'PKTEST123', secretKey: 'sssss', fetchImpl: async () => ({ok: false, status: 503, json: async () => ({})})});
   await assert.rejects(failing.getAccount(), (err) => {
-    assert.equal(err.status, 503); return true; 
+    assert.equal(err.upstreamStatus, 503);
+    assert.equal(err.status, undefined);
+    return true;
   });
 });
