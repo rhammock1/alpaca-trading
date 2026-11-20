@@ -1,0 +1,552 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Swing Trader — iOS app mockup</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --page: #0d0d0d;
+    --surface-1: #1a1a19;
+    --surface-2: #232321;
+    --text-primary: #f0efec;
+    --text-secondary: #c3c2b7;
+    --text-muted: #898781;
+    --grid: #2c2c2a;
+    --axis: #383835;
+    --border: rgba(255,255,255,0.10);
+    --series-1: #3987e5;   /* portfolio / price */
+    --series-2: #d95926;   /* SPY benchmark */
+    --series-3: #199e70;
+    --series-4: #c98500;
+    --series-5: #d55181;
+    --good: #0ca30c;
+    --warning: #fab219;
+    --serious: #ec835a;
+    --critical: #d03b3b;
+    --font: system-ui, -apple-system, "SF Pro Text", "Segoe UI", sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--page); color: var(--text-primary);
+    font-family: var(--font); -webkit-font-smoothing: antialiased;
+  }
+  header.page {
+    max-width: 1500px; margin: 0 auto; padding: 32px 28px 8px;
+  }
+  header.page h1 { font-size: 22px; font-weight: 600; margin: 0 0 6px; }
+  header.page p { margin: 0; color: var(--text-secondary); font-size: 14px; line-height: 1.5; max-width: 900px; }
+  .row {
+    max-width: 1500px; margin: 0 auto; padding: 24px 28px 40px;
+    display: flex; flex-wrap: wrap; gap: 36px; align-items: flex-start;
+  }
+  figure.screen { margin: 0; }
+  figure.screen figcaption {
+    margin-top: 12px; font-size: 13px; color: var(--text-secondary); max-width: 375px; line-height: 1.45;
+  }
+  figure.screen figcaption b { color: var(--text-primary); font-weight: 600; }
+
+  /* phone frame */
+  .phone {
+    width: 375px; height: 790px; border-radius: 48px; background: #000;
+    padding: 12px; box-shadow: 0 0 0 1px #333, 0 30px 60px rgba(0,0,0,.6);
+    position: relative;
+  }
+  .display {
+    width: 100%; height: 100%; border-radius: 38px; overflow: hidden; position: relative;
+    background: var(--page); display: flex; flex-direction: column;
+  }
+  .status-bar {
+    height: 44px; flex: none; display: flex; justify-content: space-between; align-items: center;
+    padding: 0 26px 0 30px; font-size: 14px; font-weight: 600;
+  }
+  .island { position: absolute; top: 10px; left: 50%; transform: translateX(-50%);
+    width: 110px; height: 30px; background: #000; border-radius: 20px; z-index: 5; }
+  .content { flex: 1; overflow: hidden; padding: 4px 16px 0; }
+  .nav-title { font-size: 30px; font-weight: 700; margin: 6px 0 2px; letter-spacing: -0.5px; }
+  .nav-sub { font-size: 13px; color: var(--text-secondary); margin-bottom: 12px; display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+  .tabbar {
+    height: 78px; flex: none; border-top: 1px solid var(--border); background: rgba(26,26,25,.94);
+    display: flex; justify-content: space-around; padding-top: 8px;
+  }
+  .tab { display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: 10px; color: var(--text-muted); width: 70px; }
+  .tab svg { width: 24px; height: 24px; }
+  .tab.active { color: var(--series-1); }
+
+  .card { background: var(--surface-1); border-radius: 14px; padding: 12px 14px; margin-bottom: 10px; border: 1px solid var(--border); }
+  .card h3 { margin: 0 0 8px; font-size: 13px; font-weight: 600; color: var(--text-secondary); text-transform: none; }
+  .pill { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 99px;
+    background: var(--surface-2); font-size: 11px; color: var(--text-secondary); border: 1px solid var(--border); }
+  .pill .dot { width: 6px; height: 6px; border-radius: 50%; }
+  .hero { font-size: 46px; font-weight: 600; letter-spacing: -1px; line-height: 1.05; }
+  .delta-good { color: var(--good); }
+  .delta-bad { color: #e66767; }
+  .muted { color: var(--text-muted); }
+  .secondary { color: var(--text-secondary); }
+  .small { font-size: 12px; }
+  .tiles { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 10px; }
+  .tile { background: var(--surface-1); border-radius: 12px; padding: 8px 12px; border: 1px solid var(--border); }
+  .tile .label { font-size: 12px; color: var(--text-secondary); }
+  .tile .value { font-size: 19px; font-weight: 600; margin-top: 2px; }
+  .tile .sub { font-size: 11px; color: var(--text-muted); margin-top: 2px; }
+  .meter { height: 6px; border-radius: 3px; background: #184f95; margin-top: 6px; overflow: hidden; }
+  .meter > span { display: block; height: 100%; background: var(--series-1); border-radius: 3px; }
+
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--text-secondary); margin: 2px 0 4px; }
+  .legend .key { display: inline-block; width: 14px; height: 2px; border-radius: 1px; vertical-align: middle; margin-right: 5px; }
+  .seg { display: flex; gap: 2px; height: 8px; margin: 8px 0 8px; }
+  .seg span { border-radius: 4px; }
+  .seg-legend { display: flex; flex-wrap: wrap; gap: 4px 12px; font-size: 11px; color: var(--text-secondary); }
+  .seg-legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 4px; vertical-align: -0.5px; }
+  .chips { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+  .chip { padding: 5px 10px; border-radius: 99px; font-size: 12px; background: var(--surface-1); border: 1px solid var(--border); color: var(--text-secondary); }
+  .chip.on { background: var(--text-primary); color: #0b0b0b; border-color: transparent; font-weight: 600; }
+
+  /* holdings */
+  .holding { display: grid; grid-template-columns: 1fr 70px 78px; gap: 6px; align-items: center; padding: 10px 0; border-bottom: 1px solid var(--grid); }
+  .holding:last-child { border-bottom: 0; }
+  .sym { font-weight: 600; font-size: 15px; }
+  .name { font-size: 11px; color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .right { text-align: right; }
+  .val { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .chg { font-size: 12px; font-variant-numeric: tabular-nums; }
+  .range { grid-column: 1 / -1; position: relative; height: 16px; margin-top: 2px; }
+  .range .track { position: absolute; top: 7px; left: 0; right: 0; height: 2px; background: var(--axis); border-radius: 1px; }
+  .range .stop, .range .target { position: absolute; top: 3px; width: 2px; height: 10px; border-radius: 1px; }
+  .range .stop { background: var(--critical); }
+  .range .target { background: var(--good); }
+  .range .now { position: absolute; top: 3px; width: 10px; height: 10px; border-radius: 50%; background: var(--series-1); box-shadow: 0 0 0 2px var(--surface-1); transform: translateX(-5px); }
+  .range .lbl { position: absolute; top: 15px; font-size: 9px; color: var(--text-muted); transform: translateX(-50%); white-space: nowrap; }
+
+  /* feed */
+  .event { display: grid; grid-template-columns: 26px 1fr auto; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--grid); align-items: start; }
+  .event:last-child { border-bottom: 0; }
+  .ico { width: 26px; height: 26px; border-radius: 8px; display: grid; place-items: center; font-size: 13px; font-weight: 700; }
+  .ev-title { font-size: 13px; font-weight: 600; }
+  .ev-body { font-size: 12px; color: var(--text-secondary); margin-top: 1px; line-height: 1.35; }
+  .ev-time { font-size: 11px; color: var(--text-muted); white-space: nowrap; }
+  .day-head { font-size: 12px; font-weight: 600; color: var(--text-muted); margin: 6px 0 2px; text-transform: uppercase; letter-spacing: .4px; }
+
+  /* lock screen */
+  .lock { background: linear-gradient(180deg, #14233a 0%, #0b1220 55%, #070a10 100%); }
+  .lock .time { text-align: center; font-size: 82px; font-weight: 600; margin-top: 18px; letter-spacing: -2px; }
+  .lock .date { text-align: center; font-size: 17px; font-weight: 500; color: rgba(255,255,255,.85); }
+  .notif { margin: 0 10px 8px; background: rgba(40,40,44,.78); border-radius: 18px; padding: 10px 12px;
+    backdrop-filter: blur(20px); border: 1px solid rgba(255,255,255,.06); }
+  .notif .top { display: flex; align-items: center; gap: 7px; font-size: 12px; color: rgba(255,255,255,.65); }
+  .notif .app { width: 20px; height: 20px; border-radius: 5px; background: var(--series-1); display: grid; place-items: center; }
+  .notif .app svg { width: 14px; height: 14px; }
+  .notif .t { font-size: 14px; font-weight: 600; margin-top: 5px; }
+  .notif .b { font-size: 13px; color: rgba(255,255,255,.88); margin-top: 1px; line-height: 1.35; }
+  .notif .top .when { margin-left: auto; }
+
+  /* detail */
+  .thesis { font-size: 13px; line-height: 1.45; color: var(--text-primary); }
+  .src { display: flex; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px solid var(--grid); font-size: 12px; }
+  .src:last-child { border-bottom: 0; }
+  .src .badge { font-size: 10px; padding: 1px 6px; border-radius: 4px; background: var(--surface-2); color: var(--text-secondary); border: 1px solid var(--border); white-space: nowrap; }
+  .src .chev { margin-left: auto; color: var(--text-muted); }
+  .kv { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+  .kv div { font-size: 11px; color: var(--text-muted); }
+  .kv b { display: block; font-size: 14px; color: var(--text-primary); font-weight: 600; margin-top: 1px; }
+  .seg-ctrl { display: flex; background: var(--surface-2); border-radius: 8px; padding: 2px; margin: 4px 0 6px; }
+  .seg-ctrl span { flex: 1; text-align: center; font-size: 12px; padding: 4px 0; border-radius: 6px; color: var(--text-secondary); }
+  .seg-ctrl span.on { background: #3a3a37; color: var(--text-primary); font-weight: 600; }
+  .back { color: var(--series-1); font-size: 15px; margin: 4px 0 0; }
+
+  /* plan */
+  .action { padding: 9px 0; border-bottom: 1px solid var(--grid); }
+  .action:last-child { border-bottom: 0; }
+  .action .head { display: flex; align-items: center; gap: 8px; }
+  .tag { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 4px; letter-spacing: .3px; }
+  .conf { margin-left: auto; font-size: 11px; color: var(--text-secondary); }
+  .reason { font-size: 12px; color: var(--text-secondary); margin-top: 3px; line-height: 1.35; }
+
+  /* chart */
+  svg.chart { display: block; width: 100%; overflow: visible; }
+  svg.chart text { font-family: var(--font); font-size: 10px; fill: var(--text-muted); font-variant-numeric: tabular-nums; }
+  .tooltip { position: absolute; pointer-events: none; background: #2c2c2a; border: 1px solid var(--border);
+    border-radius: 8px; padding: 6px 8px; font-size: 11px; color: var(--text-primary); white-space: nowrap; display: none; z-index: 10; }
+  .tooltip .r { display: flex; align-items: center; gap: 6px; }
+  .tooltip i { width: 8px; height: 2px; border-radius: 1px; display: inline-block; }
+  .chart-wrap { position: relative; }
+
+  .notes { max-width: 1500px; margin: 0 auto; padding: 0 28px 48px; color: var(--text-secondary); font-size: 13.5px; line-height: 1.55; }
+  .notes h2 { color: var(--text-primary); font-size: 16px; margin: 18px 0 6px; font-weight: 600; }
+  .notes ul { margin: 0; padding-left: 18px; }
+</style>
+</head>
+<body>
+
+<header class="page">
+  <h1>Swing Trader — iOS app concept</h1>
+  <p>Sample data (paper account, $1,000 budget). Five screens: lock-screen push, Overview, Holdings, a holding's detail,
+     Activity, and Claude's weekly Plan. The app is read-only: it shows what the trader and the risk gate did and never places orders.
+     Charts are interactive in this mockup — drag or hover across them.</p>
+</header>
+
+<div class="row">
+
+  <!-- 1. Lock screen -->
+  <figure class="screen">
+    <div class="phone"><div class="display lock">
+      <div class="island"></div>
+      <div class="status-bar"><span>9:41</span><span>●●● ▮</span></div>
+      <div class="time">10:47</div>
+      <div class="date">Wednesday, December 2</div>
+      <div style="height: 210px"></div>
+      <div class="notif">
+        <div class="top"><span class="app"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/></svg></span>SWING TRADER<span class="when">now</span></div>
+        <div class="t">Loss: XLE −$9.84 (−7.0%)</div>
+        <div class="b">Stop hit at $86.10 and sold 1.4 shares. XLE can't be bought back until Jan 2.</div>
+      </div>
+      <div class="notif">
+        <div class="top"><span class="app"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/></svg></span>SWING TRADER<span class="when">10:15</span></div>
+        <div class="t">Check-in: NVDA</div>
+        <div class="b">New 8-K filing (Results of Operations). Claude kept the position and raised the stop to $168. 1 accepted, 0 rejected · $0.21</div>
+      </div>
+      <div class="notif">
+        <div class="top"><span class="app"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 17l6-6 4 4 8-8"/></svg></span>SWING TRADER<span class="when">Sun 6:04 PM</span></div>
+        <div class="t">Weekly review</div>
+        <div class="b">2 buys, 1 trim, 1 rejected (ungrounded). $1.12 spent this run.</div>
+      </div>
+    </div></div>
+    <figcaption><b>Push notifications</b> (APNs) replace iMessage. Every realized loss, halt, failed sell and check-in arrives as a real alert. Tapping one opens that item in Activity.</figcaption>
+  </figure>
+
+  <!-- 2. Overview -->
+  <figure class="screen">
+    <div class="phone"><div class="display">
+      <div class="island"></div>
+      <div class="status-bar"><span>9:41</span><span>●●● ▮</span></div>
+      <div class="content">
+        <div class="nav-title">Overview</div>
+        <div class="nav-sub">
+          <span class="pill"><span class="dot" style="background:var(--good)"></span>Paper · running</span>
+          <span class="pill">Monitor 10:45 AM</span>
+          <span class="pill">No halts</span>
+        </div>
+        <div class="muted small">Account value</div>
+        <div class="hero">$1,042.18</div>
+        <div class="small" style="margin: 2px 0 10px"><span class="delta-good">▲ $6.40 (+0.62%) today</span> · <span class="secondary">+4.22% since Nov 2</span></div>
+
+        <div class="card">
+          <h3>Return since start vs. holding SPY</h3>
+          <div class="legend"><span><span class="key" style="background:var(--series-1)"></span>Trader</span><span><span class="key" style="background:var(--series-2)"></span>SPY</span></div>
+          <div class="seg-ctrl"><span>1W</span><span class="on">1M</span><span>3M</span><span>All</span></div>
+          <div class="chart-wrap" id="perf-wrap"><svg class="chart" id="perf" height="124"></svg><div class="tooltip" id="perf-tip"></div></div>
+        </div>
+
+        <div class="tiles">
+          <div class="tile"><div class="label">Invested</div><div class="value">$905</div><div class="sub">5 positions · max 6</div></div>
+          <div class="tile"><div class="label">Settled cash</div><div class="value">$137</div><div class="sub">after $10 reserve</div></div>
+          <div class="tile"><div class="label">Claude spend</div><div class="value">$6.20</div><div class="meter"><span style="width:12.4%"></span></div><div class="sub">of $50 this month</div></div>
+          <div class="tile"><div class="label">Buys this week</div><div class="value">3</div><div class="sub">of 10 allowed</div></div>
+        </div>
+
+        <div class="card">
+          <h3>Allocation</h3>
+          <div class="seg" id="alloc"></div>
+          <div class="seg-legend" id="alloc-legend"></div>
+        </div>
+      </div>
+      <div class="tabbar" data-active="0"></div>
+    </div></div>
+    <figcaption><b>Overview</b> answers "am I up, and is it beating SPY?" Both lines are % return from the same start, on one axis. The status pills show whether runs are happening and whether any halt is active.</figcaption>
+  </figure>
+
+  <!-- 3. Holdings -->
+  <figure class="screen">
+    <div class="phone"><div class="display">
+      <div class="island"></div>
+      <div class="status-bar"><span>9:41</span><span>●●● ▮</span></div>
+      <div class="content">
+        <div class="nav-title">Holdings</div>
+        <div class="nav-sub">Sorted by unrealized P&amp;L, losers first</div>
+        <div class="card" id="holdings"></div>
+        <div class="card">
+          <h3>Pending plan entries</h3>
+          <div class="holding" style="grid-template-columns: 1fr auto;">
+            <div><div class="sym">JPM</div><div class="name">Buy up to $245.00 · valid until Dec 5</div></div>
+            <div class="right small secondary">$232 target<br><span class="muted">price $247.10 · waiting</span></div>
+          </div>
+        </div>
+      </div>
+      <div class="tabbar" data-active="1"></div>
+    </div></div>
+    <figcaption><b>Holdings.</b> Each row's small bar shows where the price sits between Claude's stop (red tick) and target (green tick), so you can see at a glance how close each position is to an automatic sell.</figcaption>
+  </figure>
+
+  <!-- 4. Detail -->
+  <figure class="screen">
+    <div class="phone"><div class="display">
+      <div class="island"></div>
+      <div class="status-bar"><span>9:41</span><span>●●● ▮</span></div>
+      <div class="content">
+        <div class="back">‹ Holdings</div>
+        <div style="display:flex; align-items:baseline; gap:8px; margin-top:4px">
+          <div class="nav-title" style="margin:0">MSFT</div><div class="secondary small">Microsoft Corp</div>
+        </div>
+        <div style="font-size:26px; font-weight:600; margin-top:2px">$438.20 <span class="small delta-good">▲ 4.3% on position</span></div>
+        <div class="seg-ctrl"><span>1W</span><span class="on">1M</span><span>3M</span><span>1Y</span></div>
+        <div class="chart-wrap" id="px-wrap"><svg class="chart" id="px" height="150"></svg><div class="tooltip" id="px-tip"></div></div>
+        <div class="card" style="margin-top:8px">
+          <div class="kv">
+            <div>Shares<b>0.4012</b></div>
+            <div>Avg cost<b>$420.05</b></div>
+            <div>Value<b>$175.81</b></div>
+            <div>Stop<b style="color:var(--text-primary)">$396.00</b></div>
+            <div>Target<b>$482.00</b></div>
+            <div>Review by<b>Dec 12</b></div>
+          </div>
+        </div>
+        <div class="card">
+          <h3>Claude's thesis · confidence 0.78</h3>
+          <div class="thesis">Azure growth re-accelerated in the latest 10-Q, and gross margin held at 69% while capex rose. Price reclaimed its 50-day average on rising volume. Risk: AI capex guidance in the next 8-K.</div>
+        </div>
+        <div class="card">
+          <h3>Sources (verified)</h3>
+          <div class="src"><span class="badge">SEC 10-Q</span>Quarterly report, filed Oct 29<span class="chev">›</span></div>
+          <div class="src"><span class="badge">reuters.com</span>Microsoft cloud revenue beats…<span class="chev">›</span></div>
+          <div class="src"><span class="badge">SEC facts</span>Revenue +15% YoY (TTM)<span class="chev">›</span></div>
+        </div>
+      </div>
+      <div class="tabbar" data-active="1"></div>
+    </div></div>
+    <figcaption><b>Holding detail.</b> The price chart marks your average cost, stop and target, with dots on each buy and sell. Below are Claude's reasons and the exact sources the code checked. Tap a source to open it.</figcaption>
+  </figure>
+
+  <!-- 5. Activity -->
+  <figure class="screen">
+    <div class="phone"><div class="display">
+      <div class="island"></div>
+      <div class="status-bar"><span>9:41</span><span>●●● ▮</span></div>
+      <div class="content">
+        <div class="nav-title">Activity</div>
+        <div class="chips"><span class="chip on">All</span><span class="chip">Orders</span><span class="chip">Alerts</span><span class="chip">Check-ins</span><span class="chip">Rejected</span></div>
+        <div class="card" style="padding-top:4px">
+          <div class="day-head">Today</div>
+          <div class="event"><div class="ico" style="background:rgba(208,59,59,.18); color:#e66767">↓</div>
+            <div><div class="ev-title">Sold XLE · stop · −$9.84</div><div class="ev-body">1.4 sh at $86.10 · avg cost $93.13 · no buying back until Jan 2</div></div><div class="ev-time">10:47</div></div>
+          <div class="event"><div class="ico" style="background:rgba(57,135,229,.18); color:var(--series-1)">✦</div>
+            <div><div class="ev-title">Check-in · NVDA</div><div class="ev-body">Trigger: new 8-K. Kept the position; stop $160 → $168. 1 search · $0.21</div></div><div class="ev-time">10:15</div></div>
+          <div class="event"><div class="ico" style="background:rgba(12,163,12,.18); color:var(--good)">↑</div>
+            <div><div class="ev-title">Bought COST · entry</div><div class="ev-body">0.1950 sh at $931.20 (limit $932.00) · $181.58</div></div><div class="ev-time">9:46</div></div>
+          <div class="event"><div class="ico" style="background:rgba(250,178,25,.16); color:var(--warning)">!</div>
+            <div><div class="ev-title">Gate rejected · AMD buy</div><div class="ev-body">Confidence 0.55 below the 0.60 minimum</div></div><div class="ev-time">9:46</div></div>
+          <div class="day-head">Monday</div>
+          <div class="event"><div class="ico" style="background:rgba(12,163,12,.18); color:var(--good)">↑</div>
+            <div><div class="ev-title">Bought NVDA · entry</div><div class="ev-body">1.0900 sh at $182.40 · $198.82</div></div><div class="ev-time">9:45</div></div>
+          <div class="event"><div class="ico" style="background:rgba(137,135,129,.18); color:var(--text-secondary)">⏸</div>
+            <div><div class="ev-title">JPM entry not reached</div><div class="ev-body">Price $247.10 is above the $245.00 limit, so it's not chasing</div></div><div class="ev-time">9:45</div></div>
+        </div>
+      </div>
+      <div class="tabbar" data-active="2"></div>
+    </div></div>
+    <figcaption><b>Activity</b> is the journal in plain English: fills, check-ins, alerts and every gate rejection with its reason. Filter chips narrow it to one kind.</figcaption>
+  </figure>
+
+  <!-- 6. Plan -->
+  <figure class="screen">
+    <div class="phone"><div class="display">
+      <div class="island"></div>
+      <div class="status-bar"><span>9:41</span><span>●●● ▮</span></div>
+      <div class="content">
+        <div class="nav-title">Plan</div>
+        <div class="nav-sub">Weekly review · Sun Nov 29 · $1.12</div>
+        <div class="card">
+          <h3>Market view</h3>
+          <div class="thesis">Breadth improved as rate-cut odds rose after a cooler CPI print. Energy is weak with crude near its 6-month low. Favor quality large caps and avoid adding cyclicals until the next jobs report.</div>
+        </div>
+        <div class="card">
+          <h3>Actions</h3>
+          <div class="action"><div class="head"><span class="tag" style="background:rgba(12,163,12,.2); color:var(--good)">BUY</span><b>COST</b><span class="conf">conf 0.72 · $180</span></div>
+            <div class="reason">Membership-fee growth plus November comps (8-K). Stop $868 · target $1,040</div></div>
+          <div class="action"><div class="head"><span class="tag" style="background:rgba(12,163,12,.2); color:var(--good)">BUY</span><b>JPM</b><span class="conf">conf 0.64 · $232</span></div>
+            <div class="reason">Net interest income guide raised. Buy up to $245 until Dec 5</div></div>
+          <div class="action"><div class="head"><span class="tag" style="background:rgba(57,135,229,.2); color:var(--series-1)">TRIM</span><b>XLE</b><span class="conf">to $90</span></div>
+            <div class="reason">Crude weakness; lower exposure and keep the stop at $86.10</div></div>
+          <div class="action"><div class="head"><span class="tag" style="background:rgba(208,59,59,.2); color:#e66767">REJECTED</span><b>AMD</b><span class="conf">conf 0.55</span></div>
+            <div class="reason">Below 0.60 confidence · 1 source not on the approved list</div></div>
+        </div>
+        <div class="card">
+          <h3>Researching next week</h3>
+          <div class="small secondary">LLY · UNH · AVGO</div>
+        </div>
+      </div>
+      <div class="tabbar" data-active="3"></div>
+    </div></div>
+    <figcaption><b>Plan</b> shows the latest weekly review: Claude's market view, every proposed action with its confidence and size, and anything the code rejected, with the reason.</figcaption>
+  </figure>
+</div>
+
+<section class="notes">
+  <h2>How it would work</h2>
+  <ul>
+    <li><b>A small read-only API on the Mac</b>, reachable only over WireGuard. It serves the journal, plan, ledger and reports the trader already writes. Price history is proxied from Alpaca market data, so keys stay on the Mac and never go on the phone.</li>
+    <li><b>Push:</b> the trader's alert sites (losses, halts, failed sells, check-ins, weekly review) also post to APNs, using your paid developer account and a key that stays on the Mac. The Mac sends outbound to Apple, so it works even when the phone isn't on the VPN.</li>
+    <li><b>Read-only by design.</b> Nothing in the app can place an order or change limits. A kill-switch button could come later, but it would need its own safety design.</li>
+  </ul>
+</section>
+
+<script>
+(() => {
+  // ---------- tab bars ----------
+  const tabs = [
+    ['Overview', '<path d="M3 12l9-8 9 8M5 10v10h14V10"/>'],
+    ['Holdings', '<rect x="4" y="4" width="16" height="16" rx="3"/><path d="M8 15v-3M12 15V9M16 15v-5"/>'],
+    ['Activity', '<path d="M4 12h4l3-7 4 14 3-7h2"/>'],
+    ['Plan', '<path d="M7 4h10v16H7zM10 9h4M10 13h4"/>'],
+  ];
+  document.querySelectorAll('.tabbar').forEach(bar => {
+    const active = +bar.dataset.active;
+    bar.innerHTML = tabs.map(([name, path], i) =>
+      `<div class="tab ${i === active ? 'active' : ''}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${path}</svg>${name}</div>`).join('');
+  });
+
+  // ---------- deterministic sample data ----------
+  function rng(seed) { return () => (seed = (seed * 16807) % 2147483647) / 2147483647; }
+  const r = rng(42);
+  const days = [];
+  for (let d = new Date(2026, 10, 2); d <= new Date(2026, 11, 2); d.setDate(d.getDate() + 1)) {
+    if (d.getDay() !== 0 && d.getDay() !== 6 && !(d.getMonth() === 10 && d.getDate() === 26)) days.push(new Date(d));
+  }
+  // bend a random walk so it ends exactly on a given value (no end-of-series jump)
+  const landOn = (vals, end) => { const off = end - vals.at(-1); return vals.map((v, i) => +(v + off * i / (vals.length - 1)).toFixed(2)); };
+  let a = 0, b = 0;
+  const trader = [], spy = [];
+  days.forEach((d, i) => {
+    if (i > 0) { a += (r() - 0.42) * 0.9; b += (r() - 0.47) * 0.7; }
+    trader.push(+a.toFixed(2)); spy.push(+b.toFixed(2));
+  });
+  const traderL = landOn(trader, 4.22); trader.splice(0, trader.length, ...traderL);
+  const fmtDay = d => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
+
+  // ---------- generic line chart ----------
+  function lineChart({ svgId, tipId, wrapId, x, series, yFmt, refs = [], marks = [], height }) {
+    const svg = document.getElementById(svgId);
+    const W = svg.getBoundingClientRect().width || 315, H = height;
+    const m = { l: 34, r: 34, t: 8, b: 18 };
+    const all = series.flatMap(s => s.values).concat(refs.map(rf => rf.value));
+    let lo = Math.min(...all), hi = Math.max(...all);
+    const pad = (hi - lo) * 0.08; lo -= pad; hi += pad;
+    const step = niceStep((hi - lo) / 4);
+    lo = Math.floor(lo / step) * step; hi = Math.ceil(hi / step) * step;
+    const sx = i => m.l + (i / (x.length - 1)) * (W - m.l - m.r);
+    const sy = v => m.t + (1 - (v - lo) / (hi - lo)) * (H - m.t - m.b);
+    let out = '';
+    for (let v = lo; v <= hi + 1e-9; v += step) {
+      out += `<line x1="${m.l}" x2="${W - m.r}" y1="${sy(v)}" y2="${sy(v)}" stroke="var(--grid)" stroke-width="1"/>`;
+      out += `<text x="${m.l - 6}" y="${sy(v) + 3}" text-anchor="end">${yFmt(v, true)}</text>`;
+    }
+    [0, Math.floor((x.length - 1) / 2), x.length - 1].forEach(i => {
+      out += `<text x="${sx(i)}" y="${H - 4}" text-anchor="${i === 0 ? 'start' : i === x.length - 1 ? 'end' : 'middle'}">${fmtDay(x[i])}</text>`;
+    });
+    refs.forEach(rf => {
+      out += `<line x1="${m.l}" x2="${W - m.r}" y1="${sy(rf.value)}" y2="${sy(rf.value)}" stroke="${rf.color}" stroke-width="1"/>`;
+      out += `<text x="${W - m.r + 4}" y="${sy(rf.value) + 3}" style="fill:var(--text-secondary)">${rf.label}</text>`;
+    });
+    series.forEach(s => {
+      if (s.area) {
+        const p = s.values.map((v, i) => `${sx(i)},${sy(v)}`).join(' ');
+        out += `<polygon points="${m.l},${sy(lo)} ${p} ${sx(x.length - 1)},${sy(lo)}" fill="${s.color}" opacity="0.10"/>`;
+      }
+      out += `<polyline points="${s.values.map((v, i) => `${sx(i)},${sy(v)}`).join(' ')}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+      const li = s.values.length - 1;
+      out += `<circle cx="${sx(li)}" cy="${sy(s.values[li])}" r="4" fill="${s.color}" stroke="var(--surface-1)" stroke-width="2"/>`;
+      if (s.endLabel) out += `<text x="${sx(li) + 7}" y="${sy(s.values[li]) + 3}" style="fill:var(--text-primary); font-weight:600">${s.endLabel}</text>`;
+    });
+    marks.forEach(mk => {
+      out += `<circle cx="${sx(mk.i)}" cy="${sy(mk.v)}" r="4.5" fill="${mk.color}" stroke="var(--page)" stroke-width="2"/>`;
+    });
+    out += `<line id="${svgId}-x" y1="${m.t}" y2="${H - m.b}" stroke="var(--text-muted)" stroke-width="1" visibility="hidden"/>`;
+    out += `<rect x="${m.l}" y="0" width="${W - m.l - m.r}" height="${H}" fill="transparent" id="${svgId}-hit"/>`;
+    svg.innerHTML = out;
+    const hit = document.getElementById(`${svgId}-hit`), cross = document.getElementById(`${svgId}-x`);
+    const tip = document.getElementById(tipId), wrap = document.getElementById(wrapId);
+    const move = ev => {
+      const pt = (ev.touches ? ev.touches[0] : ev);
+      const box = svg.getBoundingClientRect();
+      const px = pt.clientX - box.left;
+      const i = Math.max(0, Math.min(x.length - 1, Math.round((px - m.l) / (W - m.l - m.r) * (x.length - 1))));
+      cross.setAttribute('x1', sx(i)); cross.setAttribute('x2', sx(i)); cross.setAttribute('visibility', 'visible');
+      tip.innerHTML = `<div class="muted" style="margin-bottom:2px">${fmtDay(x[i])}</div>` +
+        series.map(s => `<div class="r"><i style="background:${s.color}"></i>${s.name}<b style="margin-left:auto;padding-left:8px">${yFmt(s.values[i])}</b></div>`).join('');
+      tip.style.display = 'block';
+      const left = Math.min(sx(i) + 8, W - tip.offsetWidth);
+      tip.style.left = `${left}px`; tip.style.top = `0px`;
+    };
+    hit.addEventListener('mousemove', move); hit.addEventListener('touchmove', move, { passive: true });
+    hit.addEventListener('mouseleave', () => { tip.style.display = 'none'; cross.setAttribute('visibility', 'hidden'); });
+  }
+  function niceStep(raw) {
+    const p = Math.pow(10, Math.floor(Math.log10(raw)));
+    const n = raw / p;
+    return (n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10) * p;
+  }
+
+  // Overview performance chart (% return, one axis)
+  lineChart({
+    svgId: 'perf', tipId: 'perf-tip', wrapId: 'perf-wrap', x: days, height: 124,
+    series: [
+      { name: 'Trader', values: trader, color: 'var(--series-1)', area: true, endLabel: `+${trader.at(-1).toFixed(1)}%` },
+      { name: 'SPY', values: spy, color: 'var(--series-2)', endLabel: `${spy.at(-1) >= 0 ? '+' : ''}${spy.at(-1).toFixed(1)}%` },
+    ],
+    yFmt: (v, axis) => axis ? `${v > 0 ? '+' : ''}${+v.toFixed(1)}%` : `${v >= 0 ? '+' : ''}${v.toFixed(2)}%`,
+  });
+
+  // MSFT price chart with cost / stop / target
+  const r2 = rng(7);
+  let p = 416; const px = [];
+  days.forEach((d, i) => { if (i) p += (r2() - 0.4) * 5.2; px.push(+p.toFixed(2)); });
+  const pxL = landOn(px, 438.20); px.splice(0, px.length, ...pxL);
+  lineChart({
+    svgId: 'px', tipId: 'px-tip', wrapId: 'px-wrap', x: days, height: 150,
+    series: [{ name: 'MSFT', values: px, color: 'var(--series-1)', area: true }],
+    refs: [
+      { value: 482, label: 'Target', color: 'var(--good)' },
+      { value: 420.05, label: 'Cost', color: 'var(--axis)' },
+      { value: 396, label: 'Stop', color: 'var(--critical)' },
+    ],
+    marks: [{ i: 2, v: px[2], color: 'var(--good)' }],
+    yFmt: (v, axis) => axis ? `$${Math.round(v)}` : `$${v.toFixed(2)}`,
+  });
+
+  // Allocation (thin segmented bar + legend)
+  const alloc = [
+    ['SPY', 218.4, 'var(--series-1)'], ['NVDA', 198.8, 'var(--series-2)'], ['COST', 181.6, 'var(--series-3)'],
+    ['MSFT', 175.8, 'var(--series-4)'], ['XLE', 131.0, 'var(--series-5)'], ['Cash', 136.6, '#4a4a46'],
+  ];
+  const tot = alloc.reduce((s, x) => s + x[1], 0);
+  document.getElementById('alloc').innerHTML = alloc.map(([n, v, c]) =>
+    `<span title="${n}: $${v.toFixed(2)} (${(v / tot * 100).toFixed(0)}%)" style="flex:${v}; background:${c}"></span>`).join('');
+  document.getElementById('alloc-legend').innerHTML = alloc.map(([n, v, c]) =>
+    `<span><i style="background:${c}"></i>${n} ${(v / tot * 100).toFixed(0)}%</span>`).join('');
+
+  // Holdings list (losers first) with stop—price—target range
+  const holdings = [
+    { s: 'XLE', n: 'Energy Select Sector SPDR', v: 131.0, chg: -4.9, stop: 86.1, price: 89.10, target: 104 },
+    { s: 'SPY', n: 'SPDR S&P 500 ETF', v: 218.4, chg: 1.2, stop: 588, price: 606.70, target: 655 },
+    { s: 'COST', n: 'Costco Wholesale', v: 181.6, chg: 0.3, stop: 868, price: 933.90, target: 1040 },
+    { s: 'MSFT', n: 'Microsoft Corp', v: 175.8, chg: 4.3, stop: 396, price: 438.20, target: 482 },
+    { s: 'NVDA', n: 'NVIDIA Corp', v: 198.8, chg: 6.8, stop: 168, price: 194.80, target: 215 },
+  ];
+  document.getElementById('holdings').innerHTML = holdings.map(h => {
+    const pct = (h.price - h.stop) / (h.target - h.stop) * 100;
+    return `<div class="holding">
+      <div><div class="sym">${h.s}</div><div class="name">${h.n}</div></div>
+      <div class="right val">$${h.v.toFixed(0)}</div>
+      <div class="right chg ${h.chg < 0 ? 'delta-bad' : 'delta-good'}">${h.chg < 0 ? '▼' : '▲'} ${Math.abs(h.chg).toFixed(1)}%</div>
+      <div class="range"><div class="track"></div>
+        <div class="stop" style="left:0"></div><div class="target" style="left:calc(100% - 2px)"></div>
+        <div class="now" style="left:${Math.max(0, Math.min(100, pct))}%"></div>
+        <div class="lbl" style="left:0; transform:none">stop $${h.stop.toFixed(2)}</div>
+        <div class="lbl" style="right:0; left:auto; transform:none">target $${h.target.toFixed(2)}</div>
+      </div>
+    </div>`;
+  }).join('');
+})();
+</script>
+</body>
+</html>
