@@ -1,3 +1,4 @@
+import UserNotifications
 import XCTest
 @testable import SwingTrader
 
@@ -145,5 +146,45 @@ final class PushTests: XCTestCase {
         XCTAssertEqual(registerCalls, 2)
         await push.appBecameActive()
         XCTAssertEqual(registerCalls, 2)
+    }
+
+    // MARK: Settings "Push" row
+
+    func testPushStatusMapping() {
+        XCTAssertEqual(PushStatus(authorization: .authorized, registered: true), .registered)
+        XCTAssertEqual(PushStatus(authorization: .provisional, registered: true), .registered)
+        XCTAssertEqual(PushStatus(authorization: .ephemeral, registered: true), .registered)
+        XCTAssertEqual(PushStatus(authorization: .authorized, registered: false), .notYetRegistered)
+        XCTAssertEqual(PushStatus(authorization: .notDetermined, registered: false), .notYetRegistered)
+        XCTAssertEqual(PushStatus(authorization: .notDetermined, registered: true), .notYetRegistered)
+        XCTAssertEqual(PushStatus(authorization: .denied, registered: true), .notificationsOff)
+        XCTAssertEqual(PushStatus(authorization: .denied, registered: false), .notificationsOff)
+        XCTAssertEqual(
+            [PushStatus.registered, .notificationsOff, .notYetRegistered].map(\.text),
+            ["Registered", "Notifications off", "Not yet registered"])
+        XCTAssertNil(PushStatus.registered.footer)
+        XCTAssertNotNil(PushStatus.notificationsOff.footer)
+    }
+
+    func testIsRegisteredFollowsTheSettledMarker() async {
+        let push = makeManager()
+        XCTAssertFalse(push.isRegistered, "no token yet")
+        results = [false]
+        await push.didRegister(tokenData: Data([4, 5]))
+        XCTAssertFalse(push.isRegistered, "the POST failed")
+        await push.appBecameActive()
+        XCTAssertTrue(push.isRegistered)
+
+        server = "http://b"
+        XCTAssertFalse(push.isRegistered, "a new server hasn't learned the device yet")
+        await push.settingsChanged()
+        XCTAssertTrue(push.isRegistered)
+
+        // Next launch with the same token: registered from the stored marker, without a POST.
+        let next = makeManager()
+        let before = posts.count
+        await next.didRegister(tokenData: Data([4, 5]))
+        XCTAssertTrue(next.isRegistered)
+        XCTAssertEqual(posts.count, before)
     }
 }

@@ -8,7 +8,9 @@ struct SettingsView: View {
     let onChanged: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
     @State private var confirmDisconnect = false
+    @State private var pushStatus: PushStatus?
 
     private var startingCapital: String {
         Formatters.wholeCurrency(state.overview?.sleeve.startingCapitalUsd ?? 1000)
@@ -32,6 +34,13 @@ struct SettingsView: View {
                 }
 
                 Section {
+                    LabeledContent("Push", value: pushStatus?.text ?? "Checking…")
+                        .accessibilityIdentifier("pushStatus")
+                } footer: {
+                    if let footer = pushStatus?.footer { Text(footer) }
+                }
+
+                Section {
                     LabeledContent("Paper account", value: Formatters.currency(state.overview?.paperAccountEquity))
                         .monospacedDigit()
                 } footer: {
@@ -50,7 +59,10 @@ struct SettingsView: View {
                 Section {
                     Button("Disconnect from this Mac", role: .destructive) { confirmDisconnect = true }
                 } footer: {
-                    Text("Removes the address, the token and the saved data from this phone.")
+                    Text("Removes the address, the token and the saved data from this phone. Push alerts keep "
+                        + "arriving until this phone is removed from the Mac's devices file "
+                        + "(~/.config/notify/apns-devices.json) or the app is deleted; the server has no way "
+                        + "to remove a device, by design.")
                 }
             }
             .scrollContentBackground(.hidden)
@@ -61,6 +73,11 @@ struct SettingsView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Done") { dismiss() }
                 }
+            }
+            .task { pushStatus = await PushStatus.current() }
+            .onChange(of: scenePhase) { _, phase in
+                // Back from iOS Settings, where notifications may have been turned on or off.
+                if phase == .active { Task { pushStatus = await PushStatus.current() } }
             }
             .confirmationDialog("Disconnect from this Mac?", isPresented: $confirmDisconnect) {
                 Button("Disconnect", role: .destructive) {

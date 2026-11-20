@@ -106,6 +106,12 @@ final class PushManager {
         await syncIfNeeded()
     }
 
+    /// True once this launch's device token has been posted to the saved server (or was posted on an earlier launch).
+    var isRegistered: Bool {
+        guard let marker else { return false }
+        return settledMarker == marker
+    }
+
     private var marker: String? {
         token.map { "\($0)|\(environment.rawValue)|\(server() ?? "")" }
     }
@@ -124,5 +130,52 @@ final class PushManager {
             defaults.set(marker, forKey: Self.markerKey)
             settledMarker = marker
         }
+    }
+}
+
+/// The Settings "Push" row: whether alerts can reach this phone.
+enum PushStatus: Equatable, Sendable {
+    case registered
+    case notificationsOff
+    case notYetRegistered
+
+    /// Notifications turned off in iOS Settings wins; otherwise registered once the server has this device's token.
+    init(authorization: UNAuthorizationStatus, registered: Bool) {
+        switch authorization {
+        case .denied:
+            self = .notificationsOff
+        case .authorized, .provisional, .ephemeral:
+            self = registered ? .registered : .notYetRegistered
+        case .notDetermined:
+            self = .notYetRegistered
+        @unknown default:
+            self = registered ? .registered : .notYetRegistered
+        }
+    }
+
+    var text: String {
+        switch self {
+        case .registered: "Registered"
+        case .notificationsOff: "Notifications off"
+        case .notYetRegistered: "Not yet registered"
+        }
+    }
+
+    var footer: String? {
+        switch self {
+        case .registered:
+            nil
+        case .notificationsOff:
+            "Alerts can't show. Turn on notifications in iOS Settings → Apps → Swing Trader."
+        case .notYetRegistered:
+            "The app sends its push token to the trader when it can reach it. Open the app on WireGuard."
+        }
+    }
+
+    /// Reads the OS authorization and the push manager's registration.
+    @MainActor
+    static func current(_ manager: PushManager = .shared) async -> PushStatus {
+        let settings = await UNUserNotificationCenter.current().notificationSettings()
+        return PushStatus(authorization: settings.authorizationStatus, registered: manager.isRegistered)
     }
 }
