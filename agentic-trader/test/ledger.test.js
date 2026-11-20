@@ -255,3 +255,25 @@ test('break-even sell with float noise is not a loss', async () => {
   assert.equal(result.losses.length, 0);
   assert.equal(notes.length, 0);
 });
+
+test('cooldown from a loss during corrupt loss-sales is kept pending and merged after repair', async () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'cost-basis.json'), JSON.stringify({NVDA: {qty: 1, avgCost: 100}}));
+  fs.writeFileSync(path.join(dir, 'loss-sales.json'), '{garbage');
+  await run([fill()], {dir});
+  const pending = JSON.parse(fs.readFileSync(path.join(dir, 'cost-basis.json'))).pendingCooldowns;
+  assert.deepEqual(pending, {NVDA: '2026-12-17'});
+  fs.writeFileSync(path.join(dir, 'loss-sales.json'), '{}');
+  await run([], {dir});
+  assert.deepEqual(loadCooldowns(dir), {NVDA: '2026-12-17'});
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'cost-basis.json'))).pendingCooldowns, {});
+});
+
+test('corrupt or half-new cost-basis.json throws instead of becoming an empty book', async () => {
+  for(const text of ['null', '[]', '5', '{"book": {}}', '{"applied": {}}', '{garbage']) {
+    const dir = tmpDir();
+    fs.writeFileSync(path.join(dir, 'cost-basis.json'), text);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(run([fill()], {dir}), text);
+  }
+});

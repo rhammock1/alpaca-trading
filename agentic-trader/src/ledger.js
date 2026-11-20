@@ -70,23 +70,45 @@ function isValidFill(fill) {
 }
 
 /**
- * @description Loads the cost-basis state, migrating the old flat shape ({SYMBOL: {qty, avgCost}}).
- * @param {string} stateDir
- * @param {Object} legacySeen - old fills-seen.json contents (activity ids were stored as `act:<id>`)
- * @returns {{book: Object, applied: Object, invalid: Object}}
+ * @description Applied-activity set derived from the old fills-seen.json (`act:<id>` keys).
+ * @param {Object} legacySeen
+ * @returns {Object}
  */
-function loadLedgerState(stateDir, legacySeen) {
-  const raw = readJsonState(path.join(stateDir, 'cost-basis.json'), null);
-  if(raw && raw.book && typeof raw.book === 'object' && raw.applied && typeof raw.applied === 'object') {
-    return {book: raw.book, applied: raw.applied, invalid: raw.invalid || {}};
-  }
+function legacyApplied(legacySeen) {
   const applied = {};
   for(const k of Object.keys(legacySeen)) {
     if(k.startsWith('act:')) {
       applied[k] = true;
     }
   }
-  return {book: raw || {}, applied, invalid: {}};
+  return applied;
+}
+
+/**
+ * @description Loads the cost-basis state, migrating the old flat shape ({SYMBOL: {qty, avgCost}}).
+ * @param {string} stateDir
+ * @param {Object} legacySeen - old fills-seen.json contents (activity ids were stored as `act:<id>`)
+ * @returns {{book: Object, applied: Object, invalid: Object, pendingCooldowns: Object}}
+ * @throws {Error} when the file is corrupt
+ */
+function loadLedgerState(stateDir, legacySeen) {
+  const raw = readJsonState(path.join(stateDir, 'cost-basis.json'), null);
+  const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
+  if(raw === null && !fs.existsSync(path.join(stateDir, 'cost-basis.json'))) {
+    return {book: {}, applied: legacyApplied(legacySeen), invalid: {}, pendingCooldowns: {}};
+  }
+  if(!isObj(raw)) {
+    throw new Error('cost-basis.json is corrupt (not an object)');
+  }
+  if(['book', 'applied', 'invalid', 'pendingCooldowns'].some(k => k in raw)) {
+    if(!isObj(raw.book) || !isObj(raw.applied) || (raw.invalid !== undefined && !isObj(raw.invalid))
+      || (raw.pendingCooldowns !== undefined && !isObj(raw.pendingCooldowns))) {
+      throw new Error('cost-basis.json is corrupt (partial or malformed new shape)');
+    }
+    return {book: raw.book, applied: raw.applied, invalid: raw.invalid || {}, pendingCooldowns: raw.pendingCooldowns || {}};
+  }
+  // Old flat shape: {SYMBOL: {qty, avgCost}}.
+  return {book: raw, applied: legacyApplied(legacySeen), invalid: {}, pendingCooldowns: {}};
 }
 
 /**
@@ -137,6 +159,16 @@ function loadCooldowns(stateDir) {
   } catch(err) {
     return null;
   }
+}
+
+/**
+ * @description Returns the later of two YYYY-MM-DD dates (either may be undefined).
+ * @param {(string|undefined)} a
+ * @param {string} b
+ * @returns {string}
+ */
+function laterDate(a, b) {
+  return a && a > b ? a : b;
 }
 
 /**
@@ -216,7 +248,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
   // legacy order-level `fill` journal records.
   const state = loadLedgerState(stateDir, seen);
   let {book} = state;
-  const {applied, invalid} = state;
+  const {applied, invalid, pendingCooldowns} = state;
   const cooldowns = loadCooldowns(stateDir);
   let newFills = await journalOrderFills(broker, journal, seen);
   const losses = [];
@@ -252,9 +284,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
       if(r.pnlUsd < 0) {
         journal.write('realized_loss', {...r, kind, orderId: f.order_id});
         const until = addDays(etDate(new Date(f.transaction_time)), limits.lossRebuyCooldownDays);
-        if(cooldowns && (!cooldowns[f.symbol] || cooldowns[f.symbol] < until)) {
-          cooldowns[f.symbol] = until;
-        }
+        pendingCooldowns[f.symbol] = laterDate(pendingCooldowns[f.symbol], until);
         losses.push({...r, kind, cooldownUntil: until});
         // Notifications are at-least-once: a crash before the state write below replays the fill and re-alerts.
         notify(
@@ -265,14 +295,24 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
     }
   }
 
-  // Cooldowns first (idempotent: same fill => same date, later date wins), then the single atomic basis+applied write.
-  if(losses.length && cooldowns === null) {
-    journal.write('loss_sales_unreadable', {losses: losses.map(l => ({symbol: l.symbol, until: l.cooldownUntil}))});
-    notify('Trader: loss-sales.json is unreadable, cooldowns not recorded. Buys stay blocked until fixed.', {title: 'Trader'});
-  } else if(losses.length) {
+  // Cooldowns ride inside the atomic cost-basis write as pendingCooldowns, then are merged into loss-sales.json
+  // whenever that file is readable (idempotent: same dates, later wins). If it is corrupt they stay pending, so a
+  // repaired file picks them up on the next reconcile.
+  let pending = pendingCooldowns;
+  if(Object.keys(pending).length && cooldowns === null) {
+    if(losses.length) {
+      journal.write('loss_sales_unreadable', {pending});
+      notify('Trader: loss-sales.json is unreadable, cooldowns pending. Buys stay blocked until fixed.', {title: 'Trader'});
+    }
+  } else if(Object.keys(pending).length) {
+    for(const [sym, day] of Object.entries(pending)) {
+      cooldowns[sym] = laterDate(cooldowns[sym], day);
+    }
+    // Write loss-sales first; a crash before the cost-basis write below just re-merges the same dates.
     writeJsonState(path.join(stateDir, 'loss-sales.json'), cooldowns);
+    pending = {};
   }
-  writeJsonState(path.join(stateDir, 'cost-basis.json'), {book, applied, invalid});
+  writeJsonState(path.join(stateDir, 'cost-basis.json'), {book, applied, invalid, pendingCooldowns: pending});
   writeJsonState(seenFile, seen);
   return {newFills, losses};
 }
