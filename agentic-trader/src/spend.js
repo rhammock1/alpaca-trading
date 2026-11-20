@@ -21,6 +21,13 @@ const PRICES = Object.freeze({
 });
 const UNKNOWN_PRICE = [10, 50];
 
+// Web search server tool: $10 per 1,000 searches, billed on top of tokens (confirmed 2026-11-19 against the Claude
+// API pricing docs). Web fetch has no per-request fee; its fetched content is billed as input tokens.
+const WEB_SEARCH_USD_PER_REQUEST = 0.01;
+// Worst-case input tokens a single search result set / fetched document adds, for the pre-call cap check.
+const WORST_CASE_TOKENS_PER_SEARCH = 4000;
+const WORST_CASE_TOKENS_PER_FETCH = 20000;
+
 /**
  * @description Price pair for a model id (conservative fallback for unknown ids).
  * @param {string} model
@@ -31,7 +38,18 @@ function priceFor(model) {
 }
 
 /**
- * @description Cost in USD of one response's usage, priced at the more expensive of the models involved.
+ * @description Number of web searches billed in a response's usage.
+ * @param {Object} usage
+ * @returns {number}
+ */
+function webSearchesOf(usage) {
+  const n = usage && usage.server_tool_use && usage.server_tool_use.web_search_requests;
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+/**
+ * @description Cost in USD of one response's usage (tokens priced at the more expensive of the models involved,
+ * plus web search fees).
  * @param {Object} usage
  * @param {string[]} models
  * @returns {number}
@@ -42,7 +60,8 @@ function costOf(usage, models) {
   const output = usage.output_tokens || 0;
   const cacheWrite = usage.cache_creation_input_tokens || 0;
   const cacheRead = usage.cache_read_input_tokens || 0;
-  return ((input * inP) + (cacheWrite * inP * 1.25) + (cacheRead * inP * 0.1) + (output * outP)) / 1e6;
+  const tokens = ((input * inP) + (cacheWrite * inP * 1.25) + (cacheRead * inP * 0.1) + (output * outP)) / 1e6;
+  return tokens + (webSearchesOf(usage) * WEB_SEARCH_USD_PER_REQUEST);
 }
 
 class SpendTracker {
@@ -93,8 +112,11 @@ class SpendTracker {
     const s = this.read();
     s.totalUsd = Number((s.totalUsd + cost).toFixed(6));
     s.calls += 1;
-    s.inputTokens = (s.inputTokens || 0) + (usage.input_tokens || 0) + (usage.cache_creation_input_tokens || 0) + (usage.cache_read_input_tokens || 0);
+    const inputTokens = (usage.input_tokens || 0) + (usage.cache_creation_input_tokens || 0)
+      + (usage.cache_read_input_tokens || 0);
+    s.inputTokens = (s.inputTokens || 0) + inputTokens;
     s.outputTokens = (s.outputTokens || 0) + (usage.output_tokens || 0);
+    s.webSearchRequests = (s.webSearchRequests || 0) + webSearchesOf(usage);
     const tmp = `${this.file()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
     fs.renameSync(tmp, this.file());
@@ -103,17 +125,22 @@ class SpendTracker {
 }
 
 /**
- * @description Worst-case cost of a request before sending it.
+ * @description Worst-case cost of a request before sending it, including every allowed web search and fetch.
  * @param {string} model
  * @param {number} estInputTokens
  * @param {number} maxTokens
+ * @param {Object} [web]
+ * @param {number} [web.searches] - web_search max_uses
+ * @param {number} [web.fetches] - web_fetch max_uses
  * @returns {number}
  */
-function worstCaseCost(model, estInputTokens, maxTokens) {
+function worstCaseCost(model, estInputTokens, maxTokens, {searches = 0, fetches = 0} = {}) {
   const [inP, outP] = priceFor(model);
   // Server-side fallbacks may run a second model; budget the conservative price for the whole call.
   const [uIn, uOut] = UNKNOWN_PRICE;
-  return ((estInputTokens * Math.max(inP, uIn / 2)) + (maxTokens * Math.max(outP, uOut / 2))) / 1e6;
+  const input = estInputTokens + (searches * WORST_CASE_TOKENS_PER_SEARCH) + (fetches * WORST_CASE_TOKENS_PER_FETCH);
+  const tokens = ((input * Math.max(inP, uIn / 2)) + (maxTokens * Math.max(outP, uOut / 2))) / 1e6;
+  return tokens + (searches * WEB_SEARCH_USD_PER_REQUEST);
 }
 
-module.exports = {SpendTracker, costOf, worstCaseCost, priceFor};
+module.exports = {SpendTracker, costOf, worstCaseCost, priceFor, WEB_SEARCH_USD_PER_REQUEST};
