@@ -44,12 +44,13 @@ const TODAY = etDate();
  */
 class TestBroker extends FixtureBroker {
   /**
-   * @param {Object} o Options: positions, prices, prevClose {sym: n}, assets {sym: partial asset}.
+   * @param {Object} o Options: positions, prices, prevClose {sym: n}, assets {sym: partial asset}, account overrides.
    */
-  constructor({positions = [], prices = {}, prevClose = {}, assets = {}} = {}) {
+  constructor({positions = [], prices = {}, prevClose = {}, assets = {}, account = {}} = {}) {
     super({
       positions,
       prices,
+      account,
       clock: {is_open: true, next_close: new Date(Date.now() + (5 * 3600e3)).toISOString()},
     });
     this.prevClose = prevClose;
@@ -483,12 +484,104 @@ test('drawdown halt: buys rejected, stop exit still submitted', async () => {
   assert.ok(rej.some(e => e.intent.symbol === 'NVDA' && e.reasons.some(r => /drawdown halt/.test(r))), JSON.stringify(rej));
 });
 
+/**
+ * @description Writes a ledger (cost-basis.json) with a started sleeve and the given book.
+ * @param {string} stateDir State directory.
+ * @param {Object} book {SYMBOL: {qty, avgCost}}.
+ * @param {Object} [sleeve] Sleeve overrides.
+ */
+function writeLedger(stateDir, book, sleeve = {}) {
+  fs.writeFileSync(path.join(stateDir, 'cost-basis.json'), JSON.stringify({
+    book,
+    applied: {},
+    invalid: {},
+    pendingCooldowns: {},
+    sleeve: {startDate: TODAY, startingCapitalUsd: 1000, realizedPnlUsd: 0, realizedUnknown: false, ...sleeve},
+  }));
+}
+
+test('drawdown measured on sleeve', async () => {
+  const account = {equity: '418000', last_equity: '418000', cash: '400000'};
+  const mk = price => new TestBroker({positions: [position('NVDA', 5, 180, price)], prices: {NVDA: price, XOM: 110}, account});
+  const {dirs, deps, notes} = setup({broker: mk(180)});
+  writeLedger(dirs.stateDir, {NVDA: {qty: 5, avgCost: 180}});
+  await runMonitor({dirs, deps});
+  const hwmFile = path.join(dirs.stateDir, 'equity-hwm.json');
+  assert.equal(JSON.parse(fs.readFileSync(hwmFile, 'utf8')).hwm, 1000, 'hwm is sleeve equity, not account equity');
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'drawdown-halt.json')));
+
+  deps.broker = mk(148); // sleeve equity 100 cash + 740 = 840: a 16% drop; account equity unchanged
+  await runMonitor({dirs, deps});
+  assert.ok(fs.existsSync(path.join(dirs.stateDir, 'drawdown-halt.json')), 'drawdown halt is active');
+  assert.equal(JSON.parse(fs.readFileSync(hwmFile, 'utf8')).hwm, 1000);
+  const halt = events(dirs.logDir).find(e => e.event === 'drawdown_halt');
+  assert.equal(halt.equity, 840);
+
+  deps.broker = mk(148);
+  writePlan(dirs.stateDir, [hold('NVDA', 100, 300), buy('XOM', 111, 50)]);
+  await runMonitor({dirs, deps});
+  assert.equal(notes.filter(n => /^Drawdown halt/.test(n.message)).length, 1, JSON.stringify(notes));
+  assert.equal(deps.broker.submitted.length, 0);
+  const rej = events(dirs.logDir).filter(e => e.event === 'gate_rejected');
+  assert.ok(rej.some(e => e.intent.symbol === 'XOM' && e.reasons.some(r => /drawdown halt/.test(r))), JSON.stringify(rej));
+});
+
+test('position without book entry blocks buys only', async () => {
+  const broker = new TestBroker({positions: [position('MSFT', 3, 400, 390)], prices: {MSFT: 390, NVDA: 180}});
+  const {dirs, deps} = setup({broker});
+  writePlan(dirs.stateDir, [hold('MSFT', 395, 500), buy('NVDA', 185, 300)]);
+  const res = await runMonitor({dirs, deps});
+  assert.deepEqual(broker.submitted.map(o => [o.symbol, o.side, o.kind]), [['MSFT', 'sell', 'stop']]);
+  assert.equal(res.submitted, 1);
+  const ev = events(dirs.logDir);
+  const rej = ev.filter(e => e.event === 'gate_rejected');
+  assert.ok(rej.some(e => e.intent.symbol === 'NVDA' && e.reasons.some(r => /sleeve unknown/.test(r))), JSON.stringify(rej));
+  const skipped = ev.filter(e => e.event === 'hwm_skipped_sleeve_unknown');
+  assert.equal(skipped.length, 1);
+  assert.match(skipped[0].reasons.join(' '), /MSFT has no cost-basis entry/);
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'equity-hwm.json')), 'an unknown sleeve never seeds the hwm');
+});
+
+test('unknown sleeve with an existing high-water mark halts buys without moving the mark', async () => {
+  const broker = new TestBroker({positions: [position('MSFT', 3, 400, 390)], prices: {MSFT: 390, NVDA: 180}});
+  const {dirs, deps} = setup({broker});
+  fs.writeFileSync(path.join(dirs.stateDir, 'equity-hwm.json'), JSON.stringify({hwm: 1000}));
+  writePlan(dirs.stateDir, [buy('NVDA', 185, 300)]);
+  await runMonitor({dirs, deps});
+  assert.equal(broker.submitted.length, 0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'equity-hwm.json'), 'utf8')).hwm, 1000);
+  const rej = events(dirs.logDir).filter(e => e.event === 'gate_rejected');
+  assert.ok(rej.some(e => e.reasons.some(r => /drawdown halt active/.test(r))), JSON.stringify(rej));
+  assert.ok(rej.some(e => e.reasons.some(r => /sleeve unknown/.test(r))), JSON.stringify(rej));
+});
+
+test('buildSnapshot attaches the sleeve; unreadable ledger state makes it unknown', async () => {
+  const {buildSnapshot} = require('../src/cycle'); // eslint-disable-line global-require
+  const limits = makeLimits();
+  const stateDir = tmp();
+  const logDir = tmp();
+  const broker = new TestBroker({positions: [position('MSFT', 3, 400, 420)], prices: {MSFT: 420}});
+  const journal = {write: () => {}};
+  const opts = {symbols: [], accountGuard: {reasons: []}, journal, stateDir, logDir, persistHalt: false};
+  let snap = await buildSnapshot(broker, limits, opts);
+  assert.equal(snap.sleeve.known, false);
+  assert.match(snap.sleeve.reasons.join(' '), /sleeve not started/);
+  writeLedger(stateDir, {MSFT: {qty: 3, avgCost: 400}}, {realizedPnlUsd: 25});
+  snap = await buildSnapshot(broker, limits, opts);
+  assert.deepEqual(snap.sleeve, {known: true, reasons: [], cashUsd: -175, equityUsd: 1085});
+  assert.equal(snap.drawdownHaltActive, false);
+  fs.writeFileSync(path.join(stateDir, 'cost-basis.json'), '{not json');
+  snap = await buildSnapshot(broker, limits, opts);
+  assert.deepEqual(snap.sleeve, {known: false, reasons: ['sleeve state unreadable'], cashUsd: null, equityUsd: null});
+});
+
 test('dry-run never calls submitOrder', async () => {
   const broker = new TestBroker({positions: [position('MSFT', 1, 400, 390)], prices: {MSFT: 390, NVDA: 180}});
   broker.submitOrder = async () => {
     throw new Error('submitOrder must not be called in dry-run');
   };
   const {dirs, deps} = setup({broker});
+  writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 400}}); // dry runs don't reconcile, so the sleeve is seeded
   const planPath = writePlan(dirs.stateDir, [hold('MSFT', 395, 500), buy('NVDA', 185, 300)]);
   const before = fs.readFileSync(planPath, 'utf8');
   const res = await runMonitor({dryRun: true, dirs, deps});

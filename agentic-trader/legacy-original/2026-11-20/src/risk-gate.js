@@ -1,0 +1,669 @@
+/*
+ * DETERMINISTIC RISK GATE (v2)
+ *
+ * Every order the system submits must come out of evaluate(). Plans (written by Claude) are turned into
+ * "intents" by code; this module decides, using plain code, frozen limits and a broker snapshot built by code
+ * (never by the LLM), whether each intent becomes an order.
+ *
+ * Allowed:
+ *   - BUY  of an eligible (see eligibility.js), active, tradable US equity/ETF, limit order, regular hours, paid
+ *          only from estimated settled, non-margin cash, within all budget limits. Fractional quantity (at most
+ *          4 decimals) only when limits.allowFractional and the asset is fractionable; otherwise whole shares.
+ *          Position size is scaled by confidence (maxPositionUsdFor).
+ *   - SELL of shares already held long, up to min(qty, qty_available), at most 9 decimals (Alpaca's maximum, so a
+ *          full exit leaves no dust). qty_available and the bought-today list must be known. No eligibility or
+ *          confidence check: we must always be able to exit a position we hold.
+ * Rejected: everything else (shorting, options, crypto, margin, notional orders, market orders, extended hours,
+ *          unknown fields, malformed values...).
+ *
+ * Halts are split in two:
+ *   - haltReasons: everything stops (kill switch, account guard, stale snapshot, market closed/near close,
+ *     settled cash unknown, positions/orders unknown, disallowed positions).
+ *   - buyHaltReasons: buys are rejected, sells continue (daily loss, sticky daily halt, drawdown halt,
+ *     day P&L unknown, orders-today unknown, or any buy-only snapshot field missing).
+ *
+ * Approved orders are frozen objects registered in a private WeakSet. The broker refuses any order
+ * object that isGateApproved() does not recognise, so the only path to the order API goes through here.
+ */
+
+const {SYMBOL_RE} = require('./limits');
+const {eligibilityReasons} = require('./eligibility');
+
+const approvedRegistry = new WeakSet();
+
+const ALLOWED_INTENT_KEYS = new Set(['symbol', 'side', 'qty', 'limit_price', 'kind', 'plan_entry_id', 'confidence', 'rationale']);
+const REQUIRED_INTENT_KEYS = ['symbol', 'side', 'qty', 'limit_price', 'kind', 'plan_entry_id', 'rationale'];
+const BUY_KINDS = new Set(['entry', 'add']);
+const SELL_KINDS = new Set(['trim', 'exit', 'stop', 'target']);
+const OPTION_SYMBOL_RE = /^[A-Z]{1,6}\d{6}[CP]\d{8}$/;
+const CRYPTO_HINT_RE = /\/|^(BTC|ETH|SOL|DOGE|LTC|XRP|USDT|USDC|AVAX|SHIB|ADA)(USD|USDT|USDC)?$|(USD|USDT|USDC)$/;
+const SHORT_SIDES = new Set(['short', 'sell_short', 'short_sell', 'sellshort', 'sell short']);
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const MAX_PRICE = 1000000;
+const MAX_PLAN_ENTRY_ID_LENGTH = 100;
+const CLIENT_ORDER_ID_MAX = 48;
+// Tolerance for float noise in dollar cap comparisons (far below a cent).
+const EPS = 1e-6;
+
+/**
+ * @description True if obj was produced by this gate's evaluate() in this process.
+ * @param {Object} obj Candidate order object.
+ * @returns {boolean} Whether it is a registered gate approval.
+ */
+function isGateApproved(obj) {
+  return !!obj && typeof obj === 'object' && approvedRegistry.has(obj);
+}
+
+/**
+ * @description Rounds a buy price DOWN to the cent (never makes a buy more expensive).
+ * @param {number} x Price.
+ * @returns {number} Rounded price.
+ */
+const floorCents = x => Math.floor((x * 100) + 1e-9) / 100;
+
+/**
+ * @description Rounds a sell price UP to the cent (never makes a sell cheaper).
+ * @param {number} x Price.
+ * @returns {number} Rounded price.
+ */
+const ceilCents = x => Math.ceil((x * 100) - 1e-9) / 100;
+
+// Maximum qty decimal places per side: buys 4, sells 9 (Alpaca's maximum, so a whole fractional position can exit).
+const QTY_DECIMALS = Object.freeze({buy: 4, sell: 9});
+
+/**
+ * @description True when qty is a finite number with at most `dp` decimal places. Never rounds the qty itself.
+ * @param {*} qty Quantity.
+ * @param {number} dp Maximum decimal places.
+ * @returns {boolean} Whether the quantity has at most dp decimals.
+ */
+function hasAtMostDecimals(qty, dp) {
+  const scale = 10 ** dp;
+  return typeof qty === 'number' && Number.isFinite(qty) && Math.round(qty * scale) / scale === qty;
+}
+
+/**
+ * @description Parses a numeric string/number from the broker. Returns NaN on garbage.
+ * @param {*} v Raw value.
+ * @returns {number} Parsed number or NaN.
+ */
+function num(v) {
+  if(typeof v === 'number') {
+    return v;
+  }
+  if(typeof v === 'string' && v.trim() !== '') {
+    return Number(v);
+  }
+  return NaN;
+}
+
+/**
+ * @description True for a plain (non-array) object.
+ * @param {*} v Value.
+ * @returns {boolean} Whether v is a plain object.
+ */
+const isPlainObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
+
+/**
+ * @description Own-property lookup that never reads the prototype chain.
+ * @param {Object} obj Container.
+ * @param {string} key Key.
+ * @returns {*} Value or undefined.
+ */
+const own = (obj, key) => (isPlainObject(obj) && Object.prototype.hasOwnProperty.call(obj, key) ? obj[key] : undefined);
+
+/**
+ * @description Maximum position size in USD for a given confidence:
+ *   maxPositionPctOfBudget x maxDeployedCapitalUsd x clamp((confidence - 0.5) / 0.4, 0.25, 1).
+ * @param {number} confidence 0..1.
+ * @param {Object} limits Frozen limits.
+ * @returns {number} Maximum position value in USD (0 for a non-finite confidence).
+ */
+function maxPositionUsdFor(confidence, limits) {
+  if(typeof confidence !== 'number' || !Number.isFinite(confidence)) {
+    return 0;
+  }
+  const scale = Math.min(Math.max((confidence - 0.5) / 0.4, 0.25), 1);
+  return limits.maxPositionPctOfBudget * limits.maxDeployedCapitalUsd * scale;
+}
+
+/**
+ * @description Builds the client order id: swg-<cycleId>-<kind>-<index>, at most 48 chars. Non-alphanumerics are
+ *   stripped from cycleId so the kind is always the third dash-separated segment; cycleId is truncated (not the kind).
+ * @param {string} cycleId Cycle id.
+ * @param {string} kind Intent kind.
+ * @param {number} index Intent index in the batch.
+ * @returns {string} Client order id.
+ */
+function buildClientOrderId(cycleId, kind, index) {
+  const suffix = `-${kind}-${index}`;
+  const clean = String(cycleId).replace(/[^A-Za-z0-9]/g, '') || 'cycle';
+  return `swg-${clean.slice(0, CLIENT_ORDER_ID_MAX - 4 - suffix.length)}${suffix}`.slice(0, CLIENT_ORDER_ID_MAX);
+}
+
+/**
+ * @description Checks that apply to the whole batch. Any reason here halts every intent, sells included.
+ * @param {Object} snapshot Broker snapshot.
+ * @param {Object} limits Frozen limits.
+ * @param {Date} now Current time.
+ * @returns {string[]} halt reasons
+ */
+function batchHaltReasons(snapshot, limits, now) {
+  const reasons = [];
+  if(!isPlainObject(snapshot)) {
+    return ['missing broker snapshot'];
+  }
+  if(snapshot.killSwitchActive !== false) {
+    reasons.push('kill switch active (or kill-switch state unknown)');
+  }
+  if(!snapshot.accountGuard || snapshot.accountGuard.ok !== true) {
+    const why = snapshot.accountGuard && Array.isArray(snapshot.accountGuard.reasons) ? snapshot.accountGuard.reasons.join('; ') : 'not run';
+    reasons.push(`account checks failed: ${why}`);
+  }
+  const takenAt = Date.parse(snapshot.takenAt);
+  const snapshotAgeSec = (now.getTime() - takenAt) / 1000;
+  if(!Number.isFinite(takenAt) || snapshotAgeSec > limits.maxSnapshotAgeSeconds || takenAt > now.getTime() + 5000) {
+    reasons.push('broker snapshot is stale or has an invalid timestamp');
+  }
+  const {clock} = snapshot;
+  if(!clock || clock.is_open !== true) {
+    reasons.push('market is not open (regular hours only)');
+  } else {
+    const nextClose = Date.parse(clock.next_close);
+    if(!Number.isFinite(nextClose)) {
+      reasons.push('market close time unknown');
+    } else if((nextClose - now.getTime()) / 60000 < limits.noNewOrdersMinutesBeforeClose) {
+      reasons.push(`within ${limits.noNewOrdersMinutesBeforeClose} minutes of market close`);
+    }
+  }
+  const settled = num(snapshot.settledCashUsd);
+  if(!Number.isFinite(settled) || settled < 0) {
+    reasons.push('settled cash unknown or negative');
+  }
+  if(!Array.isArray(snapshot.positions) || !Array.isArray(snapshot.openOrders)) {
+    reasons.push('positions or open orders unknown');
+  }
+  return reasons;
+}
+
+/**
+ * @description Checks that halt buys only (sells continue). Missing buy-only state fails closed here.
+ * @param {Object} snapshot Broker snapshot (already passed batchHaltReasons).
+ * @param {Object} limits Frozen limits.
+ * @returns {string[]} buy-halt reasons
+ */
+function buyHaltReasonsFor(snapshot, limits) {
+  const reasons = [];
+  if(snapshot.dailyHaltActive !== false) {
+    reasons.push('trading halted for the day (daily loss limit) or halt state unknown');
+  }
+  const dayPnl = num(snapshot.dayPnlUsd);
+  if(!Number.isFinite(dayPnl)) {
+    reasons.push('day P&L unknown');
+  } else if(dayPnl <= -limits.dailyLossLimitUsd) {
+    reasons.push(`daily loss limit reached (day P&L ${dayPnl.toFixed(2)} <= -${limits.dailyLossLimitUsd})`);
+  }
+  if(snapshot.drawdownHaltActive !== false) {
+    reasons.push('drawdown halt active (or drawdown state unknown); run cli.js resume after review');
+  }
+  const ordersToday = num(snapshot.ordersSubmittedToday);
+  if(!Number.isInteger(ordersToday) || ordersToday < 0) {
+    reasons.push('orders-submitted-today count unknown');
+  }
+  const week = snapshot.buySymbolsThisWeek;
+  if(!Array.isArray(week) || !week.every(s => typeof s === 'string')) {
+    reasons.push('buy symbols this week unknown');
+  }
+  if(!isPlainObject(snapshot.lossCooldownUntil)) {
+    reasons.push('loss cooldown state unknown');
+  }
+  if(!isPlainObject(snapshot.avgDollarVolume20d)) {
+    reasons.push('average dollar volume data unknown');
+  }
+  if(typeof snapshot.todayEtDate !== 'string' || !DATE_RE.test(snapshot.todayEtDate)) {
+    reasons.push('today\'s ET date unknown');
+  }
+  return reasons;
+}
+
+/**
+ * @description Shape validation of one intent. No coercion: wrong types are rejected.
+ * @param {*} p Raw intent.
+ * @returns {string[]} reasons
+ */
+function shapeReasons(p) {
+  if(!isPlainObject(p)) {
+    return ['malformed intent: not an object'];
+  }
+  const reasons = [];
+  for(const k of Object.getOwnPropertyNames(p)) {
+    if(!ALLOWED_INTENT_KEYS.has(k)) {
+      reasons.push(`malformed intent: unexpected field "${String(k).slice(0, 40)}" (order type/class/margin/etc. are not controllable)`);
+    }
+  }
+  if(Object.getPrototypeOf(p) !== Object.prototype && Object.getPrototypeOf(p) !== null) {
+    reasons.push('malformed intent: unexpected prototype');
+  }
+  for(const k of REQUIRED_INTENT_KEYS) {
+    if(!Object.prototype.hasOwnProperty.call(p, k)) {
+      reasons.push(`malformed intent: missing "${k}"`);
+    }
+  }
+  if(reasons.length) {
+    return reasons;
+  }
+
+  const {symbol, side, qty, kind} = p;
+  const limitPrice = p.limit_price;
+
+  if(typeof side !== 'string') {
+    reasons.push('malformed intent: side must be a string');
+  } else if(SHORT_SIDES.has(side.toLowerCase())) {
+    reasons.push('shorting is not allowed');
+  } else if(side !== 'buy' && side !== 'sell') {
+    reasons.push(`unsupported side "${side.slice(0, 20)}" (only "buy" or "sell")`);
+  }
+
+  if(typeof kind !== 'string' || (!BUY_KINDS.has(kind) && !SELL_KINDS.has(kind))) {
+    reasons.push(`malformed intent: unsupported kind "${String(kind).slice(0, 20)}"`);
+  } else if(side === 'buy' && !BUY_KINDS.has(kind)) {
+    reasons.push(`malformed intent: kind "${kind}" is not a buy kind`);
+  } else if(side === 'sell' && !SELL_KINDS.has(kind)) {
+    reasons.push(`malformed intent: kind "${kind}" is not a sell kind`);
+  }
+
+  if(typeof symbol !== 'string') {
+    reasons.push('malformed intent: symbol must be a string');
+  } else if(OPTION_SYMBOL_RE.test(symbol)) {
+    reasons.push('options are not allowed');
+  } else if(CRYPTO_HINT_RE.test(symbol)) {
+    reasons.push('crypto is not allowed');
+  } else if(!SYMBOL_RE.test(symbol)) {
+    reasons.push(`invalid symbol "${symbol.slice(0, 20)}" (plain uppercase US equity symbols only)`);
+  }
+
+  if(typeof qty !== 'number' || !Number.isFinite(qty)) {
+    reasons.push('malformed intent: qty must be a finite number');
+  } else if(qty <= 0) {
+    reasons.push('qty must be positive');
+  } else {
+    const dp = side === 'sell' ? QTY_DECIMALS.sell : QTY_DECIMALS.buy;
+    if(!hasAtMostDecimals(qty, dp)) {
+      reasons.push(`qty ${qty} has more than ${dp} decimal places`);
+    }
+  }
+
+  if(typeof limitPrice !== 'number' || !Number.isFinite(limitPrice)) {
+    reasons.push('malformed intent: limit_price must be a finite number');
+  } else if(limitPrice <= 0) {
+    reasons.push('limit_price must be positive');
+  } else if(limitPrice > MAX_PRICE) {
+    reasons.push('limit_price is implausibly large');
+  }
+
+  if(typeof p.plan_entry_id !== 'string' || p.plan_entry_id === '' || p.plan_entry_id.length > MAX_PLAN_ENTRY_ID_LENGTH) {
+    reasons.push(`malformed intent: plan_entry_id must be a non-empty string of at most ${MAX_PLAN_ENTRY_ID_LENGTH} chars`);
+  }
+  if(typeof p.rationale !== 'string') {
+    reasons.push('malformed intent: rationale must be a string');
+  }
+
+  const hasConfidence = Object.prototype.hasOwnProperty.call(p, 'confidence') && p.confidence !== undefined;
+  if(hasConfidence) {
+    if(typeof p.confidence !== 'number' || !Number.isFinite(p.confidence)) {
+      reasons.push('malformed intent: confidence must be a number');
+    } else if(p.confidence < 0 || p.confidence > 1) {
+      reasons.push('malformed intent: confidence must be between 0 and 1');
+    }
+  } else if(side === 'buy') {
+    reasons.push('malformed intent: confidence is required for buys');
+  }
+  return reasons;
+}
+
+/**
+ * @description Builds the per-batch accounting state from the snapshot.
+ * @param {Object} snapshot Broker snapshot.
+ * @returns {Object} state
+ */
+function initialState(snapshot) {
+  const positions = new Map();
+  let longMarketValue = 0;
+  const badPositions = [];
+  for(const pos of snapshot.positions) {
+    const qty = pos ? num(pos.qty) : NaN;
+    const mv = pos ? num(pos.market_value) : NaN;
+    if(!pos || typeof pos.symbol !== 'string' || !Number.isFinite(qty) || !Number.isFinite(mv)) {
+      badPositions.push('unparseable position');
+    } else {
+      if(qty < 0 || pos.side === 'short' || mv < 0) {
+        badPositions.push(`short position in ${pos.symbol}`);
+      }
+      if(pos.asset_class && pos.asset_class !== 'us_equity') {
+        badPositions.push(`non-equity position ${pos.symbol} (${pos.asset_class})`);
+      }
+      if(positions.has(pos.symbol)) {
+        badPositions.push(`duplicate position rows for ${pos.symbol}`);
+      }
+      longMarketValue += Math.max(mv, 0);
+      positions.set(pos.symbol, pos);
+    }
+  }
+  const openBuyNotionalBySymbol = new Map();
+  const openOrderSymbols = new Set();
+  let openBuyNotional = 0;
+  for(const o of snapshot.openOrders) {
+    if(!o || typeof o.symbol !== 'string') {
+      badPositions.push('unparseable open order');
+    } else {
+      openOrderSymbols.add(o.symbol);
+      // Fail closed: anything that is not explicitly a sell is counted as a buy.
+      if(o.side !== 'sell') {
+        // Remaining unfilled quantity at its limit price (or the conservative notional if no limit).
+        const remaining = Math.max(num(o.qty) - (num(o.filled_qty) || 0), 0);
+        const px = num(o.limit_price);
+        const notional = Number.isFinite(px) && Number.isFinite(remaining) ? remaining * px : num(o.notional);
+        const n = Number.isFinite(notional) ? notional : Infinity;
+        openBuyNotional += n;
+        openBuyNotionalBySymbol.set(o.symbol, (openBuyNotionalBySymbol.get(o.symbol) || 0) + n);
+      }
+    }
+  }
+  const ordersToday = num(snapshot.ordersSubmittedToday);
+  const week = Array.isArray(snapshot.buySymbolsThisWeek) ? snapshot.buySymbolsThisWeek : [];
+  return {
+    positions,
+    badPositions,
+    deployed: longMarketValue + openBuyNotional,
+    openBuyNotionalBySymbol,
+    openOrderSymbols,
+    cashRemaining: num(snapshot.settledCashUsd),
+    // Unknown count halts buys (buyHaltReasons). Sells are exempt from maxOrdersPerDay but still counted.
+    ordersSoFar: Number.isInteger(ordersToday) && ordersToday >= 0 ? ordersToday : 0,
+    symbolsInBatch: new Set(),
+    newPositionsInBatch: 0,
+    buySymbolsThisWeek: new Set(week),
+    newWeeklySymbolsInBatch: new Set(),
+    // null = unknown: sells fail closed (sellReasons); buys do not depend on it.
+    boughtToday: Array.isArray(snapshot.symbolsBoughtToday) ? new Set(snapshot.symbolsBoughtToday) : null,
+  };
+}
+
+/**
+ * @description Reasons from the reference quote for a symbol.
+ * @param {Object} snapshot Broker snapshot.
+ * @param {string} symbol Symbol.
+ * @param {Object} limits Frozen limits.
+ * @param {Date} now Current time.
+ * @returns {{ref: number, reasons: string[]}} reference price and reasons
+ */
+function quoteCheck(snapshot, symbol, limits, now) {
+  const reasons = [];
+  const quote = own(snapshot.quotes, symbol);
+  const ref = quote ? num(quote.price) : NaN;
+  const quoteTs = quote ? Date.parse(quote.timestamp) : NaN;
+  if(!Number.isFinite(ref) || ref <= 0) {
+    reasons.push('no reference price');
+  } else if(!Number.isFinite(quoteTs) || (now.getTime() - quoteTs) / 1000 > limits.maxQuoteAgeSeconds) {
+    reasons.push('reference price is stale');
+  } else if(quoteTs > now.getTime() + 5000) {
+    reasons.push('reference price timestamp is in the future');
+  }
+  return {ref, reasons};
+}
+
+/**
+ * @description Buy-specific reasons (eligibility, confidence, sizing, cash, caps, cooldown).
+ * @param {Object} ctx {p, asset, ref, qty, notional, snapshot, limits, state}
+ * @returns {string[]} reasons
+ */
+function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state}) {
+  const reasons = [];
+  const {symbol, confidence} = p;
+  if(asset) {
+    if(typeof asset.name !== 'string') {
+      reasons.push('asset name unknown (needed for the leveraged/inverse check)');
+    }
+    if(typeof asset.fractionable !== 'boolean') {
+      reasons.push('asset fractionable flag unknown');
+    }
+    if(Number.isFinite(ref) && ref > 0) {
+      const adv = own(snapshot.avgDollarVolume20d, symbol);
+      reasons.push(...eligibilityReasons({symbol, asset, price: ref, avgDollarVolume20d: adv}, limits));
+    }
+    const fractionalOk = limits.allowFractional === true && asset.fractionable === true;
+    if(!fractionalOk && !Number.isInteger(qty)) {
+      reasons.push('whole shares only for this buy (fractional disabled or asset not fractionable)');
+    }
+  }
+  if(!(confidence >= limits.minConfidenceForBuy)) {
+    reasons.push(`confidence ${confidence} below minConfidenceForBuy ${limits.minConfidenceForBuy}`);
+  }
+  if(!Number.isFinite(notional) || notional > limits.maxNotionalPerOrderUsd + EPS) {
+    reasons.push(`notional ${notional.toFixed(2)} exceeds maxNotionalPerOrderUsd ${limits.maxNotionalPerOrderUsd}`);
+  }
+  if(!(notional >= limits.minOrderNotionalUsd - EPS)) {
+    reasons.push(`notional ${notional.toFixed(2)} below minOrderNotionalUsd ${limits.minOrderNotionalUsd}`);
+  }
+  const spendable = state.cashRemaining - limits.cashReserveUsd;
+  if(!(notional <= spendable + EPS)) {
+    reasons.push(`notional ${notional.toFixed(2)} exceeds settled cash available ${Math.max(spendable, 0).toFixed(2)} (after reserve)`);
+  }
+  if(!(state.deployed + notional <= limits.maxDeployedCapitalUsd + EPS)) {
+    reasons.push(`would deploy ${(state.deployed + notional).toFixed(2)} > maxDeployedCapitalUsd ${limits.maxDeployedCapitalUsd}`);
+  }
+  const held = state.positions.get(symbol);
+  const existing = (held ? Math.max(num(held.market_value), 0) : 0) + (state.openBuyNotionalBySymbol.get(symbol) || 0);
+  const maxPos = maxPositionUsdFor(confidence, limits);
+  if(!(existing + notional <= maxPos + EPS)) {
+    reasons.push(`position would be ${(existing + notional).toFixed(2)} > ${maxPos.toFixed(2)} allowed at confidence ${confidence}`);
+  }
+  if(!held && state.positions.size + state.newPositionsInBatch >= limits.maxOpenPositions) {
+    reasons.push(`maxOpenPositions (${limits.maxOpenPositions}) reached`);
+  }
+  if(!state.buySymbolsThisWeek.has(symbol)
+    && !(state.buySymbolsThisWeek.size + state.newWeeklySymbolsInBatch.size < limits.maxNewBuysPerWeek)) {
+    reasons.push(`maxNewBuysPerWeek (${limits.maxNewBuysPerWeek}) reached`);
+  }
+  const cooldowns = snapshot.lossCooldownUntil;
+  if(isPlainObject(cooldowns) && Object.prototype.hasOwnProperty.call(cooldowns, symbol)) {
+    const until = cooldowns[symbol];
+    if(typeof until !== 'string' || !DATE_RE.test(until)) {
+      reasons.push(`loss cooldown state for ${symbol} is invalid`);
+    } else if(until > snapshot.todayEtDate) {
+      reasons.push(`loss rebuy cooldown until ${until}`);
+    }
+  }
+  return reasons;
+}
+
+/**
+ * @description Sell-specific reasons (held, available qty, fractional rule, same-day sell).
+ * @param {Object} ctx {symbol, qty, asset, limits, state}
+ * @returns {string[]} reasons
+ */
+function sellReasons({symbol, qty, asset, limits, state}) {
+  const reasons = [];
+  const held = state.positions.get(symbol);
+  if(held) {
+    const heldQty = num(held.qty);
+    const avail = num(held.qty_available);
+    if(held.side && held.side !== 'long') {
+      reasons.push('position is not long');
+    }
+    if(Number.isFinite(avail)) {
+      const available = Math.min(avail, heldQty);
+      if(!(qty <= available)) {
+        reasons.push(`sell qty ${qty} exceeds held available ${Math.max(available, 0)}`);
+      }
+    } else {
+      reasons.push('position qty_available unknown');
+    }
+    const positionFractional = !Number.isInteger(heldQty);
+    const assetFractional = limits.allowFractional === true && !!asset && asset.fractionable === true;
+    const fractionalOk = positionFractional || assetFractional;
+    if(!fractionalOk && !Number.isInteger(qty)) {
+      reasons.push('whole shares only for this sell (whole-share position of a non-fractionable asset)');
+    }
+  } else {
+    reasons.push('cannot sell a symbol that is not held (no shorting)');
+  }
+  if(state.boughtToday === null) {
+    reasons.push('bought-today state unknown');
+  } else if(limits.blockSameDaySells && state.boughtToday.has(symbol)) {
+    reasons.push('shares bought today cannot be sold today (day-trade / PDT avoidance)');
+  }
+  return reasons;
+}
+
+/**
+ * @description Evaluates intents against the limits and a code-built broker snapshot.
+ * @param {*} input Expected {intents: [...]}, treated as fully untrusted.
+ * @param {Object} snapshot Built by code from the broker.
+ * @param {Object} limits Frozen limits from limits.js.
+ * @param {Object} [opts] Options.
+ * @param {Date} [opts.now] Current time.
+ * @param {string} [opts.cycleId] Cycle id (used in clientOrderId).
+ * @returns {{approved: Object[], rejected: Object[], haltReasons: string[], buyHaltReasons: string[]}} result
+ */
+function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle'} = {}) {
+  const approved = [];
+  const rejected = [];
+
+  if(!limits || !Object.isFrozen(limits)) {
+    throw new Error('risk gate requires frozen, validated limits');
+  }
+
+  if(!isPlainObject(input) || !Array.isArray(input.intents)) {
+    return {
+      approved,
+      rejected: [{intent: input, reasons: ['malformed output: expected an object with an "intents" array']}],
+      haltReasons: [],
+      buyHaltReasons: [],
+    };
+  }
+  const {intents} = input;
+
+  const haltReasons = batchHaltReasons(snapshot, limits, now);
+  if(haltReasons.length) {
+    return {approved, rejected: intents.map(p => ({intent: p, reasons: ['batch halted', ...haltReasons]})), haltReasons, buyHaltReasons: []};
+  }
+
+  const state = initialState(snapshot);
+  if(state.badPositions.length) {
+    const reasons = [`account holds disallowed positions: ${state.badPositions.join(', ')}`];
+    return {approved, rejected: intents.map(p => ({intent: p, reasons: ['batch halted', ...reasons]})), haltReasons: reasons, buyHaltReasons: []};
+  }
+  const buyHaltReasons = buyHaltReasonsFor(snapshot, limits);
+
+  intents.forEach((p, index) => {
+    if(index >= limits.maxProposalsPerCycle) {
+      rejected.push({intent: p, reasons: [`more than maxProposalsPerCycle (${limits.maxProposalsPerCycle}) intents`]});
+      return;
+    }
+    const reasons = shapeReasons(p);
+    if(reasons.length) {
+      rejected.push({intent: p, reasons});
+      return;
+    }
+    const {symbol, side, qty, kind} = p;
+    if(side === 'buy' && buyHaltReasons.length) {
+      rejected.push({intent: p, reasons: ['buys halted', ...buyHaltReasons]});
+      return;
+    }
+
+    if(state.symbolsInBatch.has(symbol)) {
+      reasons.push('duplicate symbol in this cycle');
+    }
+    if(state.openOrderSymbols.has(symbol)) {
+      reasons.push('an open order already exists for this symbol');
+    }
+    // Sells (stops, targets, exits, trims) are never blocked by the daily order cap; they still count toward it.
+    if(side === 'buy' && state.ordersSoFar >= limits.maxOrdersPerDay) {
+      reasons.push(`maxOrdersPerDay (${limits.maxOrdersPerDay}) reached`);
+    }
+
+    const asset = own(snapshot.assets, symbol) || null;
+    if(!isPlainObject(asset)) {
+      reasons.push('asset metadata unavailable');
+    } else if(asset.tradable !== true) {
+      reasons.push('asset is not tradable');
+    }
+
+    const {ref, reasons: quoteReasons} = quoteCheck(snapshot, symbol, limits, now);
+    reasons.push(...quoteReasons);
+
+    let limitPrice = side === 'buy' ? floorCents(p.limit_price) : ceilCents(p.limit_price);
+    if(limitPrice <= 0) {
+      reasons.push('limit_price rounds to zero');
+    }
+    if(Number.isFinite(ref) && ref > 0) {
+      if(side === 'buy' && limitPrice > ref * (1 + limits.maxLimitDeviationPct)) {
+        reasons.push(`buy limit ${limitPrice} more than ${limits.maxLimitDeviationPct * 100}% above reference ${ref}`);
+      }
+      if(side === 'sell' && limitPrice < ref * (1 - limits.maxLimitDeviationPct)) {
+        reasons.push(`sell limit ${limitPrice} more than ${limits.maxLimitDeviationPct * 100}% below reference ${ref}`);
+      }
+    }
+    limitPrice = Number(limitPrice.toFixed(2));
+    const notional = qty * limitPrice;
+
+    const assetOrNull = isPlainObject(asset) ? asset : null;
+    if(side === 'buy') {
+      const ctx = {p, asset: assetOrNull, ref, qty, notional, snapshot, limits, state};
+      reasons.push(...buyReasons(ctx));
+    } else {
+      const ctx = {symbol, qty, asset: assetOrNull, limits, state};
+      reasons.push(...sellReasons(ctx));
+    }
+
+    if(reasons.length) {
+      rejected.push({intent: p, reasons});
+      return;
+    }
+
+    const order = Object.freeze({
+      symbol,
+      side,
+      qty,
+      limitPrice,
+      notional: Number(notional.toFixed(2)),
+      type: 'limit',
+      timeInForce: 'day',
+      extendedHours: false,
+      referencePrice: ref,
+      clientOrderId: buildClientOrderId(cycleId, kind, index),
+      kind,
+      planEntryId: p.plan_entry_id,
+      rationale: p.rationale.slice(0, 2000),
+    });
+    approvedRegistry.add(order);
+    approved.push(order);
+
+    state.symbolsInBatch.add(symbol);
+    state.ordersSoFar += 1;
+    if(side === 'buy') {
+      state.cashRemaining -= notional;
+      state.deployed += notional;
+      if(!state.positions.has(symbol)) {
+        state.newPositionsInBatch += 1;
+      }
+      if(!state.buySymbolsThisWeek.has(symbol)) {
+        state.newWeeklySymbolsInBatch.add(symbol);
+      }
+    }
+  });
+
+  return {approved, rejected, haltReasons: [], buyHaltReasons};
+}
+
+module.exports = {
+  evaluate,
+  isGateApproved,
+  shapeReasons,
+  maxPositionUsdFor,
+  buildClientOrderId,
+  hasAtMostDecimals,
+  QTY_DECIMALS,
+  OPTION_SYMBOL_RE,
+};

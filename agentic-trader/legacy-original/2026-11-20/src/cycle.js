@@ -1,0 +1,307 @@
+/*
+ * Shared trading-run plumbing for the monitor (src/monitor.js) and the weekly review (src/review.js):
+ * the code-built broker snapshot the risk gate evaluates, and the one-at-a-time submission of gate-approved orders.
+ * The legacy single "cycle" (LLM proposals every run) was replaced by the monitor in Task 12.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const {loadLimits} = require('./limits');
+const {checkAccount, estimateSettledCash} = require('./account-guard');
+const {reconcileFillsAndLedger, loadCooldowns} = require('./ledger');
+const {computeFeatures} = require('./features');
+const {sendNotification} = require('./notify');
+const {readJournal, redactClip} = require('./journal');
+const {etDate, etMidnight} = require('./time');
+const {KILL_SWITCH_PATH, STATE_DIR, LOG_DIR, AGENT_CONFIG_PATH} = require('./paths');
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+// A run lasting longer than this submits nothing. Monitor runs are 30 minutes apart; a normal run (including a
+// check-in) takes a few minutes, so this only trips on a hung or wedged run.
+const CYCLE_DEADLINE_MS = 12 * 60 * 1000;
+// Calendar days of bars fetched for the 20-trading-day average dollar volume (45 days always holds >= 20 sessions).
+const ADV_BARS_DAYS = 45;
+
+/**
+ * @description Loads the (non-safety) agent config.
+ * @returns {Object}
+ */
+function loadAgentConfig() {
+  return JSON.parse(fs.readFileSync(AGENT_CONFIG_PATH, 'utf8'));
+}
+
+/**
+ * @param {string} day
+ * @returns {string}
+ */
+const haltFile = (day, stateDir = STATE_DIR) => path.join(stateDir, `halt-${day}.json`);
+
+/**
+ * @description Marks today as halted (daily loss limit). Sticky for the rest of the ET day.
+ * @param {string} reason
+ */
+function writeDailyHalt(reason, stateDir = STATE_DIR) {
+  fs.mkdirSync(stateDir, {recursive: true});
+  fs.writeFileSync(haltFile(etDate(), stateDir), JSON.stringify({reason, at: new Date().toISOString()}));
+}
+
+/**
+ * @description Monday 00:00 ET of the ET week containing `now`.
+ * @param {Date} now Clock reading.
+ * @returns {Date} instant
+ */
+function etWeekStart(now) {
+  const day = etDate(now);
+  const noon = new Date(`${day}T12:00:00.000Z`);
+  const back = (noon.getUTCDay() + 6) % 7; // Monday -> 0 ... Sunday -> 6
+  noon.setUTCDate(noon.getUTCDate() - back);
+  return etMidnight(noon);
+}
+
+/**
+ * @description Drawdown halt state read from stored files only (never writes, never notifies): active when
+ *   state/drawdown-halt.json exists, when the stored high-water mark or the equity is unreadable, or when equity is at or below
+ *   hwm x (1 - drawdownHaltPct). Used by dry runs and for the fresh pre-gate snapshot.
+ * @param {string} stateDir State directory.
+ * @param {*} equity Account equity.
+ * @param {Object} limits Frozen limits.
+ * @returns {boolean} whether buys must be halted for drawdown
+ */
+function readDrawdownState(stateDir, equity, limits) {
+  if(fs.existsSync(path.join(stateDir, 'drawdown-halt.json'))) {
+    return true;
+  }
+  const hwmFile = path.join(stateDir, 'equity-hwm.json');
+  if(!fs.existsSync(hwmFile)) {
+    return false;
+  }
+  let hwm;
+  try {
+    ({hwm} = JSON.parse(fs.readFileSync(hwmFile, 'utf8')));
+  } catch(err) {
+    return true;
+  }
+  const eq = typeof equity === 'string' && equity.trim() === '' ? NaN : Number(equity);
+  if(!Number.isFinite(hwm) || hwm <= 0 || !Number.isFinite(eq)) {
+    return true; // unknown high-water mark or equity: fail closed for buys
+  }
+  return eq <= hwm * (1 - limits.drawdownHaltPct);
+}
+
+/**
+ * @description 20-day average dollar volume per symbol from recent daily bars. A failed fetch is journaled and
+ *   yields no values (buys of those symbols then fail eligibility: fail closed).
+ * @param {Object} broker Broker with getDailyBars.
+ * @param {string[]} symbols Symbols.
+ * @param {Date} now Clock reading.
+ * @param {Object} journal Journal.
+ * @returns {Promise<Object<string, number>>} symbol -> average dollar volume
+ */
+async function avgDollarVolumes(broker, symbols, now, journal) {
+  const out = {};
+  if(!symbols.length) {
+    return out;
+  }
+  try {
+    const bars = await broker.getDailyBars(symbols, new Date(now.getTime() - (ADV_BARS_DAYS * DAY_MS)));
+    for(const s of symbols) {
+      const adv = computeFeatures((bars || {})[s] || []).avgDollarVolume20d;
+      if(Number.isFinite(adv)) {
+        out[s] = adv;
+      }
+    }
+  } catch(err) {
+    journal.write('context_error', {source: 'bars_adv', error: err.message});
+  }
+  return out;
+}
+
+/**
+ * @description Builds the broker snapshot the risk gate evaluates against. Code only, no LLM input.
+ *   Adds the swing-trader fields: drawdownHaltActive (read-only from stored state; the monitor replaces it with
+ *   updateHighWaterMark's result in paper mode), buySymbolsThisWeek (buy orders created since Monday 00:00 ET),
+ *   lossCooldownUntil (loadCooldowns; null passes through so buys fail closed), avgDollarVolume20d, assets[s].name,
+ *   todayEtDate, and dailyHaltNew (true only when this call wrote today's daily-loss halt file).
+ * @param {Object} broker Broker.
+ * @param {Object} limits Frozen limits.
+ * @param {Object} opts Options.
+ * @param {string[]} opts.symbols Extra symbols to quote (plan symbols); held symbols are always included.
+ * @param {Object} opts.accountGuard {reasons}.
+ * @param {Object} opts.journal Journal.
+ * @param {string} [opts.stateDir] State directory.
+ * @param {string} [opts.logDir] Journal directory.
+ * @param {boolean} [opts.persistHalt] Write the sticky daily-loss halt file (false in dry runs).
+ * @param {string} [opts.killSwitchPath] Kill switch path (tests only).
+ * @returns {Promise<Object>} snapshot
+ */
+async function buildSnapshot(broker, limits, {
+  symbols, accountGuard, journal, stateDir = STATE_DIR, logDir = LOG_DIR, persistHalt = true,
+  killSwitchPath = KILL_SWITCH_PATH,
+}) {
+  const now = new Date();
+  const today = etDate(now);
+  const [clock, account, positions, openOrders, ordersThisWeek, fills] = await Promise.all([
+    broker.getClock(),
+    broker.getAccount(),
+    broker.getPositions(),
+    broker.getOpenOrders(),
+    broker.getOrdersSince(etWeekStart(now)),
+    broker.getFillActivitiesSince(new Date(now.getTime() - (limits.unsettledLookbackDays * DAY_MS))),
+  ]);
+
+  const acct = checkAccount(account, {blockSameDaySells: limits.blockSameDaySells});
+  const guardReasons = [...accountGuard.reasons, ...acct.reasons];
+  const {settledCashUsd, detail: cashDetail} = estimateSettledCash(account, fills, openOrders);
+
+  const heldSymbols = positions.map(p => p.symbol);
+  const allSymbols = [...new Set([...symbols, ...heldSymbols])];
+  const assets = {};
+  await Promise.all(allSymbols.map(async (s) => {
+    try {
+      const a = await broker.getAsset(s);
+      assets[s] = {
+        class: a.class,
+        status: a.status,
+        tradable: a.tradable,
+        exchange: a.exchange,
+        fractionable: a.fractionable,
+        name: a.name,
+      };
+    } catch(err) {
+      journal.write('asset_lookup_failed', {symbol: s, error: err.message});
+    }
+  }));
+
+  const snapshots = await broker.getSnapshots(allSymbols);
+  const quotes = {};
+  for(const [s, snap] of Object.entries(snapshots || {})) {
+    if(snap && snap.latestTrade && Number.isFinite(snap.latestTrade.p)) {
+      quotes[s] = {price: snap.latestTrade.p, timestamp: snap.latestTrade.t};
+    }
+  }
+  const avgDollarVolume20d = await avgDollarVolumes(broker, Object.keys(quotes), now, journal);
+
+  const journalSubmitted = readJournal(today, logDir).filter(r => r.event === 'order_submitted').length;
+  const todayOrders = ordersThisWeek.filter(o => etDate(new Date(o.created_at)) === today);
+  const equity = Number(account.equity);
+  const lastEquity = Number(account.last_equity);
+  const dayPnlUsd = equity - lastEquity;
+
+  let dailyHaltActive = fs.existsSync(haltFile(today, stateDir));
+  let dailyHaltNew = false;
+  if(!dailyHaltActive && Number.isFinite(dayPnlUsd) && dayPnlUsd <= -limits.dailyLossLimitUsd) {
+    if(persistHalt) {
+      writeDailyHalt(`day P&L ${dayPnlUsd.toFixed(2)} <= -${limits.dailyLossLimitUsd}`, stateDir);
+      journal.write('daily_halt', {dayPnlUsd});
+      dailyHaltNew = true;
+    }
+    dailyHaltActive = true;
+  }
+
+  return {
+    takenAt: new Date().toISOString(),
+    killSwitchActive: fs.existsSync(killSwitchPath),
+    dailyHaltActive,
+    dailyHaltNew,
+    drawdownHaltActive: readDrawdownState(stateDir, account.equity, limits),
+    accountGuard: {ok: guardReasons.length === 0, reasons: guardReasons, warnings: acct.warnings},
+    clock,
+    account,
+    positions,
+    openOrders,
+    ordersSubmittedToday: Math.max(todayOrders.length, journalSubmitted),
+    // Union of today's buy FILL activities (authoritative) and today's orders with any filled quantity.
+    symbolsBoughtToday: [...new Set([
+      ...fills.filter(a => a.side === 'buy' && etDate(new Date(a.transaction_time)) === today).map(a => a.symbol),
+      ...todayOrders.filter(o => o.side === 'buy' && Number(o.filled_qty) > 0).map(o => o.symbol),
+    ])],
+    buySymbolsThisWeek: [...new Set(ordersThisWeek.filter(o => o.side === 'buy').map(o => o.symbol))],
+    lossCooldownUntil: loadCooldowns(stateDir),
+    avgDollarVolume20d,
+    todayEtDate: today,
+    settledCashUsd,
+    cashDetail,
+    assets,
+    quotes,
+    snapshots,
+    dayPnlUsd,
+  };
+}
+
+/**
+ * @description Reconciles fills into the journal and the cost-basis ledger (thin wrapper over the ledger).
+ * @param {Object} broker
+ * @param {Journal} journal
+ * @param {string} [stateDir]
+ * @param {Object} [limits] - defaults to the loaded risk limits
+ * @returns {Promise<number>} number of new fills
+ */
+async function reconcileFills(broker, journal, stateDir = STATE_DIR, limits = loadLimits().limits) {
+  const {newFills} = await reconcileFillsAndLedger({broker, journal, stateDir, notify: sendNotification, limits});
+  return newFills;
+}
+
+/**
+ * @description Submits gate-approved orders, one at a time. Stops (submitting nothing further) when the
+ *   kill switch appears or the cycle has run longer than the deadline. The deadline stops a cycle that
+ *   stalled (e.g. on a slow network call) from submitting stale decisions when it resumes. It does NOT free
+ *   a lock held by a hung or pid-reused holder: such a lock blocks later cycles (journaled as skip_locked and
+ *   surfaced in the end-of-day report) until a person deletes state/cycle.lock.
+ * @param {Object} p
+ * @param {Object[]} p.approved
+ * @param {Object} p.broker
+ * @param {Object} p.journal
+ * @param {number} p.cycleStartedAt - ms epoch
+ * @param {string[]} [p.errors]
+ * @param {number} [p.deadlineMs]
+ * @param {Function} [p.now]
+ * @param {string} [p.killSwitchPath]
+ * @param {Function} [p.notify] - (message, {title}); called for every failed sell order
+ * @returns {Promise<Object[]>} submitted orders
+ */
+async function submitApproved({
+  approved, broker, journal, cycleStartedAt, errors = [], deadlineMs = CYCLE_DEADLINE_MS, now = Date.now,
+  killSwitchPath = KILL_SWITCH_PATH, notify = null,
+}) {
+  const submitted = [];
+  for(const a of approved) {
+    const elapsed = now() - cycleStartedAt;
+    if(!Number.isFinite(elapsed) || elapsed > deadlineMs) {
+      journal.write('deadline_exceeded', {elapsedMs: elapsed, deadlineMs, skipped: approved.length - submitted.length});
+      break;
+    }
+    if(fs.existsSync(killSwitchPath)) {
+      journal.write('halt', {reason: 'kill switch appeared mid-cycle; remaining orders not submitted'});
+      break;
+    }
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const order = await broker.submitOrder(a);
+      submitted.push(order);
+      journal.write('order_submitted', {
+        orderId: order.id,
+        clientOrderId: order.client_order_id,
+        symbol: order.symbol,
+        side: order.side,
+        qty: order.qty,
+        limitPrice: order.limit_price,
+        type: order.type,
+        status: order.status,
+      });
+    } catch(err) {
+      errors.push(err.message);
+      journal.write('order_error', {clientOrderId: a.clientOrderId, symbol: a.symbol, side: a.side, kind: a.kind, error: err.message});
+      if(a.side === 'sell' && notify) {
+        // Every failed sell (stop, target, exit, trim) is surfaced, not once per day: the position is unprotected.
+        try {
+          notify(`Trader: ${a.kind} sell of ${a.symbol} failed: ${redactClip(err.message, 150)}`, {title: 'Trader alert'});
+        } catch(e) {
+          journal.write('notify_failed', {symbol: a.symbol, error: redactClip(e.message, 200)});
+        }
+      }
+    }
+  }
+  return submitted;
+}
+
+module.exports = {buildSnapshot, readDrawdownState, reconcileFills, loadAgentConfig, submitApproved, CYCLE_DEADLINE_MS};

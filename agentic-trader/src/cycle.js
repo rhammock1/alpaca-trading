@@ -8,7 +8,8 @@ const fs = require('fs');
 const path = require('path');
 const {loadLimits} = require('./limits');
 const {checkAccount, estimateSettledCash} = require('./account-guard');
-const {reconcileFillsAndLedger, loadCooldowns} = require('./ledger');
+const {reconcileFillsAndLedger, loadCooldowns, loadSleeve} = require('./ledger');
+const {computeSleeve} = require('./sleeve');
 const {computeFeatures} = require('./features');
 const {sendNotification} = require('./notify');
 const {readJournal, redactClip} = require('./journal');
@@ -59,11 +60,45 @@ function etWeekStart(now) {
 }
 
 /**
+ * @description Sleeve figures for a snapshot, from the ledger state and the snapshot's own positions and open orders.
+ *   Unreadable ledger state makes the sleeve unknown (buys then fail closed in the gate).
+ * @param {string} stateDir State directory.
+ * @param {Object[]} positions Broker positions.
+ * @param {Object[]} openOrders Broker open orders.
+ * @returns {{known: boolean, reasons: string[], cashUsd: (number|null), equityUsd: (number|null)}} sleeve
+ */
+function snapshotSleeve(stateDir, positions, openOrders) {
+  let loaded;
+  try {
+    loaded = loadSleeve(stateDir);
+  } catch(err) {
+    return {known: false, reasons: ['sleeve state unreadable'], cashUsd: null, equityUsd: null};
+  }
+  const {known, reasons, cashUsd, equityUsd} = computeSleeve({
+    sleeve: loaded ? loaded.sleeve : null,
+    book: loaded ? loaded.book : {},
+    positions,
+    openOrders,
+  });
+  return {known, reasons, cashUsd, equityUsd};
+}
+
+/**
+ * @description The equity the drawdown halt measures: the sleeve's equity, or NaN when the sleeve is unknown (so an
+ *   existing high-water mark fails closed and no new one is seeded from a bad value).
+ * @param {*} sleeve snapshot.sleeve.
+ * @returns {number} sleeve equity or NaN
+ */
+function sleeveEquity(sleeve) {
+  return sleeve && sleeve.known === true && Number.isFinite(sleeve.equityUsd) ? sleeve.equityUsd : NaN;
+}
+
+/**
  * @description Drawdown halt state read from stored files only (never writes, never notifies): active when
  *   state/drawdown-halt.json exists, when the stored high-water mark or the equity is unreadable, or when equity is at or below
  *   hwm x (1 - drawdownHaltPct). Used by dry runs and for the fresh pre-gate snapshot.
  * @param {string} stateDir State directory.
- * @param {*} equity Account equity.
+ * @param {*} equity Sleeve equity (see sleeveEquity); NaN, null or garbage counts as unknown.
  * @param {Object} limits Frozen limits.
  * @returns {boolean} whether buys must be halted for drawdown
  */
@@ -81,7 +116,10 @@ function readDrawdownState(stateDir, equity, limits) {
   } catch(err) {
     return true;
   }
-  const eq = typeof equity === 'string' && equity.trim() === '' ? NaN : Number(equity);
+  let eq = NaN;
+  if(typeof equity === 'number' || (typeof equity === 'string' && equity.trim() !== '')) {
+    eq = Number(equity); // null, undefined and booleans stay unknown (Number(null) would be 0)
+  }
   if(!Number.isFinite(hwm) || hwm <= 0 || !Number.isFinite(eq)) {
     return true; // unknown high-water mark or equity: fail closed for buys
   }
@@ -118,7 +156,8 @@ async function avgDollarVolumes(broker, symbols, now, journal) {
 
 /**
  * @description Builds the broker snapshot the risk gate evaluates against. Code only, no LLM input.
- *   Adds the swing-trader fields: drawdownHaltActive (read-only from stored state; the monitor replaces it with
+ *   Adds the swing-trader fields: sleeve ({known, reasons, cashUsd, equityUsd}, see snapshotSleeve),
+ *   drawdownHaltActive (read-only from stored state against sleeve equity; the monitor replaces it with
  *   updateHighWaterMark's result in paper mode), buySymbolsThisWeek (buy orders created since Monday 00:00 ET),
  *   lossCooldownUntil (loadCooldowns; null passes through so buys fail closed), avgDollarVolume20d, assets[s].name,
  *   todayEtDate, and dailyHaltNew (true only when this call wrote today's daily-loss halt file).
@@ -198,12 +237,15 @@ async function buildSnapshot(broker, limits, {
     dailyHaltActive = true;
   }
 
+  const sleeve = snapshotSleeve(stateDir, positions, openOrders);
+
   return {
     takenAt: new Date().toISOString(),
     killSwitchActive: fs.existsSync(killSwitchPath),
     dailyHaltActive,
     dailyHaltNew,
-    drawdownHaltActive: readDrawdownState(stateDir, account.equity, limits),
+    sleeve,
+    drawdownHaltActive: readDrawdownState(stateDir, sleeveEquity(sleeve), limits),
     accountGuard: {ok: guardReasons.length === 0, reasons: guardReasons, warnings: acct.warnings},
     clock,
     account,
@@ -304,4 +346,13 @@ async function submitApproved({
   return submitted;
 }
 
-module.exports = {buildSnapshot, readDrawdownState, reconcileFills, loadAgentConfig, submitApproved, CYCLE_DEADLINE_MS};
+module.exports = {
+  buildSnapshot,
+  readDrawdownState,
+  snapshotSleeve,
+  sleeveEquity,
+  reconcileFills,
+  loadAgentConfig,
+  submitApproved,
+  CYCLE_DEADLINE_MS,
+};

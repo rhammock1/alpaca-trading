@@ -22,20 +22,31 @@ function num(v) {
 }
 
 /**
- * @description Open-buy notional by the gate's rule: any open order whose side isn't exactly 'sell' is a buy, valued
- *   at remaining qty x limit price, else its notional, else Infinity.
+ * @description Open-buy notional of one open order (the single implementation shared with the risk gate). Fail
+ *   closed: any order whose side isn't exactly 'sell' is a buy, valued at remaining qty x limit price, else its
+ *   notional, else Infinity. A sell is 0.
+ * @param {*} o - broker open order
+ * @returns {number}
+ */
+function openBuyNotionalOf(o) {
+  if(o && o.side === 'sell') {
+    return 0;
+  }
+  const remaining = o ? Math.max(num(o.qty) - (num(o.filled_qty) || 0), 0) : NaN;
+  const px = o ? num(o.limit_price) : NaN;
+  const notional = Number.isFinite(px) && Number.isFinite(remaining) ? remaining * px : num(o && o.notional);
+  return Number.isFinite(notional) ? notional : Infinity;
+}
+
+/**
+ * @description Total open-buy notional by the gate's rule (see openBuyNotionalOf).
  * @param {Object[]} openOrders
  * @returns {number}
  */
 function openBuyNotional(openOrders) {
   let total = 0;
   for(const o of openOrders || []) {
-    if(!o || o.side !== 'sell') {
-      const remaining = o ? Math.max(num(o.qty) - (num(o.filled_qty) || 0), 0) : NaN;
-      const px = o ? num(o.limit_price) : NaN;
-      const notional = Number.isFinite(px) && Number.isFinite(remaining) ? remaining * px : num(o && o.notional);
-      total += Number.isFinite(notional) ? notional : Infinity;
-    }
+    total += openBuyNotionalOf(o);
   }
   return total;
 }
@@ -113,4 +124,4 @@ function computeSleeve({sleeve, book, positions, openOrders}) {
   return {known: reasons.length === 0, reasons, cashUsd, equityUsd, investedCostUsd, openBuyUsd, marketValueUsd};
 }
 
-module.exports = {computeSleeve, openBuyNotional};
+module.exports = {computeSleeve, openBuyNotional, openBuyNotionalOf};

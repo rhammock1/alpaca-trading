@@ -437,6 +437,67 @@ test('cumulative cash across a batch', () => {
   assert.match(res.rejected[0].reasons.join(' '), /exceeds settled cash/);
 });
 
+// ---------------------------------------------------------------- sleeve
+
+/**
+ * @description A known sleeve with the given cash.
+ * @param {number} cashUsd Sleeve cash.
+ * @returns {Object} snapshot sleeve
+ */
+const sleeveWith = cashUsd => ({known: true, reasons: [], cashUsd, equityUsd: cashUsd + 535});
+
+test('sleeve cash caps buys', () => {
+  const over = {settledCashUsd: 400000, sleeve: sleeveWith(300)};
+  rejectedWith(run([buy({symbol: 'JPM', qty: 1.4, limit_price: 250})], over), /exceeds sleeve cash available 290\.00 \(after reserve\)/);
+  const ok = run([buy({symbol: 'JPM', qty: 1, limit_price: 250})], over);
+  assert.equal(ok.approved.length, 1, JSON.stringify(ok.rejected));
+  assert.equal(ok.approved[0].notional, 250);
+});
+
+test('spendable cash is the minimum of settled cash and sleeve cash', () => {
+  const over = {settledCashUsd: 100, sleeve: sleeveWith(300)};
+  rejectedWith(run([buy({symbol: 'JPM', qty: 1, limit_price: 250})], over), /exceeds settled cash available 90\.00/);
+  const exact = run([buy({symbol: 'JPM', qty: 1.16, limit_price: 250})], {settledCashUsd: 400000, sleeve: sleeveWith(300)});
+  assert.equal(exact.approved.length, 1, 'exactly the spendable amount (290) is allowed');
+});
+
+test('batch buys reduce sleeve cash cumulatively', () => {
+  const intents = [buy({symbol: 'JPM', qty: 0.8, limit_price: 250}), buy({symbol: 'XOM', qty: 1.8, limit_price: 110})];
+  const res = run(intents, {settledCashUsd: 400000, sleeve: sleeveWith(300)});
+  assert.equal(res.approved.length, 1);
+  assert.equal(res.approved[0].symbol, 'JPM');
+  assert.equal(res.rejected.length, 1);
+  assert.match(res.rejected[0].reasons.join(' '), /exceeds sleeve cash available 90\.00/);
+});
+
+test('unknown sleeve blocks buys but not sells', () => {
+  const sleeve = {known: false, reasons: ['position MSFT has no cost-basis entry'], cashUsd: null, equityUsd: null};
+  const res = run([buy(), sell()], {sleeve});
+  assert.deepEqual(res.approved.map(o => o.side), ['sell']);
+  assert.equal(res.rejected.length, 1);
+  assert.equal(res.rejected[0].intent.side, 'buy');
+  assert.ok(res.rejected[0].reasons.includes('sleeve unknown: position MSFT has no cost-basis entry'), JSON.stringify(res));
+  assert.ok(res.buyHaltReasons.some(r => /^sleeve unknown: /.test(r)));
+  assert.deepEqual(res.haltReasons, []);
+});
+
+test('missing sleeve fails closed for buys', () => {
+  const bad = [undefined, null, {}, [], {known: true, reasons: []}, {known: true, reasons: [], cashUsd: '300'},
+    {known: true, reasons: [], cashUsd: NaN}, {known: true, reasons: [], cashUsd: Infinity}, {known: 'yes', cashUsd: 300},
+    {known: false, reasons: [], cashUsd: 300}];
+  for(const sleeve of bad) {
+    const res = run([buy(), sell()], {sleeve});
+    assert.deepEqual(res.approved.map(o => o.side), ['sell'], JSON.stringify(sleeve));
+    assert.ok(res.buyHaltReasons.some(r => /^sleeve unknown/.test(r)), JSON.stringify(sleeve));
+  }
+});
+
+test('negative sleeve cash rejects buys and still allows sells', () => {
+  const res = run([buy(), sell()], {sleeve: sleeveWith(-50)});
+  assert.deepEqual(res.approved.map(o => o.side), ['sell']);
+  assert.match(res.rejected[0].reasons.join(' '), /exceeds sleeve cash available 0\.00/);
+});
+
 test('max total deployed capital', () => {
   const positions = [{symbol: 'COST', qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '900'}];
   rejectedWith(run([buy({qty: 0.2})], {positions}), /maxDeployedCapitalUsd/);

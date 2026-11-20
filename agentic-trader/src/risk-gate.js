@@ -7,7 +7,9 @@
  *
  * Allowed:
  *   - BUY  of an eligible (see eligibility.js), active, tradable US equity/ETF, limit order, regular hours, paid
- *          only from estimated settled, non-margin cash, within all budget limits. Fractional quantity (at most
+ *          only from min(estimated settled non-margin cash, sleeve cash) minus the reserve, within all budget limits.
+ *          The sleeve (snapshot.sleeve, see sleeve.js) is the trader's own $1,000-style account inside the paper
+ *          account; both figures already net out open buy orders. Fractional quantity (at most
  *          4 decimals) only when limits.allowFractional and the asset is fractionable; otherwise whole shares.
  *          Position size is scaled by confidence (maxPositionUsdFor).
  *   - SELL of shares already held long, up to min(qty, qty_available), at most 9 decimals (Alpaca's maximum, so a
@@ -20,7 +22,7 @@
  *   - haltReasons: everything stops (kill switch, account guard, stale snapshot, market closed/near close,
  *     settled cash unknown, positions/orders unknown, disallowed positions).
  *   - buyHaltReasons: buys are rejected, sells continue (daily loss, sticky daily halt, drawdown halt,
- *     day P&L unknown, orders-today unknown, or any buy-only snapshot field missing).
+ *     day P&L unknown, orders-today unknown, sleeve unknown, or any buy-only snapshot field missing).
  *
  * Approved orders are frozen objects registered in a private WeakSet. The broker refuses any order
  * object that isGateApproved() does not recognise, so the only path to the order API goes through here.
@@ -28,6 +30,7 @@
 
 const {SYMBOL_RE} = require('./limits');
 const {eligibilityReasons} = require('./eligibility');
+const {openBuyNotionalOf} = require('./sleeve');
 
 const approvedRegistry = new WeakSet();
 
@@ -187,6 +190,26 @@ function batchHaltReasons(snapshot, limits, now) {
 }
 
 /**
+ * @description Why the snapshot's sleeve can't be used for buys, or null when it can. No coercion: cash must be a
+ *   finite number and `known` exactly true.
+ * @param {*} sleeve snapshot.sleeve ({known, reasons, cashUsd, equityUsd}).
+ * @returns {(string|null)} reason, or null when the sleeve is usable
+ */
+function sleeveUnknownReason(sleeve) {
+  if(!isPlainObject(sleeve)) {
+    return 'missing from snapshot';
+  }
+  if(sleeve.known !== true) {
+    const listed = Array.isArray(sleeve.reasons) ? sleeve.reasons.filter(r => typeof r === 'string') : [];
+    return listed.length ? listed.join('; ') : 'not computed';
+  }
+  if(typeof sleeve.cashUsd !== 'number' || !Number.isFinite(sleeve.cashUsd)) {
+    return 'sleeve cash is not a finite number';
+  }
+  return null;
+}
+
+/**
  * @description Checks that halt buys only (sells continue). Missing buy-only state fails closed here.
  * @param {Object} snapshot Broker snapshot (already passed batchHaltReasons).
  * @param {Object} limits Frozen limits.
@@ -222,6 +245,10 @@ function buyHaltReasonsFor(snapshot, limits) {
   }
   if(typeof snapshot.todayEtDate !== 'string' || !DATE_RE.test(snapshot.todayEtDate)) {
     reasons.push('today\'s ET date unknown');
+  }
+  const why = sleeveUnknownReason(snapshot.sleeve);
+  if(why) {
+    reasons.push(`sleeve unknown: ${why}`);
   }
   return reasons;
 }
@@ -357,13 +384,9 @@ function initialState(snapshot) {
       badPositions.push('unparseable open order');
     } else {
       openOrderSymbols.add(o.symbol);
-      // Fail closed: anything that is not explicitly a sell is counted as a buy.
+      // Fail closed: anything that is not explicitly a sell is counted as a buy (shared rule in sleeve.js).
       if(o.side !== 'sell') {
-        // Remaining unfilled quantity at its limit price (or the conservative notional if no limit).
-        const remaining = Math.max(num(o.qty) - (num(o.filled_qty) || 0), 0);
-        const px = num(o.limit_price);
-        const notional = Number.isFinite(px) && Number.isFinite(remaining) ? remaining * px : num(o.notional);
-        const n = Number.isFinite(notional) ? notional : Infinity;
+        const n = openBuyNotionalOf(o);
         openBuyNotional += n;
         openBuyNotionalBySymbol.set(o.symbol, (openBuyNotionalBySymbol.get(o.symbol) || 0) + n);
       }
@@ -371,13 +394,20 @@ function initialState(snapshot) {
   }
   const ordersToday = num(snapshot.ordersSubmittedToday);
   const week = Array.isArray(snapshot.buySymbolsThisWeek) ? snapshot.buySymbolsThisWeek : [];
+  // Buy cash = min(settled cash, sleeve cash). Both already net out open buys, so nothing is subtracted here.
+  // An unusable sleeve leaves NaN, which rejects every buy (and buyHaltReasons halts them anyway).
+  const settledCash = num(snapshot.settledCashUsd);
+  const sleeveCash = sleeveUnknownReason(snapshot.sleeve) === null ? snapshot.sleeve.cashUsd : NaN;
+  const cashRemaining = Math.min(settledCash, sleeveCash);
   return {
     positions,
     badPositions,
     deployed: longMarketValue + openBuyNotional,
     openBuyNotionalBySymbol,
     openOrderSymbols,
-    cashRemaining: num(snapshot.settledCashUsd),
+    cashRemaining,
+    // Which figure caps buy cash (only names it in the rejection; both shrink by the same buys, so it never changes).
+    cashBoundBySleeve: sleeveCash <= settledCash + EPS,
     // Unknown count halts buys (buyHaltReasons). Sells are exempt from maxOrdersPerDay but still counted.
     ordersSoFar: Number.isInteger(ordersToday) && ordersToday >= 0 ? ordersToday : 0,
     symbolsInBatch: new Set(),
@@ -447,7 +477,8 @@ function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state}) {
   }
   const spendable = state.cashRemaining - limits.cashReserveUsd;
   if(!(notional <= spendable + EPS)) {
-    reasons.push(`notional ${notional.toFixed(2)} exceeds settled cash available ${Math.max(spendable, 0).toFixed(2)} (after reserve)`);
+    const which = state.cashBoundBySleeve ? 'sleeve' : 'settled';
+    reasons.push(`notional ${notional.toFixed(2)} exceeds ${which} cash available ${Math.max(spendable, 0).toFixed(2)} (after reserve)`);
   }
   if(!(state.deployed + notional <= limits.maxDeployedCapitalUsd + EPS)) {
     reasons.push(`would deploy ${(state.deployed + notional).toFixed(2)} > maxDeployedCapitalUsd ${limits.maxDeployedCapitalUsd}`);

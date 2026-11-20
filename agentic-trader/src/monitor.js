@@ -44,6 +44,7 @@ const {FixtureBroker} = require('./fixture-broker');
 const {enforceAccountConfig} = require('./account-guard');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credentials');
 const {buildSnapshot, readDrawdownState, submitApproved, loadAgentConfig} = require('./cycle');
+const {snapshotSleeve, sleeveEquity} = require('./cycle');
 const {reconcileFillsAndLedger, updateHighWaterMark} = require('./ledger');
 const {loadPlan, validatePlanOutput, mergeCheckIn, updateEntries, withInheritedExitPlans} = require('./plan');
 const {planIntents} = require('./executor');
@@ -628,6 +629,7 @@ async function monitorBody(run) {
     dayPnlUsd: snapshot.dayPnlUsd,
     dailyHaltActive: snapshot.dailyHaltActive,
     cooldownsKnown: snapshot.lossCooldownUntil !== null,
+    sleeve: snapshot.sleeve,
   });
   if(snapshot.dailyHaltNew) {
     notify(`Daily loss halt: day P&L $${snapshot.dayPnlUsd.toFixed(2)} (limit -$${limits.dailyLossLimitUsd}). `
@@ -644,10 +646,18 @@ async function monitorBody(run) {
     });
   }
 
-  // Drawdown: paper mode updates the high-water mark (the ledger notifies once when the halt trips).
+  // Drawdown: paper mode updates the high-water mark on SLEEVE equity (the ledger notifies once when the halt trips).
+  // The sleeve is recomputed after the reconcile so fills since the last run are in the book. An unknown sleeve never
+  // touches the mark: with a mark present buys halt (non-numeric equity rule); with none, nothing is seeded.
   if(!isDry) {
-    const {equity} = snapshot.account;
-    snapshot.drawdownHaltActive = updateHighWaterMark({equity, stateDir, limits, journal, notify}).drawdownHaltActive;
+    snapshot.sleeve = snapshotSleeve(stateDir, snapshot.positions, snapshot.openOrders);
+    const equity = sleeveEquity(snapshot.sleeve);
+    if(Number.isFinite(equity)) {
+      snapshot.drawdownHaltActive = updateHighWaterMark({equity, stateDir, limits, journal, notify}).drawdownHaltActive;
+    } else {
+      journal.write('hwm_skipped_sleeve_unknown', {reasons: snapshot.sleeve.reasons});
+      snapshot.drawdownHaltActive = readDrawdownState(stateDir, NaN, limits);
+    }
   }
 
   const today = snapshot.todayEtDate;
@@ -729,7 +739,7 @@ async function monitorBody(run) {
   } catch(err) {
     return abortRun(run, 'pre-gate snapshot failed; nothing submitted', 'pre-gate snapshot failed', err);
   }
-  gateSnapshot.drawdownHaltActive = readDrawdownState(stateDir, gateSnapshot.account.equity, limits);
+  gateSnapshot.drawdownHaltActive = readDrawdownState(stateDir, sleeveEquity(gateSnapshot.sleeve), limits);
   if(gateSnapshot.dailyHaltNew) {
     notify(`Daily loss halt: day P&L $${gateSnapshot.dayPnlUsd.toFixed(2)} (limit -$${limits.dailyLossLimitUsd}). `
       + 'Buying stopped for today; exits continue.', {title: 'Trader halt'});

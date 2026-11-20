@@ -398,9 +398,10 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
 
 /**
  * @description Updates the equity high-water mark and trips the sticky drawdown halt. Paper runs only (never dry runs).
- *   An unreadable high-water mark halts buys and alerts once per ET day.
+ *   An unreadable high-water mark halts buys and alerts once per ET day. The monitor passes SLEEVE equity (see
+ *   sleeve.js) and never calls this while the sleeve is unknown.
  * @param {Object} p
- * @param {(string|number)} p.equity
+ * @param {(string|number)} p.equity - sleeve equity
  * @param {string} p.stateDir
  * @param {Object} p.limits
  * @param {Object} p.journal

@@ -15,8 +15,8 @@ function makeLimits(overrides = {}) {
 }
 
 /**
- * @description A healthy, open-market snapshot. Cash $10k, holds 1 MSFT ($420) and 0.5 AAPL ($115), so $535 of the
- *   standard $1000 budget is deployed. Every symbol is fractionable except ZZZZ.
+ * @description A healthy, open-market snapshot. Cash $10k (settled and sleeve), holds 1 MSFT ($420) and 0.5 AAPL
+ *   ($115), so $535 of the standard $1000 budget is deployed. Every symbol is fractionable except ZZZZ.
  * @param {Object} [overrides] Top-level fields to replace.
  * @returns {Object} snapshot
  */
@@ -45,6 +45,7 @@ function makeSnapshot(overrides = {}) {
     lossCooldownUntil: {},
     avgDollarVolume20d: {},
     todayEtDate: '2026-11-16',
+    sleeve: {known: true, reasons: [], cashUsd: 10000, equityUsd: 10535},
   };
   const prices = {SPY: 600, QQQ: 520, MSFT: 420, AAPL: 230, NVDA: 180, JPM: 250, XOM: 110, COST: 900, ZZZZ: 10};
   prices.PENNY = 2;
