@@ -253,7 +253,7 @@ function writeLedger(stateDir, held, sleeve = {}) {
  */
 function sleeveBroker(over = {}) {
   const broker = new FixtureBroker({
-    account: {equity: '418205.31', last_equity: '418000', cash: '400000'},
+    account: {equity: '418205.31', last_equity: '418195.31', cash: '400000'},
     positions: [{
       symbol: 'MSFT',
       qty: '1',
@@ -282,11 +282,22 @@ test('report shows sleeve not account', async () => {
   const section = res.md.slice(res.md.indexOf('## Performance'));
   assert.match(section, /Sleeve: \$1,020\.00 \(\+2\.00% since 2026-11-18\) vs SPY \+2\.00%/);
   assert.match(section, /Paper account: \$418,205\.31 \(not the trader's money\)/);
+  assert.match(section, /Sleeve day P&L: \+\$10\.00 \(\+0\.99%\) vs SPY \+0\.\d+% today/); // 10 / (1020 - 10)
   assert.doesNotMatch(section.split('Paper account')[0], /418/);
   const [first] = res.lines;
-  assert.match(first, /\$1,020\.00/);
+  assert.match(first, /\$1,020\.00, day \+\$10\.00 \(\+0\.99%\) vs SPY/);
   assert.doesNotMatch(first, /418/);
   assert.match(notes[notes.length - 1].message, /\$1,020\.00/);
+});
+
+test('sleeve day P&L is omitted when an account figure is not finite', async () => {
+  const broker = sleeveBroker({account: {equity: '418205.31', last_equity: 'garbage', cash: '400000'}});
+  const {dirs, deps} = reportSetup({broker});
+  writeLedger(dirs.stateDir, {MSFT: {qty: 1, avgCost: 200}});
+  const res = await runReport({dirs, deps});
+  assert.doesNotMatch(res.md, /day P&L/);
+  assert.doesNotMatch(res.lines[0], /day /);
+  assert.match(res.lines[0], /\$1,020\.00 \(\+2\.00% since 2026-11-18\)/);
 });
 
 test('baseline is the sleeve\'s start', async () => {

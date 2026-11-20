@@ -449,4 +449,12 @@ function updateHighWaterMark({equity, stateDir, limits, journal, notify}) {
   return {hwm, drawdownPct, drawdownHaltActive: active};
 }
 
-module.exports = {applyFill, reconcileFillsAndLedger, updateHighWaterMark, loadCooldowns, loadSleeve, QTY_EPSILON};
+module.exports = {
+  applyFill,
+  reconcileFillsAndLedger,
+  updateHighWaterMark,
+  loadCooldowns,
+  loadSleeve,
+  QTY_EPSILON,
+  writeFileAtomic,
+};
