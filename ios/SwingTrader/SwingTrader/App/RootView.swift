@@ -30,6 +30,10 @@ struct RootView: View {
         fixtureMode ? .main : RootRoute.resolve(settings: settings, state: state)
     }
 
+    private var pushReady: Bool {
+        !fixtureMode && settings.isConfigured
+    }
+
     private var client: APIClient? {
         #if DEBUG
         if fixtureMode { return .fixtures() }
@@ -53,8 +57,15 @@ struct RootView: View {
             if !fixtureMode { state.applySettings(server: settings.baseURL) }
             await refresh()
         }
+        .task(id: pushReady) {
+            // Ask for notification permission only once setup is complete.
+            if pushReady { await PushManager.shared.start() }
+        }
         .onChange(of: scenePhase) { _, phase in
-            if phase == .active { Task { await refresh() } }
+            if phase == .active {
+                Task { await refresh() }
+                if pushReady { Task { await PushManager.shared.appBecameActive() } }
+            }
         }
     }
 
@@ -79,14 +90,14 @@ struct MainTabs: View {
     let settingsChanged: () -> Void
 
     @State private var showSettings = false
-    @State private var tab = MainTabs.initialTab
+    @Bindable private var router = AppRouter.shared
 
     enum TabID: String, Hashable {
         case overview, holdings, activity, plan
     }
 
     /// Debug screenshots: `-UITestTab holdings` opens on that tab.
-    private static var initialTab: TabID {
+    static var initialTab: TabID {
         #if DEBUG
         let args = ProcessInfo.processInfo.arguments
         if let i = args.firstIndex(of: "-UITestTab"), i + 1 < args.count, let tab = TabID(rawValue: args[i + 1]) {
@@ -97,7 +108,7 @@ struct MainTabs: View {
     }
 
     var body: some View {
-        TabView(selection: $tab) {
+        TabView(selection: $router.tab) {
             Tab("Overview", systemImage: "house", value: TabID.overview) {
                 OverviewView(state: state, refresh: refresh) { showSettings = true }
             }
