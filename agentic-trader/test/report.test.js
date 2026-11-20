@@ -1,6 +1,14 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {buildDailyReport} = require('../src/report');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const {buildDailyReport, runReport} = require('../src/report');
+const {FixtureBroker} = require('../src/fixture-broker');
+const {acquireLock} = require('../src/lock');
+const {readJournal} = require('../src/journal');
+const {etDate} = require('../src/time');
+const {makeLimits} = require('./helpers');
 
 const DATE = '2026-11-18';
 
@@ -133,4 +141,76 @@ test('orders, plan status, check-ins, halts and spend', () => {
   assert.match(md, /\$1\.5000 of \$50/);
   assert.match(md, /Not reached.*CCC/);
   assert.match(md, /Expired.*DDD/);
+});
+
+
+/**
+ * @description runReport with temp dirs and injected broker/config/notify. No network, Keychain or phone.
+ * @param {Object} [over] Dependency overrides.
+ * @returns {{dirs: Object, deps: Object, notes: Object[]}} setup
+ */
+function reportSetup(over = {}) {
+  const t = () => fs.mkdtempSync(path.join(os.tmpdir(), 'report-'));
+  const notes = [];
+  return {
+    dirs: {stateDir: t(), logDir: t(), reportDir: t()},
+    deps: {
+      broker: new FixtureBroker(),
+      limits: {limits: makeLimits(), sha256: 'x'},
+      config: {llm: {monthlySpendCapUsd: 50}, notify: {paths: []}},
+      notify: (message, opts) => notes.push({message, ...opts}),
+      ...over,
+    },
+    notes,
+  };
+}
+
+test('runReport reconciles under state/cycle.lock and releases it', async () => {
+  const {dirs, deps} = reportSetup();
+  let lockedDuring = null;
+  const inner = deps.broker.getFillActivitiesSince.bind(deps.broker);
+  deps.broker.getFillActivitiesSince = async (since) => {
+    lockedDuring = fs.existsSync(path.join(dirs.stateDir, 'cycle.lock'));
+    return inner(since);
+  };
+  const res = await runReport({dirs, deps});
+  assert.equal(lockedDuring, true, 'reconcile ran while holding the lock');
+  assert.ok(fs.existsSync(path.join(dirs.stateDir, 'cost-basis.json')));
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'cycle.lock')), 'lock released');
+  assert.ok(res.md.length > 0);
+});
+
+test('runReport skips the reconcile when the lock is held, notes it, and still renders', async () => {
+  const {dirs, deps} = reportSetup();
+  const lock = acquireLock(path.join(dirs.stateDir, 'cycle.lock'));
+  let res;
+  try {
+    res = await runReport({dirs, deps});
+  } finally {
+    lock.release();
+  }
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'cost-basis.json')), 'no ledger write');
+  assert.ok(readJournal(etDate(), dirs.logDir).some(e => e.event === 'reconcile_skipped_locked'));
+  assert.ok(fs.existsSync(path.join(dirs.reportDir, `${etDate()}.md`)));
+  assert.ok(res.md.length > 0);
+});
+
+test('runReport failure is journaled and notified, then rethrown', async () => {
+  const {dirs, deps, notes} = reportSetup();
+  deps.broker.getAccount = async () => {
+    throw new Error('account endpoint down');
+  };
+  await assert.rejects(runReport({dirs, deps}), /account endpoint down/);
+  assert.ok(readJournal(etDate(), dirs.logDir).some(e => e.event === 'report_error' && /account endpoint down/.test(e.error)));
+  assert.deepEqual(notes.map(n => n.message), ['Daily report failed: account endpoint down']);
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'cycle.lock')));
+});
+
+test('runReport reconcile_error alerts once per day', async () => {
+  const {dirs, deps, notes} = reportSetup();
+  fs.writeFileSync(path.join(dirs.stateDir, 'cost-basis.json'), '[1, 2]');
+  await runReport({dirs, deps});
+  await runReport({dirs, deps});
+  assert.equal(readJournal(etDate(), dirs.logDir).filter(e => e.event === 'reconcile_error').length, 2);
+  assert.equal(notes.filter(n => /reconcile failed/.test(n.message)).length, 1, JSON.stringify(notes));
 });

@@ -1,7 +1,8 @@
 /*
  * End-of-day report for the swing trader: positions (losers first, with stop/target/thesis), realized P&L,
  * orders, plan status, check-ins, halts, Claude spend and the SPY benchmark.
- * Read-only against the broker. Writes reports/<date>.md + .json and sends a 3-line phone summary.
+ * Read-only against the broker. Reconciles fills into the ledger under state/cycle.lock, writes reports/<date>.md +
+ * .json and sends a 3-line phone summary.
  * buildDailyReport() is pure (journal records, plan, positions, cost basis, spend in; text out).
  */
 
@@ -9,14 +10,16 @@ const fs = require('fs');
 const path = require('path');
 const {PaperBroker} = require('./broker');
 const {loadAlpacaPaperCredentials} = require('./credentials');
-const {Journal, readJournal, redact} = require('./journal');
+const {Journal, readJournal, redact, redactClip} = require('./journal');
 const {loadPlan} = require('./plan');
 const {SpendTracker} = require('./spend');
 const {etDate} = require('./time');
-const {STATE_DIR, REPORT_DIR} = require('./paths');
-const {reconcileFills, loadAgentConfig} = require('./cycle');
+const {STATE_DIR, LOG_DIR, REPORT_DIR} = require('./paths');
+const {loadAgentConfig} = require('./cycle');
+const {reconcileFillsAndLedger} = require('./ledger');
+const {acquireLock} = require('./lock');
 const {loadLimits} = require('./limits');
-const {sendNotification} = require('./notify');
+const {sendNotification, alertDaily} = require('./notify');
 
 /**
  * @description Current cycle-lock status, for the report.
@@ -371,23 +374,51 @@ function readJsonOrNull(file) {
 }
 
 /**
- * @description Generates the end-of-day report.
- * @param {Object} [opts]
- * @param {boolean} [opts.notify]
- * @returns {Promise<Object>}
+ * @description Reconciles fills into the ledger while holding state/cycle.lock (the ledger files are shared with the
+ *   monitor and review). If another run holds the lock, the reconcile is skipped with a journal note; the report is
+ *   still rendered from the current state. A reconcile failure is journaled and alerted once per ET day.
+ * @param {Object} p {broker, journal, stateDir, limits, alertCtx}.
+ * @returns {Promise<void>}
  */
-async function runReport({notify = true} = {}) {
-  const day = etDate();
-  const journal = new Journal({cycleId: `report-${day}`, echo: false});
-  const creds = loadAlpacaPaperCredentials();
-  if(!creds) {
-    throw new Error('Alpaca paper credentials not found; cannot build report');
+async function reconcileLocked({broker, journal, stateDir, limits, alertCtx}) {
+  const lock = acquireLock(path.join(stateDir, 'cycle.lock'));
+  if(!lock.acquired) {
+    journal.write('reconcile_skipped_locked', {reason: 'another run holds state/cycle.lock', holder: lock.holder});
+    return;
   }
-  const {limits} = loadLimits();
-  const config = loadAgentConfig();
-  const broker = new PaperBroker(creds);
+  try {
+    if(lock.staleRemoved) {
+      journal.write('stale_lock_removed', {holder: lock.staleRemoved});
+    }
+    await reconcileFillsAndLedger({broker, journal, stateDir, notify: alertCtx.notify, limits});
+  } catch(err) {
+    journal.write('reconcile_error', {error: redactClip(err.message, 300)});
+    alertDaily(alertCtx, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
+      + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
+  } finally {
+    lock.release();
+  }
+}
 
-  await reconcileFills(broker, journal).catch(err => journal.write('reconcile_error', {error: err.message}));
+/**
+ * @description Builds and writes the report (see runReport).
+ * @param {Object} r {day, journal, stateDir, logDir, reportDir, deps, notify, send}.
+ * @returns {Promise<Object>} {md, lines, notified}
+ */
+async function reportBody({day, journal, stateDir, logDir, reportDir, deps, notify, send}) {
+  let {broker} = deps;
+  if(!broker) {
+    const creds = loadAlpacaPaperCredentials();
+    if(!creds) {
+      throw new Error('Alpaca paper credentials not found; cannot build report');
+    }
+    broker = new PaperBroker(creds);
+  }
+  const {limits} = deps.limits || loadLimits();
+  const config = deps.config || loadAgentConfig();
+  const alertCtx = {stateDir, journal, isDry: !notify, notify: send, today: day};
+
+  await reconcileLocked({broker, journal, stateDir, limits, alertCtx});
 
   const [account, positions, snaps] = await Promise.all([
     broker.getAccount(), broker.getPositions(), broker.getSnapshots(['SPY']),
@@ -399,8 +430,8 @@ async function runReport({notify = true} = {}) {
   const spyLast = sameSession ? spy.latestTrade.p : (spy.dailyBar || {}).c;
   const spyPrevClose = (spy.prevDailyBar || {}).c;
 
-  fs.mkdirSync(STATE_DIR, {recursive: true});
-  const baselineFile = path.join(STATE_DIR, 'baseline.json');
+  fs.mkdirSync(stateDir, {recursive: true});
+  const baselineFile = path.join(stateDir, 'baseline.json');
   let baseline = null;
   if(fs.existsSync(baselineFile)) {
     baseline = JSON.parse(fs.readFileSync(baselineFile, 'utf8'));
@@ -417,32 +448,32 @@ async function runReport({notify = true} = {}) {
     baseline,
     budget: limits.maxDeployedCapitalUsd,
   });
-  const records = readJournal(day);
+  const records = readJournal(day, logDir);
   let plan = null;
   try {
-    plan = loadPlan(STATE_DIR);
+    plan = loadPlan(stateDir);
   } catch(err) {
     journal.write('plan_unreadable', {error: err.message});
   }
   const cap = config.llm.monthlySpendCapUsd;
-  const lock = lockReport(records.filter(r => r.event === 'skip_locked').length, lockStatus());
+  const lock = lockReport(records.filter(r => r.event === 'skip_locked').length, lockStatus(stateDir));
   const {md, phoneSummary} = buildDailyReport({
     records,
     plan,
     positions,
-    costBasis: readJsonOrNull(path.join(STATE_DIR, 'cost-basis.json')),
-    spend: new SpendTracker({monthlyCapUsd: cap}).read(),
+    costBasis: readJsonOrNull(path.join(stateDir, 'cost-basis.json')),
+    spend: new SpendTracker({monthlyCapUsd: cap, dir: stateDir, journal}).read(),
     date: day,
     perf,
     equity: Number(account.equity),
     spendCapUsd: cap,
     lockLines: lock.mdLines,
     lockPhone: lock.phone,
-    reviewFile: latestReviewFile(day),
+    reviewFile: latestReviewFile(day, reportDir),
   });
 
-  fs.mkdirSync(REPORT_DIR, {recursive: true});
-  fs.writeFileSync(path.join(REPORT_DIR, `${day}.md`), md);
+  fs.mkdirSync(reportDir, {recursive: true});
+  fs.writeFileSync(path.join(reportDir, `${day}.md`), md);
   const j = summariseJournal(records);
   const summary = {
     day,
@@ -452,15 +483,64 @@ async function runReport({notify = true} = {}) {
     fills: j.fills.length,
     rejected: j.rejected,
   };
-  fs.writeFileSync(path.join(REPORT_DIR, `${day}.json`), JSON.stringify(summary, null, 2));
+  fs.writeFileSync(path.join(reportDir, `${day}.json`), JSON.stringify(summary, null, 2));
 
   let notified = null;
   if(notify) {
-    notified = sendNotification(phoneSummary, {title: 'Swing trader', paths: config.notify && config.notify.paths});
-    journal.write('notify', notified);
+    notified = deps.notify ? deps.notify(redact(phoneSummary), {title: 'Swing trader'})
+      : sendNotification(phoneSummary, {title: 'Swing trader', paths: config.notify && config.notify.paths});
+    journal.write('notify', notified || {});
   }
   journal.write('report', {day, perf, approved: j.approved, rejected: j.rejected, submitted: j.submitted.length});
   return {md, lines: phoneSummary.split('\n'), notified};
+}
+
+/**
+ * @description Generates the end-of-day report. Takes state/cycle.lock only while reconciling fills (skipped with a
+ *   journal note when another run holds it). Any failure is journaled (report_error), alerted
+ *   ("Daily report failed: ...", unless notify is false) and rethrown.
+ * @param {Object} [opts]
+ * @param {boolean} [opts.notify] Send the phone summary and alerts (false: --no-notify).
+ * @param {Object} [opts.dirs] {stateDir, logDir, reportDir}; tests only.
+ * @param {Object} [opts.deps] Injection for tests: broker, limits ({limits}), config, notify.
+ * @returns {Promise<Object>} {md, lines, notified}
+ */
+async function runReport({notify = true, dirs = {}, deps = {}} = {}) {
+  const {stateDir = STATE_DIR, logDir = LOG_DIR, reportDir = REPORT_DIR} = dirs;
+  const day = etDate();
+  const journal = new Journal({cycleId: `report-${day}`, dir: logDir, echo: false});
+  /**
+   * @description Alert sender: injected notify, else the notify CLI at config.json's paths. Redacted.
+   * @param {string} msg Message.
+   * @param {Object} [o] {title}.
+   * @returns {*} notify result
+   */
+  const send = (msg, o) => {
+    if(deps.notify) {
+      return deps.notify(redact(String(msg)), o);
+    }
+    let paths;
+    try {
+      ({paths} = (deps.config || loadAgentConfig()).notify || {});
+    } catch(err) {
+      paths = undefined;
+    }
+    return sendNotification(msg, {...o, ...paths ? {paths} : {}});
+  };
+  try {
+    return await reportBody({day, journal, stateDir, logDir, reportDir, deps, notify, send});
+  } catch(err) {
+    const message = redactClip(err && err.message ? err.message : err, 150);
+    journal.write('report_error', {error: message});
+    if(notify) {
+      try {
+        send(`Daily report failed: ${message}`, {title: 'Trader'});
+      } catch(e) {
+        journal.write('notify_failed', {error: redactClip(e.message, 200)});
+      }
+    }
+    throw err;
+  }
 }
 
 module.exports = {runReport, buildDailyReport, computePerformance, summariseJournal, lockStatus, lockReport};
