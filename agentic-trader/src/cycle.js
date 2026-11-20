@@ -11,6 +11,8 @@ const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
 const {enforceAccountConfig, checkAccount, estimateSettledCash} = require('./account-guard');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain} = require('./credentials');
+const {reconcileFillsAndLedger} = require('./ledger');
+const {sendNotification} = require('./notify');
 const {Journal, readJournal} = require('./journal');
 const {SpendTracker} = require('./spend');
 const {etDate, etMidnight} = require('./time');
@@ -198,40 +200,16 @@ function legacyProposalToIntent(p) {
 }
 
 /**
- * @description Records fills for today's orders that have not been journaled yet.
+ * @description Reconciles fills into the journal and the cost-basis ledger (thin wrapper over the ledger).
  * @param {Object} broker
  * @param {Journal} journal
+ * @param {string} [stateDir]
+ * @param {Object} [limits] - defaults to the loaded risk limits
+ * @returns {Promise<number>} number of new fills
  */
-async function reconcileFills(broker, journal, stateDir = STATE_DIR) {
-  const seenFile = path.join(stateDir, 'fills-seen.json');
-  let seen = {};
-  try {
-    seen = JSON.parse(fs.readFileSync(seenFile, 'utf8'));
-  } catch(err) {
-    seen = {};
-  }
-  const orders = await broker.getOrdersSince(etMidnight());
-  let count = 0;
-  for(const o of orders) {
-    const filled = Number(o.filled_qty);
-    if(filled > 0 && seen[o.id] !== o.filled_qty) {
-      journal.write('fill', {
-        orderId: o.id,
-        clientOrderId: o.client_order_id,
-        symbol: o.symbol,
-        side: o.side,
-        filledQty: o.filled_qty,
-        filledAvgPrice: o.filled_avg_price,
-        status: o.status,
-        filledAt: o.filled_at,
-      });
-      seen[o.id] = o.filled_qty;
-      count += 1;
-    }
-  }
-  fs.mkdirSync(stateDir, {recursive: true});
-  fs.writeFileSync(seenFile, JSON.stringify(seen));
-  return count;
+async function reconcileFills(broker, journal, stateDir = STATE_DIR, limits = loadLimits().limits) {
+  const {newFills} = await reconcileFillsAndLedger({broker, journal, stateDir, notify: sendNotification, limits});
+  return newFills;
 }
 
 /**
