@@ -109,12 +109,14 @@ test('low confidence buy rejected', () => {
 });
 
 test('stop above entry rejected', () => {
-  const r = validatePlanOutput(out([buy({exit_plan: {stop_price: 190, target_price: 220, review_by: '2026-12-20'}})]), ctx());
+  const ep = {stop_price: 190, target_price: 220, review_by: '2026-12-20'};
+  const r = validatePlanOutput(out([buy({exit_plan: ep})]), ctx());
   assert.equal(r.accepted.length, 0);
 });
 
 test('target below entry rejected', () => {
-  const r = validatePlanOutput(out([buy({exit_plan: {stop_price: 160, target_price: 170, review_by: '2026-12-20'}})]), ctx());
+  const ep = {stop_price: 160, target_price: 170, review_by: '2026-12-20'};
+  const r = validatePlanOutput(out([buy({exit_plan: ep})]), ctx());
   assert.equal(r.accepted.length, 0);
 });
 
@@ -277,4 +279,128 @@ test('markEntry persists and returns updated plan', () => {
   assert.equal(loadPlan(dir).entries[0].status, 'filled');
   assert.throws(() => markEntry(plan, 'nope', 'filled', dir));
   assert.throws(() => markEntry(plan, 'r1-1', 'bogus', dir));
+});
+
+test('carry-forward: filled buy becomes a hold with exitPlan and no entry; stale entries dropped', () => {
+  const dir = tmp();
+  const v = validatePlanOutput(out([buy({symbol: 'MSFT'}), buy({symbol: 'AAPL'}), buy()]), ctx());
+  let plan = savePlan({
+    reviewId: 'r1',
+    createdAt: 'c',
+    entries: v.accepted,
+    marketView: 'a',
+    notes: '',
+    researchNext: [],
+  }, dir, {});
+  plan = markEntry(plan, 'r1-1', 'filled', dir); // MSFT
+  // AAPL stays active but has its exitPlan removed
+  plan.entries[1].exitPlan = null;
+  plan = markEntry({...plan}, 'r1-3', 'expired', dir); // NVDA, held but expired
+  const held = new Set(['MSFT', 'AAPL', 'NVDA']);
+  const next = savePlan(
+    {reviewId: 'r2', createdAt: 'c2', entries: [], marketView: 'b', notes: '', researchNext: []},
+    dir,
+    {heldSymbols: held, previousPlan: plan},
+  );
+  assert.deepEqual(next.entries.map(e => e.symbol), ['MSFT']);
+  const [e] = next.entries;
+  assert.equal(e.action, 'hold');
+  assert.equal(e.entry, null);
+  assert.equal(e.targetUsd, null);
+  assert.equal(e.exitPlan.stopPrice, 160);
+  assert.equal(e.id, 'r1-1');
+  assert.equal(e.status, 'active');
+});
+
+test('carry-forward: only active entries; filled one needs status active to carry', () => {
+  const dir = tmp();
+  const v = validatePlanOutput(out([buy({symbol: 'MSFT'})]), ctx());
+  const plan = savePlan({
+    reviewId: 'r1',
+    createdAt: 'c',
+    entries: v.accepted,
+    marketView: 'a',
+    notes: '',
+    researchNext: [],
+  }, dir, {});
+  const filled = markEntry(plan, 'r1-1', 'superseded', dir);
+  const next = savePlan(
+    {reviewId: 'r2', entries: [], marketView: '', notes: '', researchNext: []}, 
+    dir,
+    {heldSymbols: new Set(['MSFT'])},
+  ); // previousPlan defaults to loadPlan
+  assert.equal(next.entries.length, 0);
+  assert.equal(filled.entries[0].status, 'superseded');
+});
+
+test('length caps and source value cap', () => {
+  const long = 'x'.repeat(600);
+  const r = validatePlanOutput(out([buy({thesis: 't'.repeat(1500)})], {market_view: 'm'.repeat(3000)}), ctx());
+  assert.equal(r.accepted[0].thesis.length, 1000);
+  assert.equal(r.marketView.length, 2000);
+  const ctxLong = ctx({contextIds: new Set([ID, long])});
+  assert.equal(validatePlanOutput(out([buy({sources: [{type: 'id', value: long}]})]), ctxLong).accepted.length, 0);
+  const many = Array.from({length: 15}, () => ({type: 'id', value: ID}));
+  assert.equal(validatePlanOutput(out([buy({sources: many})]), ctx()).accepted[0].sources.length, 10);
+});
+
+test('ignored fields are warned about, not rejected', () => {
+  const ent = {limit_price_max: 400, valid_until: '2026-11-26'};
+  const ep = {stop_price: 1, target_price: 2, review_by: '2026-12-20'};
+  const r = validatePlanOutput(out([simple('exit', {entry: ent, target_usd: 5, exit_plan: ep})]), ctx());
+  assert.equal(r.accepted.length, 1);
+  assert.equal(r.accepted[0].entry, null);
+  assert.equal(r.accepted[0].targetUsd, null);
+  assert.equal(r.accepted[0].exitPlan, null);
+  assert.deepEqual(r.accepted[0].warnings, ['ignored field entry', 'ignored field target_usd',
+    'ignored field exit_plan']);
+});
+
+test('research_next deduped before cap', () => {
+  const rn = ['A', 'A', 'B', 'B', 'C', 'D', 'E', 'F'].map(s => ({symbol: s, why: 'w'}));
+  const r = validatePlanOutput(out([], {research_next: rn}), ctx());
+  assert.deepEqual(r.researchNext, ['A', 'B', 'C', 'D', 'E']);
+});
+
+test('invalid first action does not claim the symbol; review_by 90-day edge; NaN and __proto__', () => {
+  const r = validatePlanOutput(out([buy({confidence: 0.1}), buy()]), ctx());
+  assert.equal(r.accepted.length, 1);
+  const edge = {stop_price: 160, target_price: 220, review_by: '2027-02-17'};
+  assert.equal(validatePlanOutput(out([buy({exit_plan: edge})]), ctx()).accepted.length, 1);
+  assert.equal(validatePlanOutput(out([buy({exit_plan: {...edge, review_by: '2027-02-18'}})]), ctx())
+    .accepted.length, 0);
+  assert.equal(validatePlanOutput(out([buy({target_usd: NaN})]), ctx()).accepted.length, 0);
+  assert.equal(validatePlanOutput(out([buy({confidence: NaN})]), ctx()).accepted.length, 0);
+  const evil = JSON.parse('{"__proto__": {"x": 1}, "symbol": "NVDA"}');
+  assert.equal(validatePlanOutput(out([evil]), ctx()).accepted.length, 0);
+  assert.equal(validatePlanOutput(JSON.parse('{"__proto__": 1}'), ctx()).accepted.length, 0);
+});
+
+test('loadPlan rejects bad nested fields and duplicate ids; mergeCheckIn throws on collision', () => {
+  const dir = tmp();
+  const v = validatePlanOutput(out([buy()]), ctx());
+  const plan = savePlan({
+    reviewId: 'r1',
+    createdAt: 'c',
+    entries: v.accepted,
+    marketView: 'a',
+    notes: '',
+    researchNext: [],
+  }, dir, {});
+  const file = path.join(dir, 'plan.json');
+  const bad = JSON.parse(fs.readFileSync(file, 'utf8'));
+  bad.entries[0].confidence = 5;
+  fs.writeFileSync(file, JSON.stringify(bad));
+  assert.throws(() => loadPlan(dir));
+  bad.entries[0].confidence = 0.8;
+  bad.entries[0].exitPlan.reviewBy = '2026-02-30';
+  fs.writeFileSync(file, JSON.stringify(bad));
+  assert.throws(() => loadPlan(dir));
+  bad.entries[0].exitPlan.reviewBy = '2026-12-20';
+  bad.entries.push({...bad.entries[0], symbol: 'AAPL'});
+  fs.writeFileSync(file, JSON.stringify(bad));
+  assert.throws(() => loadPlan(dir), /duplicate/);
+  const ci = validatePlanOutput(out([buy({symbol: 'AAPL'})]), ctx({reviewId: 'r1', origin: 'checkin'}));
+  assert.throws(() => mergeCheckIn(plan, ci.accepted, dir), /duplicate/);
+  assert.throws(() => mergeCheckIn(plan, [{}], dir));
 });
