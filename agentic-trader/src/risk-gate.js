@@ -378,7 +378,7 @@ function initialState(snapshot) {
     openBuyNotionalBySymbol,
     openOrderSymbols,
     cashRemaining: num(snapshot.settledCashUsd),
-    // Unknown count halts buys (buyHaltReasons); sells are then capped by the orders in this batch only.
+    // Unknown count halts buys (buyHaltReasons). Sells are exempt from maxOrdersPerDay but still counted.
     ordersSoFar: Number.isInteger(ordersToday) && ordersToday >= 0 ? ordersToday : 0,
     symbolsInBatch: new Set(),
     newPositionsInBatch: 0,
@@ -578,7 +578,8 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle'}
     if(state.openOrderSymbols.has(symbol)) {
       reasons.push('an open order already exists for this symbol');
     }
-    if(state.ordersSoFar >= limits.maxOrdersPerDay) {
+    // Sells (stops, targets, exits, trims) are never blocked by the daily order cap; they still count toward it.
+    if(side === 'buy' && state.ordersSoFar >= limits.maxOrdersPerDay) {
       reasons.push(`maxOrdersPerDay (${limits.maxOrdersPerDay}) reached`);
     }
 

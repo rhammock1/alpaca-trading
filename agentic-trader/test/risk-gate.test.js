@@ -454,9 +454,23 @@ test('max position % of budget (existing holding counts)', () => {
 
 test('max orders per day (from broker count) and cumulative within the batch', () => {
   rejectedWith(run([buy()], {ordersSubmittedToday: limits.maxOrdersPerDay}), /maxOrdersPerDay/);
-  rejectedWith(run([sell()], {ordersSubmittedToday: limits.maxOrdersPerDay}), /maxOrdersPerDay/);
   const res = run([buy(), buy({symbol: 'QQQ', qty: 0.1, limit_price: 520})], {ordersSubmittedToday: limits.maxOrdersPerDay - 1});
   assert.equal(res.approved.length, 1);
+  assert.match(res.rejected[0].reasons.join(' '), /maxOrdersPerDay/);
+});
+
+test('sells are exempt from maxOrdersPerDay: with 6 orders today a stop is approved and a buy is rejected', () => {
+  assert.equal(limits.maxOrdersPerDay, 6);
+  const res = run([sell({kind: 'stop'}), buy()], {ordersSubmittedToday: 6});
+  assert.deepEqual(res.approved.map(a => a.kind), ['stop']);
+  assert.equal(res.rejected.length, 1);
+  assert.equal(res.rejected[0].intent.side, 'buy');
+  assert.match(res.rejected[0].reasons.join(' '), /maxOrdersPerDay/);
+});
+
+test('an approved sell still counts toward the day total, so a later buy in the batch hits the cap', () => {
+  const res = run([sell({kind: 'target'}), buy()], {ordersSubmittedToday: 5});
+  assert.deepEqual(res.approved.map(a => a.side), ['sell']);
   assert.match(res.rejected[0].reasons.join(' '), /maxOrdersPerDay/);
 });
 
