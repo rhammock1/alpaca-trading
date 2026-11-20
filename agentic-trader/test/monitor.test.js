@@ -698,3 +698,119 @@ test('a stop blocked by a resting sell alerts once per day per symbol', async ()
   assert.equal(alerts.length, 1, JSON.stringify(notes));
   assert.match(alerts[0].message, /^Trader: MSFT stop not sent: an open order is resting/);
 });
+
+/**
+ * @description A risk-limits file the monitor must refuse (mode 644: writable).
+ * @returns {string} path
+ */
+function writableLimitsFile() {
+  const file = path.join(tmp(), 'risk-limits.json');
+  fs.copyFileSync(path.join(__dirname, '..', 'limit-presets', 'standard.json'), file);
+  fs.chmodSync(file, 0o644);
+  return file;
+}
+
+test('a writable limits file stops the monitor with a journaled abort and one alert per day', async () => {
+  const {dirs, deps, notes} = setup({limits: undefined, limitsPath: writableLimitsFile()});
+  delete deps.limits;
+  const r1 = await runMonitor({dirs, deps});
+  const r2 = await runMonitor({dirs, deps});
+  assert.equal(r1.halted, 'limits or sources unreadable');
+  assert.equal(r2.halted, 'limits or sources unreadable');
+  assert.equal(deps.broker.submitted.length, 0);
+  const ev = events(dirs.logDir);
+  assert.equal(ev.filter(e => e.event === 'abort' && /limits/.test(e.reason)).length, 2);
+  const alerts = notes.filter(n => /^Trader: monitor stopped/.test(n.message));
+  assert.equal(alerts.length, 1, JSON.stringify(notes));
+  assert.match(alerts[0].message, /writable/);
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'cycle.lock')));
+});
+
+test('an order_error on a stop sends an alert every time', async () => {
+  const mk = () => {
+    const b = new TestBroker({positions: [position('MSFT', 3, 400, 390)], prices: {MSFT: 390}});
+    b.submitOrder = async () => {
+      throw new Error('broker said no');
+    };
+    return b;
+  };
+  const {dirs, deps, notes} = setup({broker: mk()});
+  writePlan(dirs.stateDir, [hold('MSFT', 395, 500)]);
+  await runMonitor({dirs, deps});
+  deps.broker = mk();
+  await runMonitor({dirs, deps});
+  assert.equal(events(dirs.logDir).filter(e => e.event === 'order_error').length, 2);
+  const alerts = notes.filter(n => /^Trader: stop sell of MSFT failed/.test(n.message));
+  assert.equal(alerts.length, 2, JSON.stringify(notes));
+  assert.match(alerts[0].message, /broker said no/);
+});
+
+test('account config check failure and no_plan each alert once per day', async () => {
+  const bad = () => {
+    const b = new TestBroker();
+    b.getAccountConfigurations = async () => {
+      throw new Error('config endpoint down');
+    };
+    return b;
+  };
+  const {dirs, deps, notes} = setup({broker: bad()});
+  await runMonitor({dirs, deps});
+  deps.broker = bad();
+  await runMonitor({dirs, deps});
+  const configAlerts = notes.filter(n => /account configuration check failed/.test(n.message));
+  assert.equal(configAlerts.length, 1, JSON.stringify(notes));
+  deps.broker = new TestBroker();
+  await runMonitor({dirs, deps});
+  deps.broker = new TestBroker();
+  await runMonitor({dirs, deps});
+  assert.equal(notes.filter(n => /no plan/.test(n.message)).length, 1, JSON.stringify(notes));
+});
+
+test('snapshot failure alerts once per day', async () => {
+  const bad = () => {
+    const b = new TestBroker();
+    b.getPositions = async () => {
+      throw new Error('positions down');
+    };
+    return b;
+  };
+  const {dirs, deps, notes} = setup({broker: bad()});
+  const res = await runMonitor({dirs, deps});
+  assert.equal(res.halted, 'snapshot failed');
+  deps.broker = bad();
+  await runMonitor({dirs, deps});
+  assert.equal(notes.filter(n => /snapshot failed/.test(n.message)).length, 1, JSON.stringify(notes));
+});
+
+test('skip_locked alerts once per day', async () => {
+  const {acquireLock} = require('../src/lock'); // eslint-disable-line global-require
+  const {dirs, deps, notes} = setup();
+  const lock = acquireLock(path.join(dirs.stateDir, 'cycle.lock'));
+  try {
+    assert.equal((await runMonitor({dirs, deps})).halted, 'locked');
+    assert.equal((await runMonitor({dirs, deps})).halted, 'locked');
+  } finally {
+    lock.release();
+  }
+  const alerts = notes.filter(n => /lock/.test(n.message));
+  assert.equal(alerts.length, 1, JSON.stringify(notes));
+  assert.match(alerts[0].message, /^Trader: monitor skipped/);
+});
+
+test('checkin_error alerts once per day', async () => {
+  const engine = {
+    kind: 'test',
+    checkIn: async () => {
+      throw new Error('engine exploded');
+    },
+  };
+  const mk = () => new TestBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360}});
+  const {dirs, deps, notes} = setup({broker: mk(), engine});
+  writePlan(dirs.stateDir, [hold('MSFT', 300, 500)]);
+  await runMonitor({dirs, deps});
+  // A second distinct trigger (new symbol) so the check-in runs again the same day.
+  deps.broker = new TestBroker({positions: [position('MSFT', 3, 400, 360), position('AAPL', 1, 230, 200)], prices: {MSFT: 360, AAPL: 200}});
+  await runMonitor({dirs, deps});
+  assert.equal(events(dirs.logDir).filter(e => e.event === 'checkin_error').length, 2);
+  assert.equal(notes.filter(n => /Check-in failed/.test(n.message)).length, 1, JSON.stringify(notes));
+});

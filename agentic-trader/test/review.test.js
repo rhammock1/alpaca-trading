@@ -376,3 +376,71 @@ test('after a save, a held symbol left without a stop/target alerts once per day
   const alerts = notes.filter(n => /no stop\/target/.test(n.message));
   assert.deepEqual(alerts.map(a => a.message), ['Trader: MSFT has no stop/target in the plan'], JSON.stringify(notes));
 });
+
+test('review aborts (account config check failed) alert once per day', async () => {
+  const bad = () => {
+    const b = new FixtureBroker();
+    b.getAccountConfigurations = async () => {
+      throw new Error('config endpoint down');
+    };
+    return b;
+  };
+  const {dirs, deps, notes} = setup({broker: bad()});
+  const r1 = await runWeeklyReview({dryRun: false, dirs, deps});
+  deps.broker = bad();
+  await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(r1.halted, 'account config check failed');
+  const alerts = notes.filter(n => /^Trader: weekly review stopped/.test(n.message));
+  assert.equal(alerts.length, 1, JSON.stringify(notes));
+  assert.match(alerts[0].message, /account configuration check failed/);
+});
+
+test('a writable limits file stops the review with a journaled abort and an alert', async () => {
+  const file = path.join(tmp(), 'risk-limits.json');
+  fs.copyFileSync(path.join(__dirname, '..', 'limit-presets', 'standard.json'), file);
+  fs.chmodSync(file, 0o644);
+  const {dirs, deps, notes} = setup({limitsPath: file});
+  delete deps.limits;
+  const res = await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(res.halted, 'limits or sources unreadable');
+  assert.ok(events(dirs.logDir).some(e => e.event === 'abort' && /limits/.test(e.reason)));
+  assert.equal(notes.filter(n => /^Trader: weekly review stopped/.test(n.message)).length, 1, JSON.stringify(notes));
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'cycle.lock')));
+});
+
+test('review skip_locked alerts once per day', async () => {
+  const {dirs, deps, notes} = setup();
+  const lock = acquireLock(path.join(dirs.stateDir, 'cycle.lock'));
+  try {
+    await runWeeklyReview({dryRun: false, dirs, deps});
+    await runWeeklyReview({dryRun: false, dirs, deps});
+  } finally {
+    lock.release();
+  }
+  const alerts = notes.filter(n => /^Trader: weekly review skipped/.test(n.message));
+  assert.equal(alerts.length, 1, JSON.stringify(notes));
+});
+
+/**
+ * @description A fixture broker that is not `instanceof FixtureBroker` (so the review reconciles fills against it).
+ * @returns {Object} broker
+ */
+function nonFixtureBroker() {
+  const b = new FixtureBroker();
+  const methods = Object.getOwnPropertyNames(FixtureBroker.prototype).filter(k => k !== 'constructor');
+  Object.setPrototypeOf(b, Object.prototype);
+  for(const k of methods) {
+    b[k] = FixtureBroker.prototype[k].bind(b);
+  }
+  return b;
+}
+
+test('review reconcile_error alerts once per day', async () => {
+  const {dirs, deps, notes} = setup({broker: nonFixtureBroker()});
+  fs.writeFileSync(path.join(dirs.stateDir, 'cost-basis.json'), '[1, 2]'); // corrupt ledger: reconcile throws
+  await runWeeklyReview({dryRun: false, dirs, deps});
+  deps.broker = nonFixtureBroker();
+  await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(events(dirs.logDir).filter(e => e.event === 'reconcile_error').length, 2);
+  assert.equal(notes.filter(n => /reconcile failed/.test(n.message)).length, 1, JSON.stringify(notes));
+});

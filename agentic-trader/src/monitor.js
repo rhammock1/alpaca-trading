@@ -38,7 +38,7 @@ const {loadLimits} = require('./limits');
 const {loadSources} = require('./sources');
 const {acquireLock} = require('./lock');
 const {Journal, redact, redactClip} = require('./journal');
-const {sendNotification, notifyOnce} = require('./notify');
+const {sendNotification, notifyOnce, alertDaily} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
 const {enforceAccountConfig} = require('./account-guard');
@@ -50,7 +50,7 @@ const {planIntents} = require('./executor');
 const {evaluate, maxPositionUsdFor} = require('./risk-gate');
 const {detectTriggers} = require('./triggers');
 const {computeFeatures} = require('./features');
-const {collectIds, gatherNews, positionRows, alertUnprotected} = require('./review');
+const {collectIds, gatherNews, positionRows, alertUnprotected, fallbackNotify} = require('./review');
 const {SpendTracker} = require('./spend');
 const {STATE_DIR, LOG_DIR, KILL_SWITCH_PATH} = require('./paths');
 const {DecisionEngine, StubDecisionEngine} = require('../decision-engine');
@@ -139,6 +139,21 @@ function writeState(file, value) {
   const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   fs.writeFileSync(tmp, `${JSON.stringify(value)}\n`);
   fs.renameSync(tmp, file);
+}
+
+/**
+ * @description Journals an abort, alerts once per ET day (keyed by the reason) and returns the halted summary.
+ * @param {Object} run Run state.
+ * @param {string} reason Human reason (also the alert text).
+ * @param {string} halted Summary `halted` value.
+ * @param {*} [err] Error, if any.
+ * @returns {Object} summary
+ */
+function abortRun(run, reason, halted, err) {
+  const error = err === undefined ? undefined : redactClip(err && err.message ? err.message : err, 300);
+  run.journal.write('abort', {reason, ...error === undefined ? {} : {error}});
+  alertDaily(run, `abort:${halted}`, `Trader: monitor stopped: ${reason}${error ? ` (${redactClip(error, 100)})` : ''}`);
+  return {...run.summary, halted};
 }
 
 /**
@@ -548,8 +563,7 @@ async function monitorBody(run) {
       broker = new FixtureBroker();
       fixtureFallback = true;
     } else {
-      journal.write('abort', {reason: 'Alpaca paper credentials not found'});
-      return {...summary, halted: 'no alpaca credentials'};
+      return abortRun(run, 'Alpaca paper credentials not found', 'no alpaca credentials');
     }
   }
   run.broker = broker;
@@ -566,8 +580,7 @@ async function monitorBody(run) {
       no_shorting: res.config.no_shorting,
     });
   } catch(err) {
-    journal.write('abort', {reason: 'account configuration check failed', error: err.message});
-    return {...summary, halted: 'account config check failed'};
+    return abortRun(run, 'account configuration check failed', 'account config check failed', err);
   }
 
   let plan = null;
@@ -596,8 +609,7 @@ async function monitorBody(run) {
   try {
     snapshot = await takeSnapshot();
   } catch(err) {
-    journal.write('abort', {reason: 'snapshot failed', error: err.message});
-    return {...summary, halted: 'snapshot failed'};
+    return abortRun(run, 'snapshot failed', 'snapshot failed', err);
   }
   journal.write('account_snapshot', {
     accountOk: snapshot.accountGuard.ok,
@@ -625,8 +637,11 @@ async function monitorBody(run) {
   if(isDry) {
     journal.write('reconcile_skipped', {reason: 'dry run writes no ledger state'});
   } else if(!fixtureFallback) {
-    await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits})
-      .catch(err => journal.write('reconcile_error', {error: err.message}));
+    await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits}).catch((err) => {
+      journal.write('reconcile_error', {error: redactClip(err.message, 300)});
+      alertDaily(run, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
+        + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
+    });
   }
 
   // Drawdown: paper mode updates the high-water mark (the ledger notifies once when the halt trips).
@@ -651,6 +666,8 @@ async function monitorBody(run) {
   }
   if(!plan) {
     journal.write('no_plan', {reason: 'no state/plan.json; exits need a plan, so nothing is submitted'});
+    alertDaily(run, 'no_plan', 'Trader: no plan (state/plan.json missing); the monitor places no orders until a weekly '
+      + 'review saves one');
     journal.write('monitor_end', {...summary, plan: 'none'});
     return {...summary, plan: 'none'};
   }
@@ -688,7 +705,7 @@ async function monitorBody(run) {
   } catch(err) {
     const message = redactClip(err && err.message ? err.message : err, 150);
     journal.write('checkin_error', {error: message});
-    notify(`Check-in failed: ${message}. Plan exits still running.`, {title: 'Trader check-in'});
+    alertDaily(run, 'checkin_error', `Check-in failed: ${message}. Plan exits still running.`);
   }
 
   alertUnprotected(run, plan, snapshot.positions.map(p => p.symbol), today);
@@ -710,8 +727,7 @@ async function monitorBody(run) {
   try {
     gateSnapshot = await takeSnapshot();
   } catch(err) {
-    journal.write('abort', {reason: 'pre-gate snapshot failed', error: err.message});
-    return {...summary, halted: 'pre-gate snapshot failed'};
+    return abortRun(run, 'pre-gate snapshot failed; nothing submitted', 'pre-gate snapshot failed', err);
   }
   gateSnapshot.drawdownHaltActive = readDrawdownState(stateDir, gateSnapshot.account.equity, limits);
   if(gateSnapshot.dailyHaltNew) {
@@ -741,7 +757,7 @@ async function monitorBody(run) {
     const {approved} = result;
     const {errors} = summary;
     const cycleStartedAt = gateStartedAt;
-    const submitted = await submitApproved({approved, broker, journal, cycleStartedAt, errors, killSwitchPath});
+    const submitted = await submitApproved({approved, broker, journal, cycleStartedAt, errors, killSwitchPath, notify});
     summary.submitted = submitted.length;
   }
   const out = {...summary, haltReasons: result.haltReasons, buyHaltReasons: result.buyHaltReasons};
@@ -761,8 +777,20 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
   const runId = newId('mn', now());
   const journal = new Journal({cycleId: runId, dir: logDir});
   const summary = {runId, mode: dryRun ? 'dry-run' : 'paper', submitted: 0, approved: 0, rejected: 0, checkIns: 0, errors: []};
-  const {limits, sha256: limitsSha256} = deps.limits || loadLimits();
-  const {domains, sha256: sourcesSha256} = deps.sources || loadSources();
+  let lim;
+  let src;
+  try {
+    lim = deps.limits || loadLimits(deps.limitsPath ? {filePath: deps.limitsPath} : undefined);
+    src = deps.sources || loadSources(deps.sourcesPath ? {filePath: deps.sourcesPath} : undefined);
+  } catch(err) {
+    journal.write('monitor_start', {mode: summary.mode, simulateOpen, offline});
+    const ctx = {stateDir, journal, isDry: dryRun, notify: fallbackNotify(deps), now, summary};
+    const out = abortRun(ctx, 'risk limits or sources failed to load', 'limits or sources unreadable', err);
+    journal.write('monitor_end', out);
+    return out;
+  }
+  const {limits, sha256: limitsSha256} = lim;
+  const {domains, sha256: sourcesSha256} = src;
   journal.write('monitor_start', {mode: summary.mode, limitsSha256, sourcesSha256, simulateOpen, offline});
   const run = {dryRun, simulateOpen, offline, stateDir, logDir, deps, now, journal, summary, limits, domains};
   try {
@@ -772,7 +800,7 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
     journal.write('monitor_error', {error: message});
     journal.write('monitor_end', {...summary, error: message});
     try {
-      const notify = run.notify || deps.notify || sendNotification;
+      const notify = run.notify || fallbackNotify(deps);
       notify(redact(`Monitor failed: ${message}`), {title: 'Trader'});
     } catch(e) {
       // notification is best effort
@@ -800,7 +828,13 @@ async function runMonitor({dryRun = false, simulateOpen = false, offline = false
   const {stateDir = STATE_DIR, logDir = LOG_DIR} = dirs;
   const lock = acquireLock(path.join(stateDir, 'cycle.lock'));
   if(!lock.acquired) {
-    new Journal({cycleId: 'monitor-locked', dir: logDir}).write('skip_locked', {reason: 'another run holds the lock', holder: lock.holder});
+    const journal = new Journal({cycleId: 'monitor-locked', dir: logDir});
+    journal.write('skip_locked', {reason: 'another run holds the lock', holder: lock.holder});
+    alertDaily(
+      {stateDir, journal, isDry: dryRun, notify: fallbackNotify(deps), now: deps.now},
+      'skip_locked:monitor',
+      'Trader: monitor skipped: another run holds state/cycle.lock. If this repeats, check for a stuck process.',
+    );
     return {runId: null, submitted: 0, approved: 0, rejected: 0, checkIns: 0, halted: 'locked'};
   }
   try {

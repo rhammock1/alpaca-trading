@@ -11,7 +11,7 @@ const {checkAccount, estimateSettledCash} = require('./account-guard');
 const {reconcileFillsAndLedger, loadCooldowns} = require('./ledger');
 const {computeFeatures} = require('./features');
 const {sendNotification} = require('./notify');
-const {readJournal} = require('./journal');
+const {readJournal, redactClip} = require('./journal');
 const {etDate, etMidnight} = require('./time');
 const {KILL_SWITCH_PATH, STATE_DIR, LOG_DIR, AGENT_CONFIG_PATH} = require('./paths');
 
@@ -256,11 +256,12 @@ async function reconcileFills(broker, journal, stateDir = STATE_DIR, limits = lo
  * @param {number} [p.deadlineMs]
  * @param {Function} [p.now]
  * @param {string} [p.killSwitchPath]
+ * @param {Function} [p.notify] - (message, {title}); called for every failed sell order
  * @returns {Promise<Object[]>} submitted orders
  */
 async function submitApproved({
   approved, broker, journal, cycleStartedAt, errors = [], deadlineMs = CYCLE_DEADLINE_MS, now = Date.now,
-  killSwitchPath = KILL_SWITCH_PATH,
+  killSwitchPath = KILL_SWITCH_PATH, notify = null,
 }) {
   const submitted = [];
   for(const a of approved) {
@@ -289,12 +290,18 @@ async function submitApproved({
       });
     } catch(err) {
       errors.push(err.message);
-      journal.write('order_error', {clientOrderId: a.clientOrderId, symbol: a.symbol, error: err.message});
+      journal.write('order_error', {clientOrderId: a.clientOrderId, symbol: a.symbol, side: a.side, kind: a.kind, error: err.message});
+      if(a.side === 'sell' && notify) {
+        // Every failed sell (stop, target, exit, trim) is surfaced, not once per day: the position is unprotected.
+        try {
+          notify(`Trader: ${a.kind} sell of ${a.symbol} failed: ${redactClip(err.message, 150)}`, {title: 'Trader alert'});
+        } catch(e) {
+          journal.write('notify_failed', {symbol: a.symbol, error: redactClip(e.message, 200)});
+        }
+      }
     }
   }
   return submitted;
 }
 
-module.exports = {
-  buildSnapshot, readDrawdownState, reconcileFills, loadAgentConfig, submitApproved, CYCLE_DEADLINE_MS,
-};
+module.exports = {buildSnapshot, readDrawdownState, reconcileFills, loadAgentConfig, submitApproved, CYCLE_DEADLINE_MS};

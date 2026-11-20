@@ -14,7 +14,7 @@ const {loadLimits} = require('./limits');
 const {loadSources} = require('./sources');
 const {acquireLock} = require('./lock');
 const {Journal, redact, redactClip} = require('./journal');
-const {sendNotification, notifyOnce} = require('./notify');
+const {sendNotification, notifyOnce, alertDaily} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
 const {enforceAccountConfig} = require('./account-guard');
@@ -274,6 +274,41 @@ function alertUnprotected(ctx, plan, heldSymbols, today) {
 }
 
 /**
+ * @description Notify function from config.json's notify paths, for failures before the run's own notify exists.
+ *   Never throws (an unreadable config falls back to the default CLI paths).
+ * @param {Object} deps Injected dependencies.
+ * @returns {Function} (message, opts) => void
+ */
+function fallbackNotify(deps) {
+  if(deps.notify) {
+    return (msg, o) => deps.notify(redact(String(msg)), o);
+  }
+  let paths;
+  try {
+    ({paths} = loadAgentConfig().notify || {});
+  } catch(err) {
+    paths = undefined;
+  }
+  return (msg, o) => sendNotification(msg, {...o, ...paths ? {paths} : {}});
+}
+
+/**
+ * @description Journals a review abort, alerts once per ET day (keyed by the reason) and returns the halted summary.
+ * @param {Object} ctx {stateDir, journal, isDry, notify, now, summary}.
+ * @param {string} reason Human reason.
+ * @param {string} halted Summary `halted` value.
+ * @param {*} [err] Error, if any.
+ * @returns {Object} summary
+ */
+function abortReview(ctx, reason, halted, err) {
+  const error = err === undefined ? undefined : redactClip(err && err.message ? err.message : err, 300);
+  ctx.journal.write('abort', {reason, ...error === undefined ? {} : {error}});
+  alertDaily(ctx, `review_abort:${halted}`, `Trader: weekly review stopped: ${reason}`
+    + `${error ? ` (${redactClip(error, 100)})` : ''}. Plan unchanged.`);
+  return {...ctx.summary, halted};
+}
+
+/**
  * @description Everything after review_start; unexpected throws are caught by reviewUnlocked.
  * @param {Object} r Run state: {dryRun, offline, useLlm, stateDir, logDir, reportDir, deps, now, reviewId, journal,
  *   summary, limits, domains}. `summary` is mutated (mode, counts, cost).
@@ -292,7 +327,6 @@ async function reviewBody(run) {
   const config = withDefaults(deps.config || loadAgentConfig());
   const rawNotify = deps.notify || ((msg, o) => sendNotification(msg, {...o, paths: config.notify.paths}));
   const notify = (msg, o) => rawNotify(redact(String(msg)), o);
-  run.notify = notify;
 
   const anthropicKey = 'anthropicKey' in deps ? deps.anthropicKey : loadAnthropicKeyFromKeychain();
   if(!anthropicKey && !dryRun) {
@@ -302,6 +336,7 @@ async function reviewBody(run) {
   }
   const isDry = mode === 'dry-run';
   const dataCfg = deps.dataSourceConfig || loadDataSourceConfig();
+  const alertCtx = {stateDir, journal, isDry, notify, now, summary};
 
   let {broker} = deps;
   if(!broker) {
@@ -314,8 +349,7 @@ async function reviewBody(run) {
       }
       broker = new FixtureBroker();
     } else {
-      journal.write('abort', {reason: 'Alpaca paper credentials not found'});
-      return {...summary, halted: 'no alpaca credentials'};
+      return abortReview(alertCtx, 'Alpaca paper credentials not found', 'no alpaca credentials');
     }
   }
 
@@ -325,16 +359,14 @@ async function reviewBody(run) {
     accountGuard = {reasons: res.reasons};
     journal.write('account_config', {ok: res.ok, reasons: res.reasons});
   } catch(err) {
-    journal.write('abort', {reason: 'account configuration check failed', error: err.message});
-    return {...summary, halted: 'account config check failed'};
+    return abortReview(alertCtx, 'account configuration check failed', 'account config check failed', err);
   }
 
   let snapshot;
   try {
     snapshot = await buildSnapshot(broker, limits, {symbols: [], accountGuard, journal, stateDir, logDir});
   } catch(err) {
-    journal.write('abort', {reason: 'snapshot failed', error: err.message});
-    return {...summary, halted: 'snapshot failed'};
+    return abortReview(alertCtx, 'snapshot failed', 'snapshot failed', err);
   }
   journal.write('account_snapshot', {
     accountOk: snapshot.accountGuard.ok,
@@ -346,8 +378,11 @@ async function reviewBody(run) {
   });
 
   if(!(broker instanceof FixtureBroker)) {
-    await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits})
-      .catch(err => journal.write('reconcile_error', {error: err.message}));
+    await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits}).catch((err) => {
+      journal.write('reconcile_error', {error: redactClip(err.message, 300)});
+      alertDaily(alertCtx, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
+        + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
+    });
   }
 
   let previousPlan = null;
@@ -589,8 +624,20 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
   const mode = dryRun ? 'dry-run' : 'paper';
   const summary = {reviewId, mode, accepted: 0, rejected: 0, costUsd: 0};
 
-  const {limits, sha256: limitsSha256} = deps.limits || loadLimits();
-  const {domains, sha256: sourcesSha256} = deps.sources || loadSources();
+  let lim;
+  let src;
+  try {
+    lim = deps.limits || loadLimits(deps.limitsPath ? {filePath: deps.limitsPath} : undefined);
+    src = deps.sources || loadSources(deps.sourcesPath ? {filePath: deps.sourcesPath} : undefined);
+  } catch(err) {
+    journal.write('review_start', {mode, offline, useLlm});
+    const ctx = {stateDir, journal, isDry: dryRun, notify: fallbackNotify(deps), now, summary};
+    const out = abortReview(ctx, 'risk limits or sources failed to load', 'limits or sources unreadable', err);
+    journal.write('review_end', out);
+    return out;
+  }
+  const {limits, sha256: limitsSha256} = lim;
+  const {domains, sha256: sourcesSha256} = src;
   journal.write('review_start', {mode, limitsSha256, sourcesSha256, offline, useLlm});
 
   try {
@@ -600,7 +647,7 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
     const message = redactClip(err && err.message ? err.message : err, 150);
     journal.write('review_error', {error: message});
     journal.write('review_end', {...summary, error: message});
-    const notify = deps.notify || sendNotification;
+    const notify = fallbackNotify(deps);
     try {
       notify(redact(`Weekly review failed: ${message}`), {title: 'Trader review'});
     } catch(e) {
@@ -629,7 +676,13 @@ async function runWeeklyReview({dryRun = false, offline = false, useLlm = false,
   }
   const lock = acquireLock(path.join(stateDir, 'cycle.lock'));
   if(!lock.acquired) {
-    new Journal({cycleId: 'review-locked', dir: logDir}).write('skip_locked', {reason: 'another run holds the lock', holder: lock.holder});
+    const journal = new Journal({cycleId: 'review-locked', dir: logDir});
+    journal.write('skip_locked', {reason: 'another run holds the lock', holder: lock.holder});
+    alertDaily(
+      {stateDir, journal, isDry: dryRun, notify: fallbackNotify(deps), now: deps.now},
+      'skip_locked:review',
+      'Trader: weekly review skipped: another run holds state/cycle.lock. Plan unchanged; rerun it when the lock is free.',
+    );
     return {reviewId: null, accepted: 0, rejected: 0, costUsd: 0, halted: 'locked'};
   }
   try {
@@ -642,4 +695,4 @@ async function runWeeklyReview({dryRun = false, offline = false, useLlm = false,
   }
 }
 
-module.exports = {runWeeklyReview, collectIds, gatherNews, positionRows, alertUnprotected};
+module.exports = {runWeeklyReview, collectIds, gatherNews, positionRows, alertUnprotected, fallbackNotify};

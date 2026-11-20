@@ -8,6 +8,7 @@ const path = require('path');
 const crypto = require('crypto');
 const {execFileSync} = require('child_process');
 const {redact, redactClip} = require('./journal');
+const {etDate} = require('./time');
 
 const DEFAULT_PATHS = [
   '/Users/smokeybear/side_projects/notify/bin/notify',
@@ -104,4 +105,17 @@ function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, 
   return true;
 }
 
-module.exports = {sendNotification, notifyOnce, MAX_MESSAGE};
+/**
+ * @description Once-per-ET-day alert (alerts-<date>.json in the state dir, shared by monitor, review and ledger) for a
+ *   run that stopped trading or a failure that needs a person. Redacted; dry runs journal alert_dry_run instead.
+ * @param {Object} ctx {stateDir, journal, isDry, notify, today?, now?}.
+ * @param {string} key Dedupe key.
+ * @param {string} message Message.
+ * @returns {boolean} whether the alert was sent now
+ */
+function alertDaily(ctx, key, message) {
+  const today = ctx.today || etDate(ctx.now ? ctx.now() : new Date());
+  return notifyOnce(ctx, `alerts-${today}.json`, key, message, 'Trader alert');
+}
+
+module.exports = {sendNotification, notifyOnce, alertDaily, MAX_MESSAGE};
