@@ -1,0 +1,39 @@
+{
+  "feed": "iex",
+  "feedFallback": false,
+  "stale": false,
+  "quotes": [
+    {
+      "symbol": "MSFT",
+      "price": 438.2,
+      "prevClose": 433,
+      "dayChangeUsd": 5.2,
+      "dayChangePct": 1.2,
+      "t": "2026-12-02T15:46:58.000Z"
+    },
+    {
+      "symbol": "NVDA",
+      "price": 194.8,
+      "prevClose": 191.2,
+      "dayChangeUsd": 3.6,
+      "dayChangePct": 1.88,
+      "t": "2026-12-02T15:46:58.000Z"
+    },
+    {
+      "symbol": "SPY",
+      "price": 606.7,
+      "prevClose": 604.1,
+      "dayChangeUsd": 2.6,
+      "dayChangePct": 0.43,
+      "t": "2026-12-02T15:46:58.000Z"
+    },
+    {
+      "symbol": "ZZZZ",
+      "price": null,
+      "prevClose": null,
+      "dayChangeUsd": null,
+      "dayChangePct": null,
+      "t": null
+    }
+  ]
+}

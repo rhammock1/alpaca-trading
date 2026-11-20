@@ -1,0 +1,88 @@
+name: SwingTrader
+options:
+  deploymentTarget:
+    iOS: "26.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    SWIFT_DEFAULT_ACTOR_ISOLATION: nonisolated
+    IPHONEOS_DEPLOYMENT_TARGET: "26.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    DEVELOPMENT_TEAM: 2BXP3VP48P
+    SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+
+targets:
+  SwingTrader:
+    type: application
+    platform: iOS
+    sources:
+      - path: SwingTrader
+        excludes:
+          - "**/*.entitlements"
+      # The server's recorded responses, bundled so the `-UITestFixtures` launch argument (Debug only) can serve
+      # them for screenshots. Release builds exclude the folder (EXCLUDED_SOURCE_FILE_NAMES below).
+      - path: SwingTraderTests/Fixtures
+        type: folder
+        buildPhase: resources
+    info:
+      path: SwingTrader/Resources/Info.plist
+      properties:
+        CFBundleDisplayName: Swing Trader
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen: {}
+        UIUserInterfaceStyle: Dark
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # Truthful for this app: no custom cryptography, only OS networking (plain HTTP inside WireGuard).
+        ITSAppUsesNonExemptEncryption: false
+        # The Mac server is reached by its WireGuard IP over plain http. Only local networking is exempted from ATS.
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        NSLocalNetworkUsageDescription: Swing Trader connects to your trading Mac over your private network to show the trader's portfolio.
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.smokeybear.swingtrader
+        PRODUCT_NAME: SwingTrader
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_USER_SCRIPT_SANDBOXING: YES
+      configs:
+        Debug:
+          CODE_SIGN_ENTITLEMENTS: SwingTrader/Resources/SwingTrader-Debug.entitlements
+        Release:
+          CODE_SIGN_ENTITLEMENTS: SwingTrader/Resources/SwingTrader-Release.entitlements
+          EXCLUDED_SOURCE_FILE_NAMES: Fixtures
+
+  SwingTraderTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: SwingTraderTests
+        excludes:
+          - Fixtures
+      - path: SwingTraderTests/Fixtures
+        type: folder
+        buildPhase: resources
+    dependencies:
+      - target: SwingTrader
+    settings:
+      base:
+        GENERATE_INFOPLIST_FILE: YES
+        PRODUCT_BUNDLE_IDENTIFIER: com.smokeybear.swingtrader.tests
+
+schemes:
+  SwingTrader:
+    build:
+      targets:
+        SwingTrader: all
+    run:
+      config: Debug
+    test:
+      config: Debug
+      targets:
+        - SwingTraderTests
+    archive:
+      config: Release

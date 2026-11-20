@@ -1,0 +1,9 @@
+*.xcodeproj
+build*/
+*.ipa
+scripts/.release.env
+*.p8
+xcuserdata/
+*.xcresult
+DerivedData/
+.DS_Store
