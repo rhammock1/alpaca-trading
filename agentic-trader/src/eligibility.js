@@ -8,11 +8,15 @@ const ALLOWED_EXCHANGES = Object.freeze(['NYSE', 'NASDAQ', 'ARCA', 'BATS', 'AMEX
 const LEVERAGED_DENYLIST = Object.freeze(new Set([
   'TQQQ', 'SQQQ', 'SOXL', 'SOXS', 'UPRO', 'SPXU', 'SPXL', 'SPXS', 'SDS', 'SSO', 'QLD', 'TNA', 'TZA', 'UVXY',
   'SVXY', 'VXX', 'LABU', 'LABD', 'FAS', 'FAZ', 'NUGT', 'DUST', 'TSLL', 'NVDL', 'NVDU', 'TECL', 'TECS', 'FNGU',
-  'FNGD', 'YINN', 'YANG',
+  'FNGD', 'YINN', 'YANG', 'DXD', 'QID', 'SDOW', 'UDOW', 'SRTY', 'URTY', 'SH', 'PSQ', 'DOG', 'RWM', 'SPDN',
 ]));
 
 // Errs toward rejection on purpose (e.g. "Short Treasury" funds match): when in doubt, reject.
-const LEVERAGED_NAME_RE = /\b(2x|3x|-1x|-2x|-3x|ultra|ultrapro|bull|bear|inverse|leveraged|short|vix|volatility)\b/i;
+const LEVERAGED_NAME_RE = new RegExp(
+  '(?<![\\w-])-[123]x\\b|'
+  + '\\b(?:[23]x|ultra\\w*|bull\\w*|bear\\w*|inverse\\w*|leverag\\w*|short\\w*|vix|volatility)\\b',
+  'i',
+);
 
 /**
  * @description True when the symbol or fund name indicates a leveraged or inverse product.

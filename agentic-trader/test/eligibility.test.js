@@ -76,3 +76,18 @@ test('leveraged ETF is ineligible via eligibilityReasons', () => {
 test('allowed exchanges constant', () => {
   assert.deepEqual(ALLOWED_EXCHANGES, ['NYSE', 'NASDAQ', 'ARCA', 'BATS', 'AMEX']);
 });
+
+test('leveraged name variants are caught', () => {
+  for(const name of ['ProShares UltraShort QQQ', 'Bears 3x', 'Daily Bulls', 'Something -1x Fund']) {
+    assert.equal(isLeveragedOrInverse('XYZ', name), true, name);
+  }
+});
+
+test('added denylist tickers are caught', () => {
+  assert.equal(isLeveragedOrInverse('DXD', 'Some Fund'), true);
+  assert.equal(isLeveragedOrInverse('QID', 'Some Fund'), true);
+});
+
+test('plain ETF name still not leveraged', () => {
+  assert.equal(isLeveragedOrInverse('SPY', 'SPDR S&P 500 ETF Trust'), false);
+});
