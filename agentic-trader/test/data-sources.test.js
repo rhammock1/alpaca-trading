@@ -337,3 +337,20 @@ test('screener top is clamped to an integer 1..50', async () => {
   assert.ok(urls[2].endsWith('top=1'));
   assert.equal((await new FixtureBroker().getMovers(NaN)).gainers.length, 5);
 });
+
+test('fixture broker bars and news are deterministic and rich enough for eligibility', async () => {
+  const fb = new FixtureBroker();
+  const bars = await fb.getDailyBars(['SPY', 'NOPE']);
+  assert.deepEqual(Object.keys(bars), ['SPY']);
+  assert.ok(bars.SPY.length >= 260);
+  const last = bars.SPY[bars.SPY.length - 1];
+  assert.equal(last.c, 600);
+  for(const k of ['t', 'o', 'h', 'l', 'c', 'v']) {
+    assert.ok(k in last);
+  }
+  assert.ok(bars.SPY.every(b => b.l <= b.c && b.c <= b.h && b.v > 0));
+  assert.deepEqual(await fb.getDailyBars(['SPY']), bars);
+  const {news} = await fb.getNews(['SPY', 'AAPL'], 50);
+  assert.ok(news.length >= 2);
+  assert.ok(news.every(n => n.id && n.headline && n.created_at && Array.isArray(n.symbols)));
+});

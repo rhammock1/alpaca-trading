@@ -1,0 +1,279 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const {runWeeklyReview, collectIds} = require('../src/review');
+const {FixtureBroker} = require('../src/fixture-broker');
+const {StubDecisionEngine} = require('../decision-engine');
+const {EdgarClient} = require('../data-sources/edgar');
+const {readJournal} = require('../src/journal');
+const {acquireLock} = require('../src/lock');
+const {etDate} = require('../src/time');
+const {makeLimits} = require('./helpers');
+
+const EDGAR_NOW = new Date('2026-11-19T15:00:00Z');
+const fx = (...p) => fs.readFileSync(path.join(__dirname, 'fixtures', ...p), 'utf8');
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'review-'));
+
+const TEST_CONFIG = Object.freeze({
+  llm: {model: 'claude-opus-5-5', monthlySpendCapUsd: 50},
+  web: {reviewSearchMaxUses: 8, reviewFetchMaxUses: 3, checkInSearchMaxUses: 3},
+  universe: {maxCandidates: 40, edgarTopCandidates: 15},
+  notify: {paths: []},
+});
+
+/**
+ * @description Fake fetch that records calls and serves bodies by URL substring.
+ * @param {Object} routes Map of URL substring to body.
+ * @returns {Function} fetchImpl with .calls
+ */
+function fakeFetch(routes) {
+  const f = async (url, opts = {}) => {
+    f.calls.push({url, opts});
+    const key = Object.keys(routes).find(k => url.includes(k));
+    if(!key) {
+      return {ok: false, status: 404, text: async () => 'nf', json: async () => ({})};
+    }
+    return {ok: true, status: 200, text: async () => routes[key], json: async () => JSON.parse(routes[key])};
+  };
+  f.calls = [];
+  return f;
+}
+
+/**
+ * @description Fixture EDGAR client (no network, no throttle, fixed clock).
+ * @param {string} cacheDir Cache directory.
+ * @returns {EdgarClient} client
+ */
+function fixtureEdgar(cacheDir) {
+  const fetchImpl = fakeFetch({
+    'company_tickers.json': fx('edgar', 'company_tickers.json'),
+    'submissions/': fx('edgar', 'submissions.json'),
+    'form4': fx('edgar', 'form4-a.xml'),
+    'companyfacts/': fx('edgar', 'companyfacts.json'),
+  });
+  return new EdgarClient({userAgent: 'Test Agent test@example.com', fetchImpl, cacheDir, now: () => EDGAR_NOW, minIntervalMs: 0});
+}
+
+/**
+ * @description Fixture FRED fetch.
+ * @returns {Function} fetchImpl
+ */
+function fixtureFredFetch() {
+  return fakeFetch({
+    'series_id=DFF': fx('fred', 'dff.json'),
+    'series_id=DGS10': fx('fred', 'dff.json'),
+    'series_id=UNRATE': fx('fred', 'dff.json'),
+    'series_id=CPIAUCSL': fx('fred', 'cpiaucsl.json'),
+  });
+}
+
+/**
+ * @description Temp dirs plus default injected dependencies (no Keychain, no .env, no network, no phone).
+ * @param {Object} [over] Dependency overrides.
+ * @returns {{dirs: Object, deps: Object, notes: Object[]}} setup
+ */
+function setup(over = {}) {
+  const dirs = {stateDir: tmp(), logDir: tmp(), reportDir: tmp()};
+  const notes = [];
+  const deps = {
+    broker: new FixtureBroker(),
+    engine: new StubDecisionEngine(),
+    anthropicKey: 'sk-test-not-a-real-key',
+    dataSourceConfig: {secUserAgent: null, fredApiKey: null},
+    limits: {limits: makeLimits(), sha256: 'limits-test-sha'},
+    sources: {domains: ['sec.gov', 'reuters.com'], sha256: 'sources-test-sha'},
+    config: TEST_CONFIG,
+    notify: (message, opts) => notes.push({message, ...opts}),
+    killSwitchPath: path.join(tmp(), 'KILL_SWITCH'),
+    ...over,
+  };
+  return {dirs, deps, notes};
+}
+
+/**
+ * @description Journal events of today in a log dir.
+ * @param {string} logDir Directory.
+ * @returns {Object[]} records
+ */
+const events = logDir => readJournal(etDate(), logDir);
+
+test('offline review writes plan with only grounded confident entries', async () => {
+  const {dirs, deps, notes} = setup();
+  deps.edgar = fixtureEdgar(path.join(dirs.stateDir, 'cache'));
+  deps.fetchImpl = fixtureFredFetch();
+  deps.dataSourceConfig = {secUserAgent: 'Test Agent test@example.com', fredApiKey: 'fredtestkey000000000000000000001'};
+  const res = await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(res.halted, undefined);
+  assert.match(res.reviewId, /^rv\d{14}[0-9a-f]{4}$/);
+  assert.equal(res.accepted, 2);
+  assert.equal(res.rejected, 2);
+  assert.equal(res.costUsd, 0);
+
+  const plan = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'plan.json'), 'utf8'));
+  assert.equal(plan.reviewId, res.reviewId);
+  const buys = plan.entries.filter(e => e.action === 'buy');
+  const holds = plan.entries.filter(e => e.action === 'hold');
+  assert.equal(buys.length, 1);
+  assert.ok(buys[0].confidence >= 0.6);
+  assert.equal(buys[0].sources.length, 1);
+  assert.deepEqual(holds.map(e => e.symbol), ['MSFT']);
+
+  const ev = events(dirs.logDir);
+  assert.equal(ev.filter(e => e.event === 'plan_accepted').length, 2);
+  const rejected = ev.filter(e => e.event === 'plan_rejected');
+  assert.equal(rejected.length, 2);
+  assert.ok(rejected.every(r => Array.isArray(r.reasons) && r.reasons.length));
+  const start = ev.find(e => e.event === 'review_start');
+  assert.equal(start.limitsSha256, 'limits-test-sha');
+  assert.equal(start.sourcesSha256, 'sources-test-sha');
+  assert.ok(ev.some(e => e.event === 'plan_saved'));
+  assert.ok(!ev.some(e => e.event === 'order_submitted'));
+
+  const day = etDate();
+  const report = fs.readFileSync(path.join(dirs.reportDir, `review-${day}.md`), 'utf8');
+  assert.match(report, /Market view/);
+  assert.match(report, new RegExp(buys[0].symbol));
+  assert.match(report, /Rejected/);
+  assert.equal(notes.length, 1);
+  assert.equal(
+    notes[0].message,
+    `Weekly review: 1 buys, 0 exits/trims, 2 rejected.\n$0.00 spent.\nSee reports/review-${day}.md`,
+  );
+});
+
+test('dry-run review does not write plan.json', async () => {
+  const {dirs, deps} = setup();
+  const res = await runWeeklyReview({dryRun: true, offline: true, dirs, deps});
+  assert.equal(res.halted, undefined);
+  assert.equal(res.accepted, 2);
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'plan.json')));
+  const ev = events(dirs.logDir);
+  assert.ok(ev.some(e => e.event === 'plan_dry_run'));
+  assert.ok(ev.some(e => e.event === 'edgar_skipped' && /offline/.test(e.reason)));
+  assert.ok(ev.some(e => e.event === 'fred_skipped' && /offline/.test(e.reason)));
+});
+
+test('review without an Anthropic key degrades to dry run', async () => {
+  const {dirs, deps} = setup({anthropicKey: null});
+  const res = await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(res.mode, 'dry-run');
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'plan.json')));
+  assert.ok(events(dirs.logDir).some(e => e.event === 'degrade_to_dry_run'));
+});
+
+test('review skips EDGAR gracefully without SEC_USER_AGENT', async () => {
+  const {dirs, deps} = setup();
+  const res = await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(res.halted, undefined);
+  const ev = events(dirs.logDir);
+  assert.ok(ev.some(e => e.event === 'edgar_skipped' && /SEC_USER_AGENT/.test(e.reason)));
+  assert.ok(ev.some(e => e.event === 'review_end'));
+  assert.ok(fs.existsSync(path.join(dirs.stateDir, 'plan.json')));
+});
+
+test('review respects lock', async () => {
+  const {dirs, deps} = setup();
+  const lock = acquireLock(path.join(dirs.stateDir, 'cycle.lock'));
+  try {
+    const res = await runWeeklyReview({dryRun: false, dirs, deps});
+    assert.equal(res.halted, 'locked');
+    assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'plan.json')));
+  } finally {
+    lock.release();
+  }
+});
+
+test('kill switch stops review before network', async () => {
+  const calls = [];
+  const broker = new Proxy({}, {
+    get: (t, prop) => (...args) => {
+      calls.push({prop, args});
+      throw new Error('network');
+    },
+  });
+  const fetchImpl = async (url) => {
+    calls.push({url});
+    throw new Error('network');
+  };
+  const {dirs, deps, notes} = setup({broker, fetchImpl});
+  fs.writeFileSync(deps.killSwitchPath, 'stop');
+  const res = await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(res.halted, 'kill switch');
+  assert.deepEqual(calls, []);
+  assert.equal(notes.length, 0);
+  assert.ok(events(dirs.logDir).some(e => e.event === 'halt'));
+});
+
+test('context lists every source id it contains', async () => {
+  const {dirs, deps} = setup();
+  deps.edgar = fixtureEdgar(path.join(dirs.stateDir, 'cache'));
+  deps.fetchImpl = fixtureFredFetch();
+  deps.dataSourceConfig = {secUserAgent: 'Test Agent test@example.com', fredApiKey: 'fredtestkey000000000000000000001'};
+  let seen = null;
+  const stub = new StubDecisionEngine();
+  deps.engine = {
+    kind: 'capture',
+    review: async (ctx) => {
+      seen = ctx;
+      return stub.review(ctx);
+    },
+  };
+  await runWeeklyReview({dryRun: true, dirs, deps});
+  assert.ok(seen);
+  const found = [];
+  const walk = (v) => {
+    if(Array.isArray(v)) {
+      v.forEach(walk);
+    } else if(v && typeof v === 'object') {
+      for(const [k, x] of Object.entries(v)) {
+        if(k === 'id') {
+          found.push(x);
+        }
+        walk(x);
+      }
+    }
+  };
+  walk(seen);
+  assert.ok(found.length > 0);
+  for(const id of found) {
+    assert.ok(seen.sourceIds.includes(id), `missing ${id}`);
+  }
+  assert.ok(seen.sourceIds.some(id => id.startsWith('news:')));
+  assert.ok(seen.sourceIds.some(id => id.startsWith('edgar:')));
+  assert.ok(seen.sourceIds.some(id => id.startsWith('fred:')));
+  assert.equal(seen.today, etDate());
+  assert.ok(seen.positions.some(p => p.symbol === 'MSFT' && p.qty === 3 && p.currentPrice === 420));
+});
+
+test('collectIds finds nested string ids once each', () => {
+  const ctx = {a: {id: 'x:1', list: [{id: 'x:2'}, {nested: {id: 'x:1'}}]}, id: 'x:3', other: {id: 5}};
+  assert.deepEqual(collectIds(ctx).sort(), ['x:1', 'x:2', 'x:3']);
+});
+
+test('corrupt plan.json is reported and replaced by the review', async () => {
+  const {dirs, deps, notes} = setup();
+  fs.writeFileSync(path.join(dirs.stateDir, 'plan.json'), '{not json');
+  const res = await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(res.halted, undefined);
+  assert.ok(events(dirs.logDir).some(e => e.event === 'plan_unreadable'));
+  assert.ok(notes.some(n => n.message === 'Trader: plan.json unreadable; weekly review is replacing it'));
+  const plan = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'plan.json'), 'utf8'));
+  assert.equal(plan.reviewId, res.reviewId);
+});
+
+test('engine failure keeps the previous plan', async () => {
+  const {dirs, deps, notes} = setup();
+  deps.engine = {kind: 'broken', review: async () => ({output: null, error: 'boom', meta: {costUsd: 0.5}})};
+  const res = await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(res.costUsd, 0.5);
+  assert.ok(!fs.existsSync(path.join(dirs.stateDir, 'plan.json')));
+  assert.ok(events(dirs.logDir).some(e => e.event === 'review_no_output'));
+  assert.ok(notes.length === 1 && /failed/i.test(notes[0].message));
+});
+
+test('offline non-dry review is refused against the real state directory', async () => {
+  const {deps} = setup();
+  await assert.rejects(runWeeklyReview({dryRun: false, offline: true, deps}), /offline/);
+});

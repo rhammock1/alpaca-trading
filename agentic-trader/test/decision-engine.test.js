@@ -514,3 +514,10 @@ test('legacy propose still uses structured outputs with no tools', async () => {
   });
   assert.ok(stub.output.proposals.some(p => p.symbol === 'ZZZZ'));
 });
+
+test('stub review never proposes a buy of a held symbol', async () => {
+  const ctx = {...STUB_CTX, candidates: [{symbol: 'HHH', name: 'H', features: {last: 40}, eligible: true}, ...STUB_CTX.candidates]};
+  const res = await new StubDecisionEngine().review(ctx);
+  const buys = res.output.actions.filter(a => a.action === 'buy');
+  assert.deepEqual(buys.map(a => a.symbol), ['AAA', 'BBB', 'CCC']);
+});

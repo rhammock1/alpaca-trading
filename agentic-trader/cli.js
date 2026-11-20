@@ -3,6 +3,7 @@
  * Agentic trader CLI (PAPER ONLY).
  *
  *   node agentic-trader/cli.js cycle [--dry-run] [--llm] [--simulate-open] [--offline]
+ *   node agentic-trader/cli.js review [--dry-run [--llm] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js report [--no-notify]
  *   node agentic-trader/cli.js check
  *   node agentic-trader/cli.js limits use <conservative|standard|aggressive>
@@ -13,6 +14,9 @@
  *   --llm          (dry-run only) call Claude instead of the stub, if the Keychain key exists
  *   --simulate-open (dry-run only) pretend the market is open with fresh quotes, to exercise approvals
  *   --offline      (dry-run only) use built-in fixture data instead of Alpaca
+ * review           weekly review: gathers data, asks Claude for a plan, validates and saves state/plan.json.
+ *                  Places NO orders. --dry-run validates but does not save (stub engine unless --llm);
+ *                  --offline (dry-run only) uses fixture data and skips EDGAR/FRED
  * report           end-of-day report + phone summary
  * check            read-only: validate limits, credentials, account configuration and state
  * limits use      interactive (TTY) only: replace risk-limits.json with a preset after typing its name
@@ -22,6 +26,7 @@
 
 const {runCycle} = require('./src/cycle');
 const {runReport} = require('./src/report');
+const {runWeeklyReview} = require('./src/review');
 const {loadLimits} = require('./src/limits');
 const {PaperBroker} = require('./src/broker');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain} = require('./src/credentials');
@@ -98,6 +103,17 @@ async function main(argv) {
     }
     const summary = await runCycle({dryRun, useLlm: flags.has('--llm'), simulateOpen: flags.has('--simulate-open'), offline: flags.has('--offline')});
     console.log(`\nSUMMARY ${JSON.stringify(summary)}`);
+  } else if(cmd === 'review') {
+    const dryRun = flags.has('--dry-run');
+    if(flags.has('--simulate-open')) {
+      throw new Error('--simulate-open is not supported by review');
+    }
+    if(!dryRun && (flags.has('--llm') || flags.has('--offline'))) {
+      throw new Error('--llm and --offline require --dry-run');
+    }
+    const deps = flags.has('--no-notify') ? {notify: () => ({sent: false, reason: '--no-notify'})} : {};
+    const summary = await runWeeklyReview({dryRun, useLlm: flags.has('--llm'), offline: flags.has('--offline'), deps});
+    console.log(`\nSUMMARY ${JSON.stringify(summary)}`);
   } else if(cmd === 'report') {
     const {md, notified} = await runReport({notify: !flags.has('--no-notify')});
     console.log(md);
@@ -113,7 +129,7 @@ async function main(argv) {
     console.log(JSON.stringify({ok: res.ok, reasons: res.reasons, changed: res.changed}, null, 2));
     await check();
   } else {
-    console.log('usage: node agentic-trader/cli.js cycle [--dry-run [--llm] [--simulate-open] [--offline]] | report [--no-notify] | check | limits use <preset> | resume | enforce-account');
+    console.log('usage: node agentic-trader/cli.js cycle [--dry-run [--llm] [--simulate-open] [--offline]] | review [--dry-run [--llm] [--offline]] [--no-notify] | report [--no-notify] | check | limits use <preset> | resume | enforce-account');
     process.exitCode = 2;
   }
 }

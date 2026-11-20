@@ -6,6 +6,8 @@
 const {isGateApproved} = require('./risk-gate');
 const {assertSubmittableQty, clampTop} = require('./broker');
 
+const FIXTURE_BAR_COUNT = 280;
+
 class FixtureBroker {
   constructor(overrides = {}) {
     const now = new Date();
@@ -111,19 +113,58 @@ class FixtureBroker {
     return out;
   }
 
+  /**
+   * @description Deterministic daily bars: FIXTURE_BAR_COUNT bars per priced symbol, a gentle uptrend with a small
+   *   wiggle, ending exactly at the fixture price, with realistic volume (so liquid symbols pass eligibility).
+   * @param {string[]} symbols Symbols.
+   * @returns {Promise<Object>} map symbol -> bars (oldest first)
+   */
   async getDailyBars(symbols) {
     const out = {};
+    const n = FIXTURE_BAR_COUNT;
+    const t0 = Date.UTC(2025, 6, 1);
     for(const s of symbols) {
       const p = this.state.prices[s];
       if(p) {
-        out[s] = Array.from({length: 20}, (_, i) => ({c: Number((p * (0.95 + (i * 0.0025))).toFixed(2))}));
+        const closes = Array.from({length: n}, (_, i) => {
+          const wiggle = i === n - 1 ? 0 : 0.02 * Math.sin(i / 3);
+          return Number((p * (0.85 + (0.15 * (i / (n - 1))) + wiggle)).toFixed(2));
+        });
+        out[s] = closes.map((c, i) => {
+          const o = i === 0 ? c : closes[i - 1];
+          return {
+            t: new Date(t0 + (i * 86400e3)).toISOString(),
+            o,
+            h: Number((Math.max(c, o) * 1.01).toFixed(2)),
+            l: Number((Math.min(c, o) * 0.99).toFixed(2)),
+            c,
+            v: 5000000 + ((i % 7) * 250000),
+          };
+        });
       }
     }
     return out;
   }
 
-  async getNews() {
-    return {news: []}; 
+  /**
+   * @description Deterministic news: one clearly-labelled fixture headline per priced symbol, dated one day ago.
+   * @param {string[]} symbols Symbols.
+   * @param {number} [limit] Maximum items.
+   * @returns {Promise<Object>} {news}
+   */
+  async getNews(symbols, limit = 20) {
+    const createdAt = new Date(Date.now() - 86400e3).toISOString();
+    const known = Object.keys(this.state.prices);
+    const news = (symbols || []).filter(s => this.state.prices[s]).map(s => ({
+      id: 900000 + known.indexOf(s),
+      headline: `FIXTURE: sample headline for ${s}`,
+      summary: `FIXTURE: offline sample news item for ${s}; not real market news.`,
+      created_at: createdAt,
+      symbols: [s],
+      source: 'fixture',
+      url: `https://example.com/fixture-news/${s}`,
+    }));
+    return {news: news.slice(0, limit)};
   }
 
   /**

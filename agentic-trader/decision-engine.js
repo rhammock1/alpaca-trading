@@ -762,7 +762,7 @@ class StubDecisionEngine {
 
   /**
    * @description Deterministic weekly plan: a grounded buy (cites the first context id), an ungrounded buy (cites an
-   * unretrieved URL), a low-confidence (0.4) buy, and a hold for each held symbol. The last two buys exist so every
+   * unretrieved URL), a low-confidence (0.4) buy (all on eligible, non-held candidates), and a hold for each held symbol. The last two buys exist so every
    * dry run shows the gate rejecting something.
    * @param {Object} context
    * @returns {Promise<Object>}
@@ -776,8 +776,10 @@ class StubDecisionEngine {
       {sources: [{type: 'url', value: 'https://example.com/x'}], confidence: 0.75, note: 'deliberately ungrounded'},
       {sources: [{type: 'id', value: firstId}], confidence: 0.4, note: 'deliberately below minimum confidence'},
     ];
+    const held = new Set((context.positions || []).map(p => p && p.symbol));
     const picks = (context.candidates || [])
-      .filter(c => c && c.eligible && c.features && Number.isFinite(c.features.last) && c.features.last > 0)
+      .filter(c => c && c.eligible && !held.has(c.symbol) && c.features && Number.isFinite(c.features.last)
+        && c.features.last > 0)
       .slice(0, variants.length);
     const buys = picks.map((c, i) => ({
       symbol: c.symbol,
