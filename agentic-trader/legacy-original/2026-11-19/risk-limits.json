@@ -1,0 +1,23 @@
+{
+  "_comment": "Read by the deterministic risk gate. Must stay chmod 444 or the agent refuses to run. Edit: chmod 644, edit, chmod 444.",
+  "version": 1,
+  "mode": "paper",
+  "maxNotionalPerOrderUsd": 1000,
+  "maxDeployedCapitalUsd": 5000,
+  "maxPositionPctOfBudget": 0.25,
+  "maxOrdersPerDay": 8,
+  "dailyLossLimitUsd": 150,
+  "maxOpenPositions": 5,
+  "maxProposalsPerCycle": 3,
+  "cashReserveUsd": 50,
+  "minSharePriceUsd": 5,
+  "maxLimitDeviationPct": 0.01,
+  "maxQuoteAgeSeconds": 900,
+  "maxSnapshotAgeSeconds": 180,
+  "noNewOrdersMinutesBeforeClose": 15,
+  "blockSameDaySells": true,
+  "unsettledLookbackDays": 4,
+  "maxSharesPerOrder": 1000,
+  "symbolAllowlist": ["SPY", "QQQ", "IWM", "DIA", "VTI", "AAPL", "MSFT", "NVDA", "AMZN", "GOOGL", "META", "JPM", "XOM", "COST"],
+  "liveTrading": {"enabled": false}
+}

@@ -23,11 +23,12 @@ const HARD_CAPS = Object.freeze({
   maxPositionPctOfBudget: 0.5,
   maxOrdersPerDay: 50,
   maxOpenPositions: 25,
-  maxProposalsPerCycle: 10,
+  maxNewBuysPerWeek: 30,
+  maxProposalsPerCycle: 20,
   maxLimitDeviationPct: 0.05,
+  drawdownHaltPct: 0.5,
   maxQuoteAgeSeconds: 3600,
   maxSnapshotAgeSeconds: 600,
-  maxSharesPerOrder: 100000,
 });
 
 const SYMBOL_RE = /^[A-Z]{1,5}(\.[A-Z])?$/;
@@ -39,22 +40,42 @@ const SCHEMA = Object.freeze({
   maxDeployedCapitalUsd: 'number',
   maxPositionPctOfBudget: 'number',
   maxOrdersPerDay: 'number',
+  maxNewBuysPerWeek: 'number',
   dailyLossLimitUsd: 'number',
+  drawdownHaltPct: 'number',
+  lossRebuyCooldownDays: 'number',
+  minConfidenceForBuy: 'number',
+  minAvgDollarVolumeUsd: 'number',
+  minOrderNotionalUsd: 'number',
   maxOpenPositions: 'number',
   maxProposalsPerCycle: 'number',
   cashReserveUsd: 'number',
   minSharePriceUsd: 'number',
+  allowFractional: 'boolean',
   maxLimitDeviationPct: 'number',
   maxQuoteAgeSeconds: 'number',
   maxSnapshotAgeSeconds: 'number',
   noNewOrdersMinutesBeforeClose: 'number',
   blockSameDaySells: 'boolean',
   unsettledLookbackDays: 'number',
-  maxSharesPerOrder: 'number',
-  symbolAllowlist: 'array',
+  symbolDenylist: 'array',
   liveTrading: 'object',
   _comment: 'string',
 });
+
+// [key, min, max, integer]: inclusive range checks (exclusive lower bounds are handled separately).
+const RANGES = Object.freeze([
+  ['maxOpenPositions', 1, 25, true],
+  ['maxNewBuysPerWeek', 1, 30, true],
+  ['maxOrdersPerDay', 1, 50, true],
+  ['maxProposalsPerCycle', 1, 20, true],
+  ['drawdownHaltPct', 0.02, 0.5, false],
+  ['lossRebuyCooldownDays', 31, 365, true],
+  ['minConfidenceForBuy', 0.5, 0.95, false],
+  ['minAvgDollarVolumeUsd', 1000000, Infinity, false],
+  ['minSharePriceUsd', 1, Infinity, false],
+  ['minOrderNotionalUsd', 1, Infinity, false],
+]);
 
 class LimitsError extends Error {}
 
@@ -105,8 +126,8 @@ function validateLimits(raw) {
     throw new LimitsError(`invalid risk limits: ${errors.join('; ')}`);
   }
 
-  if(raw.version !== 1) {
-    errors.push('version must be 1');
+  if(raw.version !== 2) {
+    errors.push('version must be 2');
   }
   if(raw.mode !== 'paper') {
     errors.push('mode must be "paper" (live trading is not available in this phase)');
@@ -114,9 +135,8 @@ function validateLimits(raw) {
   if(raw.liveTrading.enabled !== false) {
     errors.push('liveTrading.enabled must be false: live trading is disabled in this build (see README "Path to live")');
   }
-  const positive = ['maxNotionalPerOrderUsd', 'maxDeployedCapitalUsd', 'maxPositionPctOfBudget', 'maxOrdersPerDay',
-    'dailyLossLimitUsd', 'maxOpenPositions', 'maxProposalsPerCycle', 'minSharePriceUsd', 'maxLimitDeviationPct',
-    'maxQuoteAgeSeconds', 'maxSnapshotAgeSeconds', 'maxSharesPerOrder'];
+  const positive = ['maxNotionalPerOrderUsd', 'maxDeployedCapitalUsd', 'maxPositionPctOfBudget',
+    'dailyLossLimitUsd', 'maxLimitDeviationPct', 'maxQuoteAgeSeconds', 'maxSnapshotAgeSeconds'];
   for(const k of positive) {
     if(!(raw[k] > 0)) {
       errors.push(`"${k}" must be > 0`);
@@ -127,18 +147,24 @@ function validateLimits(raw) {
       errors.push(`"${k}" must be >= 0`);
     }
   }
+  for(const [k, min, max, integer] of RANGES) {
+    if(!(raw[k] >= min && raw[k] <= max)) {
+      errors.push(`"${k}" must be between ${min} and ${max}`);
+    }
+    if(integer && !Number.isInteger(raw[k])) {
+      errors.push(`"${k}" must be an integer`);
+    }
+  }
   for(const [k, cap] of Object.entries(HARD_CAPS)) {
     if(raw[k] > cap) {
       errors.push(`"${k}"=${raw[k]} exceeds hard cap ${cap}`);
     }
   }
-  for(const k of ['maxOrdersPerDay', 'maxOpenPositions', 'maxProposalsPerCycle', 'maxSharesPerOrder']) {
-    if(!Number.isInteger(raw[k])) {
-      errors.push(`"${k}" must be an integer`);
-    }
-  }
   if(raw.maxNotionalPerOrderUsd > raw.maxDeployedCapitalUsd) {
     errors.push('maxNotionalPerOrderUsd must be <= maxDeployedCapitalUsd');
+  }
+  if(!(raw.minOrderNotionalUsd < raw.maxNotionalPerOrderUsd)) {
+    errors.push('minOrderNotionalUsd must be < maxNotionalPerOrderUsd');
   }
   if(raw.dailyLossLimitUsd > raw.maxDeployedCapitalUsd) {
     errors.push('dailyLossLimitUsd must be <= maxDeployedCapitalUsd');
@@ -146,19 +172,16 @@ function validateLimits(raw) {
   if(raw.unsettledLookbackDays < 2) {
     errors.push('unsettledLookbackDays must be >= 2 (T+1 settlement plus a buffer)');
   }
-  if(raw.symbolAllowlist.length === 0) {
-    errors.push('symbolAllowlist must not be empty');
-  }
-  for(const s of raw.symbolAllowlist) {
+  for(const s of raw.symbolDenylist) {
     if(typeof s !== 'string' || !SYMBOL_RE.test(s)) {
-      errors.push(`symbolAllowlist entry ${JSON.stringify(s)} is not a plain US equity symbol`);
+      errors.push(`symbolDenylist entry ${JSON.stringify(s)} is not a plain US equity symbol`);
     }
   }
   if(errors.length) {
     throw new LimitsError(`invalid risk limits: ${errors.join('; ')}`);
   }
   const copy = JSON.parse(JSON.stringify(raw));
-  copy.symbolAllowlist = [...new Set(copy.symbolAllowlist)];
+  copy.symbolDenylist = [...new Set(copy.symbolDenylist)];
   return deepFreeze(copy);
 }
 

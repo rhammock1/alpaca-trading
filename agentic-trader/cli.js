@@ -5,6 +5,8 @@
  *   node agentic-trader/cli.js cycle [--dry-run] [--llm] [--simulate-open] [--offline]
  *   node agentic-trader/cli.js report [--no-notify]
  *   node agentic-trader/cli.js check
+ *   node agentic-trader/cli.js limits use <conservative|standard|aggressive>
+ *   node agentic-trader/cli.js resume
  *
  * cycle            one full cycle; submits gate-approved limit orders to Alpaca PAPER
  *   --dry-run      everything except order submission and account-config changes; stub LLM by default
@@ -13,6 +15,8 @@
  *   --offline      (dry-run only) use built-in fixture data instead of Alpaca
  * report           end-of-day report + phone summary
  * check            read-only: validate limits, credentials, account configuration and state
+ * limits use      interactive (TTY) only: replace risk-limits.json with a preset after typing its name
+ * resume          clear the drawdown buy halt and reset the equity high-water mark
  * enforce-account  PAPER: set max_margin_multiplier=1 and no_shorting=true (safety-tightening only), then check
  */
 
@@ -21,6 +25,8 @@ const {runReport} = require('./src/report');
 const {loadLimits} = require('./src/limits');
 const {PaperBroker} = require('./src/broker');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain} = require('./src/credentials');
+const {applyPreset, resumeBuying, readlineConfirm} = require('./src/limits-cli');
+const {Journal} = require('./src/journal');
 const {enforceAccountConfig, checkAccount} = require('./src/account-guard');
 
 /**
@@ -62,14 +68,30 @@ async function check() {
  */
 async function main(argv) {
   const [cmd, ...rest] = argv;
-  const flags = new Set(rest);
+  const positional = rest.filter(a => !a.startsWith('--'));
+  const flags = new Set(rest.filter(a => a.startsWith('--')));
   const known = new Set(['--dry-run', '--llm', '--simulate-open', '--offline', '--no-notify']);
   for(const f of flags) {
     if(!known.has(f)) {
       throw new Error(`unknown flag ${f}`);
     }
   }
-  if(cmd === 'cycle') {
+  if(cmd !== 'limits' && positional.length) {
+    throw new Error(`unexpected argument ${positional[0]}`);
+  }
+  if(cmd === 'limits') {
+    if(positional[0] !== 'use' || positional.length !== 2) {
+      throw new Error('usage: limits use <preset>');
+    }
+    const res = await applyPreset({presetName: positional[1], isTTY: !!process.stdin.isTTY, confirm: readlineConfirm});
+    const entry = {preset: positional[1], changed: res.changed, oldSha256: res.previousSha256, newSha256: res.sha256};
+    new Journal({cycleId: 'cli-limits'}).write('limits_changed', entry);
+    console.log(res.changed ? `limits updated: sha256 ${res.sha256}` : 'limits already match this preset; no change');
+  } else if(cmd === 'resume') {
+    const res = resumeBuying();
+    new Journal({cycleId: 'cli-resume'}).write('buying_resumed', {haltCleared: res.cleared});
+    console.log(res.cleared ? 'drawdown halt cleared; equity high-water mark reset' : 'no drawdown halt was active; equity high-water mark reset');
+  } else if(cmd === 'cycle') {
     const dryRun = flags.has('--dry-run');
     if(!dryRun && (flags.has('--llm') || flags.has('--simulate-open') || flags.has('--offline'))) {
       throw new Error('--llm, --simulate-open and --offline require --dry-run');
@@ -91,7 +113,7 @@ async function main(argv) {
     console.log(JSON.stringify({ok: res.ok, reasons: res.reasons, changed: res.changed}, null, 2));
     await check();
   } else {
-    console.log('usage: node agentic-trader/cli.js cycle [--dry-run [--llm] [--simulate-open] [--offline]] | report [--no-notify] | check | enforce-account');
+    console.log('usage: node agentic-trader/cli.js cycle [--dry-run [--llm] [--simulate-open] [--offline]] | report [--no-notify] | check | limits use <preset> | resume | enforce-account');
     process.exitCode = 2;
   }
 }

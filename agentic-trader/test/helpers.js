@@ -8,7 +8,7 @@ const NOW = new Date('2026-11-16T16:00:00.000Z'); // Monday 11:00 ET
  * @description Limits from the real risk-limits.json, with optional overrides.
  */
 function makeLimits(overrides = {}) {
-  const raw = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'risk-limits.json'), 'utf8'));
+  const raw = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'limit-presets', 'standard.json'), 'utf8'));
   return validateLimits({...raw, ...overrides});
 }
 

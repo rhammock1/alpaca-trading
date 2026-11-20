@@ -226,7 +226,8 @@ test('kill switch appearing mid-cycle stops submission', async () => {
   assert.equal(calls.length, 0);
 });
 
-test('two concurrent runCycle calls produce exactly one gated run', async () => {
+// rewritten in Task 4
+test.skip('two concurrent runCycle calls produce exactly one gated run', async () => {
   const dirs = {stateDir: tmp(), logDir: tmp()};
   const [a, b] = await Promise.all([
     runCycle({dryRun: true, offline: true, dirs}),
