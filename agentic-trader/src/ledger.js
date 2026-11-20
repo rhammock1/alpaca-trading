@@ -282,7 +282,8 @@ async function journalOrderFills(broker, journal, seen) {
 
 /**
  * @description Records new fills, updates cost basis, journals realized P&L, alerts on losses, writes cooldowns, and
- *   keeps the sleeve's realized P&L. Paper (non-dry) runs only: the first call starts the sleeve.
+ *   keeps the sleeve's realized P&L. Paper (non-dry) runs only: the first call starts the sleeve, and on that call fills
+ *   dated before the start date are marked applied and journaled (fill_pre_sleeve_ignored) but otherwise ignored.
  * @param {Object} p
  * @param {Object} p.broker
  * @param {Object} p.journal
@@ -334,6 +335,13 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
     }
     applied[key] = true;
     newFills += 1;
+    // On the run that starts the sleeve, fills from before its start date belong to the old account, not the sleeve:
+    // they are marked applied but never touch the book, the sleeve's P&L or the cooldowns.
+    const day = fillEtDate(f);
+    if(sleeveStartsNow && day && day < sleeve.startDate) {
+      journal.write('fill_pre_sleeve_ignored', {symbol: f.symbol, side: f.side, qty: f.qty, time: f.transaction_time});
+      continue; // eslint-disable-line no-continue
+    }
     const known = book[f.symbol];
     const res = applyFill(book, f);
     ({book} = res);
@@ -352,11 +360,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
     }
     if(res.realized) {
       const r = res.realized;
-      // On the run that starts the sleeve, fills from before its start date update the book but not its P&L.
-      const day = fillEtDate(f);
-      if(!(sleeveStartsNow && day && day < sleeve.startDate)) {
-        sleeve.realizedPnlUsd = Math.round((sleeve.realizedPnlUsd + r.pnlUsd) * 100) / 100;
-      }
+      sleeve.realizedPnlUsd = Math.round((sleeve.realizedPnlUsd + r.pnlUsd) * 100) / 100;
       // eslint-disable-next-line no-await-in-loop
       const kind = await orderKind(broker, f.order_id);
       journal.write('realized_pnl', {...r, kind, orderId: f.order_id});

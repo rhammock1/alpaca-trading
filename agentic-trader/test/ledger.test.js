@@ -5,6 +5,7 @@ const os = require('os');
 const path = require('path');
 const {applyFill, reconcileFillsAndLedger, updateHighWaterMark, loadCooldowns, loadSleeve} = require('../src/ledger');
 const {resumeBuying} = require('../src/limits-cli');
+const {computeSleeve} = require('../src/sleeve');
 const {makeLimits} = require('./helpers');
 
 /**
@@ -38,6 +39,11 @@ const makeBroker = (fills, orders = {}) => ({
     return {client_order_id: orders[id]};
   },
 });
+/**
+ * @description 09:00 ET on 2026-11-16, the fills' day, so a run that starts the sleeve applies them.
+ * @returns {Date}
+ */
+const FILL_DAY = () => new Date('2026-11-16T14:00:00Z');
 const fill = o => ({symbol: 'NVDA', side: 'sell', qty: '1', price: '90', transaction_time: '2026-11-16T16:00:00Z', order_id: 'o1', id: 'a1', ...o});
 
 test('weighted average cost', () => {
@@ -65,6 +71,7 @@ test('reconcile notifies once per losing fill and writes cooldown', async () => 
     stateDir: dir,
     limits: makeLimits(),
     notify: (m, o) => notes.push([m, o]),
+    now: FILL_DAY,
   };
   const r1 = await reconcileFillsAndLedger(args);
   const r2 = await reconcileFillsAndLedger(args);
@@ -87,6 +94,7 @@ test('gains are journaled but not alerted', async () => {
     stateDir: dir,
     limits: makeLimits(),
     notify: m => notes.push(m),
+    now: FILL_DAY,
   });
   assert.equal(notes.length, 0);
   assert.ok(journal.events.some(e => e.event === 'realized_pnl'));
@@ -103,6 +111,7 @@ test('later existing cooldown is kept', async () => {
     stateDir: dir,
     limits: makeLimits(),
     notify: () => {},
+    now: FILL_DAY,
   });
   assert.equal(loadCooldowns(dir).NVDA, '2027-06-01');
 });
@@ -117,6 +126,7 @@ test('missing book entry on sell', async () => {
     stateDir: dir,
     limits: makeLimits(),
     notify: m => notes.push(m),
+    now: FILL_DAY,
   });
   assert.equal(r.losses.length, 0);
   assert.ok(journal.events.some(e => e.event === 'cost_basis_unknown' && e.data.symbol === 'NVDA'));
@@ -132,6 +142,7 @@ test('unknown-basis sell alerts once per fill (tied to the applied set), not on 
     stateDir: dir,
     limits: makeLimits(),
     notify: m => notes.push(m),
+    now: FILL_DAY,
   };
   await reconcileFillsAndLedger(args);
   await reconcileFillsAndLedger(args);
@@ -210,6 +221,7 @@ async function run(fills, extra = {}) {
     stateDir: dir,
     limits: makeLimits(),
     notify: extra.notify || (m => notes.push(m)),
+    now: FILL_DAY,
   });
   return {dir, notes, journal, result};
 }
@@ -319,7 +331,7 @@ const saved = dir => JSON.parse(fs.readFileSync(path.join(dir, 'cost-basis.json'
  * @param {Object} [journal]
  * @returns {Promise<Object>}
  */
-const paperRun = (dir, fills, now = () => new Date('2026-11-16T14:00:00Z'), journal = makeJournal()) => reconcileFillsAndLedger({
+const paperRun = (dir, fills, now = FILL_DAY, journal = makeJournal()) => reconcileFillsAndLedger({
   broker: makeBroker(fills),
   journal,
   stateDir: dir,
@@ -397,9 +409,9 @@ test('legacy file without sleeve migrates', async () => {
     // eslint-disable-next-line no-await-in-loop
     await paperRun(dir, [fill()], () => new Date('2026-11-20T15:00:00Z'));
     const s = saved(dir);
-    // The sell (2026-11-16) predates the sleeve's start (2026-11-20): the book updates, the sleeve P&L does not.
+    // The sell (2026-11-16) predates the sleeve's start (2026-11-20): marked applied, but ignored entirely.
     assert.deepEqual(s.sleeve, {startDate: '2026-11-20', startingCapitalUsd: 1000, realizedPnlUsd: 0, realizedUnknown: false});
-    assert.deepEqual(s.book, {});
+    assert.deepEqual(s.book, {NVDA: {qty: 1, avgCost: 100}});
     assert.equal(s.applied['act:a1'], true);
   }
 });
@@ -425,19 +437,50 @@ test('malformed sleeve in cost-basis.json throws', async () => {
   }
 });
 
-test('fills before the start date update the book but not sleeve P&L on the run that starts it', async () => {
+test('fills before the start date are ignored on the run that starts the sleeve', async () => {
   const dir = tmpDir();
+  const journal = makeJournal();
+  const notes = [];
   const fills = [
     buyFill({transaction_time: '2026-11-18T15:00:00Z'}),
-    buyFill({id: 'b2', transaction_time: '2026-11-18T15:01:00Z'}),
-    fill({transaction_time: '2026-11-19T15:00:00Z'}), // pre-start sell: -10, not counted
-    fill({id: 's2', price: '95', transaction_time: '2026-11-20T15:00:00Z'}), // start-day sell: -5, counted
+    // Pre-start sell of slightly less than was bought (a fee sliver): applying it would leave a 0.001 residue.
+    fill({qty: '0.999', transaction_time: '2026-11-19T15:00:00Z'}),
+    // Pre-start sell with no cost basis at all: would otherwise mark the sleeve unknown.
+    fill({id: 'u1', symbol: 'AMD', order_id: 'ou1', transaction_time: '2026-11-19T15:30:00Z'}),
+    // Start-day round trip: counted normally (-5).
+    buyFill({id: 'b2', transaction_time: '2026-11-20T14:40:00Z'}),
+    fill({id: 's2', price: '95', transaction_time: '2026-11-20T15:00:00Z'}),
   ];
-  await paperRun(dir, fills, () => new Date('2026-11-20T16:00:00Z'));
+  await reconcileFillsAndLedger({
+    broker: makeBroker(fills),
+    journal,
+    stateDir: dir,
+    limits: makeLimits(),
+    notify: m => notes.push(m),
+    now: () => new Date('2026-11-20T16:00:00Z'),
+  });
   const s = saved(dir);
   assert.equal(s.sleeve.startDate, '2026-11-20');
+  assert.equal(s.sleeve.realizedUnknown, false);
   assert.equal(s.sleeve.realizedPnlUsd, -5);
   assert.deepEqual(s.book, {});
+  for(const id of ['b1', 'a1', 'u1', 'b2', 's2']) {
+    assert.equal(s.applied[`act:${id}`], true, id);
+  }
+  const sleeve = computeSleeve({sleeve: s.sleeve, book: s.book, positions: [], openOrders: []});
+  assert.equal(sleeve.known, true, JSON.stringify(sleeve.reasons));
+  assert.equal(sleeve.cashUsd, 995);
+  const ignored = journal.events.filter(e => e.event === 'fill_pre_sleeve_ignored').map(e => e.data);
+  assert.deepEqual(ignored, [
+    {symbol: 'NVDA', side: 'buy', qty: '1', time: '2026-11-18T15:00:00Z'},
+    {symbol: 'NVDA', side: 'sell', qty: '0.999', time: '2026-11-19T15:00:00Z'},
+    {symbol: 'AMD', side: 'sell', qty: '1', time: '2026-11-19T15:30:00Z'},
+  ]);
+  assert.ok(!journal.events.some(e => e.event === 'cost_basis_unknown'));
+  assert.equal(journal.events.filter(e => e.event === 'realized_pnl').length, 1);
+  // Only the start-day loss creates a cooldown; the pre-start fills create none and do not alert.
+  assert.deepEqual(loadCooldowns(dir), {NVDA: '2026-12-21'});
+  assert.equal(notes.length, 1, JSON.stringify(notes));
   // Once the sleeve exists, every newly applied fill counts, whatever its date.
   await paperRun(dir, [buyFill({id: 'b3', transaction_time: '2026-11-19T15:00:00Z'}),
     fill({id: 's3', price: '98', transaction_time: '2026-11-19T15:01:00Z'})], () => new Date('2026-11-21T16:00:00Z'));
