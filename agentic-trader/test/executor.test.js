@@ -94,10 +94,10 @@ test('stop exit sells qty_available', () => {
   assert.ok(r.events.some(e => e.type === 'stop_hit'));
 });
 
-test('target exit', () => {
+test('target exit is priced like a stop: ceilCents(ref x (1 - maxLimitDeviationPct))', () => {
   const r = run([held()], {quotes: quote('MSFT', 481.234)});
   assert.equal(r.intents[0].kind, 'target');
-  assert.equal(r.intents[0].limit_price, 481.24);
+  assert.equal(r.intents[0].limit_price, 476.43);
 });
 
 test('suspected split or bad tick suppresses stop exit', () => {
@@ -238,4 +238,30 @@ test('filled buy entry keeps its exit plan: stop and review_due still apply, no 
   assert.ok(r.events.some(e => e.type === 'review_due' && e.symbol === 'MSFT'));
   const noStop = run([filled], {quotes: quote('MSFT', 420)});
   assert.equal(noStop.intents.length, 0, 'a filled entry never buys again');
+});
+
+test('a stop blocked by a resting sell emits stop_suppressed_open_order', () => {
+  const openOrders = [{symbol: 'MSFT', side: 'sell', qty: '1', filled_qty: '0', limit_price: '480'}];
+  const r = run([held()], {quotes: quote('MSFT', 390), openOrders});
+  assert.equal(r.intents.length, 0);
+  const ev = r.events.find(e => e.type === 'stop_suppressed_open_order');
+  assert.ok(ev, JSON.stringify(r.events));
+  assert.equal(ev.symbol, 'MSFT');
+  assert.equal(ev.detail.kind, 'stop');
+});
+
+test('a target blocked by an open buy emits stop_suppressed_open_order and no sell intent', () => {
+  const openOrders = [{symbol: 'MSFT', side: 'buy', qty: '1', filled_qty: '0', limit_price: '400'}];
+  const r = run([held()], {quotes: quote('MSFT', 490), openOrders});
+  assert.equal(r.intents.length, 0);
+  assert.deepEqual(
+    r.events.filter(e => e.type === 'stop_suppressed_open_order').map(e => [e.symbol, e.detail.kind]),
+    [['MSFT', 'target']],
+  );
+});
+
+test('no suppression event when neither stop nor target fires', () => {
+  const openOrders = [{symbol: 'MSFT', side: 'sell', qty: '1', filled_qty: '0', limit_price: '480'}];
+  const r = run([held()], {quotes: quote('MSFT', 420), openOrders});
+  assert.ok(!r.events.some(e => e.type === 'stop_suppressed_open_order'));
 });

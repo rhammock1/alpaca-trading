@@ -692,6 +692,16 @@ async function monitorBody(run) {
   }
 
   alertUnprotected(run, plan, snapshot.positions.map(p => p.symbol), today);
+  for(const e of events.filter(x => x.type === 'stop_suppressed_open_order')) {
+    notifyOnce(
+      run,
+      `alerts-${today}.json`,
+      `suppressed:${e.symbol}`,
+      `Trader: ${e.symbol} ${e.detail.kind} not sent: an open order is resting on it. `
+      + 'Check the dashboard (the trader cannot cancel orders).',
+      'Trader alert',
+    );
+  }
 
   // Risk gate against a FRESH snapshot (a check-in can take minutes).
   // The submit deadline is measured from the fresh snapshot, so a slow check-in cannot drop stop orders.

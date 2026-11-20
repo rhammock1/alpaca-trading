@@ -680,3 +680,21 @@ test('a check-in hold with a null exit_plan inherits the stop, so no alert fires
   assert.equal(msft.exitPlan.stopPrice, 300);
   assert.ok(!notes.some(n => /no stop\/target/.test(n.message)), JSON.stringify(notes));
 });
+
+test('a stop blocked by a resting sell alerts once per day per symbol', async () => {
+  const mk = () => {
+    const b = new TestBroker({positions: [position('MSFT', 3, 400, 390)], prices: {MSFT: 390}});
+    b.getOpenOrders = async () => [{id: 'r1', symbol: 'MSFT', side: 'sell', qty: '3', filled_qty: '0', limit_price: '480', status: 'new'}];
+    return b;
+  };
+  const {dirs, deps, notes} = setup({broker: mk()});
+  writePlan(dirs.stateDir, [hold('MSFT', 395, 500)]);
+  await runMonitor({dirs, deps});
+  deps.broker = mk();
+  await runMonitor({dirs, deps});
+  assert.equal(deps.broker.submitted.length, 0);
+  assert.ok(events(dirs.logDir).some(e => e.event === 'plan_event' && e.type === 'stop_suppressed_open_order' && e.symbol === 'MSFT'));
+  const alerts = notes.filter(n => /open order/.test(n.message));
+  assert.equal(alerts.length, 1, JSON.stringify(notes));
+  assert.match(alerts[0].message, /^Trader: MSFT stop not sent: an open order is resting/);
+});

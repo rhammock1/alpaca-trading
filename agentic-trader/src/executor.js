@@ -254,13 +254,23 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
     if(suspectedSplit(symbol, ref)) {
       return;
     }
+    const kind = hitStop ? 'stop' : 'target';
     if(hitStop) {
       event('stop_hit', symbol, {ref, stopPrice});
-      sell(e, 'stop', num(pos.qty_available), ceilCents(ref * (1 - limits.maxLimitDeviationPct)));
     } else {
       event('target_hit', symbol, {ref, targetPrice});
-      sell(e, 'target', num(pos.qty_available), ceilCents(ref));
     }
+    if(sold.has(symbol)) {
+      return;
+    }
+    // A resting order on the symbol (e.g. an unfilled earlier sell above the market) blocks this exit: the risk gate
+    // refuses a second order on a symbol, and the trader cannot cancel orders. Surface it instead of failing quietly.
+    if(openAny.has(symbol)) {
+      event('stop_suppressed_open_order', symbol, {kind, ref, openSell: openSell.has(symbol)});
+      return;
+    }
+    // Targets are priced like stops (marketable sell limit) so a target exit fills instead of resting above the market.
+    sell(e, kind, num(pos.qty_available), ceilCents(ref * (1 - limits.maxLimitDeviationPct)));
   };
 
   // Sells for the whole plan first (explicit exit/trim win over stop/target), then buys, so the result does not
