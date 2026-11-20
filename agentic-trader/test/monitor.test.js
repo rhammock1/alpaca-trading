@@ -814,3 +814,14 @@ test('checkin_error alerts once per day', async () => {
   assert.equal(events(dirs.logDir).filter(e => e.event === 'checkin_error').length, 2);
   assert.equal(notes.filter(n => /Check-in failed/.test(n.message)).length, 1, JSON.stringify(notes));
 });
+
+test('monitor reconcile_error alerts once per day', async () => {
+  const {dirs, deps, notes} = setup();
+  writePlan(dirs.stateDir, []);
+  fs.writeFileSync(path.join(dirs.stateDir, 'cost-basis.json'), '[1, 2]'); // corrupt ledger: reconcile throws
+  await runMonitor({dirs, deps});
+  deps.broker = new TestBroker();
+  await runMonitor({dirs, deps});
+  assert.equal(events(dirs.logDir).filter(e => e.event === 'reconcile_error').length, 2);
+  assert.equal(notes.filter(n => /reconcile failed/.test(n.message)).length, 1, JSON.stringify(notes));
+});

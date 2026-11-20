@@ -118,9 +118,24 @@ test('missing book entry on sell', async () => {
     limits: makeLimits(),
     notify: m => notes.push(m),
   });
-  assert.equal(notes.length, 0);
   assert.equal(r.losses.length, 0);
   assert.ok(journal.events.some(e => e.event === 'cost_basis_unknown' && e.data.symbol === 'NVDA'));
+  assert.deepEqual(notes, ['Trader: sold NVDA with unknown cost basis \u2014 check the dashboard for P&L']);
+});
+
+test('unknown-basis sell alerts once per fill (tied to the applied set), not on every reconcile', async () => {
+  const dir = tmpDir();
+  const notes = [];
+  const args = {
+    broker: makeBroker([fill(), fill({id: 'a2', order_id: 'o2', transaction_time: '2026-11-16T16:05:00Z'})]),
+    journal: makeJournal(),
+    stateDir: dir,
+    limits: makeLimits(),
+    notify: m => notes.push(m),
+  };
+  await reconcileFillsAndLedger(args);
+  await reconcileFillsAndLedger(args);
+  assert.equal(notes.filter(m => /unknown cost basis/.test(m)).length, 2, JSON.stringify(notes));
 });
 
 test('drawdown halt trips at threshold and is sticky', () => {
@@ -138,6 +153,18 @@ test('drawdown halt trips at threshold and is sticky', () => {
   const r = updateHighWaterMark({equity: '900', ...a});
   assert.equal(r.hwm, 900);
   assert.equal(r.drawdownHaltActive, false);
+});
+
+test('unreadable hwm alerts once per ET day and halts buys', () => {
+  const dir = tmpDir();
+  const notes = [];
+  const journal = makeJournal();
+  fs.writeFileSync(path.join(dir, 'equity-hwm.json'), '{garbage');
+  const a = {stateDir: dir, limits: makeLimits(), journal, notify: m => notes.push(m)};
+  assert.equal(updateHighWaterMark({equity: '1000', ...a}).drawdownHaltActive, true);
+  assert.equal(updateHighWaterMark({equity: '1000', ...a}).drawdownHaltActive, true);
+  assert.deepEqual(notes, ['Trader: equity high-water mark unreadable \u2014 buys halted; run resume after checking']);
+  assert.equal(journal.events.filter(e => e.event === 'hwm_unreadable').length, 2);
 });
 
 test('hwm rises with equity', () => {

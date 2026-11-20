@@ -7,6 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const {etDate, etMidnight} = require('./time');
+const {alertDaily} = require('./notify');
 
 const QTY_EPSILON = 1e-6;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -276,6 +277,9 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
     ({book} = res);
     if(f.side === 'sell' && !known) {
       journal.write('cost_basis_unknown', {symbol: f.symbol, qty: f.qty, price: f.price, orderId: f.order_id});
+      // Once per fill: the fill joins `applied` above and is never reprocessed (at-least-once across a crash, like
+      // loss alerts). A sale with no known cost could be a loss that would otherwise go unreported.
+      notify(`Trader: sold ${f.symbol} with unknown cost basis \u2014 check the dashboard for P&L`, {title: 'Trader'});
     }
     if(res.realized) {
       const r = res.realized;
@@ -319,7 +323,8 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
 }
 
 /**
- * @description Updates the equity high-water mark and trips the sticky drawdown halt.
+ * @description Updates the equity high-water mark and trips the sticky drawdown halt. Paper runs only (never dry runs).
+ *   An unreadable high-water mark halts buys and alerts once per ET day.
  * @param {Object} p
  * @param {(string|number)} p.equity
  * @param {string} p.stateDir
@@ -338,6 +343,11 @@ function updateHighWaterMark({equity, stateDir, limits, journal, notify}) {
     hwm = Number.isFinite(stored) && stored > 0 ? stored : null;
   } catch(err) {
     journal.write('hwm_unreadable', {error: err.message});
+    alertDaily(
+      {stateDir, journal, isDry: false, notify},
+      'hwm_unreadable',
+      'Trader: equity high-water mark unreadable \u2014 buys halted; run resume after checking',
+    );
     return {hwm: null, drawdownPct: null, drawdownHaltActive: true};
   }
   const eq = typeof equity === 'string' && equity.trim() === '' ? NaN : Number(equity);
