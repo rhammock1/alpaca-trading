@@ -198,6 +198,29 @@ is computed from the cost-basis ledger and the broker's positions and open order
 - The daily report's Performance section shows the sleeve against SPY since its start date, plus a separate
   line for the paper account ("not the trader's money"). `state/baseline.json` is the sleeve's start: its date,
   $1,000, and SPY's close that day (`spyPriceApprox: true` until that close is available).
+- The sleeve starts on the first paper (non-dry) run. On that run, fills dated before the start day are marked
+  as seen and journaled as `fill_pre_sleeve_ignored`; they never touch the ledger, P&L or cooldowns.
+- `sleeveStartingCapitalUsd` is read only when the sleeve starts. Changing it afterwards has no effect on the
+  stored sleeve (`sleeve.startingCapitalUsd` in `state/cost-basis.json`).
+
+### Repairing an unknown sleeve
+
+1. **Read the reason.** The daily report shows `Sleeve: unknown (<reason>)` under Halts and alerts and in
+   Performance. The journal (`logs/<date>.jsonl`) has the matching event: `cost_basis_unknown` (a sell with no
+   cost basis), `sell_exceeds_book` (a sell larger than the ledger's quantity), or the reason names a position
+   with no or a mismatched cost-basis entry.
+2. **Stop everything that writes state.** `touch agentic-trader/KILL_SWITCH` stops the monitor and the review,
+   but not the daily report, which also reconciles the ledger. Unload all three schedules with
+   `launchctl bootout` (see Setup) and make sure no `state/cycle.lock` is present before editing.
+3. **Back up the file** before editing:
+   `cp agentic-trader/state/cost-basis.json agentic-trader/state/cost-basis.json.bak-$(date +%Y%m%d-%H%M%S)`.
+4. **Edit `state/cost-basis.json`** (valid JSON; leave `applied`, `invalid` and `pendingCooldowns` alone):
+   - `book`: one entry per held symbol, `{"SYMBOL": {"qty": <number>, "avgCost": <number>}}`, with `qty` equal to
+     the broker position's qty. Remove entries for symbols no longer held.
+   - `sleeve.realizedPnlUsd`: add the realized P&L the ledger missed (a number, dollars).
+   - `sleeve.realizedUnknown`: set to `false` once the P&L above is right. It never clears by itself.
+5. **Check and restart**: run `npm run agent:report` (the sleeve should read as known), then remove
+   `KILL_SWITCH` and bootstrap the schedules again.
 
 ## Operating
 
