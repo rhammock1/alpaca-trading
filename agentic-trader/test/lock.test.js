@@ -5,9 +5,7 @@ const os = require('os');
 const path = require('path');
 const {spawn, spawnSync} = require('child_process');
 const {acquireLock, pidAlive, STALE_MS} = require('../src/lock');
-const {runCycle, submitApproved, CYCLE_DEADLINE_MS} = require('../src/cycle');
-const {readJournal} = require('../src/journal');
-const {etDate} = require('../src/time');
+const {submitApproved, CYCLE_DEADLINE_MS} = require('../src/cycle');
 const {lockStatus, lockReport, summariseJournal} = require('../src/report');
 
 test('report surfaces skip_locked events and an old lock, with the one-line fix', () => {
@@ -224,21 +222,4 @@ test('kill switch appearing mid-cycle stops submission', async () => {
   });
   assert.equal(res.length, 0);
   assert.equal(calls.length, 0);
-});
-
-test('two concurrent runCycle calls produce exactly one gated run', async () => {
-  const dirs = {stateDir: tmp(), logDir: tmp()};
-  const [a, b] = await Promise.all([
-    runCycle({dryRun: true, offline: true, dirs}),
-    runCycle({dryRun: true, offline: true, dirs}),
-  ]);
-  const locked = [a, b].filter(r => r.halted === 'locked');
-  assert.equal(locked.length, 1, JSON.stringify([a, b]));
-  const records = readJournal(etDate(), dirs.logDir);
-  assert.equal(records.filter(r => r.event === 'cycle_end').length, 1);
-  assert.equal(records.filter(r => r.event === 'skip_locked').length, 1);
-  assert.ok(records.some(r => r.event === 'gate_rejected' || r.event === 'gate_approved'));
-  assert.equal(fs.existsSync(path.join(dirs.stateDir, 'cycle.lock')), false, 'lock released');
-  const c = await runCycle({dryRun: true, offline: true, dirs});
-  assert.notEqual(c.halted, 'locked');
 });

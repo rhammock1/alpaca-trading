@@ -621,4 +621,4 @@ async function runWeeklyReview({dryRun = false, offline = false, useLlm = false,
   }
 }
 
-module.exports = {runWeeklyReview, collectIds};
+module.exports = {runWeeklyReview, collectIds, gatherNews, positionRows};

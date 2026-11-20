@@ -498,23 +498,6 @@ test('stub check-in returns holds only, with empty research and notes', async ()
   assert.equal(res.output.notes_for_next_review, '');
 });
 
-// Legacy single-cycle path (src/cycle.js) until Task 12 replaces it.
-test('legacy propose still uses structured outputs with no tools', async () => {
-  const seen = [];
-  const out = {market_view: 'flat', proposals: []};
-  const e = engine([message([text(JSON.stringify(out))])], seen, {llm: {effort: 'high', maxTokens: 16000}});
-  const res = await e.propose({watchlist: []});
-  assert.deepEqual(res.output, out);
-  assert.equal(seen[0].body.tools, undefined);
-  assert.equal(seen[0].body.output_config.format.type, 'json_schema');
-  const stub = await new StubDecisionEngine().propose({
-    watchlist: [{symbol: 'SPY', lastPrice: 600}],
-    positions: [],
-    limits: {maxNotionalPerOrderUsd: 1000},
-  });
-  assert.ok(stub.output.proposals.some(p => p.symbol === 'ZZZZ'));
-});
-
 test('stub review never proposes a buy of a held symbol', async () => {
   const ctx = {...STUB_CTX, candidates: [{symbol: 'HHH', name: 'H', features: {last: 40}, eligible: true}, ...STUB_CTX.candidates]};
   const res = await new StubDecisionEngine().review(ctx);

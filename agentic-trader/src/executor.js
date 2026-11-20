@@ -105,6 +105,9 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
   const blocked = new Set();
   const event = (type, symbol, detail = {}) => events.push({type, symbol, detail});
   const active = (plan.entries || []).filter(e => e.status === 'active');
+  // A 'filled' buy/add is the held position its exitPlan protects: stops, targets and review dates keep applying
+  // until a review or check-in replaces the entry. Only 'active' entries can buy or explicitly sell.
+  const protecting = (plan.entries || []).filter(e => e.status === 'active' || e.status === 'filled');
 
   /**
    * @description Emits a sell intent for a symbol unless one is already open or produced.
@@ -263,7 +266,7 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
   // Sells for the whole plan first (explicit exit/trim win over stop/target), then buys, so the result does not
   // depend on entry order and a symbol never gets a buy and a sell in the same run.
   active.filter(x => x.action === 'exit' || x.action === 'trim').forEach(explicitSell);
-  for(const e of active) {
+  for(const e of protecting) {
     const pos = positions.get(e.symbol);
     if(e.exitPlan && e.exitPlan.reviewBy && e.exitPlan.reviewBy <= today) {
       event('review_due', e.symbol, {reviewBy: e.exitPlan.reviewBy});

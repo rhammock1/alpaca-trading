@@ -225,3 +225,17 @@ test('stop wins when stop and target are both true', () => {
   const r = run([held({exitPlan: {stopPrice: 500, targetPrice: 300, reviewBy: '2026-12-01'}})]);
   assert.deepEqual(r.intents.map(i => i.kind), ['stop']);
 });
+
+test('filled buy entry keeps its exit plan: stop and review_due still apply, no new buy', () => {
+  const filled = entry({
+    symbol: 'MSFT',
+    status: 'filled',
+    entry: {limitPriceMax: 430, validUntil: '2026-11-20'},
+    exitPlan: {stopPrice: 400, targetPrice: 480, reviewBy: TODAY},
+  });
+  const r = run([filled], {quotes: quote('MSFT', 390)});
+  assert.deepEqual(r.intents.map(i => [i.kind, i.side]), [['stop', 'sell']]);
+  assert.ok(r.events.some(e => e.type === 'review_due' && e.symbol === 'MSFT'));
+  const noStop = run([filled], {quotes: quote('MSFT', 420)});
+  assert.equal(noStop.intents.length, 0, 'a filled entry never buys again');
+});

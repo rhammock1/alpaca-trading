@@ -1,5 +1,5 @@
 {
-  "_comment": "Non-safety settings only. All risk limits live in risk-limits.json (read-only). LEGACY keys (watchlist, fillPollSeconds, dataSources.news, llm.effort, llm.maxTokens) are still read by the old single cycle and are removed when the monitor replaces it.",
+  "_comment": "Non-safety settings only. All risk limits live in risk-limits.json (read-only).",
   "llm": {
     "model": "claude-opus-5-5",
     "reviewEffort": "high",
@@ -7,9 +7,7 @@
     "reviewMaxTokens": 32000,
     "checkInMaxTokens": 12000,
     "useServerSideFallbacks": true,
-    "monthlySpendCapUsd": 50,
-    "effort": "high",
-    "maxTokens": 16000
+    "monthlySpendCapUsd": 50
   },
   "web": {
     "reviewSearchMaxUses": 8,
@@ -34,26 +32,5 @@
       "/path/to/notify/bin/notify",
       "/path/to/notify/notify"
     ]
-  },
-  "watchlist": [
-    "SPY",
-    "QQQ",
-    "IWM",
-    "AAPL",
-    "MSFT",
-    "NVDA",
-    "AMZN",
-    "GOOGL",
-    "META",
-    "JPM",
-    "XOM",
-    "COST"
-  ],
-  "dataSources": {
-    "news": {
-      "enabled": true,
-      "limit": 20
-    }
-  },
-  "fillPollSeconds": 20
+  }
 }

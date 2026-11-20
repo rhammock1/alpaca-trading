@@ -2,18 +2,19 @@
 /*
  * Agentic trader CLI (PAPER ONLY).
  *
- *   node agentic-trader/cli.js cycle [--dry-run] [--llm] [--simulate-open] [--offline]
+ *   node agentic-trader/cli.js monitor [--dry-run [--simulate-open] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js review [--dry-run [--llm] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js report [--no-notify]
  *   node agentic-trader/cli.js check
  *   node agentic-trader/cli.js limits use <conservative|standard|aggressive>
  *   node agentic-trader/cli.js resume
  *
- * cycle            one full cycle; submits gate-approved limit orders to Alpaca PAPER
- *   --dry-run      everything except order submission and account-config changes; stub LLM by default
- *   --llm          (dry-run only) call Claude instead of the stub, if the Keychain key exists
+ * monitor          one monitor pass: executes state/plan.json through the risk gate and submits gate-approved
+ *                  limit orders to Alpaca PAPER; a trigger may fire one capped Claude check-in
+ *   --dry-run      everything except order submission, account-config changes and trading-state writes; stub engine
  *   --simulate-open (dry-run only) pretend the market is open with fresh quotes, to exercise approvals
  *   --offline      (dry-run only) use built-in fixture data instead of Alpaca
+ * cycle            retired: prints "cycle was replaced by monitor" and exits 2
  * review           weekly review: gathers data, asks Claude for a plan, validates and saves state/plan.json.
  *                  Places NO orders. --dry-run validates but does not save (stub engine unless --llm);
  *                  --offline (dry-run only) uses fixture data and skips EDGAR/FRED
@@ -24,7 +25,7 @@
  * enforce-account  PAPER: set max_margin_multiplier=1 and no_shorting=true (safety-tightening only), then check
  */
 
-const {runCycle} = require('./src/cycle');
+const {runMonitor} = require('./src/monitor');
 const {runReport} = require('./src/report');
 const {runWeeklyReview} = require('./src/review');
 const {loadLimits} = require('./src/limits');
@@ -97,11 +98,18 @@ async function main(argv) {
     new Journal({cycleId: 'cli-resume'}).write('buying_resumed', {haltCleared: res.cleared});
     console.log(res.cleared ? 'drawdown halt cleared; equity high-water mark reset' : 'no drawdown halt was active; equity high-water mark reset');
   } else if(cmd === 'cycle') {
+    console.log('cycle was replaced by monitor');
+    process.exitCode = 2;
+  } else if(cmd === 'monitor') {
     const dryRun = flags.has('--dry-run');
-    if(!dryRun && (flags.has('--llm') || flags.has('--simulate-open') || flags.has('--offline'))) {
-      throw new Error('--llm, --simulate-open and --offline require --dry-run');
+    if(flags.has('--llm')) {
+      throw new Error('--llm is not supported by monitor');
     }
-    const summary = await runCycle({dryRun, useLlm: flags.has('--llm'), simulateOpen: flags.has('--simulate-open'), offline: flags.has('--offline')});
+    if(!dryRun && (flags.has('--simulate-open') || flags.has('--offline'))) {
+      throw new Error('--simulate-open and --offline require --dry-run');
+    }
+    const deps = flags.has('--no-notify') ? {notify: () => ({sent: false, reason: '--no-notify'})} : {};
+    const summary = await runMonitor({dryRun, simulateOpen: flags.has('--simulate-open'), offline: flags.has('--offline'), deps});
     console.log(`\nSUMMARY ${JSON.stringify(summary)}`);
   } else if(cmd === 'review') {
     const dryRun = flags.has('--dry-run');
@@ -129,7 +137,9 @@ async function main(argv) {
     console.log(JSON.stringify({ok: res.ok, reasons: res.reasons, changed: res.changed}, null, 2));
     await check();
   } else {
-    console.log('usage: node agentic-trader/cli.js cycle [--dry-run [--llm] [--simulate-open] [--offline]] | review [--dry-run [--llm] [--offline]] [--no-notify] | report [--no-notify] | check | limits use <preset> | resume | enforce-account');
+    console.log('usage: node agentic-trader/cli.js monitor [--dry-run [--simulate-open] [--offline]] [--no-notify] '
+      + '| review [--dry-run [--llm] [--offline]] [--no-notify] | report [--no-notify] | check | limits use <preset> '
+      + '| resume | enforce-account');
     process.exitCode = 2;
   }
 }
