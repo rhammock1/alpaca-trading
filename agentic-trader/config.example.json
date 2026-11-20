@@ -32,5 +32,9 @@
       "/path/to/notify/bin/notify",
       "/path/to/notify/notify"
     ]
+  },
+  "server": {
+    "bindAddress": "10.0.0.X",
+    "port": 8787
   }
 }

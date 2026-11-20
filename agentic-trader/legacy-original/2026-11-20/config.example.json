@@ -1,0 +1,36 @@
+{
+  "_comment": "Non-safety settings only. All risk limits live in risk-limits.json (read-only).",
+  "llm": {
+    "model": "claude-opus-5-5",
+    "reviewEffort": "high",
+    "checkInEffort": "medium",
+    "reviewMaxTokens": 32000,
+    "checkInMaxTokens": 12000,
+    "useServerSideFallbacks": true,
+    "monthlySpendCapUsd": 50
+  },
+  "web": {
+    "reviewSearchMaxUses": 8,
+    "reviewFetchMaxUses": 3,
+    "checkInSearchMaxUses": 3
+  },
+  "universe": {
+    "maxCandidates": 40,
+    "edgarTopCandidates": 15
+  },
+  "checkIns": {
+    "maxPerDay": 2,
+    "maxPerWeek": 6
+  },
+  "triggers": {
+    "dropFromEntryPct": 8,
+    "dropOnDayPct": 5
+  },
+  "barsLookbackDays": 380,
+  "notify": {
+    "paths": [
+      "/path/to/notify/bin/notify",
+      "/path/to/notify/notify"
+    ]
+  }
+}

@@ -1,0 +1,134 @@
+/*
+ * Read-only Alpaca client for the app server.
+ *
+ * - Fixed to the PAPER trading base URL and the market-data URL; neither is configurable.
+ * - Every request is a GET. There is no generic request method and no way to send a body.
+ * - Key IDs starting with "AK" (live keys) are refused.
+ * - This module must never import src/broker.js (guarded by test/server-core.test.js).
+ */
+
+const PAPER_TRADING_BASE_URL = 'https://paper-api.alpaca.markets';
+const MARKET_DATA_BASE_URL = 'https://data.alpaca.markets';
+const REQUEST_TIMEOUT_MS = 10000;
+const SYMBOL_PATTERN = /^[A-Z][A-Z0-9.]{0,9}$/;
+const MAX_BAR_PAGES = 20;
+
+/**
+ * @description Builds a query string from plain values, skipping null/undefined.
+ * @param {Object} params
+ * @returns {string} '' or '?a=1&b=2'
+ */
+function queryString(params = {}) {
+  const q = new URLSearchParams();
+  for(const [k, v] of Object.entries(params)) {
+    if(v !== undefined && v !== null && v !== '') {
+      if(!['string', 'number', 'boolean'].includes(typeof v)) {
+        throw new Error(`query parameter ${k} must be a plain value`);
+      }
+      q.set(k, String(v));
+    }
+  }
+  const s = q.toString();
+  return s ? `?${s}` : '';
+}
+
+/**
+ * @description Validates and joins symbols.
+ * @param {string[]} symbols
+ * @returns {string} comma-joined symbols
+ */
+function symbolList(symbols) {
+  if(!Array.isArray(symbols) || !symbols.length) {
+    throw new Error('symbols must be a non-empty array');
+  }
+  for(const s of symbols) {
+    if(typeof s !== 'string' || !SYMBOL_PATTERN.test(s)) {
+      throw new Error(`invalid symbol ${JSON.stringify(String(s).slice(0, 12))}`);
+    }
+  }
+  return symbols.join(',');
+}
+
+/**
+ * @description Creates the GET-only client.
+ * @param {Object} opts
+ * @param {string} opts.keyId Alpaca PAPER key id (from loadAlpacaPaperCredentials()).
+ * @param {string} opts.secretKey Alpaca PAPER secret.
+ * @param {Function} [opts.fetchImpl] fetch-compatible function (tests).
+ * @param {number} [opts.timeoutMs]
+ * @returns {Readonly<Object>} client with getAccount, getPositions, getOpenOrders, getPortfolioHistory,
+ *   getActivities, getBars, getLatestTrades, getSnapshots
+ */
+function createAlpacaRead({keyId, secretKey, fetchImpl = globalThis.fetch, timeoutMs = REQUEST_TIMEOUT_MS} = {}) {
+  if(!keyId || !secretKey) {
+    throw new Error('Alpaca paper credentials are required');
+  }
+  if(/^AK/i.test(keyId)) {
+    throw new Error('Refusing to start: this looks like an Alpaca LIVE key (starts with "AK"). Paper keys start with "PK".');
+  }
+  const headers = Object.freeze({'APCA-API-KEY-ID': keyId, 'APCA-API-SECRET-KEY': secretKey, 'accept': 'application/json'});
+
+  /**
+   * @description GETs base + path + query and returns parsed JSON. Non-2xx throws an Error carrying `status`.
+   * @param {string} base One of the two fixed base URLs.
+   * @param {string} p Path starting with '/'.
+   * @param {Object} [params] Query parameters.
+   * @returns {Promise<*>}
+   */
+  async function get(base, p, params) {
+    if(base !== PAPER_TRADING_BASE_URL && base !== MARKET_DATA_BASE_URL) {
+      throw new Error('refusing request to a non-paper base URL');
+    }
+    const url = `${base}${p}${queryString(params)}`;
+    if(!url.startsWith(`${base}/`)) {
+      throw new Error('refusing request: URL escaped the allowed base');
+    }
+    const res = await fetchImpl(url, {method: 'GET', headers, signal: AbortSignal.timeout(timeoutMs)});
+    if(!res.ok) {
+      const err = new Error(`alpaca GET ${p} failed with HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
+    }
+    return res.json();
+  }
+
+  const trading = (p, params) => get(PAPER_TRADING_BASE_URL, p, params);
+  const data = (p, params) => get(MARKET_DATA_BASE_URL, p, params);
+
+  /**
+   * @description Historical bars for several symbols, following next_page_token.
+   * @param {string[]} symbols
+   * @param {{timeframe: string, start?: string, end?: string, feed?: string}} opts
+   * @returns {Promise<Object<string, Object[]>>} bars keyed by symbol
+   */
+  async function getBars(symbols, {timeframe, start, end, feed} = {}) {
+    const list = symbolList(symbols);
+    const out = {};
+    let pageToken;
+    for(let page = 0; page < MAX_BAR_PAGES; page++) {
+      // eslint-disable-next-line no-await-in-loop
+      const body = await data('/v2/stocks/bars', {symbols: list, timeframe, start, end, feed, limit: 10000, page_token: pageToken});
+      for(const [sym, bars] of Object.entries((body && body.bars) || {})) {
+        out[sym] = (out[sym] || []).concat(bars || []);
+      }
+      pageToken = body && body.next_page_token;
+      if(!pageToken) {
+        break;
+      }
+    }
+    return out;
+  }
+
+  return Object.freeze({
+    getAccount: () => trading('/v2/account'),
+    getPositions: () => trading('/v2/positions'),
+    getOpenOrders: () => trading('/v2/orders', {status: 'open', limit: 500}),
+    getPortfolioHistory: (params = {}) => trading('/v2/account/portfolio/history', params),
+    getActivities: (params = {}) => trading('/v2/account/activities', params),
+    getBars,
+    getLatestTrades: async symbols => data('/v2/stocks/trades/latest', {symbols: symbolList(symbols), feed: 'iex'}),
+    getSnapshots: async symbols => data('/v2/stocks/snapshots', {symbols: symbolList(symbols), feed: 'iex'}),
+  });
+}
+
+module.exports = {createAlpacaRead, PAPER_TRADING_BASE_URL, MARKET_DATA_BASE_URL};

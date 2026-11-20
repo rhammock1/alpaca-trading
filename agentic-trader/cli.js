@@ -8,6 +8,7 @@
  *   node agentic-trader/cli.js check
  *   node agentic-trader/cli.js limits use <conservative|standard|aggressive>
  *   node agentic-trader/cli.js resume
+ *   node agentic-trader/cli.js serve [--allow-loopback-for-test]
  *
  * monitor          one monitor pass: executes state/plan.json through the risk gate and submits gate-approved
  *                  limit orders to Alpaca PAPER; a trigger may fire one capped Claude check-in
@@ -22,23 +23,39 @@
  * check            read-only: validate limits, credentials, account configuration and state
  * limits use      interactive (TTY) only: replace risk-limits.json with a preset after typing its name
  * resume          clear the drawdown buy halt and reset the equity high-water mark
+ * serve           read-only app server for the iPhone app, bound to server.bindAddress (WireGuard) from config.json
+ *   --allow-loopback-for-test  permit a 127.0.0.1 bind for local checks (never in config or the launchd plist)
  * enforce-account  PAPER: set max_margin_multiplier=1 and no_shorting=true (safety-tightening only), then check
  */
 
-const {runMonitor} = require('./src/monitor');
-const {runReport} = require('./src/report');
-const {runWeeklyReview} = require('./src/review');
-const {loadLimits} = require('./src/limits');
-const {PaperBroker} = require('./src/broker');
-const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain} = require('./src/credentials');
-const {applyPreset, resumeBuying, readlineConfirm} = require('./src/limits-cli');
-const {Journal} = require('./src/journal');
-const {enforceAccountConfig, checkAccount} = require('./src/account-guard');
+/* eslint-disable global-require */
+/**
+ * @description Loads the trading modules on first use. They are not required at the top of this file so that
+ *   `serve` (the read-only app server) never pulls src/broker.js into its process.
+ * @returns {Object} trading module exports
+ */
+function trading() {
+  return {
+    ...require('./src/monitor'),
+    ...require('./src/report'),
+    ...require('./src/review'),
+    ...require('./src/limits'),
+    ...require('./src/broker'),
+    ...require('./src/credentials'),
+    ...require('./src/limits-cli'),
+    ...require('./src/journal'),
+    ...require('./src/account-guard'),
+  };
+}
+/* eslint-enable global-require */
 
 /**
  * @description Read-only health check.
  */
 async function check() {
+  const mods = trading();
+  const {loadLimits, loadAnthropicKeyFromKeychain, loadAlpacaPaperCredentials} = mods;
+  const {PaperBroker, enforceAccountConfig, checkAccount} = mods;
   const out = {};
   const {limits, sha256} = loadLimits();
   out.limits = {ok: true, sha256, maxNotionalPerOrderUsd: limits.maxNotionalPerOrderUsd, maxDeployedCapitalUsd: limits.maxDeployedCapitalUsd};
@@ -76,7 +93,8 @@ async function main(argv) {
   const [cmd, ...rest] = argv;
   const positional = rest.filter(a => !a.startsWith('--'));
   const flags = new Set(rest.filter(a => a.startsWith('--')));
-  const known = new Set(['--dry-run', '--llm', '--simulate-open', '--offline', '--no-notify']);
+  const known = new Set(['--dry-run', '--llm', '--simulate-open', '--offline', '--no-notify',
+    '--allow-loopback-for-test']);
   for(const f of flags) {
     if(!known.has(f)) {
       throw new Error(`unknown flag ${f}`);
@@ -85,6 +103,21 @@ async function main(argv) {
   if(cmd !== 'limits' && positional.length) {
     throw new Error(`unexpected argument ${positional[0]}`);
   }
+  if(cmd === 'serve') {
+    if([...flags].some(f => f !== '--allow-loopback-for-test')) {
+      throw new Error('serve accepts only --allow-loopback-for-test');
+    }
+    // Read-only app server; loads server/index.js only, never the trading modules.
+    const {runServe} = require('./server/index'); // eslint-disable-line global-require
+    await runServe({allowLoopback: flags.has('--allow-loopback-for-test')});
+    return;
+  }
+  if(flags.has('--allow-loopback-for-test')) {
+    throw new Error('--allow-loopback-for-test is only for serve');
+  }
+  const mods = trading();
+  const {applyPreset, readlineConfirm, Journal, resumeBuying, runMonitor, runWeeklyReview, runReport} = mods;
+  const {loadAlpacaPaperCredentials, enforceAccountConfig, PaperBroker} = mods;
   if(cmd === 'limits') {
     if(positional[0] !== 'use' || positional.length !== 2) {
       throw new Error('usage: limits use <preset>');
@@ -139,7 +172,7 @@ async function main(argv) {
   } else {
     console.log('usage: node agentic-trader/cli.js monitor [--dry-run [--simulate-open] [--offline]] [--no-notify] '
       + '| review [--dry-run [--llm] [--offline]] [--no-notify] | report [--no-notify] | check | limits use <preset> '
-      + '| resume | enforce-account');
+      + '| resume | enforce-account | serve [--allow-loopback-for-test]');
     process.exitCode = 2;
   }
 }
