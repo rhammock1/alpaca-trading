@@ -105,7 +105,8 @@ function loadLedgerState(stateDir, legacySeen) {
       || (raw.pendingCooldowns !== undefined && !isObj(raw.pendingCooldowns))) {
       throw new Error('cost-basis.json is corrupt (partial or malformed new shape)');
     }
-    return {book: raw.book, applied: raw.applied, invalid: raw.invalid || {}, pendingCooldowns: raw.pendingCooldowns || {}};
+    const {book, applied} = raw;
+    return {book, applied, invalid: raw.invalid || {}, pendingCooldowns: raw.pendingCooldowns || {}};
   }
   // Old flat shape: {SYMBOL: {qty, avgCost}}.
   return {book: raw, applied: legacyApplied(legacySeen), invalid: {}, pendingCooldowns: {}};
