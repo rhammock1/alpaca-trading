@@ -265,22 +265,80 @@ const PLAN_EVENT_TEXT = Object.freeze({
   review_due: (s, d) => ({kind: 'info', title: `${s} review due`, body: `Review-by date ${shortDate(d.reviewBy)} reached`}),
 });
 
+/**
+ * @description Per-day order facts: orders with a fill record, each order's limit price, and each sell order's
+ *   realized P&L record (realized_loss preferred over realized_pnl).
+ * @param {Object[]} records One ET date's journal records.
+ * @returns {{filled: Set<string>, limits: Map<string, *>, realized: Map<string, Object>}}
+ */
+function tradeContext(records) {
+  const out = {filled: new Set(), limits: new Map(), realized: new Map()};
+  for(const r of Array.isArray(records) ? records : []) {
+    const id = r && r.orderId !== undefined && r.orderId !== null ? String(r.orderId) : '';
+    if(id && r.event === 'fill') {
+      out.filled.add(id);
+    } else if(id && r.event === 'order_submitted') {
+      out.limits.set(id, r.limitPrice);
+    } else if(id && (r.event === 'realized_loss' || (r.event === 'realized_pnl' && !out.realized.has(id)))) {
+      out.realized.set(id, r);
+    }
+  }
+  return out;
+}
+
+const NO_TRADES = Object.freeze({filled: new Set(), limits: new Map(), realized: new Map()});
+
+/**
+ * @description The ctx's trade facts, or empty ones.
+ * @param {Object} ctx
+ * @returns {Object}
+ */
+const tradesOf = ctx => (ctx && ctx.trades) || NO_TRADES;
+
+/**
+ * @description Loss-rebuy cooldown date for a realized loss, when it is not before the loss.
+ * @param {Object} r realized record
+ * @param {Object} ctx {cooldowns}
+ * @returns {(string|null)}
+ */
+function cooldownUntil(r, ctx) {
+  const cooldowns = (ctx && ctx.cooldowns) || {};
+  const until = cooldowns[r.symbol];
+  return typeof until === 'string' && until >= String(r.ts).slice(0, 10) ? until : null;
+}
+
 /*
  * Shown events: name -> (record, ctx) => {kind, title, body} | null.
  */
 const EVENT_TEXT = Object.freeze({
   // ---- orders and fills
-  fill: (r) => {
+  fill: (r, ctx) => {
+    const trades = tradesOf(ctx);
     const kind = orderKind(r.clientOrderId);
     const qty = num(r.filledQty);
     const price = num(r.filledAvgPrice);
+    const id = text(r.orderId);
+    const limit = id ? trades.limits.get(id) : undefined;
+    const limitText = Number.isFinite(num(limit)) ? ` (limit ${usd(limit)})` : '';
+    const title = `${r.side === 'sell' ? 'Sold' : 'Bought'} ${sym(r)}${kind ? ` · ${kind}` : ''}`;
+    const realized = r.side === 'sell' && id ? trades.realized.get(id) : undefined;
+    if(!realized) {
+      return {kind: 'order', title, body: `${shares(qty)} sh at ${usd(price)}${limitText} · ${usd(qty * price)}`};
+    }
+    const pnl = num(realized.pnlUsd);
+    const loss = pnl < 0;
+    const until = loss ? cooldownUntil(realized, ctx) : null;
     return {
-      kind: 'order',
-      title: `${r.side === 'sell' ? 'Sold' : 'Bought'} ${sym(r)}${kind ? ` · ${kind}` : ''}`,
-      body: `${shares(qty)} sh at ${usd(price)} · ${usd(qty * price)}`,
+      kind: loss ? 'alert' : 'order',
+      title: `${title} · ${pnl === 0 ? 'break-even' : signedUsd(pnl)}`,
+      body: `${shares(qty)} sh at ${usd(price)}${limitText} · avg cost ${usd(realized.avgCost)}`
+        + ` · ${signedPct(realized.pnlPct)}${until ? ` · no buying back until ${shortDate(until)}` : ''}`,
     };
   },
-  order_submitted: (r) => {
+  order_submitted: (r, ctx) => {
+    if(r.orderId && tradesOf(ctx).filled.has(String(r.orderId))) {
+      return null; // the fill item shows this order
+    }
     const kind = orderKind(r.clientOrderId);
     return {
       kind: 'order',
@@ -298,10 +356,11 @@ const EVENT_TEXT = Object.freeze({
     title: `Dry run · would ${text(r.side, 'trade')} ${sym(r)}`,
     body: `${shares(r.qty)} sh, limit ${usd(r.limitPrice)}${r.kind ? ` · ${text(r.kind)}` : ''}`,
   }),
-  realized_pnl: (r) => {
+  // Realized P&L is folded into the sell fill item when that fill is journaled the same day; otherwise it stands alone.
+  realized_pnl: (r, ctx) => {
     const pnl = num(r.pnlUsd);
-    if(pnl < 0) {
-      return null; // realized_loss carries it
+    if(pnl < 0 || (r.orderId && tradesOf(ctx).filled.has(String(r.orderId)))) {
+      return null; // realized_loss, or the sell fill item, carries it
     }
     return {
       kind: 'order',
@@ -311,9 +370,10 @@ const EVENT_TEXT = Object.freeze({
     };
   },
   realized_loss: (r, ctx) => {
-    const cooldowns = (ctx && ctx.cooldowns) || {};
-    const until = typeof cooldowns[r.symbol] === 'string' && cooldowns[r.symbol] >= String(r.ts).slice(0, 10)
-      ? cooldowns[r.symbol] : null;
+    if(r.orderId && tradesOf(ctx).filled.has(String(r.orderId))) {
+      return null; // the sell fill item carries it
+    }
+    const until = cooldownUntil(r, ctx);
     return {
       kind: 'alert',
       title: `Loss: ${sym(r)} ${signedUsd(-Math.abs(num(r.pnlUsd)))} (${signedPct(-Math.abs(num(r.pnlPct)))})`
@@ -534,7 +594,7 @@ const FILTERED_EVENTS = Object.freeze({
  * @description Maps one journal record to an item's {kind, title, body}, or null when it is filtered or covered by
  *   another item.
  * @param {Object} record Journal record ({ts, cycleId, event, ...}).
- * @param {{cycleRecords?: Object[], cooldowns?: Object}} ctx
+ * @param {{cycleRecords?: Object[], cooldowns?: Object, trades?: Object}} ctx (trades: tradeContext(dayRecords))
  * @returns {({kind: string, title: string, body: string}|null)}
  */
 function describeRecord(record, ctx = {}) {
@@ -555,11 +615,14 @@ function describeRecord(record, ctx = {}) {
 
 /**
  * @description Key under which repeated records collapse to the latest one per ET day (plan events repeat every
- *   monitor run), or null.
+ *   monitor run; a fill is re-journaled as it grows), or null.
  * @param {Object} r Journal record.
  * @returns {(string|null)}
  */
 function collapseKey(r) {
+  if(r && r.event === 'fill' && text(r.orderId)) {
+    return `fill|${text(r.orderId)}`; // a partial fill is journaled again as it grows
+  }
   return r && r.event === 'plan_event' ? `plan_event|${text(r.type)}|${text(r.symbol)}` : null;
 }
 
@@ -570,6 +633,7 @@ module.exports = {
   KINDS,
   describeRecord,
   collapseKey,
+  tradeContext,
   orderKind,
   shortDate,
 };

@@ -16,11 +16,12 @@
     "changePct": 0.64
   },
   "sinceStart": {
-    "state": "no_baseline",
+    "state": "pending",
     "message": "Starts after the first daily report",
     "startDate": null,
     "traderPct": null,
-    "spyPct": null
+    "spyPct": null,
+    "spyPriceApprox": false
   },
   "series": [],
   "status": {

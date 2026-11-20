@@ -5,7 +5,7 @@
 
 const {etDate} = require('../../src/time');
 const {clientError} = require('../app');
-const {describeRecord, collapseKey, KINDS} = require('../activity-text');
+const {describeRecord, collapseKey, tradeContext, KINDS} = require('../activity-text');
 const {lastDays, journalDay, readCooldowns} = require('../state-read');
 
 const DEFAULT_DAYS = 7;
@@ -51,13 +51,14 @@ function itemsForDay(day, records, cooldowns) {
     list.push(r);
     byCycle.set(r.cycleId, list);
   });
+  const trades = tradeContext(records);
   const items = [];
   records.forEach((r, i) => {
     const key = collapseKey(r);
     if(key && lastByKey.get(key) !== i) {
       return;
     }
-    const item = describeRecord(r, {cycleRecords: byCycle.get(r.cycleId) || [], cooldowns});
+    const item = describeRecord(r, {cycleRecords: byCycle.get(r.cycleId) || [], cooldowns, trades});
     if(item) {
       const time = typeof r.ts === 'string' && !Number.isNaN(Date.parse(r.ts)) ? r.ts : `${day}T00:00:00.000Z`;
       items.push({id: `${day}-${String(i).padStart(5, '0')}`, time, kind: item.kind, title: item.title, body: item.body});
@@ -69,18 +70,18 @@ function itemsForDay(day, records, cooldowns) {
 /**
  * @description Handler.
  * @param {Object} ctx Request context (query).
- * @param {Object} deps {cache}
+ * @param {Object} deps {cache, journals}
  * @returns {Promise<{status: number, body: Object}>}
  */
-async function activity(ctx, {cache}) {
+async function activity(ctx, {cache, journals}) {
   const {days, kind} = parseQuery(ctx.query);
   const now = ctx.now();
   const cooldowns = readCooldowns(cache, ctx.stateDir);
   const items = lastDays(etDate(now), days)
-    .flatMap(day => itemsForDay(day, journalDay(cache, ctx.logDir, day), cooldowns))
+    .flatMap(day => itemsForDay(day, journalDay(journals, ctx.logDir, day), cooldowns))
     .filter(i => !kind || i.kind === kind)
     .sort((a, b) => b.time.localeCompare(a.time) || b.id.localeCompare(a.id));
   return {status: 200, body: {asOf: now.toISOString(), days, kind, items}};
 }
 
-module.exports = {activity, parseQuery};
+module.exports = {activity, parseQuery, itemsForDay};

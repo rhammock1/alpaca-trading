@@ -20,7 +20,8 @@
     "message": null,
     "startDate": "2026-11-02",
     "traderPct": 0.81,
-    "spyPct": 4.6
+    "spyPct": 4.6,
+    "spyPriceApprox": false
   },
   "series": [
     {

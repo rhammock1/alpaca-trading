@@ -7,6 +7,7 @@ const path = require('path');
 const {registerSecret} = require('../src/journal');
 const {EVENT_TEXT, FILTERED_EVENTS, PLAN_EVENT_TEXT, describeRecord, KINDS} = require('../server/activity-text');
 const {startServer} = require('../server/index');
+const {itemsForDay} = require('../server/routes/activity');
 const {makeLimits} = require('./helpers');
 const {recordFixtures, startSample, fixtureText, FIXTURE_DIR, RECORDINGS, TOKEN} = require('./record-server-fixtures');
 const {POSITIONS, REVIEW_ID, NOW, fakeAlpaca, writeSampleState, sampleConfig} = require('./server-state-fixture');
@@ -77,6 +78,7 @@ test('overview over fixture state has every mockup field', async () => {
     assert.equal(o.sinceStart.startDate, '2026-11-02');
     assert.equal(o.sinceStart.traderPct, Math.round(((o.sleeve.equityUsd / 1000) - 1) * 1e4) / 100);
     assert.equal(o.sinceStart.spyPct, Math.round(((606.7 / 580) - 1) * 1e4) / 100);
+    assert.equal(o.sinceStart.spyPriceApprox, false);
     // Series: daily from the baseline date, both % from the same start.
     assert.ok(o.series.length >= 20);
     assert.deepEqual(o.series[0], {date: '2026-11-02', traderPct: 0, spyPct: 0});
@@ -147,13 +149,46 @@ test('overview before baseline', async () => {
     assertClean(r.text);
     const o = r.body;
     assert.equal(o.sleeve.state, 'ok');
-    assert.equal(o.sinceStart.state, 'no_baseline');
+    assert.equal(o.sinceStart.state, 'pending');
     assert.equal(o.sinceStart.message, 'Starts after the first daily report');
     assert.equal(o.sinceStart.traderPct, null);
     assert.equal(o.sinceStart.spyPct, null);
     assert.equal(o.sinceStart.startDate, null);
     assert.deepEqual(o.series, []);
     assert.ok(!calls.some(c => c.method === 'getPortfolioHistory'), 'no history call without a baseline');
+  });
+});
+
+test('overview ignores a baseline that is not the sleeve\'s', async () => {
+  for(const old of [
+    {date: '2026-06-01', equity: 418000, spyPrice: 520}, // the whole account's, from before the sleeve
+    {date: '2026-11-02', equity: 418000, spyPrice: 580}, // right date, account-sized equity
+    {date: '2026-10-30', equity: 1000, spyPrice: 580}, // right size, wrong date
+  ]) {
+    // eslint-disable-next-line no-await-in-loop
+    await withSample({}, async ({get, dirs, calls}) => {
+      fs.writeFileSync(path.join(dirs.stateDir, 'baseline.json'), JSON.stringify(old));
+      const o = (await get('/v1/overview')).body;
+      assert.equal(o.sinceStart.state, 'pending', JSON.stringify(old));
+      assert.equal(o.sinceStart.message, 'Starts after the first daily report');
+      assert.equal(o.sinceStart.traderPct, null);
+      assert.deepEqual(o.series, []);
+      assert.ok(!calls.some(c => c.method === 'getPortfolioHistory'), 'no account-anchored series');
+      assert.ok(!/-99\.\d/.test(JSON.stringify(o)));
+    });
+  }
+  // No sleeve record yet (cost-basis.json absent): any baseline is pending.
+  await withSample({}, async ({get, dirs}) => {
+    fs.rmSync(path.join(dirs.stateDir, 'cost-basis.json'));
+    const o = (await get('/v1/overview')).body;
+    assert.equal(o.sinceStart.state, 'pending');
+  });
+  // The sleeve's own baseline with an approximate SPY price is used and flagged.
+  await withSample({}, async ({get, dirs}) => {
+    fs.writeFileSync(path.join(dirs.stateDir, 'baseline.json'), JSON.stringify({date: '2026-11-02', equity: 1000, spyPrice: 580, spyPriceApprox: true}));
+    const o = (await get('/v1/overview')).body;
+    assert.equal(o.sinceStart.state, 'ok');
+    assert.equal(o.sinceStart.spyPriceApprox, true);
   });
 });
 
@@ -269,7 +304,7 @@ test('symbol detail has plan, position, fills and mapped sources', async () => {
     assert.equal(d.plan.exitPlan.target, 482);
     assert.equal(d.plan.exitPlan.reviewBy, '2026-12-12');
     assert.equal(d.plan.confidence, 0.78);
-    assert.deepEqual(d.fills, []);
+    assert.deepEqual(d.fills, [{time: '2026-11-03T14:45:39Z', side: 'buy', qty: 0.4012, price: 420.05, kind: 'entry', orderId: 'o-msft'}]);
     const by = Object.fromEntries(d.sources.map(s => [s.id, s]));
     assert.deepEqual(by['edgar:0000950170-26-104512'], {
       id: 'edgar:0000950170-26-104512',
@@ -291,10 +326,22 @@ test('symbol detail has plan, position, fills and mapped sources', async () => {
 });
 
 test('symbol detail carries journal fills for chart markers', async () => {
-  await withSample({}, async ({get}) => {
+  await withSample({}, async ({get, dirs}) => {
+    // A fill from before the sleeve started (2026-11-02) is not the sleeve's and is never read.
+    fs.writeFileSync(path.join(dirs.logDir, '2026-10-30.jsonl'), `${JSON.stringify({
+      ts: '2026-10-30T15:00:00.000Z',
+      event: 'fill',
+      orderId: 'o-old',
+      symbol: 'XLE',
+      side: 'buy',
+      filledQty: '3',
+      filledAvgPrice: '95',
+      filledAt: '2026-10-30T15:00:00Z',
+    })}\n`);
     const xle = (await get('/v1/symbols/XLE')).body;
     assert.deepEqual(xle.fills, [{time: '2026-12-02T15:45:59Z', side: 'sell', qty: 1.4, price: 86.1, kind: 'stop', orderId: 'o-xle'}]);
     const nvda = (await get('/v1/symbols/NVDA')).body;
+    assert.equal(nvda.fills.length, 1);
     assert.deepEqual(nvda.fills.map(f => [f.side, f.kind, f.price]), [['buy', 'entry', 182.4]]);
     const unheld = await get('/v1/symbols/AMZN');
     assert.equal(unheld.status, 200);
@@ -382,19 +429,21 @@ test('activity is plain English, newest first, with kind filter and day limit', 
     }
     assert.equal(new Set(items.map(i => i.id)).size, items.length, 'ids unique');
     const titles = items.map(i => i.title);
-    assert.ok(titles.includes('Sold XLE · stop'));
-    assert.ok(titles.includes('Loss: XLE −$9.84 (−7.0%) · stop'));
+    assert.ok(titles.includes('Sold XLE · stop · −$9.84'));
+    assert.ok(!titles.some(t => t.startsWith('Loss:')), 'the realized loss is folded into the sell fill item');
+    assert.ok(!titles.some(t => t.startsWith('Order placed')), 'filled orders show once, as the fill');
     assert.ok(titles.includes('Bought COST · entry'));
     assert.ok(titles.includes('Gate rejected · AMD buy'));
     assert.ok(titles.includes('Check-in · NVDA'));
     assert.ok(titles.includes('Weekly review'));
     assert.ok(titles.includes('Plan rejected · AMD buy'));
-    const loss = items.find(i => i.title.startsWith('Loss: XLE'));
-    assert.equal(loss.kind, 'alert');
-    assert.equal(loss.body, '1.4 sh at $86.10 · avg cost $93.13 · no buying back until Jan 2');
-    const sold = items.find(i => i.title === 'Sold XLE · stop');
-    assert.equal(sold.kind, 'order');
-    assert.equal(sold.body, '1.4 sh at $86.10 · $120.54');
+    const sold = items.find(i => i.title === 'Sold XLE · stop · −$9.84');
+    assert.equal(sold.kind, 'alert');
+    assert.equal(sold.body, '1.4 sh at $86.10 · avg cost $93.13 · −7.0% · no buying back until Jan 2');
+    const cost = items.find(i => i.title === 'Bought COST · entry');
+    assert.equal(cost.kind, 'order');
+    assert.equal(cost.body, '0.195 sh at $931.20 (limit $932.00) · $181.58');
+    assert.equal(items.filter(i => /COST/.test(i.title) && i.kind === 'order').length, 1, 'one item per trade');
     const checkin = items.find(i => i.title === 'Check-in · NVDA');
     assert.equal(checkin.kind, 'checkin');
     assert.equal(checkin.body, 'Trigger: new 8-K. HOLD NVDA · stop $168.00 · target $215.00. 1 search · $0.21');
@@ -404,13 +453,10 @@ test('activity is plain English, newest first, with kind filter and day limit', 
     assert.equal(notReached.length, 1, 'repeated plan events collapse to the latest per day');
     assert.equal(notReached[0].body, 'Price $247.10 is above the $245.00 limit, so it\'s not chasing');
     assert.equal(notReached[0].kind, 'info');
-    const unknown = items.find(i => i.title === 'brand_new_event');
-    assert.equal(unknown.kind, 'info');
-    assert.equal(unknown.body, 'Journal event brand_new_event');
     assert.ok(!titles.some(t => /monitor_start|gate_approved|plan_saved/.test(t)), 'filtered events are not shown');
 
     const orders = (await get('/v1/activity?days=7&kind=order')).body.items;
-    assert.ok(orders.length >= 3);
+    assert.deepEqual(orders.map(i => i.title), ['Bought COST · entry', 'Bought NVDA · entry']);
     assert.ok(orders.every(i => i.kind === 'order'));
     const rejected = (await get('/v1/activity?kind=rejected')).body;
     assert.equal(rejected.days, 7, 'default 7 days');
@@ -633,4 +679,72 @@ test('startServer wires the state routes by default', async () => {
     await handle.close();
     fs.rmSync(dirs.root, {recursive: true, force: true});
   }
+});
+
+// ---------------------------------------------------------------- activity units, caches
+
+test('activity shows one item per trade', () => {
+  const rec = (event, data) => ({ts: data.ts || '2026-12-02T15:00:00.000Z', cycleId: 'm1', event, ...data});
+  const records = [
+    rec('order_submitted', {orderId: 'o1', clientOrderId: 'swg-m1-entry-1', symbol: 'AAA', side: 'buy', qty: '2', limitPrice: '10.50'}),
+    rec('fill', {orderId: 'o1', clientOrderId: 'swg-m1-entry-1', symbol: 'AAA', side: 'buy', filledQty: '1', filledAvgPrice: '10.40'}),
+    rec('fill', {ts: '2026-12-02T15:05:00.000Z', orderId: 'o1', clientOrderId: 'swg-m1-entry-1', symbol: 'AAA', side: 'buy', filledQty: '2', filledAvgPrice: '10.45'}),
+    rec('order_submitted', {orderId: 'o2', clientOrderId: 'swg-m1-entry-2', symbol: 'BBB', side: 'buy', qty: '1', limitPrice: '50'}),
+    rec('fill', {orderId: 'o3', clientOrderId: 'swg-m1-target-3', symbol: 'CCC', side: 'sell', filledQty: '1', filledAvgPrice: '120'}),
+    rec('realized_pnl', {orderId: 'o3', symbol: 'CCC', qty: 1, pnlUsd: 20, pnlPct: 20, avgCost: 100, price: 120, kind: 'target'}),
+    rec('realized_pnl', {orderId: 'o9', symbol: 'DDD', qty: 1, pnlUsd: 5, pnlPct: 5, avgCost: 100, price: 105, kind: 'exit'}),
+    rec('brand_new_event', {detail: 'not in the table yet'}),
+  ];
+  const items = itemsForDay('2026-12-02', records, {});
+  const titles = items.map(i => i.title);
+  assert.deepEqual(titles, ['Bought AAA · entry', 'Order placed · buy BBB', 'Sold CCC · target · +$20.00',
+    'Gain: DDD +$5.00 (+5.0%) · exit', 'brand_new_event']);
+  assert.equal(items[0].body, '2 sh at $10.45 (limit $10.50) · $20.90', 'the latest record of a growing fill wins');
+  assert.equal(items[2].kind, 'order');
+  assert.equal(items[2].body, '1 sh at $120.00 · avg cost $100.00 · +20.0%');
+  assert.deepEqual({kind: items[4].kind, body: items[4].body}, {kind: 'info', body: 'Journal event brand_new_event'});
+});
+
+test('journal-day cache is a bounded LRU', () => {
+  const {StateCache} = require('../server/state-cache'); // eslint-disable-line global-require
+  const dir = fs.mkdtempSync(path.join(require('os').tmpdir(), 'agt-lru-')); // eslint-disable-line global-require
+  const cache = new StateCache({maxEntries: 2});
+  let loads = 0;
+  const read = name => cache.read(path.join(dir, name), () => {
+    loads += 1;
+    return name;
+  });
+  for(const n of ['a', 'b', 'c']) {
+    fs.writeFileSync(path.join(dir, n), n);
+  }
+  read('a');
+  read('b');
+  read('a'); // a is now most recent
+  read('c'); // evicts b
+  assert.equal(cache.entries.size, 2);
+  assert.deepEqual([...cache.entries.keys()].map(k => path.basename(k)), ['a', 'c']);
+  read('a');
+  assert.equal(loads, 3);
+  read('b');
+  assert.equal(loads, 4);
+  fs.rmSync(dir, {recursive: true, force: true});
+});
+
+test('upstream cache prunes entries older than the largest TTL', async () => {
+  const {createUpstream, MAX_AGE_MS} = require('../server/upstream'); // eslint-disable-line global-require
+  let t = 0;
+  const up = createUpstream();
+  const s = () => up.session(() => new Date(t));
+  await s().get('old', 0, async () => 1);
+  t = MAX_AGE_MS + 1;
+  await s().get('new', 0, async () => 2);
+  const failing = async () => {
+    const err = new Error('down');
+    err.upstreamStatus = 503;
+    throw err;
+  };
+  await assert.rejects(s().get('old', 0, failing), err => err.upstreamStatus === 503, 'pruned: no stale fallback');
+  const sess = s();
+  assert.equal(await sess.get('new', 0, failing), 2);
+  assert.equal(sess.stale, true);
 });

@@ -109,6 +109,22 @@ function journalDaysSince(logDir, fromDay) {
 }
 
 /**
+ * @description The sleeve's stored record ({startDate, startingCapitalUsd, ...}) from cost-basis.json, or null when
+ *   absent, not started or unreadable.
+ * @param {Object} cache
+ * @param {string} stateDir
+ * @returns {(Object|null)}
+ */
+function readSleeveRecord(cache, stateDir) {
+  try {
+    const state = cache.read(path.join(stateDir, 'cost-basis.json'), () => loadSleeve(stateDir));
+    return state && state.sleeve ? state.sleeve : null;
+  } catch(err) {
+    return null;
+  }
+}
+
+/**
  * @description The sleeve, never throwing: a corrupt cost-basis.json makes it unknown with the reason.
  * @param {Object} cache
  * @param {string} stateDir
@@ -135,12 +151,18 @@ function readSleeve(cache, stateDir, positions, openOrders) {
 }
 
 /**
- * @description state/baseline.json if well formed ({date, equity > 0, spyPrice > 0}), else null.
+ * @description state/baseline.json, only when it is the sleeve's: well formed, and its date and equity equal the
+ *   sleeve's startDate and startingCapitalUsd (the test src/report.js ensureSleeveBaseline uses). An older,
+ *   account-sized baseline, or any baseline before the sleeve has started, reads as null ("pending").
  * @param {Object} cache
  * @param {string} stateDir
- * @returns {({date: string, equity: number, spyPrice: number}|null)}
+ * @param {(Object|null)} sleeveRecord readSleeveRecord() result.
+ * @returns {({date: string, equity: number, spyPrice: number, spyPriceApprox: boolean}|null)}
  */
-function readBaseline(cache, stateDir) {
+function readBaseline(cache, stateDir, sleeveRecord) {
+  if(!sleeveRecord) {
+    return null;
+  }
   let b;
   try {
     b = cache.json(path.join(stateDir, 'baseline.json'));
@@ -149,7 +171,10 @@ function readBaseline(cache, stateDir) {
   }
   const ok = b && typeof b === 'object' && typeof b.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(b.date)
     && num(b.equity) > 0 && num(b.spyPrice) > 0;
-  return ok ? {date: b.date, equity: num(b.equity), spyPrice: num(b.spyPrice)} : null;
+  if(!ok || b.date !== sleeveRecord.startDate || b.equity !== sleeveRecord.startingCapitalUsd) {
+    return null;
+  }
+  return {date: b.date, equity: num(b.equity), spyPrice: num(b.spyPrice), spyPriceApprox: b.spyPriceApprox === true};
 }
 
 /**
@@ -212,14 +237,14 @@ function readHalts(cache, stateDir, today, killSwitchPath) {
 
 /**
  * @description The most recent monitor_end within the last week.
- * @param {Object} cache
+ * @param {Object} journals Journal-day cache.
  * @param {string} logDir
  * @param {string} today
  * @returns {(Object|null)} {at, mode, ok, halted, error, submitted}
  */
-function lastMonitorRun(cache, logDir, today) {
+function lastMonitorRun(journals, logDir, today) {
   for(const day of lastDays(today, MONITOR_LOOKBACK_DAYS)) {
-    const ends = journalDay(cache, logDir, day).filter(r => r.event === 'monitor_end');
+    const ends = journalDay(journals, logDir, day).filter(r => r.event === 'monitor_end');
     if(ends.length) {
       const r = ends[ends.length - 1];
       const errors = Array.isArray(r.errors) ? r.errors : [];
@@ -241,16 +266,16 @@ function lastMonitorRun(cache, logDir, today) {
 /**
  * @description Distinct symbols with a buy order submitted since Monday 00:00 ET (the gate counts buy orders created
  *   this week; the journal's order_submitted records are the server's read-only view of the same orders).
- * @param {Object} cache
+ * @param {Object} journals Journal-day cache.
  * @param {string} logDir
  * @param {string} today
  * @returns {{weekStart: string, symbols: string[]}}
  */
-function buysThisWeek(cache, logDir, today) {
+function buysThisWeek(journals, logDir, today) {
   const weekStart = weekStartDate(today);
   const symbols = new Set();
   for(const day of journalDaysSince(logDir, weekStart).filter(d => d <= today)) {
-    for(const r of journalDay(cache, logDir, day)) {
+    for(const r of journalDay(journals, logDir, day)) {
       if(r.event === 'order_submitted' && r.side === 'buy' && typeof r.symbol === 'string') {
         symbols.add(r.symbol);
       }
@@ -527,6 +552,7 @@ module.exports = {
   journalDay,
   journalDaysSince,
   readSleeve,
+  readSleeveRecord,
   readBaseline,
   readHalts,
   lastMonitorRun,

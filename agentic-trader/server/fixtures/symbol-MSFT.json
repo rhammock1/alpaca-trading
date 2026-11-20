@@ -77,7 +77,16 @@
       }
     ]
   },
-  "fills": [],
+  "fills": [
+    {
+      "time": "2026-11-03T14:45:39Z",
+      "side": "buy",
+      "qty": 0.4012,
+      "price": 420.05,
+      "kind": "entry",
+      "orderId": "o-msft"
+    }
+  ],
   "sources": [
     {
       "id": "edgar:0000950170-26-104512",

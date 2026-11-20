@@ -22,7 +22,8 @@
     "message": "Sleeve unknown (position XLE has no cost-basis entry)",
     "startDate": "2026-11-02",
     "traderPct": null,
-    "spyPct": 4.6
+    "spyPct": 4.6,
+    "spyPriceApprox": false
   },
   "series": [
     {

@@ -6,8 +6,12 @@
 const fs = require('fs');
 
 class StateCache {
-  constructor() {
+  /**
+   * @param {{maxEntries?: number}} [opts] Least-recently-used entries beyond maxEntries are dropped.
+   */
+  constructor({maxEntries = Infinity} = {}) {
     this.entries = new Map();
+    this.maxEntries = maxEntries;
   }
 
   /**
@@ -30,10 +34,16 @@ class StateCache {
     }
     const hit = this.entries.get(file);
     if(hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      this.entries.delete(file);
+      this.entries.set(file, hit); // most recently used last
       return hit.value;
     }
     const value = loader(file);
+    this.entries.delete(file);
     this.entries.set(file, {mtimeMs: st.mtimeMs, size: st.size, value});
+    while(this.entries.size > this.maxEntries) {
+      this.entries.delete(this.entries.keys().next().value);
+    }
     return value;
   }
 

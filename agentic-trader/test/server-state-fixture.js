@@ -354,6 +354,29 @@ function sampleJournal(planted) {
         planStatus: 'saved (6 entries)',
       }),
     ].join(''),
+    '2026-11-03': [
+      line('2026-11-03T14:45:06.000Z', 'mon20261103144500', 'order_submitted', {
+        orderId: 'o-msft',
+        clientOrderId: 'swg-mon20261103144500-entry-1',
+        symbol: 'MSFT',
+        side: 'buy',
+        qty: '0.4012',
+        limitPrice: '421.00',
+        type: 'limit',
+        status: 'accepted',
+      }),
+      line('2026-11-03T14:45:40.000Z', 'mon20261103144500', 'fill', {
+        orderId: 'o-msft',
+        clientOrderId:
+        'swg-mon20261103144500-entry-1',
+        symbol: 'MSFT',
+        side: 'buy',
+        filledQty: '0.4012',
+        filledAvgPrice: '420.05',
+        status: 'filled',
+        filledAt: '2026-11-03T14:45:39Z',
+      }),
+    ].join(''),
     '2026-11-30': [
       line('2026-11-30T14:45:00.000Z', MONDAY_RUN, 'monitor_start', {mode: 'paper'}),
       line('2026-11-30T14:45:05.000Z', MONDAY_RUN, 'plan_event', {
@@ -478,7 +501,6 @@ function sampleJournal(planted) {
         kind: 'stop',
         orderId: 'o-xle',
       }),
-      line('2026-12-02T15:46:30.000Z', MONITOR_RUN, 'brand_new_event', {detail: 'not in the table yet'}),
       line('2026-12-02T15:46:40.000Z', MONITOR_RUN, 'monitor_end', {
         runId: MONITOR_RUN,
         mode: 'paper',

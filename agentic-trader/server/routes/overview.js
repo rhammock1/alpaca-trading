@@ -6,7 +6,7 @@
 const {num} = require('../../src/sleeve');
 const {etDate} = require('../../src/time');
 const {cents, pct, numOrNull, addDays, readSleeve} = require('../state-read');
-const {readBaseline, readHalts, lastMonitorRun, buysThisWeek, readSpend} = require('../state-read');
+const {readBaseline, readSleeveRecord, readHalts, lastMonitorRun, buysThisWeek, readSpend} = require('../state-read');
 
 const HISTORY_TTL_MS = 5 * 60e3;
 const DAILY_BARS_TTL_MS = 3600e3;
@@ -75,7 +75,14 @@ function spySeries(bars, trade, baseline) {
 async function performance({up, alpaca, baseline, sleeve, now, today}) {
   if(!baseline) {
     return {
-      sinceStart: {state: 'no_baseline', message: NO_BASELINE_MESSAGE, startDate: null, traderPct: null, spyPct: null},
+      sinceStart: {
+        state: 'pending',
+        message: NO_BASELINE_MESSAGE,
+        startDate: null,
+        traderPct: null,
+        spyPct: null,
+        spyPriceApprox: false,
+      },
       series: [],
     };
   }
@@ -109,6 +116,7 @@ async function performance({up, alpaca, baseline, sleeve, now, today}) {
       startDate: baseline.date,
       traderPct: sleeve.known ? pct(sleeve.equityUsd / baseline.equity - 1) : null,
       spyPct: spy.latestPrice === null ? null : pct(spy.latestPrice / baseline.spyPrice - 1),
+      spyPriceApprox: baseline.spyPriceApprox,
     },
     series,
   };
@@ -135,10 +143,10 @@ function allocation(positions, sleeve) {
 /**
  * @description Handler.
  * @param {Object} ctx Request context from server/app.js.
- * @param {Object} deps {cache, upstream, killSwitchPath}
+ * @param {Object} deps {cache, journals, upstream, killSwitchPath}
  * @returns {Promise<{status: number, body: Object}>}
  */
-async function overview(ctx, {cache, upstream, killSwitchPath}) {
+async function overview(ctx, {cache, journals, upstream, killSwitchPath}) {
   const {stateDir, logDir, limits, config} = ctx;
   const {alpaca} = ctx;
   const now = ctx.now();
@@ -151,14 +159,14 @@ async function overview(ctx, {cache, upstream, killSwitchPath}) {
   ]);
   const posList = Array.isArray(positions) ? positions : [];
   const sleeve = readSleeve(cache, stateDir, posList, Array.isArray(openOrders) ? openOrders : []);
-  const baseline = readBaseline(cache, stateDir);
+  const baseline = readBaseline(cache, stateDir, readSleeveRecord(cache, stateDir));
   const {sinceStart, series} = await performance({up, alpaca, baseline, sleeve, now, today});
   const dayChange = num(account && account.equity) - num(account && account.last_equity);
   const priorEquity = sleeve.known ? sleeve.equityUsd - dayChange : NaN;
   const dayKnown = sleeve.known && Number.isFinite(dayChange);
   const reserve = numOrNull(limits.cashReserveUsd) || 0;
   const {killSwitch, halts} = readHalts(cache, stateDir, today, killSwitchPath);
-  const week = buysThisWeek(cache, logDir, today);
+  const week = buysThisWeek(journals, logDir, today);
   const body = {
     asOf: now.toISOString(),
     stale: false,
@@ -182,7 +190,7 @@ async function overview(ctx, {cache, upstream, killSwitchPath}) {
       mode: typeof limits.mode === 'string' ? limits.mode : 'paper',
       killSwitch,
       halts,
-      lastMonitorRun: lastMonitorRun(cache, logDir, today),
+      lastMonitorRun: lastMonitorRun(journals, logDir, today),
     },
     invested: {
       valueUsd: cents(sleeve.marketValueUsd),

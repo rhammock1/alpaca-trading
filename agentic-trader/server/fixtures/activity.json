@@ -4,25 +4,11 @@
   "kind": null,
   "items": [
     {
-      "id": "2026-12-02-00011",
-      "time": "2026-12-02T15:46:30.000Z",
-      "kind": "info",
-      "title": "brand_new_event",
-      "body": "Journal event brand_new_event"
-    },
-    {
-      "id": "2026-12-02-00010",
-      "time": "2026-12-02T15:46:01.000Z",
-      "kind": "alert",
-      "title": "Loss: XLE −$9.84 (−7.0%) · stop",
-      "body": "1.4 sh at $86.10 · avg cost $93.13 · no buying back until Jan 2"
-    },
-    {
       "id": "2026-12-02-00008",
       "time": "2026-12-02T15:46:00.000Z",
-      "kind": "order",
-      "title": "Sold XLE · stop",
-      "body": "1.4 sh at $86.10 · $120.54"
+      "kind": "alert",
+      "title": "Sold XLE · stop · −$9.84",
+      "body": "1.4 sh at $86.10 · avg cost $93.13 · −7.0% · no buying back until Jan 2"
     },
     {
       "id": "2026-12-02-00005",
@@ -36,14 +22,7 @@
       "time": "2026-12-02T14:46:40.000Z",
       "kind": "order",
       "title": "Bought COST · entry",
-      "body": "0.195 sh at $931.20 · $181.58"
-    },
-    {
-      "id": "2026-12-02-00002",
-      "time": "2026-12-02T14:46:02.000Z",
-      "kind": "order",
-      "title": "Order placed · buy COST",
-      "body": "0.195 sh, limit $932.00 · entry"
+      "body": "0.195 sh at $931.20 (limit $932.00) · $181.58"
     },
     {
       "id": "2026-12-02-00000",
@@ -64,14 +43,7 @@
       "time": "2026-11-30T14:45:30.000Z",
       "kind": "order",
       "title": "Bought NVDA · entry",
-      "body": "1.09 sh at $182.40 · $198.82"
-    },
-    {
-      "id": "2026-11-30-00002",
-      "time": "2026-11-30T14:45:06.000Z",
-      "kind": "order",
-      "title": "Order placed · buy NVDA",
-      "body": "1.09 sh, limit $182.60 · entry"
+      "body": "1.09 sh at $182.40 (limit $182.60) · $198.82"
     },
     {
       "id": "2026-11-29-00006",

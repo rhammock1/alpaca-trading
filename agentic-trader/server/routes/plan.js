@@ -52,10 +52,10 @@ function reviewRecords(cache, logDir, plan) {
 /**
  * @description Handler.
  * @param {Object} ctx Request context.
- * @param {Object} deps {cache, upstream}
+ * @param {Object} deps {cache, journals, upstream}
  * @returns {Promise<{status: number, body: Object}>}
  */
-async function planView(ctx, {cache, upstream}) {
+async function planView(ctx, {cache, journals, upstream}) {
   const {stateDir, logDir, alpaca} = ctx;
   const now = ctx.now();
   const {state, plan} = readPlan(cache, stateDir);
@@ -79,7 +79,7 @@ async function planView(ctx, {cache, upstream}) {
   const live = plan.entries.filter(e => e.status === 'active' || e.status === 'filled');
   const headlines = await Promise.all(live.map(e => headlinesFor(up, alpaca, e)));
   const cikMap = readCikMap(cache, stateDir);
-  const records = reviewRecords(cache, logDir, plan);
+  const records = reviewRecords(journals, logDir, plan);
   const end = records.filter(r => r.event === 'review_end').pop();
   const decision = records.filter(r => r.event === 'llm_decision').pop();
   let costUsd = end ? numOrNull(end.costUsd) : null;

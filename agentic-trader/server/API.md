@@ -48,15 +48,17 @@ disagree.
   and keys that look like secrets are replaced. No response key matches `token`, `key_id` or `secret`. Responses never
   include `config.json` notify paths or raw journal lines.
 - **Read-only.** No endpoint writes, creates or locks anything under `state/`, `logs/` or `reports/`.
-  - State-file reads are cached by mtime.
+  - State-file reads are cached by mtime. Journal days are kept in a 64-day least-recently-used cache.
   - Alpaca reads are cached as follows:
     - portfolio history: 5 min
     - SPY daily bars: 1 h
     - latest trades: 30 s
-    - asset names: for the life of the process
+    - asset names: 1 h
     - news headlines: 1 h
   - Account, positions and open orders are fetched on every request. Their cached copies are used only as the stale
     fallback.
+  - Cached Alpaca entries older than 1 h (the largest TTL) are pruned whenever a new entry is stored, so the stale
+    fallback reaches back at most an hour.
 
 ## `GET /v1/overview`
 
@@ -68,11 +70,12 @@ disagree.
 | `sleeve.startingCapitalUsd` | `sleeveStartingCapitalUsd` from the risk limits. |
 | `sleeve.cashUsd`, `sleeve.investedUsd`, `sleeve.openBuyUsd` | The sleeve's parts. `investedUsd` is the market value of the positions. |
 | `today.changeUsd`, `today.changePct` | **Day line.** The $ change is account equity − `last_equity`; only the trader trades the account. The % is of the sleeve's prior value (equity − day change). Both are `null` when the sleeve is unknown. |
-| `sinceStart.state` | One of: <ul><li>`ok`</li><li>`unknown`: sleeve unknown; `message` says why.</li><li>`no_baseline`: `message` is `"Starts after the first daily report"`.</li></ul> |
-| `sinceStart.startDate` | Baseline date (`state/baseline.json` `date`). `null` when there's no baseline. |
+| `sinceStart.state` | One of: <ul><li>`ok`</li><li>`unknown`: sleeve unknown; `message` says why.</li><li>`pending`: there's no usable baseline yet; `message` is `"Starts after the first daily report"`.</li></ul>`state/baseline.json` is used only when it's the sleeve's: its `date` equals the sleeve's `startDate` and its `equity` equals the sleeve's `startingCapitalUsd` (the same test as `ensureSleeveBaseline` in `src/report.js`). An older, account-sized baseline, or any baseline before the sleeve has started, reads as `pending`. |
+| `sinceStart.startDate` | Baseline date (`state/baseline.json` `date`). `null` when `pending`. |
+| `sinceStart.spyPriceApprox` | `true` when the baseline SPY price is still the approximate latest price, not the start date's close (the daily report refines it). |
 | `sinceStart.traderPct` | Sleeve equity ÷ baseline equity − 1. |
 | `sinceStart.spyPct` | Latest SPY price ÷ baseline `spyPrice` − 1. |
-| `series[]` | **Chart.** `{date, traderPct, spyPct}`, one point per trading day from the baseline date, oldest first. The first point is 0/0. Either value can be `null` on a day only one source has.<ul><li>Trader: Alpaca daily portfolio history. Sleeve equity_t = starting capital + (account equity_t − account equity on the baseline date), as % of starting capital.</li><li>SPY: daily closes (IEX feed) vs `spyPrice`, with today's point from the latest trade.</li></ul>`[]` with no baseline. |
+| `series[]` | **Chart.** `{date, traderPct, spyPct}`, one point per trading day from the baseline date, oldest first. The first point is 0/0. Either value can be `null` on a day only one source has.<ul><li>Trader: Alpaca daily portfolio history. Sleeve equity_t = starting capital + (account equity_t − account equity on the baseline date), as % of starting capital.</li><li>SPY: daily closes (IEX feed) vs `spyPrice`, with today's point from the latest trade.</li></ul>`[]` when `pending`. |
 | `status.mode` | `paper` (from the risk limits). |
 | `status.killSwitch` | `true` when `agentic-trader/KILL_SWITCH` exists. |
 | `status.halts[]` | `{kind, since, reason}`, in this order:<ul><li>`kill_switch`</li><li>`daily_loss` (`state/halt-<today ET>.json`)</li><li>`drawdown` (`state/drawdown-halt.json`)</li></ul>`[]` means "No halts". |
@@ -154,8 +157,8 @@ that's neither held nor in the plan still returns 200, with `position: null`, `p
   - `entry`: `{limitPrice, validUntil}` or `null`.
   - `exitPlan`: `{stop, target, reviewBy}` or `null`.
   - `sources[]`
-- **`fills[]`** come from the journal's `fill` events over the last 366 days, oldest first, for the chart markers. Each
-  fill has:
+- **`fills[]`** come from the journal's `fill` events, oldest first, for the chart markers. The scan covers the last 366
+  days, but never days before the sleeve's start date, because earlier fills aren't the sleeve's. Each fill has:
   - `time`
   - `side` (`buy` or `sell`)
   - `qty`
@@ -197,6 +200,16 @@ The response is `{asOf, days, kind, items[]}`. Each item is `{id, time, kind, ti
 - `id` is `<ET date>-<line index>`. It's stable while the journal file only grows.
 - `plan_event` records repeat on every monitor run. Records with the same type and symbol collapse to the latest one
   per day.
+- **One item per trade.**
+  - A `fill` that's journaled again as it grows collapses to its latest record for that order.
+  - The fill item carries the order's limit price, from its `order_submitted` record.
+  - An `order_submitted` with a `fill` for the same order on the same day is hidden. Only unfilled orders show as
+    "Order placed".
+  - A sell fill absorbs that order's `realized_loss` or `realized_pnl` from the same day. For example, the title
+    "Sold XLE · stop · −$9.84" and the body "1.4 sh at $86.10 · avg cost $93.13 · −7.0% · no buying back until Jan 2".
+    It's `alert` for a loss and `order` for a gain or break-even. The cooldown date comes from
+    `state/loss-sales.json`.
+  - A realized record whose fill isn't journaled that day stands alone, as shown below.
 
 | Kind | Meaning | App chip |
 |---|---|---|
@@ -212,10 +225,10 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 
 | Event | Kind | Title |
 |---|---|---|
-| `fill` | order | Bought SYM · entry / Sold SYM · stop |
-| `order_submitted` | order | Order placed · buy SYM |
-| `realized_pnl` | order | Gain: SYM +$x (+y%) · kind. A loss returns nothing, because `realized_loss` shows it. |
-| `realized_loss` | alert | Loss: SYM −$x (−y%) · kind. The body names the rebuy cooldown date from `state/loss-sales.json`. |
+| `fill` | order, or alert for a losing sell | Bought SYM · entry / Sold SYM · stop · −$9.84 |
+| `order_submitted` | order | Order placed · buy SYM (only while unfilled) |
+| `realized_pnl` | order | Gain: SYM +$x (+y%) · kind. Only when there's no same-day sell fill. A loss returns nothing, because `realized_loss` shows it. |
+| `realized_loss` | alert | Loss: SYM −$x (−y%) · kind. Only when there's no same-day sell fill. The body names the rebuy cooldown date. |
 | `order_error` | alert | Order failed · sell SYM |
 | `dry_run_not_submitted` | info | Dry run · would buy SYM |
 | `gate_rejected` | rejected | Gate rejected · SYM buy |

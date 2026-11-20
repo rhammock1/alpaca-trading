@@ -5,12 +5,31 @@
  *     `stale: true`); with no cached value the error propagates with `upstreamStatus` set, so the app answers 502.
  */
 
+// Largest finite TTL any caller uses (daily bars, news). Older entries are pruned, so the stale fallback reaches back
+// at most this far, and asset names are re-fetched hourly.
+const MAX_AGE_MS = 3600e3;
+
 /**
  * @description Creates the per-process upstream cache.
  * @returns {{session: Function}}
  */
 function createUpstream() {
   const store = new Map();
+
+  /**
+   * @description Stores a value and drops entries older than the largest TTL (MAX_AGE_MS).
+   * @param {string} key
+   * @param {*} value
+   * @param {number} t Clock reading (ms).
+   */
+  function put(key, value, t) {
+    for(const [k, e] of store) {
+      if(t - e.at > MAX_AGE_MS) {
+        store.delete(k);
+      }
+    }
+    store.set(key, {value, at: t});
+  }
 
   /**
    * @description A request-scoped view; `stale` turns true when any read fell back to cached data.
@@ -36,7 +55,7 @@ function createUpstream() {
         }
         try {
           const value = await fn();
-          store.set(key, {value, at: t});
+          put(key, value, t);
           return value;
         } catch(err) {
           if(hit) {
@@ -62,12 +81,12 @@ function createUpstream() {
       async optional(key, ttlMs, fn, fallback) {
         const t = now().getTime();
         const hit = store.get(key);
-        if(hit && (ttlMs === Infinity || t - hit.at < ttlMs)) {
+        if(hit && t - hit.at < Math.min(ttlMs, MAX_AGE_MS)) {
           return hit.value;
         }
         try {
           const value = await fn();
-          store.set(key, {value, at: t});
+          put(key, value, t);
           return value;
         } catch(err) {
           return hit ? hit.value : fallback;
@@ -80,4 +99,4 @@ function createUpstream() {
   return {session};
 }
 
-module.exports = {createUpstream};
+module.exports = {createUpstream, MAX_AGE_MS};
