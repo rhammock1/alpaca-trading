@@ -19,7 +19,7 @@ const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
 const {enforceAccountConfig} = require('./account-guard');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credentials');
-const {buildSnapshot, loadAgentConfig} = require('./cycle');
+const {buildSnapshot, loadAgentConfig, snapshotSleeve} = require('./cycle');
 const {reconcileFillsAndLedger, loadCooldowns} = require('./ledger');
 const {sleeveContext} = require('./sleeve');
 const {buildCandidates} = require('./universe');
@@ -386,6 +386,8 @@ async function reviewBody(run) {
       alertDaily(alertCtx, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
         + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
     });
+    // Recompute after the reconcile (as the monitor does) so a sleeve started or updated just now reaches Claude.
+    snapshot.sleeve = snapshotSleeve(stateDir, snapshot.positions, snapshot.openOrders);
   }
 
   let previousPlan = null;

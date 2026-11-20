@@ -502,3 +502,21 @@ test('review context with no sleeve started says unknown and offers no cash', as
   assert.equal(ctx.sleeve.sleeveCashAvailableUsd, 0);
   assert.doesNotMatch(JSON.stringify(ctx), /418205|400000/);
 });
+
+test('paper review recomputes the sleeve after the reconcile that starts it', async () => {
+  const {dirs, deps} = setup({broker: nonFixtureBroker()});
+  deps.broker.state.positions = [];
+  let seen = null;
+  const stub = new StubDecisionEngine();
+  deps.engine = {
+    kind: 'capture',
+    review: async (ctx) => {
+      seen = ctx;
+      return stub.review(ctx);
+    },
+  };
+  await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.ok(seen);
+  assert.equal(seen.sleeve.sleeveKnown, true, JSON.stringify(seen.sleeve));
+  assert.equal(seen.sleeve.sleeveCashAvailableUsd, 990); // $1,000 sleeve - $10 reserve; ample settled cash
+});
