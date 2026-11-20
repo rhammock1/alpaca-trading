@@ -79,6 +79,39 @@ function tradingDays(from, to) {
 const etMidnightSeconds = day => Date.parse(`${day}T05:00:00Z`) / 1000;
 
 /**
+ * @description Sample MSFT bars for a getBars request: 5Min and 30Min bars in regular hours (EST, 14:30-21:00Z)
+ *   up to NOW, 1Day bars at ET midnight, all inside [start, end].
+ * @param {{timeframe: string, start: string, end: string}} opts
+ * @returns {Object[]} Alpaca-shaped bars
+ */
+function msftBars({timeframe, start, end}) {
+  const from = Date.parse(start);
+  const to = Math.min(Date.parse(end), NOW.getTime());
+  const days = tradingDays(new Date(from).toISOString().slice(0, 10), new Date(to).toISOString().slice(0, 10));
+  const price = i => cents(433 + (Math.sin(i / 3) * 2) + (i * 0.05));
+  const bar = (t, i) => {
+    const c = price(i);
+    return {t, o: cents(c - 0.4), h: cents(c + 0.9), l: cents(c - 1.1), c, v: 1000 + ((i * 37) % 500), n: 50, vw: c};
+  };
+  if(timeframe === '1Day') {
+    return days.map((d, i) => bar(`${d}T05:00:00Z`, i)).filter(b => Date.parse(b.t) >= from && Date.parse(b.t) <= to);
+  }
+  const stepMin = timeframe === '5Min' ? 5 : 30;
+  const out = [];
+  let i = 0;
+  for(const d of days) {
+    for(let m = (14 * 60) + 30; m < 21 * 60; m += stepMin) {
+      const t = Date.parse(`${d}T00:00:00Z`) + (m * 60e3);
+      if(t >= from && t + (stepMin * 60e3) <= to) {
+        out.push(bar(new Date(t).toISOString().replace('.000Z', 'Z'), i));
+      }
+      i++;
+    }
+  }
+  return out;
+}
+
+/**
  * @description A fake read-only Alpaca client with the same method names as server/alpaca-read.js.
  * @param {Object} [opts]
  * @param {Object} [opts.planted] Extra text planted into upstream strings (redaction tests).
@@ -144,6 +177,9 @@ function fakeAlpaca({planted = ''} = {}) {
     getBars: async (symbols, opts) => {
       record('getBars', {symbols, ...opts});
       const start = String(opts.start || '').slice(0, 10);
+      if(symbols.includes('MSFT')) {
+        return {MSFT: msftBars(opts)};
+      }
       return symbols.includes('SPY') ? {SPY: spyBars.filter(b => b.t.slice(0, 10) >= start)} : {};
     },
     getLatestTrades: async (symbols) => {
@@ -157,9 +193,17 @@ function fakeAlpaca({planted = ''} = {}) {
       }
       return {trades};
     },
-    getSnapshots: async (symbols) => {
-      record('getSnapshots', symbols);
-      return {};
+    getSnapshots: async (symbols, opts) => {
+      record('getSnapshots', {symbols, ...opts});
+      const out = {};
+      for(const p of POSITIONS.filter(x => symbols.includes(x.symbol))) {
+        out[p.symbol] = {
+          latestTrade: {t: '2026-12-02T15:46:58Z', p: p.price, s: 10, x: 'V'},
+          dailyBar: {t: '2026-12-02T05:00:00Z', o: p.lastday, h: p.price, l: p.lastday, c: p.price, v: 1000},
+          prevDailyBar: {t: '2026-12-01T05:00:00Z', o: p.lastday, h: p.lastday, l: p.lastday, c: p.lastday, v: 1000},
+        };
+      }
+      return out;
     },
     getAsset: async (symbol) => {
       record('getAsset', symbol);

@@ -1,6 +1,7 @@
 /*
  * Records server/fixtures/*.json (the iOS decoding contract) from the real state-endpoint handlers running over the
- * fake sample state in test/server-state-fixture.js. Never hand-edit the fixtures: run
+ * fake sample state in test/server-state-fixture.js, plus the bars and quotes endpoints over its fake Alpaca. Never
+ * hand-edit the fixtures: run
  *   node agentic-trader/test/record-server-fixtures.js
  * test/server-state.test.js ("fixtures match handler output") fails when they drift from the handlers.
  */
@@ -9,7 +10,7 @@ const fs = require('fs');
 const http = require('http');
 const path = require('path');
 const {createApp} = require('../server/app');
-const {createStateRoutes} = require('../server/routes');
+const {createStateRoutes, createMarketRoutes} = require('../server/routes');
 const {makeLimits} = require('./helpers');
 const {NOW, fakeAlpaca, writeSampleState, sampleConfig} = require('./server-state-fixture');
 
@@ -19,7 +20,7 @@ const TOKEN = 'fixture-token-0123456789abcdef0123456789abcdef';
 /**
  * @description Starts the app over a sample-state variant on an ephemeral 127.0.0.1 port.
  * @param {Object} [opts] {variant, planted, alpaca, limits}
- * @returns {Promise<{get: Function, close: Function, dirs: Object, calls: Object[]}>}
+ * @returns {Promise<{get: Function, post: Function, close: Function, dirs: Object, calls: Object[]}>}
  */
 async function startSample({variant = 'ok', planted = '', alpaca, limits} = {}) {
   const dirs = writeSampleState({variant, planted});
@@ -35,7 +36,7 @@ async function startSample({variant = 'ok', planted = '', alpaca, limits} = {}) 
     now: () => NOW,
     devicesFile: path.join(dirs.root, 'devices.json'),
     journal: {write: () => {}},
-    routes: createStateRoutes({killSwitchPath: dirs.killSwitchPath}),
+    routes: {...createStateRoutes({killSwitchPath: dirs.killSwitchPath}), ...createMarketRoutes()},
   });
   const server = http.createServer(app);
   await new Promise((resolve) => {
@@ -47,11 +48,20 @@ async function startSample({variant = 'ok', planted = '', alpaca, limits} = {}) 
     const text = await res.text();
     return {status: res.status, text, body: text ? JSON.parse(text) : null};
   };
+  const post = async (p, body) => {
+    const res = await fetch(`${base}${p}`, {
+      method: 'POST',
+      headers: {'authorization': `Bearer ${TOKEN}`, 'content-type': 'application/json'},
+      body: JSON.stringify(body),
+    });
+    const text = await res.text();
+    return {status: res.status, text, body: text ? JSON.parse(text) : null};
+  };
   const close = () => new Promise((resolve) => {
     server.close(() => resolve());
     server.closeAllConnections();
   });
-  return {get, close, dirs, calls: fake.calls};
+  return {get, post, close, dirs, calls: fake.calls};
 }
 
 const RECORDINGS = Object.freeze([
@@ -62,6 +72,9 @@ const RECORDINGS = Object.freeze([
   {name: 'symbol-MSFT', variant: 'ok', path: '/v1/symbols/MSFT'},
   {name: 'plan', variant: 'ok', path: '/v1/plan'},
   {name: 'activity', variant: 'ok', path: '/v1/activity?days=7'},
+  {name: 'bars-MSFT-1M', variant: 'ok', path: '/v1/bars/MSFT?range=1M'},
+  {name: 'bars-MSFT-1D', variant: 'ok', path: '/v1/bars/MSFT?range=1D'},
+  {name: 'quotes', variant: 'ok', path: '/v1/quotes?symbols=MSFT,NVDA,SPY,ZZZZ'},
 ]);
 
 /**

@@ -22,7 +22,8 @@ const {STATE_DIR, LOG_DIR, REPORT_DIR, AGENT_CONFIG_PATH} = require('../src/path
 const {loadServerConfig, loadServerToken, TOKEN_KEYCHAIN_SERVICE, MIN_TOKEN_LENGTH} = require('./config');
 const {createApp} = require('./app');
 const {createAlpacaRead} = require('./alpaca-read');
-const {createStateRoutes} = require('./routes');
+const {createStateRoutes, createMarketRoutes} = require('./routes');
+const {devicesFileFromNotifyConfig} = require('./devices-file');
 
 const BIND_RETRY_MS = 30e3;
 const DEVICES_FILE = path.join(os.homedir(), '.config', 'notify', 'apns-devices.json');
@@ -123,7 +124,8 @@ async function startServer({
 }) {
   validateBindAddress(bindAddress, {allowLoopback});
   const log = journal || new Journal({cycleId: 'app-server', dir: path.join(deps.logDir || LOG_DIR, 'app-server'), echo: true});
-  const routes = {...createStateRoutes(killSwitchPath ? {killSwitchPath} : {}), ...deps.routes};
+  const stateRoutes = createStateRoutes(killSwitchPath ? {killSwitchPath} : {});
+  const routes = {...stateRoutes, ...createMarketRoutes(), ...deps.routes};
   const server = http.createServer(app || createApp({...deps, routes, journal: log}));
   server.requestTimeout = 15e3;
   server.headersTimeout = 10e3;
@@ -226,7 +228,7 @@ async function runServe({allowLoopback = false} = {}) {
     config,
     alpaca,
     token,
-    devicesFile: DEVICES_FILE,
+    devicesFile: devicesFileFromNotifyConfig(), // APNS_DEVICES_FILE from the notify config, else DEVICES_FILE
   });
   const shutdown = () => {
     handle.close().then(() => process.exit(0));

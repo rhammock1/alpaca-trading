@@ -13,6 +13,23 @@ const REQUEST_TIMEOUT_MS = 10000;
 const SYMBOL_PATTERN = /^[A-Z][A-Z0-9.]{0,9}$/;
 const MAX_BAR_PAGES = 20;
 const NEWS_PARAMS = Object.freeze(['symbols', 'start', 'end', 'limit']);
+const FEEDS = Object.freeze(['iex', 'sip']);
+
+/**
+ * @description Validates a market-data feed name.
+ * @param {*} feed
+ * @param {boolean} [optional] Allow undefined (Alpaca's default).
+ * @returns {(string|undefined)}
+ */
+function checkFeed(feed, optional = false) {
+  if(optional && feed === undefined) {
+    return undefined;
+  }
+  if(!FEEDS.includes(feed)) {
+    throw new Error(`unsupported feed ${JSON.stringify(String(feed).slice(0, 12))}`);
+  }
+  return feed;
+}
 
 /**
  * @description Builds a query string from plain values, skipping null/undefined.
@@ -105,6 +122,7 @@ function createAlpacaRead({keyId, secretKey, fetchImpl = globalThis.fetch, timeo
    */
   async function getBars(symbols, {timeframe, start, end, feed} = {}) {
     const list = symbolList(symbols);
+    checkFeed(feed, true);
     const out = {};
     let pageToken;
     for(let page = 0; page < MAX_BAR_PAGES; page++) {
@@ -153,7 +171,7 @@ function createAlpacaRead({keyId, secretKey, fetchImpl = globalThis.fetch, timeo
     getActivities: (params = {}) => trading('/v2/account/activities', params),
     getBars,
     getLatestTrades: async symbols => data('/v2/stocks/trades/latest', {symbols: symbolList(symbols), feed: 'iex'}),
-    getSnapshots: async symbols => data('/v2/stocks/snapshots', {symbols: symbolList(symbols), feed: 'iex'}),
+    getSnapshots: async (symbols, {feed = 'iex'} = {}) => data('/v2/stocks/snapshots', {symbols: symbolList(symbols), feed: checkFeed(feed)}),
     getAsset,
     getNews,
   });

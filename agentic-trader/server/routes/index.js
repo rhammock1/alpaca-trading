@@ -1,6 +1,7 @@
 /*
  * The read-only state endpoints (overview, holdings, symbol detail, plan, activity) bound to one shared mtime-keyed
- * state cache and one Alpaca read cache. Pass the result as createApp({routes}). Bars, quotes and devices are not here.
+ * state cache and one Alpaca read cache (createStateRoutes), and the market-data and device-registration endpoints
+ * (createMarketRoutes). Pass both as createApp({routes}).
  */
 
 const {KILL_SWITCH_PATH} = require('../../src/paths');
@@ -11,6 +12,9 @@ const {holdings} = require('./holdings');
 const {symbolDetail} = require('./symbols');
 const {planView} = require('./plan');
 const {activity} = require('./activity');
+const {bars} = require('./bars');
+const {quotes} = require('./quotes');
+const {registerDevice} = require('./devices');
 
 const JOURNAL_CACHE_DAYS = 64;
 
@@ -35,4 +39,18 @@ function createStateRoutes({killSwitchPath = KILL_SWITCH_PATH} = {}) {
   };
 }
 
-module.exports = {createStateRoutes};
+/**
+ * @description Builds the bars, quotes and devices handlers with their own Alpaca market-data cache.
+ * @param {{lockfPath?: string, lockWaitS?: number}} [opts] Devices-lock overrides for tests.
+ * @returns {Object<string, Function>} handlers keyed by route name
+ */
+function createMarketRoutes({lockfPath, lockWaitS} = {}) {
+  const deps = Object.freeze({upstream: createUpstream(), lockfPath, lockWaitS});
+  return {
+    bars: ctx => bars(ctx, deps),
+    quotes: ctx => quotes(ctx, deps),
+    devices: ctx => registerDevice(ctx, deps),
+  };
+}
+
+module.exports = {createStateRoutes, createMarketRoutes};

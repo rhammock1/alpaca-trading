@@ -120,14 +120,17 @@ function clientError(status, message) {
 }
 
 /**
- * @description Reads a JSON request body, capped at MAX_BODY_BYTES. For handlers (POST /v1/devices).
+ * @description Reads a JSON request body, capped at MAX_BODY_BYTES (or a smaller maxBytes). For handlers
+ *   (POST /v1/devices).
  * @param {import('http').IncomingMessage} req
+ * @param {{maxBytes?: number}} [opts] A lower cap; never above MAX_BODY_BYTES.
  * @returns {Promise<*>} parsed body; rejects with err.status 413 or 400 and err.clientError = true
  */
-function readJsonBody(req) {
+function readJsonBody(req, {maxBytes = MAX_BODY_BYTES} = {}) {
+  const cap = Math.min(maxBytes, MAX_BODY_BYTES);
   return new Promise((resolve, reject) => {
     const declared = Number(req.headers['content-length']);
-    if(Number.isFinite(declared) && declared > MAX_BODY_BYTES) {
+    if(Number.isFinite(declared) && declared > cap) {
       req.resume();
       reject(clientError(413, 'body too large'));
       return;
@@ -137,7 +140,7 @@ function readJsonBody(req) {
     let failed = false;
     req.on('data', (chunk) => {
       size += chunk.length;
-      if(size > MAX_BODY_BYTES && !failed) {
+      if(size > cap && !failed) {
         failed = true;
         reject(clientError(413, 'body too large'));
         req.resume();

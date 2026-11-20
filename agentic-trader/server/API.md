@@ -1,8 +1,8 @@
 # Swing Trader app server: API contract
 
 Read-only JSON API for the Swing Trader iOS app. Served by `node agentic-trader/cli.js serve` on the Mac's WireGuard
-address. This file covers the state endpoints (overview, holdings, symbol detail, plan, activity). Bars, quotes and
-device registration are documented with their own task.
+address. This file covers the state endpoints (overview, holdings, symbol detail, plan, activity), the market-data
+endpoints (bars, quotes) and device registration.
 
 The recorded responses in [`fixtures/`](fixtures/) are the iOS decoding contract. They're generated from the real
 handlers over invented sample state (`test/server-state-fixture.js`). Never edit them by hand. To re-record them, run:
@@ -23,18 +23,24 @@ disagree.
 | `symbol-MSFT.json` | `GET /v1/symbols/MSFT` | normal |
 | `plan.json` | `GET /v1/plan` | normal |
 | `activity.json` | `GET /v1/activity?days=7` | normal |
+| `bars-MSFT-1M.json` | `GET /v1/bars/MSFT?range=1M` | normal (Wednesday 10:47 ET, so IEX) |
+| `bars-MSFT-1D.json` | `GET /v1/bars/MSFT?range=1D` | normal |
+| `quotes.json` | `GET /v1/quotes?symbols=MSFT,NVDA,SPY,ZZZZ` | normal; `ZZZZ` has no snapshot, so its numbers are `null` |
 
 ## Conventions
 
 - **Auth.** Every request needs `Authorization: Bearer <token>`. The only exception is `GET /v1/health`.
 - **Errors.** These are always `{"error": "<code>"}`:
-  - `400 bad_request`: a bad symbol, `days` or `kind`.
+  - `400 bad_request`: a bad symbol, `days`, `kind`, `range` or `symbols`, or a bad device registration.
   - `401 unauthorized`.
   - `404 not_found`.
   - `405 method_not_allowed`.
   - `429 rate_limited`.
+  - `413 too_large`: a request body over the limit (1 KB for `POST /v1/devices`).
   - `500 internal`.
-  - `502 upstream`: Alpaca failed and nothing is cached yet.
+  - `502 upstream`: Alpaca failed and nothing is cached yet (state endpoints).
+  - `503 {"error": "market data unavailable"}`: bars or quotes, when Alpaca failed and nothing is cached yet.
+  - `503 {"error": "busy"}`: `POST /v1/devices` could not get the devices-file lock within 2 s. Retry later.
 - **Money** fields end in `Usd` (or are prices). They're plain numbers in dollars, rounded to cents.
 - **Percent** fields end in `Pct`. They're in percent units, rounded to 2 decimals: `0.64` means +0.64%.
 - **Dates** are ET calendar dates, `YYYY-MM-DD`. **Times** are ISO-8601 UTC strings.
@@ -47,7 +53,8 @@ disagree.
 - **Redaction.** Every body passes through the journal's `redact()`. Registered secret values become `[REDACTED]`,
   and keys that look like secrets are replaced. No response key matches `token`, `key_id` or `secret`. Responses never
   include `config.json` notify paths or raw journal lines.
-- **Read-only.** No endpoint writes, creates or locks anything under `state/`, `logs/` or `reports/`.
+- **Read-only.** No endpoint writes, creates or locks anything under `state/`, `logs/` or `reports/`. The server's
+  only write is the APNs devices file (`POST /v1/devices`).
   - State-file reads are cached by mtime. Journal days are kept in a 64-day least-recently-used cache.
   - Alpaca reads are cached as follows:
     - portfolio history: 5 min
@@ -55,6 +62,8 @@ disagree.
     - latest trades: 30 s
     - asset names: 1 h
     - news headlines: 1 h
+    - quotes: 30 s; intraday bars (1D, 1W): 2 min; daily bars (1M, 3M, 1Y): 1 h. These live in a separate cache
+      with the same stale rules.
   - Account, positions and open orders are fetched on every request. Their cached copies are used only as the stale
     fallback.
   - Cached Alpaca entries older than 1 h (the largest TTL) are pruned whenever a new entry is stored, so the stale
@@ -331,6 +340,72 @@ event name and its body is `Journal event <name>`. A test greps every producer (
 
 The server's own events (`server_listening`, `server_bind_waiting` and `server_error`) go to `logs/app-server/`. The
 Activity endpoint never reads that folder.
+
+## `GET /v1/bars/:symbol?range=1D|1W|1M|3M|1Y`
+
+`range` defaults to `1D`; any other value is 400. The symbol must match `SYMBOL_RE` (`MSFT`, `BRK.B`).
+
+| Field | Meaning |
+|---|---|
+| `symbol`, `range` | As requested. |
+| `timeframe` | `5Min` for 1D, `30Min` for 1W, `1Day` for 1M, 3M and 1Y. |
+| `feed` | `sip` or `iex`: the feed the bars came from (see below). |
+| `feedFallback` | `true` when SIP was refused (HTTP 403) and the bars are IEX instead. |
+| `stale` | `true` when Alpaca failed and these are the last cached bars. |
+| `bars[]` | `{t, o, h, l, c, v}`, oldest first. `t` is the bar's start time (ISO UTC). Malformed bars are dropped. |
+
+Windows. The window ends at the latest time market data can exist: now on a weekday between 04:00 and 20:00 ET
+(Alpaca's extended hours), otherwise the last weekday 20:00 ET. Exchange holidays are not modelled.
+
+- **1D**: 5-minute bars of one session: the newest ET date that has bars in the last 6 calendar days. That's today
+  once trading has started, otherwise the last session. Extended-hours bars are included.
+- **1W**: 30-minute bars over the 7 calendar days before the window end.
+- **1M, 3M, 1Y**: daily bars from ET midnight 31, 92 or 366 calendar days before the window end. A daily bar's `t` is
+  ET midnight of its date. During the session the newest daily bar is today's partial bar.
+
+Feed. SIP when the window ended more than 15 minutes ago (nights, weekends), IEX otherwise. If Alpaca answers 403 to a
+SIP request, it's repeated once on IEX and `feedFallback` is `true`.
+
+## `GET /v1/quotes?symbols=A,B`
+
+`symbols` is a comma-separated list of 1 to 30 symbols, each matching `SYMBOL_RE`, with no spaces. Duplicates are
+dropped; the order is kept. Anything else is 400. The data is Alpaca snapshots; the feed follows the same rule as bars.
+
+| Field | Meaning |
+|---|---|
+| `feed`, `feedFallback`, `stale` | As for bars. |
+| `quotes[]` | One per requested symbol, in request order. |
+| `quotes[].price` | Latest trade price. |
+| `quotes[].prevClose` | The previous session's close: the snapshot's previous daily bar. Before the open, when the latest trade is from a newer ET day than the daily bar, it's the daily bar's own close. |
+| `quotes[].dayChangeUsd`, `quotes[].dayChangePct` | `price − prevClose`, and that as % of `prevClose`. |
+| `quotes[].t` | Time of the latest trade (ISO UTC). |
+
+A symbol Alpaca has no snapshot for gets `null` for every number and for `t`.
+
+## `POST /v1/devices`
+
+Registers the phone for push notifications. Body (at most 1 KB, else 413):
+
+```json
+{"token": "<APNs device token, 64-200 hex characters>", "environment": "sandbox"}
+```
+
+`environment` is `sandbox` (Debug builds) or `production` (Release). A bad body, token or environment is 400.
+
+The device is upserted into the APNs devices file that the `notify` CLI reads. Its path is `APNS_DEVICES_FILE` from the
+notify config (`~/.config/notify/config`, or `$NOTIFY_CONFIG`), else `~/.config/notify/apns-devices.json`. Only that
+one line of the notify config is read.
+
+- File shape: `{"devices": [{"token", "environment", "addedAt", "lastOkAt"}]}`. Unknown fields are kept.
+- The token is stored lower-case. A new token gets `addedAt` = now and `lastOkAt` = `null`. A known token keeps
+  `addedAt`; if its environment changed, the environment is updated and `lastOkAt` reset to `null`. A repeat of the
+  same registration writes nothing.
+- Locking: an exclusive `flock` on `<devices file>.lock` (mode 600), the same lock notify takes with Python's
+  `fcntl.flock`. The server holds it through `/usr/bin/lockf`, waiting up to 2 s; otherwise 503 `{"error": "busy"}`.
+- Writes are atomic: a temp file in the same directory, fsync, chmod 600, rename.
+- A devices file that isn't valid JSON with a `devices` list is never overwritten: the answer is 500.
+
+Response: `{"ok": true}`. The token is never echoed.
 
 ## Sources
 
