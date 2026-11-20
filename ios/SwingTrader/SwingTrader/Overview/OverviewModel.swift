@@ -32,6 +32,8 @@ struct OverviewModel: Equatable {
         var id: String { label }
     }
 
+    /// Every number on Overview is the sleeve's, not the paper account's.
+    let heroLabel = "Sleeve value"
     let hero: String
     let sleeveMessage: String?
     let dayLine: Delta?
@@ -161,7 +163,7 @@ struct OverviewModel: Equatable {
             label: "Invested", value: Formatters.wholeCurrency(o.invested.valueUsd),
             sub: "\(count(o.invested.positions)) positions\(maxPositions)")
         let reserve = o.cash.reserveUsd.map { "after \(Formatters.wholeCurrency($0)) reserve" } ?? "after the reserve"
-        let cash = Tile(label: "Settled cash", value: Formatters.wholeCurrency(o.cash.availableUsd), sub: reserve)
+        let cash = Tile(label: "Sleeve cash", value: Formatters.wholeCurrency(o.cash.availableUsd), sub: reserve)
 
         var meter: Double?
         if let spent = o.spend.spentUsd, let cap = o.spend.capUsd, spent.isFinite, cap.isFinite, cap > 0 {

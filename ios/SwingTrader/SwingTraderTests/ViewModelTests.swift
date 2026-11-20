@@ -120,6 +120,8 @@ final class ViewModelTests: XCTestCase {
         XCTAssertEqual(m.pills.first?.tone, .good)
         XCTAssertEqual(m.tiles.map(\.value), ["$920", "$78", "$6.20", "2"])
         XCTAssertEqual(m.tiles.map(\.sub), ["5 positions · max 6", "after $10 reserve", "of $50 this month", "of 10 allowed"])
+        XCTAssertEqual(m.heroLabel, "Sleeve value")
+        XCTAssertEqual(m.tiles.map(\.label), ["Invested", "Sleeve cash", "Claude spend", "Buys this week"])
         XCTAssertEqual(try XCTUnwrap(m.tiles[2].meter), 0.124, accuracy: 1e-9)
         XCTAssertEqual(m.allocation.map(\.legend), ["SPY 22%", "NVDA 21%", "COST 18%", "MSFT 17%", "XLE 13%", "Cash 9%"])
         XCTAssertEqual(m.allocation.map(\.colorIndex), [0, 1, 2, 3, 4, nil])

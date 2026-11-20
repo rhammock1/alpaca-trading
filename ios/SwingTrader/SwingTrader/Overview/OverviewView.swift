@@ -37,7 +37,7 @@ struct OverviewView: View {
         .padding(.bottom, 4)
 
         VStack(alignment: .leading, spacing: 2) {
-            Text("Account value")
+            Text(m.heroLabel)
                 .font(.caption)
                 .foregroundStyle(Theme.textMuted)
             Text(m.hero)

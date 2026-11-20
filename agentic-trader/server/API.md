@@ -75,7 +75,7 @@ disagree.
 |---|---|
 | `sleeve.state` | `ok` or `unknown`. |
 | `sleeve.reasons[]`, `sleeve.message` | Why the sleeve is unknown. `message` is `"Sleeve unknown (<reasons>)"`, or `null` when the state is `ok`. |
-| `sleeve.equityUsd` | **Account value (hero number).** Sleeve equity = sleeve cash + open buys + market value of held positions. `null` when unknown. |
+| `sleeve.equityUsd` | **Sleeve value (hero number).** Sleeve equity = sleeve cash + open buys + market value of held positions. `null` when unknown. |
 | `sleeve.startingCapitalUsd` | `sleeveStartingCapitalUsd` from the risk limits. |
 | `sleeve.cashUsd`, `sleeve.investedUsd`, `sleeve.openBuyUsd` | The sleeve's parts. `investedUsd` is the market value of the positions. |
 | `today.changeUsd`, `today.changePct` | **Day line.** The $ change is account equity − `last_equity`; only the trader trades the account. The % is of the sleeve's prior value (equity − day change). Both are `null` when the sleeve is unknown. |
