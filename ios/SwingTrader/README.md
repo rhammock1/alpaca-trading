@@ -52,12 +52,19 @@ Developer portal → **Keys** → **+**:
 - Continue → Register → **Download** `AuthKey_XXXXXXXXXX.p8`. Apple lets you download it **once**. Note the
   10-character **Key ID**.
 
-Store the key in the Keychain service `apns-auth-key` so it never appears on a command line:
+Store the key in the Keychain service `apns-auth-key` so it never appears on a command line, then check its length:
 
 ```sh
-base64 -i ~/Downloads/AuthKey_XXXXXXXXXX.p8 | pbcopy
-security add-generic-password -U -a "$USER" -s apns-auth-key -w   # -w last: prompts; paste twice
+printf 'add-generic-password -U -a %s -s apns-auth-key -w %s\n' \
+  "$USER" "$(base64 -i ~/Downloads/AuthKey_XXXXXXXXXX.p8)" | security -i
+security find-generic-password -s apns-auth-key -w | wc -c    # must print more than 300
 ```
+
+`security -i` reads the command from stdin and `printf` is a shell builtin, so the key never shows up in any
+process's arguments, and there's no length limit. Don't use `security add-generic-password … -w` with the password
+prompt for this: the prompt keeps only the first 128 characters, and the base64 key is about 320, so the stored key
+would be silently cut short. (`notify --check` loads the key with openssl and reports "not a valid private key
+(truncated?)" if that happened.)
 
 Then keep a backup of the `.p8` somewhere safe (a password manager), and delete it from `~/Downloads`. Never put it
 in this repo; `*.p8` is gitignored.
@@ -86,7 +93,7 @@ openssl rand -hex 32 | pbcopy
 security add-generic-password -U -a "$USER" -s trader-app-token -w   # -w last: prompts; paste twice
 ```
 
-You'll paste the same token into the app in step 8. To copy it again later (with Universal Clipboard on, it pastes
+You'll paste the same token into the app in step 9. To copy it again later (with Universal Clipboard on, it pastes
 straight onto the iPhone):
 
 ```sh
@@ -96,7 +103,24 @@ security find-generic-password -s trader-app-token -w | pbcopy
 To rotate it, run the two commands above again, restart the server (`launchctl kickstart -k
 gui/$(id -u)/com.alpaca-trading.agentic-trader.app-server`), then paste the new token in the app's Settings.
 
-### 5. Bind address
+### 5. WireGuard: phone ↔ Mac
+
+The app talks to the Mac over WireGuard, phone to Mac. In a hub-and-spoke setup (both are peers of a hub, such as
+a router or a Pi), three things must be true:
+
+1. **The hub forwards between peers.** On a Linux hub: `net.ipv4.ip_forward=1`, and the firewall allows traffic
+   from the WireGuard interface back out of it (for example `iptables -A FORWARD -i wg0 -o wg0 -j ACCEPT`). The
+   hub's `[Peer]` entries give each peer its own address (`AllowedIPs = 10.8.0.2/32` for the Mac, and so on).
+2. **The phone's tunnel routes to the Mac.** In the WireGuard app on the iPhone, the hub peer's `AllowedIPs` must
+   include the Mac's WireGuard address (the whole tunnel subnet, e.g. `10.8.0.0/24`, or at least the Mac's `/32`).
+   If it lists only the hub's address, the phone never sends the Mac's traffic into the tunnel.
+3. **The Mac's tunnel is up.** The server binds to the Mac's WireGuard address, which exists only while the Mac's
+   tunnel is connected (set it to connect on demand / at login). With the tunnel down, the server logs and retries
+   every 30 s, and the app shows "can't reach the trader".
+
+With a direct phone↔Mac tunnel (no hub), only 2 and 3 apply.
+
+### 6. Bind address
 
 The server listens only on the Mac's WireGuard address. Find it with the tunnel up (it's the `inet` of a `utun`
 interface, the Mac's address inside the tunnel):
@@ -118,7 +142,7 @@ missing):
 The server refuses `0.0.0.0`, `::` and loopback. If the address isn't up yet (the tunnel is down), it logs and
 retries every 30 s rather than exiting.
 
-### 6. Load the app-server plist
+### 7. Load the app-server plist
 
 The plist is a template; nothing loads it for you. Copy it and bootstrap it:
 
@@ -138,7 +162,7 @@ If it isn't answering, read `agentic-trader/logs/launchd-app-server.err.log` (st
 address) and `agentic-trader/logs/app-server/` (the server's own journal). To stop it:
 `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.app-server`.
 
-### 7. Install the app
+### 8. Install the app
 
 Either way works; you can switch between them.
 
@@ -162,7 +186,7 @@ The app reports its own environment when it registers for push (`sandbox` for De
 with `BadDeviceToken` and pruned, so after switching between an Xcode build and a TestFlight build, open the app once
 on WireGuard so it registers its new token.
 
-### 8. In-app setup
+### 9. In-app setup
 
 With the phone on WireGuard, open the app:
 
@@ -173,9 +197,34 @@ With the phone on WireGuard, open the app:
 4. If iOS asks for **Local Network** access, allow it. When it asks to send **notifications**, allow them.
 
 After Save, the app registers its push token with the server (`POST /v1/devices`), which writes it to
-`~/.config/notify/apns-devices.json`. The address and token can be changed later in the Settings tab.
+`~/.config/notify/apns-devices.json`. The address and token can be changed later in Settings (the gear on
+Overview), which also shows a **Push** row: *Registered*, *Notifications off* (turn them on in iOS Settings), or
+*Not yet registered* (the app hasn't reached the server with its token yet).
 
-### 9. Check push end to end
+**Disconnecting** in Settings removes the address, token and cached data from the phone, but push alerts keep
+arriving: the server has no endpoint to delete a device, by design. To stop them, remove the phone's entry from
+`~/.config/notify/apns-devices.json` on the Mac, or delete the app (Apple then answers 410 and notify prunes it).
+
+#### Can't reach the trader
+
+The app shows "can't reach the trader" when a request gets no answer at all. Check, in order:
+
+1. **WireGuard on the phone** is connected (the VPN icon in the status bar), and the hub peer's `AllowedIPs`
+   includes the Mac's address (step 5).
+2. **The Mac's tunnel is up and the server is bound.** On the Mac: `ifconfig | grep -A3 '^utun' | grep 'inet '`
+   shows the address from `config.json`, and `curl http://10.8.0.1:8787/v1/health` answers `{"ok":true}`. If not,
+   read `agentic-trader/logs/launchd-app-server.err.log`.
+3. **The phone can reach the Mac.** Open `http://10.8.0.1:8787/v1/health` in Safari on the phone (use your address
+   and port). `/v1/health` is the only endpoint that needs no token, so it's the one to test from a browser: `{"ok":true}`
+   means the network path works and any problem is the token or the app; a timeout means the tunnel or the
+   hub's forwarding (step 5) is the problem.
+4. **The Mac is awake.** A sleeping Mac doesn't answer; the app keeps the last data and says when it was updated.
+5. **Local Network permission.** iOS Settings → Privacy & Security → Local Network → Swing Trader must be on.
+
+A banner saying "The trader answered with an error (HTTP 502). Showing last data." is different: the
+server is reachable but failed (often Alpaca being unavailable). It clears on the next successful refresh.
+
+### 10. Check push end to end
 
 On the Mac:
 
@@ -183,14 +232,17 @@ On the Mac:
 notify --check
 ```
 
-The `apns` line should be ready: key found in the Keychain, the three IDs set, at least one device registered. Then,
+The `apns` line should be ready: key found in the Keychain and loadable by openssl, the three IDs set, at least one
+device registered. Then,
 with the phone locked:
 
 ```sh
 notify --priority high --thread ops "test"
 ```
 
-It should arrive on the lock screen as a push from Swing Trader. If iMessage arrives instead, push failed and the
+It should arrive on the lock screen as a push from Swing Trader. Every alert goes out at APNs priority 10;
+`--priority high` doesn't make it Time Sensitive (that needs an entitlement the app doesn't have), so a Focus mode
+can still hold it. If iMessage arrives instead, push failed and the
 fallback fired; `~/Library/Logs/notify/notify.log` says why.
 
 ## Releasing to TestFlight
@@ -231,6 +283,12 @@ Each release:
 
 `scripts/test-release.sh` tests the script against a throwaway repository with stub `xcodegen`, `xcodebuild` and
 `xcrun`; it signs and uploads nothing.
+
+## App icon
+
+`scripts/make_icon.swift` draws the icon (a rising line chart in the trader blue on the page background) and writes
+`SwingTrader/Resources/Assets.xcassets/AppIcon.appiconset/AppIcon.png`, a single 1024 px opaque PNG. Re-run it after
+changing the design: `cd ios/SwingTrader && swift scripts/make_icon.swift`.
 
 ## Development
 
