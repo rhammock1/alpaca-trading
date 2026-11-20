@@ -29,6 +29,7 @@ const HARD_CAPS = Object.freeze({
   drawdownHaltPct: 0.5,
   maxQuoteAgeSeconds: 3600,
   maxSnapshotAgeSeconds: 600,
+  sleeveStartingCapitalUsd: 50000,
 });
 
 const SYMBOL_RE = /^[A-Z]{1,5}(\.[A-Z])?$/;
@@ -38,6 +39,7 @@ const SCHEMA = Object.freeze({
   mode: 'string',
   maxNotionalPerOrderUsd: 'number',
   maxDeployedCapitalUsd: 'number',
+  sleeveStartingCapitalUsd: 'number',
   maxPositionPctOfBudget: 'number',
   maxOrdersPerDay: 'number',
   maxNewBuysPerWeek: 'number',
@@ -75,6 +77,7 @@ const RANGES = Object.freeze([
   ['minAvgDollarVolumeUsd', 1000000, Infinity, false],
   ['minSharePriceUsd', 1, Infinity, false],
   ['minOrderNotionalUsd', 1, Infinity, false],
+  ['sleeveStartingCapitalUsd', 100, 50000, false],
 ]);
 
 class LimitsError extends Error {}
@@ -162,6 +165,9 @@ function validateLimits(raw) {
   }
   if(raw.maxNotionalPerOrderUsd > raw.maxDeployedCapitalUsd) {
     errors.push('maxNotionalPerOrderUsd must be <= maxDeployedCapitalUsd');
+  }
+  if(!(raw.sleeveStartingCapitalUsd >= raw.maxDeployedCapitalUsd)) {
+    errors.push('sleeveStartingCapitalUsd must be >= maxDeployedCapitalUsd');
   }
   if(!(raw.minOrderNotionalUsd < raw.maxNotionalPerOrderUsd)) {
     errors.push('minOrderNotionalUsd must be < maxNotionalPerOrderUsd');

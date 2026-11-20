@@ -377,7 +377,9 @@ async function reviewBody(run) {
     positions: snapshot.positions.map(p => ({symbol: p.symbol, qty: p.qty, marketValue: p.market_value})),
   });
 
-  if(!(broker instanceof FixtureBroker)) {
+  if(isDry) {
+    journal.write('reconcile_skipped', {reason: 'dry run writes no ledger state'});
+  } else if(!(broker instanceof FixtureBroker)) {
     await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits}).catch((err) => {
       journal.write('reconcile_error', {error: redactClip(err.message, 300)});
       alertDaily(alertCtx, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `

@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {applyFill, reconcileFillsAndLedger, updateHighWaterMark, loadCooldowns} = require('../src/ledger');
+const {applyFill, reconcileFillsAndLedger, updateHighWaterMark, loadCooldowns, loadSleeve} = require('../src/ledger');
 const {resumeBuying} = require('../src/limits-cli');
 const {makeLimits} = require('./helpers');
 
@@ -302,5 +302,123 @@ test('corrupt or half-new cost-basis.json throws instead of becoming an empty bo
     fs.writeFileSync(path.join(dir, 'cost-basis.json'), text);
     // eslint-disable-next-line no-await-in-loop
     await assert.rejects(run([fill()], {dir}), text);
+  }
+});
+
+/**
+ * @description Reads the saved cost-basis.json.
+ * @param {string} dir
+ * @returns {Object}
+ */
+const saved = dir => JSON.parse(fs.readFileSync(path.join(dir, 'cost-basis.json'), 'utf8'));
+/**
+ * @description Runs one paper reconcile against an existing state dir.
+ * @param {string} dir
+ * @param {Object[]} fills
+ * @param {Function} [now]
+ * @returns {Promise<Object>}
+ */
+const paperRun = (dir, fills, now = () => new Date()) => reconcileFillsAndLedger({
+  broker: makeBroker(fills),
+  journal: makeJournal(),
+  stateDir: dir,
+  limits: makeLimits(),
+  notify: () => {},
+  now,
+});
+const buyFill = o => fill({side: 'buy', price: '100', id: 'b1', order_id: 'ob1', transaction_time: '2026-11-16T15:00:00Z', ...o});
+
+test('fresh state starts the sleeve on first paper run only', async () => {
+  const dir = tmpDir();
+  // Dry runs never call reconcile (monitor/review skip it), so before any paper run nothing exists.
+  assert.equal(loadSleeve(dir), null);
+  assert.equal(fs.existsSync(path.join(dir, 'cost-basis.json')), false);
+  // 03:00Z on Nov 21 is still Nov 20 in New York.
+  await paperRun(dir, [], () => new Date('2026-11-21T03:00:00Z'));
+  const expected = {startDate: '2026-11-20', startingCapitalUsd: 1000, realizedPnlUsd: 0, realizedUnknown: false};
+  assert.deepEqual(saved(dir).sleeve, expected);
+  // A later run keeps the original start date.
+  await paperRun(dir, [], () => new Date('2026-11-25T15:00:00Z'));
+  assert.equal(saved(dir).sleeve.startDate, '2026-11-20');
+  assert.deepEqual(loadSleeve(dir), {sleeve: saved(dir).sleeve, book: {}});
+});
+
+test('realized P&L accumulates', async () => {
+  const dir = tmpDir();
+  await paperRun(dir, [buyFill(), fill()]);
+  const s = saved(dir);
+  assert.equal(s.sleeve.realizedPnlUsd, -10);
+  assert.equal(s.sleeve.realizedUnknown, false);
+  assert.deepEqual(s.book, {});
+  await paperRun(dir, [buyFill({id: 'b2', price: '50'}), fill({id: 's2', price: '50.333'})]);
+  assert.equal(saved(dir).sleeve.realizedPnlUsd, -9.67);
+});
+
+test('replay does not double-count realized P&L', async () => {
+  const dir = tmpDir();
+  const fills = [buyFill(), fill()];
+  await paperRun(dir, fills);
+  await paperRun(dir, fills);
+  assert.equal(saved(dir).sleeve.realizedPnlUsd, -10);
+  // A crash before the single state write persists nothing, so the replay counts the sell exactly once.
+  const dir2 = tmpDir();
+  await paperRun(dir2, [buyFill()]);
+  await reconcileFillsAndLedger({
+    broker: makeBroker([buyFill(), fill()]),
+    journal: makeJournal(),
+    stateDir: dir2,
+    limits: makeLimits(),
+    notify: () => {
+      throw new Error('crash');
+    },
+  }).catch(() => {});
+  assert.equal(saved(dir2).sleeve.realizedPnlUsd, 0);
+  await paperRun(dir2, [buyFill(), fill()]);
+  await paperRun(dir2, [buyFill(), fill()]);
+  assert.equal(saved(dir2).sleeve.realizedPnlUsd, -10);
+});
+
+test('unknown cost basis marks sleeve unknown', async () => {
+  const dir = tmpDir();
+  await paperRun(dir, [fill()]);
+  assert.equal(saved(dir).sleeve.realizedUnknown, true);
+  assert.equal(saved(dir).sleeve.realizedPnlUsd, 0);
+  // Sticky: later clean fills do not clear it.
+  await paperRun(dir, [buyFill({id: 'b9'})]);
+  assert.equal(saved(dir).sleeve.realizedUnknown, true);
+});
+
+test('legacy file without sleeve migrates', async () => {
+  for(const legacy of [{NVDA: {qty: 1, avgCost: 100}}, {book: {NVDA: {qty: 1, avgCost: 100}}, applied: {}}]) {
+    const dir = tmpDir();
+    fs.writeFileSync(path.join(dir, 'cost-basis.json'), JSON.stringify(legacy));
+    assert.deepEqual(loadSleeve(dir), {sleeve: null, book: {NVDA: {qty: 1, avgCost: 100}}});
+    // eslint-disable-next-line no-await-in-loop
+    await paperRun(dir, [fill()], () => new Date('2026-11-20T15:00:00Z'));
+    const s = saved(dir);
+    assert.deepEqual(s.sleeve, {startDate: '2026-11-20', startingCapitalUsd: 1000, realizedPnlUsd: -10, realizedUnknown: false});
+    assert.deepEqual(s.book, {});
+    assert.equal(s.applied['act:a1'], true);
+  }
+});
+
+test('malformed sleeve in cost-basis.json throws', async () => {
+  const good = {startDate: '2026-11-20', startingCapitalUsd: 1000, realizedPnlUsd: 0, realizedUnknown: false};
+  const bad = [
+    {sleeve: []},
+    {sleeve: 'x'},
+    {sleeve: {...good, startDate: '11/20/2026'}},
+    {sleeve: {...good, startingCapitalUsd: '1000'}},
+    {sleeve: {...good, realizedPnlUsd: null}},
+    {sleeve: {...good, realizedUnknown: 'no'}},
+    {sleeve: good},
+  ];
+  for(const extra of bad) {
+    const dir = tmpDir();
+    const body = extra.sleeve === good ? {sleeve: good} : {book: {}, applied: {}, ...extra};
+    fs.writeFileSync(path.join(dir, 'cost-basis.json'), JSON.stringify(body));
+    assert.throws(() => loadSleeve(dir), /corrupt/, JSON.stringify(body));
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(paperRun(dir, []), /corrupt/);
   }
 });

@@ -86,31 +86,70 @@ function legacyApplied(legacySeen) {
 }
 
 /**
- * @description Loads the cost-basis state, migrating the old flat shape ({SYMBOL: {qty, avgCost}}).
+ * @description Validates a stored sleeve record. Missing (undefined) means not yet started and migrates to null.
+ * @param {*} v
+ * @returns {(Object|null)} {startDate, startingCapitalUsd, realizedPnlUsd, realizedUnknown}, or null
+ * @throws {Error} when the record is malformed
+ */
+function parseSleeve(v) {
+  if(v === undefined) {
+    return null;
+  }
+  const ok = !!v && typeof v === 'object' && !Array.isArray(v)
+    && typeof v.startDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(v.startDate)
+    && typeof v.startingCapitalUsd === 'number' && Number.isFinite(v.startingCapitalUsd)
+    && typeof v.realizedPnlUsd === 'number' && Number.isFinite(v.realizedPnlUsd)
+    && typeof v.realizedUnknown === 'boolean';
+  if(!ok) {
+    throw new Error('cost-basis.json is corrupt (malformed sleeve)');
+  }
+  const {startDate, startingCapitalUsd, realizedPnlUsd, realizedUnknown} = v;
+  return {startDate, startingCapitalUsd, realizedPnlUsd, realizedUnknown};
+}
+
+/**
+ * @description Loads the cost-basis state, migrating the old flat shape ({SYMBOL: {qty, avgCost}}) and a missing
+ *   sleeve (null until the first paper reconcile starts it).
  * @param {string} stateDir
  * @param {Object} legacySeen - old fills-seen.json contents (activity ids were stored as `act:<id>`)
- * @returns {{book: Object, applied: Object, invalid: Object, pendingCooldowns: Object}}
+ * @returns {{book: Object, applied: Object, invalid: Object, pendingCooldowns: Object, sleeve: (Object|null)}}
  * @throws {Error} when the file is corrupt
  */
 function loadLedgerState(stateDir, legacySeen) {
   const raw = readJsonState(path.join(stateDir, 'cost-basis.json'), null);
   const isObj = v => !!v && typeof v === 'object' && !Array.isArray(v);
   if(raw === null && !fs.existsSync(path.join(stateDir, 'cost-basis.json'))) {
-    return {book: {}, applied: legacyApplied(legacySeen), invalid: {}, pendingCooldowns: {}};
+    return {book: {}, applied: legacyApplied(legacySeen), invalid: {}, pendingCooldowns: {}, sleeve: null};
   }
   if(!isObj(raw)) {
     throw new Error('cost-basis.json is corrupt (not an object)');
   }
-  if(['book', 'applied', 'invalid', 'pendingCooldowns'].some(k => k in raw)) {
+  if(['book', 'applied', 'invalid', 'pendingCooldowns', 'sleeve'].some(k => k in raw)) {
     if(!isObj(raw.book) || !isObj(raw.applied) || (raw.invalid !== undefined && !isObj(raw.invalid))
       || (raw.pendingCooldowns !== undefined && !isObj(raw.pendingCooldowns))) {
       throw new Error('cost-basis.json is corrupt (partial or malformed new shape)');
     }
     const {book, applied} = raw;
-    return {book, applied, invalid: raw.invalid || {}, pendingCooldowns: raw.pendingCooldowns || {}};
+    const sleeve = parseSleeve(raw.sleeve);
+    return {book, applied, invalid: raw.invalid || {}, pendingCooldowns: raw.pendingCooldowns || {}, sleeve};
   }
   // Old flat shape: {SYMBOL: {qty, avgCost}}.
-  return {book: raw, applied: legacyApplied(legacySeen), invalid: {}, pendingCooldowns: {}};
+  return {book: raw, applied: legacyApplied(legacySeen), invalid: {}, pendingCooldowns: {}, sleeve: null};
+}
+
+/**
+ * @description Loads the sleeve and cost-basis book for the sleeve calculator.
+ * @param {string} stateDir
+ * @returns {({sleeve: (Object|null), book: Object}|null)} null when cost-basis.json is absent; sleeve is null when
+ *   the file predates the sleeve (no paper reconcile since)
+ * @throws {Error} when the file is corrupt
+ */
+function loadSleeve(stateDir) {
+  if(!fs.existsSync(path.join(stateDir, 'cost-basis.json'))) {
+    return null;
+  }
+  const {sleeve, book} = loadLedgerState(stateDir, {});
+  return {sleeve, book};
 }
 
 /**
@@ -232,7 +271,8 @@ async function journalOrderFills(broker, journal, seen) {
 }
 
 /**
- * @description Records new fills, updates cost basis, journals realized P&L, alerts on losses, writes cooldowns.
+ * @description Records new fills, updates cost basis, journals realized P&L, alerts on losses, writes cooldowns, and
+ *   keeps the sleeve's realized P&L. Paper (non-dry) runs only: the first call starts the sleeve.
  * @param {Object} p
  * @param {Object} p.broker
  * @param {Object} p.journal
@@ -251,6 +291,17 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
   const state = loadLedgerState(stateDir, seen);
   let {book} = state;
   const {applied, invalid, pendingCooldowns} = state;
+  // The sleeve starts on the first paper reconcile and rides in the same atomic write as `applied`, so a replayed
+  // fill can never add its P&L twice.
+  if(!state.sleeve && !(Number.isFinite(limits.sleeveStartingCapitalUsd) && limits.sleeveStartingCapitalUsd > 0)) {
+    throw new Error('limits.sleeveStartingCapitalUsd is missing; cannot start the sleeve');
+  }
+  const sleeve = state.sleeve || {
+    startDate: etDate(now()),
+    startingCapitalUsd: limits.sleeveStartingCapitalUsd,
+    realizedPnlUsd: 0,
+    realizedUnknown: false,
+  };
   const cooldowns = loadCooldowns(stateDir);
   let newFills = await journalOrderFills(broker, journal, seen);
   const losses = [];
@@ -277,12 +328,15 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
     ({book} = res);
     if(f.side === 'sell' && !known) {
       journal.write('cost_basis_unknown', {symbol: f.symbol, qty: f.qty, price: f.price, orderId: f.order_id});
+      // The realized amount is unknown, so sleeve cash can't be trusted until the owner repairs the ledger.
+      sleeve.realizedUnknown = true;
       // Once per fill: the fill joins `applied` above and is never reprocessed (at-least-once across a crash, like
       // loss alerts). A sale with no known cost could be a loss that would otherwise go unreported.
       notify(`Trader: sold ${f.symbol} with unknown cost basis \u2014 check the dashboard for P&L`, {title: 'Trader'});
     }
     if(res.realized) {
       const r = res.realized;
+      sleeve.realizedPnlUsd = Math.round((sleeve.realizedPnlUsd + r.pnlUsd) * 100) / 100;
       // eslint-disable-next-line no-await-in-loop
       const kind = await orderKind(broker, f.order_id);
       journal.write('realized_pnl', {...r, kind, orderId: f.order_id});
@@ -317,7 +371,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
     writeJsonState(path.join(stateDir, 'loss-sales.json'), cooldowns);
     pending = {};
   }
-  writeJsonState(path.join(stateDir, 'cost-basis.json'), {book, applied, invalid, pendingCooldowns: pending});
+  writeJsonState(path.join(stateDir, 'cost-basis.json'), {book, applied, invalid, pendingCooldowns: pending, sleeve});
   writeJsonState(seenFile, seen);
   return {newFills, losses};
 }
@@ -374,4 +428,4 @@ function updateHighWaterMark({equity, stateDir, limits, journal, notify}) {
   return {hwm, drawdownPct, drawdownHaltActive: active};
 }
 
-module.exports = {applyFill, reconcileFillsAndLedger, updateHighWaterMark, loadCooldowns, QTY_EPSILON};
+module.exports = {applyFill, reconcileFillsAndLedger, updateHighWaterMark, loadCooldowns, loadSleeve, QTY_EPSILON};

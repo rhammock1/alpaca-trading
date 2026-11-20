@@ -444,3 +444,13 @@ test('review reconcile_error alerts once per day', async () => {
   assert.equal(events(dirs.logDir).filter(e => e.event === 'reconcile_error').length, 2);
   assert.equal(notes.filter(n => /reconcile failed/.test(n.message)).length, 1, JSON.stringify(notes));
 });
+
+test('dry review never reconciles the ledger (no sleeve or cost-basis state is created)', async () => {
+  const {dirs, deps} = setup({broker: nonFixtureBroker()});
+  await runWeeklyReview({dryRun: true, dirs, deps});
+  assert.equal(fs.existsSync(path.join(dirs.stateDir, 'cost-basis.json')), false);
+  assert.ok(events(dirs.logDir).some(e => e.event === 'reconcile_skipped'));
+  deps.broker = nonFixtureBroker();
+  await runWeeklyReview({dryRun: false, dirs, deps});
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'cost-basis.json'), 'utf8')).sleeve.startingCapitalUsd, 1000);
+});

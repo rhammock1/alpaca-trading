@@ -46,6 +46,19 @@ test('shipped risk-limits.json matches the standard preset', () => {
   assert.deepEqual(JSON.parse(shipped), preset('standard'));
 });
 
+test('sleeveStartingCapitalUsd required and bounded', () => {
+  const {sleeveStartingCapitalUsd, ...missing} = preset('standard');
+  assert.equal(sleeveStartingCapitalUsd, 1000);
+  assert.throws(() => validateLimits(missing), /missing key "sleeveStartingCapitalUsd"/);
+  assert.throws(() => validateLimits({...preset('standard'), sleeveStartingCapitalUsd: 50}), /sleeveStartingCapitalUsd/);
+  assert.throws(() => validateLimits({...preset('standard'), sleeveStartingCapitalUsd: 60000}), /sleeveStartingCapitalUsd/);
+  assert.throws(() => validateLimits({...preset('standard'), sleeveStartingCapitalUsd: 999}), /sleeveStartingCapitalUsd/);
+  assert.equal(validateLimits({...preset('standard'), sleeveStartingCapitalUsd: 1000}).sleeveStartingCapitalUsd, 1000);
+  for(const name of ['conservative', 'standard', 'aggressive']) {
+    assert.equal(preset(name).sleeveStartingCapitalUsd, 1000, name);
+  }
+});
+
 test('rejects v1 keys', () => {
   assert.throws(() => validateLimits({...preset('standard'), symbolAllowlist: ['SPY']}), /unknown key "symbolAllowlist"/);
   assert.throws(() => validateLimits({...preset('standard'), maxSharesPerOrder: 10}), /unknown key "maxSharesPerOrder"/);

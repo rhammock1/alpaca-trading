@@ -3,6 +3,7 @@
   "version": 2,
   "mode": "paper",
   "maxDeployedCapitalUsd": 1000,
+  "sleeveStartingCapitalUsd": 1000,
   "maxPositionPctOfBudget": 0.25,
   "maxNotionalPerOrderUsd": 250,
   "minOrderNotionalUsd": 25,
