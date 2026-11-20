@@ -56,6 +56,17 @@ function redact(value, depth = 0) {
   return value;
 }
 
+/**
+ * @description Redacts a value's text, THEN cuts it to `max` characters, so a secret that straddles the cut can never
+ *   leave a partial (unmatchable) fragment behind. Use this wherever a message or journal field is shortened.
+ * @param {*} value Text (or anything; converted with String()).
+ * @param {number} max Maximum length.
+ * @returns {string} redacted, shortened text
+ */
+function redactClip(value, max) {
+  return redact(String(value)).slice(0, max);
+}
+
 class Journal {
   /**
    * @param {Object} opts
@@ -114,4 +125,4 @@ function readJournal(day, dir = LOG_DIR) {
   });
 }
 
-module.exports = {Journal, readJournal, redact, registerSecret};
+module.exports = {Journal, readJournal, redact, redactClip, registerSecret};

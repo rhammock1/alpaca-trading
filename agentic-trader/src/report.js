@@ -9,7 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const {PaperBroker} = require('./broker');
 const {loadAlpacaPaperCredentials} = require('./credentials');
-const {Journal, readJournal} = require('./journal');
+const {Journal, readJournal, redact} = require('./journal');
 const {loadPlan} = require('./plan');
 const {SpendTracker} = require('./spend');
 const {etDate} = require('./time');
@@ -103,7 +103,7 @@ const HALT_EVENTS = ['halt', 'daily_halt', 'drawdown_halt', 'plan_unreadable', '
  * @returns {string}
  */
 function clip(text, max) {
-  const s = String(text === undefined || text === null ? '' : text).replace(/\s+/g, ' ').trim();
+  const s = redact(String(text === undefined || text === null ? '' : text)).replace(/\s+/g, ' ').trim();
   return s.length > max ? `${s.slice(0, max - 3)}...` : s;
 }
 

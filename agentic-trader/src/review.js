@@ -13,7 +13,7 @@ const crypto = require('crypto');
 const {loadLimits} = require('./limits');
 const {loadSources} = require('./sources');
 const {acquireLock} = require('./lock');
-const {Journal} = require('./journal');
+const {Journal, redact, redactClip} = require('./journal');
 const {sendNotification} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
@@ -272,7 +272,9 @@ async function reviewBody(run) {
   }
 
   const config = withDefaults(deps.config || loadAgentConfig());
-  const notify = deps.notify || ((msg, o) => sendNotification(msg, {...o, paths: config.notify.paths}));
+  const rawNotify = deps.notify || ((msg, o) => sendNotification(msg, {...o, paths: config.notify.paths}));
+  const notify = (msg, o) => rawNotify(redact(String(msg)), o);
+  run.notify = notify;
 
   const anthropicKey = 'anthropicKey' in deps ? deps.anthropicKey : loadAnthropicKeyFromKeychain();
   if(!anthropicKey && !dryRun) {
@@ -483,7 +485,7 @@ async function reviewBody(run) {
     journal.write(event, {error: reason, skipped: decision.skipped});
     const empty = {accepted: [], rejected: [], researchNext: [], notes: '', marketView: ''};
     fs.writeFileSync(reportPath, renderReport({...reportBase, error: reason, result: empty, planStatus: `unchanged (${reason})`}));
-    notify(`Weekly review failed: ${reason.slice(0, 150)}. Plan unchanged.\n`
+    notify(`Weekly review failed: ${redactClip(reason, 150)}. Plan unchanged.\n`
       + `$${summary.costUsd.toFixed(2)} spent.\nSee reports/${reportName}`, {title: 'Trader review'});
     journal.write('review_end', {...summary, error: reason});
     return {...summary, error: reason, reportPath};
@@ -534,7 +536,7 @@ async function reviewBody(run) {
       journal.write('plan_saved', {entries: saved.entries.length});
       planStatus = `saved (${saved.entries.length} entries)`;
     } catch(err) {
-      saveError = String(err.message).slice(0, 150);
+      saveError = redactClip(err.message, 150);
       journal.write('plan_save_failed', {error: saveError});
       planStatus = `SAVE FAILED: ${saveError}`;
     }
@@ -576,12 +578,12 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
     const run = {dryRun, offline, useLlm, stateDir, logDir, reportDir, deps, now, reviewId, journal, summary};
     return await reviewBody({...run, limits, domains});
   } catch(err) {
-    const message = String(err && err.message ? err.message : err).slice(0, 150);
+    const message = redactClip(err && err.message ? err.message : err, 150);
     journal.write('review_error', {error: message});
     journal.write('review_end', {...summary, error: message});
     const notify = deps.notify || sendNotification;
     try {
-      notify(`Weekly review failed: ${message}`, {title: 'Trader review'});
+      notify(redact(`Weekly review failed: ${message}`), {title: 'Trader review'});
     } catch(e) {
       // notification is best effort
     }

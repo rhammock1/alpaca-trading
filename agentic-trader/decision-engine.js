@@ -24,6 +24,7 @@ const Anthropic = require('@anthropic-ai/sdk');
 const {costOf, worstCaseCost} = require('./src/spend');
 const {normalizeUrl} = require('./src/grounding');
 const {etDate} = require('./src/time');
+const {redactClip} = require('./src/journal');
 
 /**
  * @description Recursively freezes a plain object/array.
@@ -196,7 +197,7 @@ function describeApiError(err) {
   } else if(err instanceof Anthropic.APIConnectionError) {
     kind = 'connection_error';
   }
-  return `${kind}: ${err.message}`.slice(0, 500);
+  return redactClip(`${kind}: ${err.message}`, 500);
 }
 
 /**

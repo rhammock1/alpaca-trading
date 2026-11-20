@@ -37,8 +37,8 @@ const crypto = require('crypto');
 const {loadLimits} = require('./limits');
 const {loadSources} = require('./sources');
 const {acquireLock} = require('./lock');
-const {Journal, redact} = require('./journal');
-const {sendNotification} = require('./notify');
+const {Journal, redact, redactClip} = require('./journal');
+const {sendNotification, notifyOnce} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
 const {enforceAccountConfig} = require('./account-guard');
@@ -410,7 +410,7 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
   const label = `Check-in: ${symbols.join(', ')}`;
   if(!decision.output) {
     journal.write('checkin_no_output', {error: String(decision.error || 'no model output')});
-    notify(`${label}: no usable output (${String(decision.error || 'none').slice(0, 100)})`, {title: 'Trader check-in'});
+    notify(`${label}: no usable output (${redactClip(decision.error || 'none', 100)})`, {title: 'Trader check-in'});
     return {plan, ran: true};
   }
 
@@ -454,39 +454,9 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
     return {plan: updated, ran: true};
   } catch(err) {
     journal.write('plan_merge_failed', {error: err.message});
-    notify(`${label}: plan merge failed: ${err.message.slice(0, 100)}`, {title: 'Trader check-in'});
+    notify(`${label}: plan merge failed: ${redactClip(err.message, 100)}`, {title: 'Trader check-in'});
     return {plan, ran: true};
   }
-}
-
-/**
- * @description Notifies once per key per ET day, tracked in a state file. Dry runs journal instead of sending.
- * @param {Object} run Run state.
- * @param {string} fileName State file name (per ET date).
- * @param {string} key Dedupe key.
- * @param {string} message Message.
- * @param {string} title Title.
- * @returns {void}
- */
-function notifyOnce(run, fileName, key, message, title) {
-  const {stateDir, journal, isDry, notify} = run;
-  if(isDry) {
-    journal.write('alert_dry_run', {key, message});
-    return;
-  }
-  const file = path.join(stateDir, fileName);
-  let state;
-  try {
-    state = readState(file, {});
-  } catch(err) {
-    journal.write('alert_state_unreadable', {file: fileName, error: err.message});
-    state = {};
-  }
-  if(state[key]) {
-    return;
-  }
-  notify(message, {title});
-  writeState(file, {...state, [key]: new Date().toISOString()});
 }
 
 /**
@@ -715,7 +685,7 @@ async function monitorBody(run) {
       journal.write('plan_recomputed', {intents: intents.length, events: events.length});
     }
   } catch(err) {
-    const message = String(err && err.message ? err.message : err).slice(0, 150);
+    const message = redactClip(err && err.message ? err.message : err, 150);
     journal.write('checkin_error', {error: message});
     notify(`Check-in failed: ${message}. Plan exits still running.`, {title: 'Trader check-in'});
   }
@@ -785,7 +755,7 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
   try {
     return await monitorBody(run);
   } catch(err) {
-    const message = String(err && err.message ? err.message : err).slice(0, 150);
+    const message = redactClip(err && err.message ? err.message : err, 150);
     journal.write('monitor_error', {error: message});
     journal.write('monitor_end', {...summary, error: message});
     try {

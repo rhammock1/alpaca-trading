@@ -36,7 +36,8 @@ function loadAlpacaPaperCredentials() {
 
 /**
  * @description Loads data-source settings (SEC EDGAR User-Agent, FRED key). process.env wins over the project .env;
- *   nothing is written to process.env. The FRED key is registered for redaction.
+ *   nothing is written to process.env. The FRED key and the SEC User-Agent (it carries a name and e-mail address) are
+ *   registered for redaction.
  * @param {Object} [opts] Injection points for tests.
  * @param {string} [opts.dotenvPath] .env location.
  * @param {Object} [opts.env] Environment to consult first.
@@ -51,6 +52,9 @@ function loadDataSourceConfig({dotenvPath = DOTENV_PATH, env = process.env} = {}
   const fredApiKey = env.FRED_API_KEY || fileVars.FRED_API_KEY || null;
   if(fredApiKey) {
     registerSecret(fredApiKey);
+  }
+  if(secUserAgent) {
+    registerSecret(secUserAgent);
   }
   return {secUserAgent, fredApiKey};
 }
