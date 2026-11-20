@@ -58,6 +58,38 @@ function writeJsonState(file, value) {
 }
 
 /**
+ * @description True when the fill has a usable side, symbol, and finite positive qty and price.
+ * @param {Object} fill
+ * @returns {boolean}
+ */
+function isValidFill(fill) {
+  const num = v => (typeof v === 'string' && v.trim() === '' ? NaN : Number(v));
+  return !!fill && !!fill.symbol && (fill.side === 'buy' || fill.side === 'sell')
+    && Number.isFinite(num(fill.qty)) && num(fill.qty) > 0
+    && Number.isFinite(num(fill.price)) && num(fill.price) > 0;
+}
+
+/**
+ * @description Loads the cost-basis state, migrating the old flat shape ({SYMBOL: {qty, avgCost}}).
+ * @param {string} stateDir
+ * @param {Object} legacySeen - old fills-seen.json contents (activity ids were stored as `act:<id>`)
+ * @returns {{book: Object, applied: Object, invalid: Object}}
+ */
+function loadLedgerState(stateDir, legacySeen) {
+  const raw = readJsonState(path.join(stateDir, 'cost-basis.json'), null);
+  if(raw && raw.book && typeof raw.book === 'object' && raw.applied && typeof raw.applied === 'object') {
+    return {book: raw.book, applied: raw.applied, invalid: raw.invalid || {}};
+  }
+  const applied = {};
+  for(const k of Object.keys(legacySeen)) {
+    if(k.startsWith('act:')) {
+      applied[k] = true;
+    }
+  }
+  return {book: raw || {}, applied, invalid: {}};
+}
+
+/**
  * @description Applies one fill to a cost-basis book. Pure.
  * @param {Object} book - {[symbol]: {qty, avgCost}}
  * @param {{symbol: string, side: string, qty: (number|string), price: (number|string)}} fill
@@ -79,7 +111,8 @@ function applyFill(book, fill) {
     return {book: next, realized: null};
   }
   const sold = Math.min(qty, cur.qty);
-  const pnlUsd = (price - cur.avgCost) * sold;
+  // Round to cents so float noise on a break-even sell is not a loss.
+  const pnlUsd = Math.round((price - cur.avgCost) * sold * 100) / 100;
   const pnlPct = ((price - cur.avgCost) / cur.avgCost) * 100;
   const realized = {symbol, qty: sold, pnlUsd, pnlPct, avgCost: cur.avgCost, price};
   const left = cur.qty - qty;
@@ -94,13 +127,15 @@ function applyFill(book, fill) {
 /**
  * @description Loads loss-rebuy cooldowns.
  * @param {string} stateDir
- * @returns {Object} {[symbol]: 'YYYY-MM-DD'}
+ * @returns {(Object|null)} {[symbol]: 'YYYY-MM-DD'}, or null when the file is unreadable or corrupt.
+ *   Callers MUST treat null as "cooldown state unknown" (fail closed for buys).
  */
 function loadCooldowns(stateDir) {
   try {
-    return readJsonState(path.join(stateDir, 'loss-sales.json'), {});
+    const v = readJsonState(path.join(stateDir, 'loss-sales.json'), {});
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
   } catch(err) {
-    return {};
+    return null;
   }
 }
 
@@ -124,7 +159,8 @@ async function orderKind(broker, orderId) {
   try {
     const o = await broker.getOrder(orderId);
     const id = String((o && o.client_order_id) || '');
-    return id.startsWith('swg-') && id.split('-')[2] ? id.split('-')[2] : 'unknown';
+    const m = id.match(/^swg-.+-([a-z_]+)-\d+$/);
+    return m ? m[1] : 'unknown';
   } catch(err) {
     return 'unknown';
   }
@@ -175,18 +211,32 @@ async function journalOrderFills(broker, journal, seen) {
 async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limits, now = () => new Date()}) {
   const seenFile = path.join(stateDir, 'fills-seen.json');
   const seen = readJsonState(seenFile, {});
-  let book = readJsonState(path.join(stateDir, 'cost-basis.json'), {});
+  // cost-basis.json holds the book AND the applied activity ids as one atomic unit, so a crash can never
+  // leave fills applied-but-unmarked (double apply) or marked-but-unapplied. fills-seen.json now only tracks the
+  // legacy order-level `fill` journal records.
+  const state = loadLedgerState(stateDir, seen);
+  let {book} = state;
+  const {applied, invalid} = state;
   const cooldowns = loadCooldowns(stateDir);
   let newFills = await journalOrderFills(broker, journal, seen);
   const losses = [];
 
   const since = new Date(now().getTime() - (FILL_LOOKBACK_DAYS * DAY_MS));
   const fills = (await broker.getFillActivitiesSince(since))
-    .filter(f => f && f.id !== undefined && !seen[`act:${f.id}`])
+    .filter(f => f && f.id !== undefined && !applied[`act:${f.id}`])
     .sort((a, b) => String(a.transaction_time).localeCompare(String(b.transaction_time)));
 
   for(const f of fills) {
-    seen[`act:${f.id}`] = true;
+    const key = `act:${f.id}`;
+    if(!isValidFill(f)) {
+      journal.write('fill_invalid', {symbol: f.symbol, side: f.side, qty: f.qty, price: f.price, id: f.id});
+      if(!invalid[key]) {
+        invalid[key] = true;
+        notify(`Trader: unreadable fill for ${f.symbol}, check the dashboard`, {title: 'Trader'});
+      }
+      continue; // eslint-disable-line no-continue
+    }
+    applied[key] = true;
     newFills += 1;
     const known = book[f.symbol];
     const res = applyFill(book, f);
@@ -202,23 +252,27 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
       if(r.pnlUsd < 0) {
         journal.write('realized_loss', {...r, kind, orderId: f.order_id});
         const until = addDays(etDate(new Date(f.transaction_time)), limits.lossRebuyCooldownDays);
-        if(!cooldowns[f.symbol] || cooldowns[f.symbol] < until) {
+        if(cooldowns && (!cooldowns[f.symbol] || cooldowns[f.symbol] < until)) {
           cooldowns[f.symbol] = until;
         }
         losses.push({...r, kind, cooldownUntil: until});
+        // Notifications are at-least-once: a crash before the state write below replays the fill and re-alerts.
         notify(
-          `Loss: ${r.symbol} −$${Math.abs(r.pnlUsd).toFixed(2)} (−${Math.abs(r.pnlPct).toFixed(1)}%) — ${kind}`,
+          `Loss: ${r.symbol} \u2212$${Math.abs(r.pnlUsd).toFixed(2)} (\u2212${Math.abs(r.pnlPct).toFixed(1)}%) \u2014 ${kind}`,
           {title: 'Trader loss'},
         );
       }
     }
   }
 
-  // Persist basis and cooldowns before marking fills seen, so a crash re-processes instead of dropping.
-  writeJsonState(path.join(stateDir, 'cost-basis.json'), book);
-  if(losses.length) {
+  // Cooldowns first (idempotent: same fill => same date, later date wins), then the single atomic basis+applied write.
+  if(losses.length && cooldowns === null) {
+    journal.write('loss_sales_unreadable', {losses: losses.map(l => ({symbol: l.symbol, until: l.cooldownUntil}))});
+    notify('Trader: loss-sales.json is unreadable, cooldowns not recorded. Buys stay blocked until fixed.', {title: 'Trader'});
+  } else if(losses.length) {
     writeJsonState(path.join(stateDir, 'loss-sales.json'), cooldowns);
   }
+  writeJsonState(path.join(stateDir, 'cost-basis.json'), {book, applied, invalid});
   writeJsonState(seenFile, seen);
   return {newFills, losses};
 }

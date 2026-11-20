@@ -163,3 +163,95 @@ test('non-finite equity and corrupt hwm fail closed', () => {
   fs.writeFileSync(path.join(dir, 'equity-hwm.json'), '{garbage');
   assert.equal(updateHighWaterMark({equity: '1000', ...a}).drawdownHaltActive, true);
 });
+
+/**
+ * @description Runs one reconcile with a 100-cost NVDA book against the given fills.
+ * @param {Object[]} fills
+ * @param {Object} extra - overrides (orders, notify, stateDir, journal)
+ * @returns {Promise<Object>} {dir, notes, journal, result}
+ */
+async function run(fills, extra = {}) {
+  const dir = extra.dir || tmpDir();
+  if(!extra.dir) {
+    fs.writeFileSync(path.join(dir, 'cost-basis.json'), JSON.stringify({NVDA: {qty: 1, avgCost: 100}}));
+  }
+  const notes = [];
+  const journal = makeJournal();
+  const result = await reconcileFillsAndLedger({
+    broker: makeBroker(fills, extra.orders),
+    journal,
+    stateDir: dir,
+    limits: makeLimits(),
+    notify: extra.notify || (m => notes.push(m)),
+  });
+  return {dir, notes, journal, result};
+}
+
+test('order kind parses from the end, including hyphenated cycle ids', async () => {
+  for(const id of ['swg-20261119120000ab12-stop-0', 'swg-20261119120000-ab12-stop-0']) {
+    // eslint-disable-next-line no-await-in-loop
+    const {result} = await run([fill()], {orders: {o1: id}});
+    assert.equal(result.losses[0].kind, 'stop');
+  }
+  const {result} = await run([fill()], {orders: {o1: 'manual-1'}});
+  assert.equal(result.losses[0].kind, 'unknown');
+});
+
+test('a throw mid-run (crash) does not double-apply on replay', async () => {
+  const first = await run([fill()], {
+    notify: () => {
+      throw new Error('crash');
+    },
+  }).catch(e => e);
+  assert.ok(first instanceof Error);
+  // Nothing was persisted by the crashed run: the book is still the original, so replay applies the sell once.
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'cost-basis.json'), JSON.stringify({NVDA: {qty: 1, avgCost: 100}}));
+  await run([fill()], {
+    dir,
+    notify: () => {
+      throw new Error('crash');
+    },
+  }).catch(() => {});
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'cost-basis.json'))), {NVDA: {qty: 1, avgCost: 100}});
+  const r1 = await run([fill()], {dir});
+  const r2 = await run([fill()], {dir});
+  assert.equal(r1.result.losses.length, 1);
+  assert.equal(r2.result.newFills, 0);
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'cost-basis.json')));
+  assert.deepEqual(saved.book, {});
+  assert.equal(saved.applied['act:a1'], true);
+});
+
+test('invalid fills are skipped, journaled, and alerted once', async () => {
+  for(const bad of [{qty: 'NaN'}, {price: ''}, {qty: '0'}, {price: '0'}]) {
+    // eslint-disable-next-line no-await-in-loop
+    const {dir, notes, journal, result} = await run([fill(bad)]);
+    assert.equal(result.newFills, 0);
+    assert.ok(journal.events.some(e => e.event === 'fill_invalid'));
+    assert.equal(notes[0], 'Trader: unreadable fill for NVDA, check the dashboard');
+    // eslint-disable-next-line no-await-in-loop
+    const again = await run([fill(bad)], {dir});
+    assert.equal(again.notes.length, 0);
+    assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, 'cost-basis.json'))).book, {NVDA: {qty: 1, avgCost: 100}});
+  }
+});
+
+test('corrupt loss-sales.json: loadCooldowns null, file not overwritten, alerted', async () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'cost-basis.json'), JSON.stringify({NVDA: {qty: 1, avgCost: 100}}));
+  fs.writeFileSync(path.join(dir, 'loss-sales.json'), '{garbage');
+  assert.equal(loadCooldowns(dir), null);
+  const {notes, journal} = await run([fill()], {dir});
+  assert.equal(fs.readFileSync(path.join(dir, 'loss-sales.json'), 'utf8'), '{garbage');
+  assert.ok(journal.events.some(e => e.event === 'loss_sales_unreadable'));
+  assert.equal(notes.length, 2); // the loss alert and the unreadable-file alert
+});
+
+test('break-even sell with float noise is not a loss', async () => {
+  const dir = tmpDir();
+  fs.writeFileSync(path.join(dir, 'cost-basis.json'), JSON.stringify({NVDA: {qty: 3, avgCost: 100.1 + 0.2}}));
+  const {notes, result} = await run([fill({qty: '3', price: '100.3'})], {dir});
+  assert.equal(result.losses.length, 0);
+  assert.equal(notes.length, 0);
+});
