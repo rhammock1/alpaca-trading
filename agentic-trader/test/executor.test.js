@@ -175,3 +175,53 @@ test('every produced intent passes gate shape checks', () => {
     assert.ok(!r.reasons.some(x => /malformed|unknown field|must be|decimals/i.test(x)), r.reasons.join(';'));
   }
 });
+
+test('stop hit plus add on same symbol yields only the stop sell, in either order', () => {
+  const add = entry({id: 'a1', symbol: 'MSFT', action: 'add', targetUsd: 300, entry: {limitPriceMax: 500, validUntil: '2026-11-20'}});
+  const hold = held({exitPlan: {stopPrice: 400, targetPrice: 480, reviewBy: '2026-12-01'}});
+  for(const entries of [[add, hold], [hold, add]]) {
+    const r = run(entries, {quotes: quote('MSFT', 390)});
+    assert.deepEqual(r.intents.map(i => i.kind), ['stop']);
+    assert.ok(r.events.some(e => e.type === 'buy_skipped_sell_pending'));
+  }
+});
+
+test('add entry carrying an exitPlan still evaluates stop for a held symbol', () => {
+  const add = entry({
+    symbol: 'MSFT',
+    action: 'add',
+    entry: {limitPriceMax: 500, validUntil: '2026-11-20'},
+    exitPlan: {stopPrice: 400, targetPrice: 480, reviewBy: '2026-12-01'},
+  });
+  assert.deepEqual(run([add], {quotes: quote('MSFT', 390)}).intents.map(i => i.kind), ['stop']);
+});
+
+test('trim is suppressed by the split guard; exit is not', () => {
+  const snap = makeSnapshot({quotes: quote('MSFT', 100)});
+  snap.snapshots = {MSFT: {prevDailyBar: {c: 200}}};
+  const trim = planIntents({entries: [held({action: 'trim', targetUsd: 10, exitPlan: null})]}, snap, limits, {today: TODAY});
+  assert.equal(trim.intents.length, 0);
+  assert.deepEqual(trim.events.map(e => e.type), ['suspected_split_or_bad_tick']);
+  const exit = planIntents({entries: [held({action: 'exit', exitPlan: null})]}, snap, limits, {today: TODAY});
+  assert.equal(exit.intents.length, 1);
+});
+
+test('no_quote emitted once per symbol', () => {
+  const r = run([entry(), entry({id: 'e2'})], {quotes: {}});
+  assert.equal(r.events.filter(e => e.type === 'no_quote').length, 1);
+});
+
+test('zero_qty_skipped when a trim floors to zero or qty_available is 0', () => {
+  const trim = run([held({action: 'trim', targetUsd: 419.9999, exitPlan: null})]);
+  assert.equal(trim.intents.length, 0);
+  assert.ok(trim.events.some(e => e.type === 'zero_qty_skipped'));
+  const snap = makeSnapshot();
+  snap.positions = [{symbol: 'MSFT', qty: '1', qty_available: '0', side: 'long', market_value: '420'}];
+  const ex = planIntents({entries: [held({action: 'exit', exitPlan: null})]}, snap, limits, {today: TODAY});
+  assert.ok(ex.events.some(e => e.type === 'zero_qty_skipped'));
+});
+
+test('stop wins when stop and target are both true', () => {
+  const r = run([held({exitPlan: {stopPrice: 500, targetPrice: 300, reviewBy: '2026-12-01'}})]);
+  assert.deepEqual(r.intents.map(i => i.kind), ['stop']);
+});

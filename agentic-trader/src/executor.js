@@ -101,6 +101,8 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
   }
   const sold = new Set();
   const bought = new Set();
+  const noQuote = new Set();
+  const blocked = new Set();
   const event = (type, symbol, detail = {}) => events.push({type, symbol, detail});
   const active = (plan.entries || []).filter(e => e.status === 'active');
 
@@ -113,7 +115,11 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
    * @returns {void}
    */
   const sell = (entry, kind, qty, limit) => {
-    if(openSell.has(entry.symbol) || sold.has(entry.symbol) || !(qty > 0)) {
+    if(openSell.has(entry.symbol) || sold.has(entry.symbol)) {
+      return;
+    }
+    if(!(qty > 0)) {
+      event('zero_qty_skipped', entry.symbol, {kind, qty});
       return;
     }
     sold.add(entry.symbol);
@@ -128,10 +134,29 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
   const refFor = (symbol) => {
     const price = num(((snapshot.quotes || {})[symbol] || {}).price);
     if(!Number.isFinite(price) || price <= 0) {
-      event('no_quote', symbol);
+      if(!noQuote.has(symbol)) {
+        noQuote.add(symbol);
+        event('no_quote', symbol);
+      }
       return null;
     }
     return price;
+  };
+
+  /**
+   * @description Split/bad-tick guard: true (and emits an event) when ref collapsed versus the previous close.
+   * @param {string} symbol Symbol.
+   * @param {number} ref Reference price.
+   * @returns {boolean} whether a split or bad tick is suspected
+   */
+  const suspectedSplit = (symbol, ref) => {
+    const prevClose = num((((snapshot.snapshots || {})[symbol] || {}).prevDailyBar || {}).c);
+    if(Number.isFinite(prevClose) && prevClose > 0 && ref <= SPLIT_RATIO * prevClose) {
+      event('suspected_split_or_bad_tick', symbol, {ref, prevClose});
+      blocked.add(symbol);
+      return true;
+    }
+    return false;
   };
 
   /**
@@ -155,7 +180,7 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
       return;
     }
     const excess = num(pos.market_value) - e.targetUsd;
-    if(Number.isFinite(excess) && excess > 0) {
+    if(Number.isFinite(excess) && excess > 0 && !suspectedSplit(e.symbol, ref)) {
       const fractional = !Number.isInteger(num(pos.qty)) || ((snapshot.assets || {})[e.symbol] || {}).fractionable;
       const raw = excess / ref;
       sell(e, 'trim', Math.min(fractional ? floorTo(raw, 4) : Math.floor(raw), avail), limit);
@@ -170,6 +195,13 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
   const entryBuy = (e) => {
     const {symbol} = e;
     if(!e.entry || typeof e.entry.validUntil !== 'string') {
+      return;
+    }
+    if(sold.has(symbol)) {
+      event('buy_skipped_sell_pending', symbol, {kind: e.action});
+      return;
+    }
+    if(blocked.has(symbol)) {
       return;
     }
     if(today > e.entry.validUntil) {
@@ -216,10 +248,10 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
     if(!hitStop && !hitTarget) {
       return;
     }
-    const prevClose = num((((snapshot.snapshots || {})[symbol] || {}).prevDailyBar || {}).c);
-    if(Number.isFinite(prevClose) && prevClose > 0 && ref <= SPLIT_RATIO * prevClose) {
-      event('suspected_split_or_bad_tick', symbol, {ref, prevClose});
-    } else if(hitStop) {
+    if(suspectedSplit(symbol, ref)) {
+      return;
+    }
+    if(hitStop) {
       event('stop_hit', symbol, {ref, stopPrice});
       sell(e, 'stop', num(pos.qty_available), ceilCents(ref * (1 - limits.maxLimitDeviationPct)));
     } else {
@@ -228,20 +260,19 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
     }
   };
 
-  // Explicit exits and trims first: they win over stop/target for the same symbol.
+  // Sells for the whole plan first (explicit exit/trim win over stop/target), then buys, so the result does not
+  // depend on entry order and a symbol never gets a buy and a sell in the same run.
   active.filter(x => x.action === 'exit' || x.action === 'trim').forEach(explicitSell);
-
   for(const e of active) {
     const pos = positions.get(e.symbol);
     if(e.exitPlan && e.exitPlan.reviewBy && e.exitPlan.reviewBy <= today) {
       event('review_due', e.symbol, {reviewBy: e.exitPlan.reviewBy});
     }
-    if(e.action === 'buy' || e.action === 'add') {
-      entryBuy(e);
-    } else if(pos && e.exitPlan && e.action !== 'exit') {
+    if(pos && e.exitPlan && e.action !== 'exit') {
       exitPlanSell(e, pos);
     }
   }
+  active.filter(x => x.action === 'buy' || x.action === 'add').forEach(entryBuy);
   return {intents, events};
 }
 
