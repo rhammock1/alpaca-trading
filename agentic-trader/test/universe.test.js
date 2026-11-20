@@ -14,7 +14,7 @@ const {makeLimits} = require('./helpers');
 function series(n, start = 100, vol = 1e6) {
   return Array.from({length: n}, (_, i) => {
     const c = start + i;
-    return {t: `d${i}`, o: c, h: c + 1, l: c - 1, c, v: vol};
+    return {t: `2025-${String(i).padStart(4, '0')}`, o: c, h: c + 1, l: c - 1, c, v: vol};
   });
 }
 
@@ -54,6 +54,10 @@ function stubBroker(opts = {}) {
   };
 }
 
+/**
+ * @description In-memory journal stub.
+ * @returns {Object} journal with events array and write()
+ */
 const journal = () => {
   const events = [];
   return {events, write: (event, data) => events.push({event, data})};
@@ -121,7 +125,7 @@ test('leveraged mover is filtered out', async () => {
 test('cap and ordering', async () => {
   const broker = stubBroker({actives: ['ACTA', 'ACTB'], gainers: ['GAINA'], losers: ['LOSEA']});
   const j = journal();
-  const r = await buildCandidates({broker, heldSymbols: ['HELDA'], researchNext: ['RESA', 'bad!', 'HELDA'], limits: makeLimits(), journal: j, maxCandidates: 40});
+  const r = await buildCandidates({broker, heldSymbols: ['HELDA'], researchNext: ['RESA', 'bad!', 'HELDA'], limits: makeLimits(), journal: j});
   assert.deepEqual(r.candidates.slice(0, 6).map(c => c.symbol), ['HELDA', 'RESA', 'ACTA', 'ACTB', 'GAINA', 'LOSEA']);
   assert.equal(r.candidates[6].symbol, CORE_ETFS[0]);
   assert.equal(r.candidates.length, 6 + CORE_ETFS.length);
@@ -130,6 +134,30 @@ test('cap and ordering', async () => {
 
   const capped = await buildCandidates({broker, heldSymbols: ['HELDA'], researchNext: ['RESA'], limits: makeLimits(), journal: journal(), maxCandidates: 3});
   assert.deepEqual(capped.candidates.map(c => c.symbol), ['HELDA', 'RESA', 'ACTA']);
+});
+
+test('held symbols are exempt from the cap', async () => {
+  const j = journal();
+  const r = await buildCandidates({
+    broker: stubBroker({actives: ['ACTA']}),
+    heldSymbols: ['HELDA', 'HELDB', 'HELDC'],
+    researchNext: ['RESA'],
+    limits: makeLimits(),
+    journal: j,
+    maxCandidates: 2,
+  });
+  assert.deepEqual(r.candidates.map(c => c.symbol), ['HELDA', 'HELDB', 'HELDC']);
+  assert.ok(j.events.some(e => e.event === 'candidate_cap_exceeded_by_held'));
+});
+
+test('non-finite and unsorted/duplicate bars give null, not NaN', () => {
+  const bad = series(30);
+  bad[29] = {...bad[29], c: NaN};
+  assert.equal(computeFeatures(bad).last, null);
+  const shuffled = series(30).reverse();
+  shuffled.push({...shuffled[0]});
+  assert.equal(computeFeatures(shuffled).last, 129);
+  assert.equal(computeFeatures(shuffled).ret20dPct, computeFeatures(series(30)).ret20dPct);
 });
 
 test('asset lookup failure skips non-held symbol', async () => {

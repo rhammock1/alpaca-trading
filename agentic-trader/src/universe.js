@@ -48,7 +48,7 @@ async function poolSymbols({broker, heldSymbols, researchNext}) {
   ]);
   const raw = [
     ...heldSymbols,
-    ...researchNext || [],
+    ...Array.isArray(researchNext) ? researchNext : [],
     ...(actives.most_actives || []).map(r => r.symbol),
     ...(movers.gainers || []).map(r => r.symbol),
     ...(movers.losers || []).map(r => r.symbol),
@@ -101,7 +101,7 @@ async function evaluate({broker, symbol, bars, isHeld, limits, journal}) {
 /**
  * @description Builds the weekly candidate list. Held symbols come first and are always included (flagged
  *   ineligible with reasons when data is missing or rules fail); other symbols must be eligible. Capped at
- *   maxCandidates in total.
+ *   total is capped at maxCandidates, except held symbols are exempt (they may exceed it).
  * @param {Object} args Inputs.
  * @param {Object} args.broker Broker with getAsset, getDailyBars, getMostActives, getMovers.
  * @param {string[]} args.heldSymbols Currently held symbols.
@@ -118,8 +118,11 @@ async function buildCandidates({broker, heldSymbols, researchNext, limits, journ
   const candidates = [];
   const avgDollarVolume20d = {};
 
+  if(held.size >= maxCandidates) {
+    journal.write('candidate_cap_exceeded_by_held', {held: held.size, maxCandidates});
+  }
   for(const symbol of symbols) {
-    if(candidates.length >= maxCandidates) {
+    if(!held.has(symbol) && candidates.length >= Math.max(maxCandidates, held.size)) {
       break;
     }
     // eslint-disable-next-line no-await-in-loop
