@@ -4,7 +4,7 @@
  */
 
 const {isGateApproved} = require('./risk-gate');
-const {assertSubmittableQty} = require('./broker');
+const {assertSubmittableQty, clampTop} = require('./broker');
 
 class FixtureBroker {
   constructor(overrides = {}) {
@@ -136,7 +136,7 @@ class FixtureBroker {
       const n = i + 1;
       return {symbol, volume: 1000000 * n, trade_count: 10000 * n, price};
     });
-    return {last_updated: this.state.clock.timestamp, most_actives: rows.slice(0, top)};
+    return {last_updated: this.state.clock.timestamp, most_actives: rows.slice(0, clampTop(top))};
   }
 
   /**
@@ -151,8 +151,8 @@ class FixtureBroker {
     });
     return {
       last_updated: this.state.clock.timestamp,
-      gainers: rows.slice(0, top),
-      losers: rows.slice(0, top).map(r => ({...r, change: -r.change, percent_change: -r.percent_change})),
+      gainers: rows.slice(0, clampTop(top)),
+      losers: rows.slice(0, clampTop(top)).map(r => ({...r, change: -r.change, percent_change: -r.percent_change})),
     };
   }
 

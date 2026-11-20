@@ -67,6 +67,16 @@ function assertSubmittableQty(qty, side) {
   return formatQty(qty, side);
 }
 
+/**
+ * @description Screener `top` parameter: an integer in 1..50, default 20 for anything non-numeric.
+ * @param {*} top Requested count.
+ * @returns {number} Clamped integer.
+ */
+function clampTop(top) {
+  const n = Math.trunc(Number(top));
+  return Number.isFinite(n) ? Math.max(1, Math.min(50, n)) : 20;
+}
+
 class BrokerError extends Error {
   constructor(message, status, body) {
     super(message);
@@ -294,20 +304,20 @@ class PaperBroker {
 
   /**
    * @description Most active stocks by dollar volume (Alpaca screener, read-only).
-   * @param {number} [top] How many (1-100).
+   * @param {number} [top] How many (integer 1-50, default 20).
    * @returns {Promise<Object>} {most_actives: [...]}
    */
   getMostActives(top = 20) {
-    return this.data(`/v1beta1/screener/stocks/most-actives?by=dollar_volume&top=${Math.max(1, Math.min(100, Math.trunc(top)))}`);
+    return this.data(`/v1beta1/screener/stocks/most-actives?by=dollar_volume&top=${clampTop(top)}`);
   }
 
   /**
    * @description Top market movers (gainers/losers) from the Alpaca screener (read-only).
-   * @param {number} [top] How many of each (1-50).
+   * @param {number} [top] How many of each (integer 1-50, default 20).
    * @returns {Promise<Object>} {gainers: [...], losers: [...]}
    */
   getMovers(top = 20) {
-    return this.data(`/v1beta1/screener/stocks/movers?top=${Math.max(1, Math.min(50, Math.trunc(top)))}`);
+    return this.data(`/v1beta1/screener/stocks/movers?top=${clampTop(top)}`);
   }
 
   /**
@@ -345,4 +355,5 @@ module.exports = {
   assertLiveTradingUnavailable,
   assertSubmittableQty,
   formatQty,
+  clampTop,
 };

@@ -17,7 +17,9 @@ const SERIES = ['DFF', 'DGS10', 'CPIAUCSL', 'UNRATE'];
  * @returns {Promise<Array<{date: string, value: number}>>} Valid (non-missing) observations, newest first.
  */
 async function fetchSeries(series, limit, apiKey, fetchImpl) {
-  const url = `${FRED_URL}?series_id=${series}&api_key=${encodeURIComponent(apiKey)}&file_type=json&sort_order=desc&limit=${limit}`;
+  const key = encodeURIComponent(apiKey);
+  const query = `series_id=${series}&api_key=${key}&file_type=json&sort_order=desc&limit=${limit}`;
+  const url = `${FRED_URL}?${query}`;
   let res;
   try {
     res = await fetchImpl(url, {signal: AbortSignal.timeout(20000)});
@@ -46,6 +48,34 @@ async function fetchSeries(series, limit, apiKey, fetchImpl) {
 const round2 = n => Number(n.toFixed(2));
 
 /**
+ * @description YoY percent of an observation vs the same month one year earlier (matched by date, not position).
+ * @param {{date: string, value: number}} o Observation.
+ * @param {Object<string, number>} byMonth value by YYYY-MM.
+ * @returns {number|null} Percent or null if the year-ago month is absent.
+ */
+function yoyAt(o, byMonth) {
+  const ago = byMonth[`${Number(o.date.slice(0, 4)) - 1}-${o.date.slice(5, 7)}`];
+  return ago > 0 && o.value > 0 ? round2(((o.value / ago) - 1) * 100) : null;
+}
+
+/**
+ * @description CPI year-over-year row for the newest observation; null if its year-ago month is missing.
+ * @param {Array<{date: string, value: number}>} obs Valid observations, newest first.
+ * @returns {{date: string, value: number, prior: number|null}|null} Row.
+ */
+function cpiYoY(obs) {
+  const byMonth = {};
+  obs.forEach((o) => {
+    byMonth[o.date.slice(0, 7)] = o.value;
+  });
+  const value = obs.length ? yoyAt(obs[0], byMonth) : null;
+  if(value === null) {
+    return null;
+  }
+  return {date: obs[0].date, value, prior: obs.length > 1 ? yoyAt(obs[1], byMonth) : null};
+}
+
+/**
  * @description Latest macro readings. CPIAUCSL is converted to a year-over-year percent.
  * @param {Object} opts Options.
  * @param {string|null} opts.apiKey FRED key; without one returns [].
@@ -61,16 +91,10 @@ async function fetchMacro({apiKey, fetchImpl = globalThis.fetch} = {}) {
   for(const series of SERIES) {
     const isCpi = series === 'CPIAUCSL';
     // eslint-disable-next-line no-await-in-loop
-    const obs = await fetchSeries(series, isCpi ? 24 : 10, apiKey, fetchImpl);
+    const obs = await fetchSeries(series, isCpi ? 30 : 10, apiKey, fetchImpl);
     let row = null;
     if(isCpi) {
-      if(obs.length >= 14 && obs[12].value > 0 && obs[13].value > 0) {
-        row = {
-          date: obs[0].date,
-          value: round2(((obs[0].value / obs[12].value) - 1) * 100),
-          prior: round2(((obs[1].value / obs[13].value) - 1) * 100),
-        };
-      }
+      row = cpiYoY(obs);
     } else if(obs.length >= 2) {
       row = {date: obs[0].date, value: obs[0].value, prior: obs[1].value};
     }

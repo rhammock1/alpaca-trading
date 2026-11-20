@@ -137,8 +137,9 @@ test('fundamentals compute YoY growth from quarterly facts; missing concept yiel
   assert.equal(f.epsTtm, 4.6);
   assert.equal(f.epsGrowthYoYPct, Number(((4.6 / 3.6 - 1) * 100).toFixed(2)));
   assert.equal(f.grossMarginPct, 40);
-  assert.equal(f.debtToEquity, 4);
+  assert.equal(f.liabilitiesToEquity, 4);
   assert.equal(f.cashUsd, 35);
+  assert.equal(f.asOf, '2026-09-26');
 
   const facts = JSON.parse(fx('edgar', 'companyfacts.json'));
   delete facts.facts['us-gaap'].GrossProfit;
@@ -219,7 +220,8 @@ test('loadDataSourceConfig: env beats file, missing is null, key is registered a
   assert.ok(!redact('x filefredkey0123456789abcdefgh y').includes('filefredkey0123456789abcdefgh'));
   const over = loadDataSourceConfig({dotenvPath: envFile, env: {SEC_USER_AGENT: UA}});
   assert.equal(over.secUserAgent, UA);
-  assert.deepEqual(loadDataSourceConfig({dotenvPath: path.join(dir, 'none'), env: {}}), {secUserAgent: null, fredApiKey: null});
+  const none = loadDataSourceConfig({dotenvPath: path.join(dir, 'none'), env: {}});
+  assert.deepEqual(none, {secUserAgent: null, fredApiKey: null});
 });
 
 test('screener paths are v1beta1 data paths', async () => {
@@ -240,4 +242,98 @@ test('screener paths are v1beta1 data paths', async () => {
   assert.equal(a.most_actives.length, 3);
   assert.deepEqual(await fb.getMostActives(3), a);
   assert.ok(Array.isArray((await fb.getMovers(2)).gainers));
+});
+
+test('fundamentals: TTM = FY + YTD - prior YTD when there is no standalone Q4', async () => {
+  const {client} = makeClient({'companyfacts/': fx('edgar', 'companyfacts-ytd.json'), ...EDGAR_ROUTES()});
+  const f = await client.fundamentals('AAPL');
+  assert.equal(f.asOf, '2026-06-27');
+  assert.equal(f.revenueTtm, 440); // 400 + 330 - 290
+  assert.equal(f.revenueGrowthYoYPct, Number(((440 / 380 - 1) * 100).toFixed(2))); // prior: 350 + 290 - 260
+  assert.equal(f.epsTtm, 4.4);
+  assert.equal(f.epsGrowthYoYPct, Number(((4.4 / 3.8 - 1) * 100).toFixed(2)));
+  assert.equal(f.grossMarginPct, 40); // (160 + 132 - 116) / 440
+  assert.equal(f.liabilitiesToEquity, 4);
+  assert.equal(f.cashUsd, 35);
+});
+
+test('fundamentals: missing prior-year YTD yields null rather than a guess', async () => {
+  const facts = JSON.parse(fx('edgar', 'companyfacts-ytd.json'));
+  const u = facts.facts['us-gaap'].RevenueFromContractWithCustomerExcludingAssessedTax.units;
+  u.USD = u.USD.filter(r => r.end !== '2025-06-28');
+  const {client} = makeClient({'companyfacts/': JSON.stringify(facts), ...EDGAR_ROUTES()});
+  const f = await client.fundamentals('AAPL');
+  assert.equal(f.revenueTtm, null);
+  assert.equal(f.revenueGrowthYoYPct, null);
+  assert.equal(f.epsTtm, 4.4);
+});
+
+test('edgar refuses redirects and responses from other hosts', async () => {
+  const seen = [];
+  const redirecting = async (url, opts) => {
+    seen.push(opts);
+    return {ok: true, status: 200, url: 'https://evil.example.com/x', text: async () => '{}'};
+  };
+  const client = new EdgarClient({userAgent: UA, fetchImpl: redirecting, cacheDir: tmp(), minIntervalMs: 0});
+  await assert.rejects(() => client.get('https://data.sec.gov/x.json'), /refus/i);
+  assert.equal(seen[0].redirect, 'error');
+});
+
+test('insiderSummary reports skipped documents as partial', async () => {
+  const routes = EDGAR_ROUTES();
+  delete routes['form4b.xml'];
+  const {client} = makeClient(routes);
+  const s = await client.insiderSummary('AAPL');
+  assert.equal(s.skipped, 1);
+  assert.equal(s.partial, true);
+  assert.equal(s.purchases, 1);
+  const {client: ok} = makeClient(EDGAR_ROUTES());
+  const t = await ok.insiderSummary('AAPL');
+  assert.deepEqual([t.skipped, t.partial], [0, false]);
+});
+
+const cpiObs = (skipK) => {
+  const rows = [];
+  let y = 2026;
+  let m = 10;
+  for(let k = 0; k < 16; k += 1) {
+    if(k !== skipK) {
+      rows.push({date: `${y}-${String(m).padStart(2, '0')}-01`, value: String(300 - k)});
+    }
+    m -= 1;
+    if(m === 0) {
+      y -= 1;
+      m = 12;
+    }
+  }
+  return JSON.stringify({observations: rows});
+};
+
+test('fred CPI YoY pairs by date when a month is missing mid-series', async () => {
+  const f = fakeFetch({'series_id=CPIAUCSL': cpiObs(5), 'series_id=': fx('fred', 'dff.json')});
+  const cpi = (await fetchMacro({apiKey: 'k1234567890abcdefghij', fetchImpl: f})).find(r => r.series === 'CPIAUCSL');
+  assert.equal(cpi.value, 4.17); // 300 vs 2025-10 (288), not the 13th array entry
+  assert.equal(cpi.prior, 4.18); // 299 vs 2025-09 (287)
+});
+
+test('fred CPI yields no row when the year-ago month is missing', async () => {
+  const f = fakeFetch({'series_id=CPIAUCSL': cpiObs(12), 'series_id=': fx('fred', 'dff.json')});
+  const rows = await fetchMacro({apiKey: 'k1234567890abcdefghij', fetchImpl: f});
+  assert.ok(!rows.some(r => r.series === 'CPIAUCSL'));
+});
+
+test('screener top is clamped to an integer 1..50', async () => {
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(url);
+    return {ok: true, status: 200, text: async () => '{}'};
+  };
+  const broker = new PaperBroker({keyId: 'PKTEST', secretKey: 'secret'}, fetchImpl);
+  await broker.getMovers('abc');
+  await broker.getMovers(999);
+  await broker.getMostActives(0);
+  assert.ok(urls[0].endsWith('top=20'));
+  assert.ok(urls[1].endsWith('top=50'));
+  assert.ok(urls[2].endsWith('top=1'));
+  assert.equal((await new FixtureBroker().getMovers(NaN)).gainers.length, 5);
 });
