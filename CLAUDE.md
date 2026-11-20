@@ -4,11 +4,17 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Development Commands
 
-- **Run the application**: `node index.js [strategy_number]`
-- **Run with strategy selection**: `node index.js` (interactive menu)
-- **Test mode**: `NODE_ENV=testing node index.js 1`
+The active program is the swing trader in `agentic-trader/` (paper only). See `agentic-trader/README.md`.
+
+- **Tests**: `npm run agent:test` (also what `npm test` runs)
+- **Health check**: `npm run agent:check`
+- **Weekly review**: `npm run agent:review` (dry run: `npm run agent:review:dry`)
+- **Monitor**: `npm run agent:monitor` (dry run: `npm run agent:monitor:dry`)
+- **Daily report**: `npm run agent:report`
+- **Limits / resume**: `npm run agent:limits -- <conservative|standard|aggressive>` (TTY only), `npm run agent:resume`
+- **CLI help**: `node agentic-trader/cli.js --help`
 - **Linting**: `npx eslint .` (uses Airbnb style guide)
-- **Help**: `node index.js --help` or `node index.js -h`
+- Legacy `node index.js 1`-`4` are retired and exit with an error; `node index.js 5` starts the agentic trader module.
 
 ## Architecture Overview
 
@@ -45,7 +51,8 @@ Strategies 1-4 are RETIRED (2026-11-19); `node index.js 1`-`4` exits with an err
 
 - **Environment**: Uses dotenv for API credentials (`APCA_API_KEY_ID`, `APCA_API_SECRET_KEY`)
 - **Stock Lists**: Defined in `config.json` with example in `example_config.json`
-- **Trading Mode**: Paper only. The legacy strategies hardcode `paper: true` and the paper `baseUrl`, and refuse live (`AK`) keys; `NODE_ENV` no longer selects live. The agentic trader is paper-only (see below).
+- **Trading Mode**: Paper only. Strategies 1-4 are retired and exit before any Alpaca client is built. The swing
+  trader hardcodes the paper URL and refuses live (`AK`) keys; `NODE_ENV` does not select live.
 
 ### Code Style
 
@@ -58,6 +65,9 @@ Strategies 1-4 are RETIRED (2026-11-19); `node index.js 1`-`4` exits with an err
 
 See `agentic-trader/README.md`. Invariants to preserve when editing:
 - Every order goes through `src/risk-gate.js`. `src/broker.js` only submits gate-approved objects, and only to the hardcoded paper URL.
+- Intents (from plan execution, exits or check-ins) only reach the broker through `evaluate()` in `src/risk-gate.js`. Never call the broker's order method with anything else.
 - `agentic-trader/risk-limits.json` stays chmod 444. Don't make limits configurable from `config.json` or env.
+- `agentic-trader/sources.json` (the domain allowlist for Claude's web search and grounding) stays chmod 444. Claude's output never edits it.
+- Never auto-load the launchd jobs. `agentic-trader/launchd/*.plist` are templates the owner copies and loads by hand; no script, hook or agent runs `launchctl` or copies them into `~/Library/LaunchAgents`.
 - The Anthropic key is read from the macOS Keychain (`anthropic-api-key`). Never export `ANTHROPIC_API_KEY` or edit shell rc files.
 - Live trading is intentionally unimplemented. Run `npm run agent:test` after any change to the gate, limits, broker or account guard.

@@ -4,11 +4,15 @@
   "description": "A stock and crypto trading node app to make money for me",
   "main": "index.js",
   "scripts": {
-    "test": "NODE_ENV=testing node index.js 1",
+    "test": "npm run agent:test",
     "agent:test": "node --test agentic-trader/test/*.test.js",
     "agent:check": "node agentic-trader/cli.js check",
-    "agent:dry-run": "node agentic-trader/cli.js cycle --dry-run",
-    "agent:cycle": "node agentic-trader/cli.js cycle",
+    "agent:review": "node agentic-trader/cli.js review",
+    "agent:review:dry": "node agentic-trader/cli.js review --dry-run",
+    "agent:monitor": "node agentic-trader/cli.js monitor",
+    "agent:monitor:dry": "node agentic-trader/cli.js monitor --dry-run --simulate-open",
+    "agent:limits": "node agentic-trader/cli.js limits use",
+    "agent:resume": "node agentic-trader/cli.js resume",
     "agent:report": "node agentic-trader/cli.js report"
   },
   "author": "smokeybear",

@@ -1,0 +1,42 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>EnvironmentVariables</key>
+	<dict>
+		<key>LOG_LEVEL</key>
+		<string>warn</string>
+		<key>PATH</key>
+		<string>/usr/bin:/bin:/usr/sbin:/sbin</string>
+	</dict>
+	<key>Label</key>
+	<string>com.alpaca-trading.agentic-trader.review</string>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Users/smokeybear/.volta/tools/image/node/24.21.0/bin/node</string>
+		<string>/Users/smokeybear/side_projects/alpaca-trading/agentic-trader/cli.js</string>
+		<string>review</string>
+	</array>
+	<key>RunAtLoad</key>
+	<false/>
+	<key>StandardErrorPath</key>
+	<string>/Users/smokeybear/side_projects/alpaca-trading/agentic-trader/logs/launchd-review.err.log</string>
+	<key>StandardOutPath</key>
+	<string>/Users/smokeybear/side_projects/alpaca-trading/agentic-trader/logs/launchd-review.out.log</string>
+	<key>StartCalendarInterval</key>
+	<array>
+		<dict>
+			<key>Hour</key>
+			<integer>18</integer>
+			<key>Minute</key>
+			<integer>0</integer>
+			<key>Weekday</key>
+			<integer>0</integer>
+		</dict>
+	</array>
+	<key>WorkingDirectory</key>
+	<string>/Users/smokeybear/side_projects/alpaca-trading</string>
+</dict>
+</plist>

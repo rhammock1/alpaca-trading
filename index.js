@@ -16,11 +16,6 @@ const programs = {
   5: agenticTrader,
 };
 
-const works_in_progress = {
-  3: true,
-  4: true,
-};
-
 /**
  * @description Validates the user's input and runs the selected example
  * @param {string} input_val 
@@ -28,14 +23,11 @@ const works_in_progress = {
 const validateInput = (input_val) => {
   // Legacy programs 1-4 are retired: exit before any Alpaca client is constructed.
   if(['1', '2', '3', '4'].includes(String(input_val).trim())) {
-    log('error', `Program ${String(input_val).trim()} is retired (2026-11-19). Use the swing trader: node agentic-trader/cli.js --help`);
+    log('error', `Program ${String(input_val).trim()} is retired (2026-11-19). `
+      + 'Use the swing trader: node agentic-trader/cli.js --help');
     process.exit(1);
   }
   if(programs[input_val]) {
-    if(works_in_progress[input_val]) {
-      log('warn', 'This program is a work in progress and is not ready for use.');
-      process.exit(1);
-    }
     log('info', `Running ${programs[input_val].name()}`);
     programs[input_val].run();
   } else {
