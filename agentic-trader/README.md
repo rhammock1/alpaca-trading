@@ -87,7 +87,7 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 
 | Path | Purpose |
 |---|---|
-| `cli.js` | `monitor`, `review`, `report`, `check`, `limits use`, `resume`, `enforce-account` (`cycle` is retired and exits 2) |
+| `cli.js` | `monitor`, `review`, `report`, `check`, `limits use`, `resume`, `enforce-account`, `serve` (`cycle` is retired and exits 2) |
 | `risk-limits.json` | all risk limits (chmod 444) |
 | `limit-presets/` | `conservative`, `standard`, `aggressive`; applied with `limits use` |
 | `sources.json` | approved domains Claude may cite and search (chmod 444) |
@@ -103,7 +103,8 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/spend.js` | Anthropic usage to USD (tokens and web-search fees), monthly cap |
 | `src/report.js`, `src/notify.js` | daily report and phone summary |
 | `src/journal.js` | JSONL journal with secret redaction |
-| `launchd/*.plist` | `review`, `monitor` and `report` schedules (never auto-loaded) |
+| `server/` | read-only app server for the Swing Trader iPhone app (`cli.js serve`); contract in `server/API.md` |
+| `launchd/*.plist` | `review`, `monitor` and `report` schedules, and the `app-server` job (never auto-loaded) |
 | `legacy-original/` | pre-change copies of every existing file this work rewrote or edited |
 | `test/` | `npm run agent:test` |
 | `logs/`, `state/`, `reports/` | runtime output (gitignored) |
@@ -276,6 +277,37 @@ is computed from the cost-basis ledger and the broker's positions and open order
 - **PDT note**: Alpaca's paper account API no longer returns `pattern_day_trader` or `daytrade_count`. The
   guard refuses on an explicit flag, and when the field is absent it proceeds only if `blockSameDaySells` is
   true, so the agent can never make a day trade.
+
+## App server
+
+`node agentic-trader/cli.js serve` is a read-only JSON API for the Swing Trader iPhone app (`ios/SwingTrader/`). It
+shows the sleeve, holdings, plan and activity, plus bars and quotes from Alpaca market data. The contract is
+[`server/API.md`](server/API.md); the full phone and Apple-side setup is in
+[`ios/SwingTrader/README.md`](../ios/SwingTrader/README.md).
+
+- **Read-only.** Its module graph never loads `src/broker.js`, and it never places orders, changes limits, edits the
+  plan or ledger, or takes `state/cycle.lock`. Its only write is the APNs devices file that `notify` reads
+  (`~/.config/notify/apns-devices.json`), when the phone registers for push.
+- **Network.** It binds only to `server.bindAddress` (the Mac's WireGuard IP) and `server.port` (default 8787) from
+  `config.json`, and refuses `0.0.0.0`, `::` and loopback. If the address isn't up yet, it logs and retries every
+  30 s. Plain HTTP; WireGuard encrypts the traffic.
+- **Auth.** Every request except `GET /v1/health` needs `Authorization: Bearer <token>`. The token (at least 32
+  characters) lives in the Keychain service `trader-app-token`; the server refuses to start without it:
+  ```sh
+  openssl rand -hex 32 | pbcopy
+  security add-generic-password -U -a "$USER" -s trader-app-token -w   # -w last: prompts; paste twice
+  ```
+- **Running it.** Set `server.bindAddress` in `config.json`, then load the plist (it isn't loaded for you):
+  ```sh
+  cp agentic-trader/launchd/com.alpaca-trading.agentic-trader.app-server.plist ~/Library/LaunchAgents/
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.app-server.plist
+  ```
+  It starts at login and restarts if it exits. Check it with `curl http://<WireGuard IP>:8787/v1/health`. Startup
+  refusals go to `logs/launchd-app-server.err.log`; the server's own events go to `logs/app-server/`. To stop it:
+  `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.app-server`.
+- **Push.** The trader's alerts reach the phone through `notify`'s `apns` channel, first in
+  `NOTIFY_CHANNELS="apns imessage ntfy"` with `NOTIFY_MODE=fallback`, so iMessage fires only if push fails. The
+  APNs key lives in the Keychain service `apns-auth-key`. `npm run agent:test` covers the server.
 
 ## Path to live
 
