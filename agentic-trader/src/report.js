@@ -96,8 +96,14 @@ function computePerformance({equity, lastEquity, spyLast, spyPrevClose, baseline
 
 const MAX_THESIS_CHARS = 200;
 const SPEND_CAP_DEFAULT_USD = 50;
+// Journal events shown under "Halts and alerts". Every name here is emitted by a producer (grep the name in src/).
 const HALT_EVENTS = ['halt', 'daily_halt', 'drawdown_halt', 'plan_unreadable', 'abort', 'monitor_error', 'fill_invalid',
-  'order_error', 'checkin_error', 'checkin_skipped_no_key', 'anthropic_key_missing', 'review_malformed_output'];
+  'order_error', 'checkin_error', 'checkin_skipped_no_key', 'anthropic_key_missing', 'review_malformed_output',
+  'hwm_unreadable', 'loss_sales_unreadable', 'reconcile_error', 'deadline_exceeded', 'plan_save_failed',
+  'plan_mark_failed', 'plan_merge_failed', 'review_error', 'review_no_output', 'position_unprotected',
+  'spend_file_unreadable', 'report_error', 'reconcile_skipped_locked', 'notify_failed'];
+// plan_event types (executor) shown under "Halts and alerts".
+const HALT_PLAN_EVENTS = ['stop_suppressed_open_order', 'suspected_split_or_bad_tick'];
 
 /**
  * @description Short single-line text with a trailing ellipsis when cut.
@@ -187,7 +193,8 @@ function summariseJournal(records) {
     checkInsDeferred: of('checkin_deferred').length,
     checkInsFailed: of('checkin_error').length + of('checkin_no_output').length,
     triggersSuppressed: of('trigger_suppressed').length,
-    alerts: records.filter(r => HALT_EVENTS.includes(r.event)),
+    alerts: records.filter(r => HALT_EVENTS.includes(r.event)
+      || (r.event === 'plan_event' && HALT_PLAN_EVENTS.includes(r.type))),
     unknownBasis: uniq(unknownBasis),
     lockedSkips: of('skip_locked').length,
     llmCostUsd: of('llm_decision').reduce((a, r) => a + ((r.meta && r.meta.costUsd) || 0), 0),
@@ -206,7 +213,8 @@ function alertLine(r) {
   } else if(r.drawdownPct !== undefined) {
     detail = `equity ${usd(r.equity)}, ${(r.drawdownPct * 100).toFixed(1)}% below ${usd(r.hwm)}`;
   }
-  return `- ${r.event}${detail ? `: ${clip(detail, 140)}` : ''}`;
+  const name = r.event === 'plan_event' ? r.type : r.event;
+  return `- ${name}${detail ? `: ${clip(detail, 140)}` : ''}`;
 }
 
 /**
