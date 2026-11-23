@@ -2,7 +2,7 @@
 /*
  * Agentic trader CLI (PAPER ONLY).
  *
- *   node agentic-trader/cli.js monitor [--dry-run [--simulate-open] [--offline]] [--no-notify]
+ *   node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js review [--dry-run [--llm] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js report [--no-notify]
  *   node agentic-trader/cli.js check
@@ -12,6 +12,7 @@
  *
  * monitor          one monitor pass: executes state/plan.json through the risk gate and submits gate-approved
  *                  limit orders to Alpaca PAPER; a trigger may fire one capped Claude check-in
+ *   --in-window    scheduled runs: do nothing (journal monitor_skipped_outside_window, exit 0) unless Mon-Fri 09:40-15:40 ET
  *   --dry-run      everything except order submission, account-config changes and trading-state writes; stub engine
  *   --simulate-open (dry-run only) pretend the market is open with fresh quotes, to exercise approvals
  *   --offline      (dry-run only) use built-in fixture data instead of Alpaca
@@ -27,6 +28,8 @@
  *   --allow-loopback-for-test  permit a 127.0.0.1 bind for local checks (never in config or the launchd plist)
  * enforce-account  PAPER: set max_margin_multiplier=1 and no_shorting=true (safety-tightening only), then check
  */
+
+const {inTradingWindow, etClock} = require('./src/schedule-window');
 
 /* eslint-disable global-require */
 /**
@@ -93,7 +96,7 @@ async function main(argv) {
   const [cmd, ...rest] = argv;
   const positional = rest.filter(a => !a.startsWith('--'));
   const flags = new Set(rest.filter(a => a.startsWith('--')));
-  const known = new Set(['--dry-run', '--llm', '--simulate-open', '--offline', '--no-notify',
+  const known = new Set(['--in-window', '--dry-run', '--llm', '--simulate-open', '--offline', '--no-notify',
     '--allow-loopback-for-test']);
   for(const f of flags) {
     if(!known.has(f)) {
@@ -114,6 +117,19 @@ async function main(argv) {
   }
   if(flags.has('--allow-loopback-for-test')) {
     throw new Error('--allow-loopback-for-test is only for serve');
+  }
+  if(flags.has('--in-window')) {
+    if(cmd !== 'monitor') {
+      throw new Error('--in-window is only for monitor');
+    }
+    // Gate first: outside the window do nothing else (no lock, no network, no monitor run).
+    const now = new Date();
+    if(!inTradingWindow(now)) {
+      const {weekday, time} = etClock(now);
+      const {Journal: WindowJournal} = require('./src/journal'); // eslint-disable-line global-require
+      new WindowJournal({cycleId: 'cli-monitor-window'}).write('monitor_skipped_outside_window', {etWeekday: weekday, etTime: time});
+      return;
+    }
   }
   const mods = trading();
   const {applyPreset, readlineConfirm, Journal, resumeBuying, runMonitor, runWeeklyReview, runReport} = mods;
@@ -170,7 +186,7 @@ async function main(argv) {
     console.log(JSON.stringify({ok: res.ok, reasons: res.reasons, changed: res.changed}, null, 2));
     await check();
   } else {
-    console.log('usage: node agentic-trader/cli.js monitor [--dry-run [--simulate-open] [--offline]] [--no-notify] '
+    console.log('usage: node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify] '
       + '| review [--dry-run [--llm] [--offline]] [--no-notify] | report [--no-notify] | check | limits use <preset> '
       + '| resume | enforce-account | serve [--allow-loopback-for-test]');
     process.exitCode = 2;

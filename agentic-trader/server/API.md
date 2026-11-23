@@ -326,6 +326,7 @@ event name and its body is `Journal event <name>`. A test greps every producer (
 | `fill_pre_sleeve_ignored` | A fill from before the sleeve started. It isn't the trader's activity. |
 | `gate_approved` | Always followed by `order_submitted` (or `dry_run_not_submitted`). |
 | `monitor_start`, `review_start` | Run bookkeeping. |
+| `monitor_skipped_outside_window` | A scheduled monitor tick outside the 9:40-15:40 ET weekday window. Nothing ran. |
 | `monitor_end` | Run bookkeeping. The latest one feeds `overview.status.lastMonitorRun`. |
 | `review_error`, `review_no_output`, `review_malformed_output` | The `review_end` item carries the same error. |
 | `notify` | A push delivery record for an item that's already in the feed. |

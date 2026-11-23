@@ -577,6 +577,7 @@ const FILTERED_EVENTS = Object.freeze({
   fill_pre_sleeve_ignored: 'fill from before the sleeve started; not the trader\'s activity',
   gate_approved: 'always followed by `order_submitted` (or `dry_run_not_submitted`)',
   monitor_start: 'run bookkeeping',
+  monitor_skipped_outside_window: 'scheduled monitor tick outside the 9:40-15:40 ET weekday window; nothing ran',
   monitor_end: 'run bookkeeping; the latest one feeds the Overview status pill',
   review_start: 'run bookkeeping',
   review_error: 'the `review_end` item carries the same error',

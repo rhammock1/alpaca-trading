@@ -12,7 +12,7 @@ positions for days to weeks. Claude is called once a week, plus a few capped che
 | Job | When (ET) | Calls Claude? | What it does |
 |---|---|---|---|
 | `cli.js review` | Sunday 18:00 | Yes (deep, `effort: high`) | Gathers data, asks Claude for a plan, validates it in code, saves `state/plan.json`. Places no orders. Writes `reports/review-<date>.md` and a 3-line phone summary. |
-| `cli.js monitor` | Mon-Fri every 30 min from 9:45 to 15:15, plus 15:30 | Only on a trigger | Executes the plan in code through the gate and submits approved limit orders. May fire one capped check-in. |
+| `cli.js monitor` | every 30 min (launchd `StartInterval` 1800); `--in-window` skips outside Mon-Fri 9:40-15:40 ET | Only on a trigger | Executes the plan in code through the gate and submits approved limit orders. May fire one capped check-in. |
 | `cli.js report` | Mon-Fri 16:20 | No | `reports/<date>.md` plus a 3-line phone summary. |
 
 ```
@@ -178,10 +178,16 @@ and SPY's price then, for the benchmark).
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.monitor.plist
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.report.plist
     ```
-    Times are local; this Mac runs US Eastern. Review Sunday 18:00. Monitor Mon-Fri every 30 min from 9:45 to
-    15:15, plus 15:30. Report Mon-Fri 16:20. The plists pin the Volta node binary
+    Times are local; this Mac runs US Eastern. Review Sunday 18:00. Monitor runs every 30 minutes and skips
+    (journals `monitor_skipped_outside_window`) outside 9:40-15:40 ET on weekdays; market holidays are left to the gate. Report Mon-Fri 16:20. The plists pin the Volta node binary
     `~/.volta/tools/image/node/24.21.0/bin/node`; update them if Node changes. To unload:
     `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.monitor` (and `.review`, `.report`).
+    To reload the monitor after editing its plist:
+    ```sh
+    launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.monitor
+    cp agentic-trader/launchd/com.alpaca-trading.agentic-trader.monitor.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.monitor.plist
+    ```
 
 ## The sleeve
 
