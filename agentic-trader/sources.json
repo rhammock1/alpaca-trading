@@ -1,5 +1,14 @@
 {
-  "_comment": "Approved news/data domains Claude may cite for trade recommendations. Read-only (chmod 444); edit deliberately.",
+  "_comment": "Approved news/data domains Claude may cite for trade recommendations. Read-only (chmod 444); edit deliberately. Removed 2026-11-22: apnews.com, barrons.com, ft.com, marketwatch.com, reuters.com, wsj.com block Anthropic web search (API 400).",
   "version": 1,
-  "domains": ["sec.gov", "federalreserve.gov", "fred.stlouisfed.org", "bls.gov", "bea.gov", "treasury.gov", "reuters.com", "apnews.com", "bloomberg.com", "wsj.com", "ft.com", "barrons.com", "cnbc.com", "marketwatch.com"]
+  "domains": [
+    "sec.gov",
+    "federalreserve.gov",
+    "fred.stlouisfed.org",
+    "bls.gov",
+    "bea.gov",
+    "treasury.gov",
+    "bloomberg.com",
+    "cnbc.com"
+  ]
 }
