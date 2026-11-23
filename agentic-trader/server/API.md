@@ -328,6 +328,7 @@ event name and its body is `Journal event <name>`. A test greps every producer (
 | `monitor_start`, `review_start` | Run bookkeeping. |
 | `monitor_skipped_outside_window` | A scheduled monitor tick outside the 9:40-15:40 ET weekday window. Nothing ran. |
 | `report_skipped_schedule`, `review_skipped_schedule` | A scheduled report/review tick outside its window (report Mon-Fri 16:20-23:59 ET, review Sunday 18:00-23:59 ET) or already done today. Nothing ran. |
+| `review_scheduled_attempt` | Marker written before each scheduled review run (max 2 per ET day; later ticks journal `review_skipped_schedule` with reason `attempts_exhausted`). |
 | `monitor_end` | Run bookkeeping. The latest one feeds `overview.status.lastMonitorRun`. |
 | `review_error`, `review_no_output`, `review_malformed_output` | The `review_end` item carries the same error. |
 | `notify` | A push delivery record for an item that's already in the feed. |

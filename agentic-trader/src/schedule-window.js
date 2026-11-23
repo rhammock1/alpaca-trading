@@ -6,13 +6,15 @@
 const fs = require('fs');
 const path = require('path');
 const {ET_TZ, etDate} = require('./time');
-const {STATE_DIR, REPORT_DIR} = require('./paths');
+const {STATE_DIR, REPORT_DIR, LOG_DIR} = require('./paths');
+const {readJournal} = require('./journal');
 
 const WINDOW_START = '09:40';
 const WINDOW_END = '15:40';
 const REPORT_START = '16:20'; // Mon-Fri 16:20-23:59 ET
 const REVIEW_START = '18:00'; // Sunday 18:00-23:59 ET
 const DAY_END = '23:59';
+const MAX_SCHEDULED_REVIEW_ATTEMPTS = 2; // per ET day
 
 /**
  * @description Weekday (Mon..Sun) and zero-padded 24h HH:MM of an instant in New York time.
@@ -57,14 +59,18 @@ function reportDue(date, reportExists) {
  * @description Whether the scheduled weekly review should run now (Sunday only).
  * @param {Date} date
  * @param {boolean} alreadyReviewed A non-dry review already saved a plan today (ET).
+ * @param {number} [attempts] Scheduled attempts already started today (ET); capped at MAX_SCHEDULED_REVIEW_ATTEMPTS.
  * @returns {{due: boolean, reason?: string}}
  */
-function reviewDue(date, alreadyReviewed) {
+function reviewDue(date, alreadyReviewed, attempts = 0) {
   const {weekday, time} = etClock(date);
   if(weekday !== 'Sun' || time < REVIEW_START || time > DAY_END) {
     return {due: false, reason: 'outside_window'};
   }
-  return alreadyReviewed ? {due: false, reason: 'already_done'} : {due: true};
+  if(alreadyReviewed) {
+    return {due: false, reason: 'already_done'};
+  }
+  return attempts >= MAX_SCHEDULED_REVIEW_ATTEMPTS ? {due: false, reason: 'attempts_exhausted'} : {due: true};
 }
 
 /**
@@ -94,6 +100,17 @@ function reviewedToday(date = new Date(), stateDir = STATE_DIR) {
   }
 }
 
+/**
+ * @description Number of `review_scheduled_attempt` markers in today's (ET) journal. cli.js writes one just before
+ * each scheduled review starts, so the count survives crashes mid-review.
+ * @param {Date} [date]
+ * @param {string} [logDir]
+ * @returns {number}
+ */
+function scheduledReviewAttempts(date = new Date(), logDir = LOG_DIR) {
+  return readJournal(etDate(date), logDir).filter(r => r.event === 'review_scheduled_attempt').length;
+}
+
 module.exports = {
   inTradingWindow,
   etClock,
@@ -101,6 +118,8 @@ module.exports = {
   reviewDue,
   reportExistsToday,
   reviewedToday,
+  scheduledReviewAttempts,
+  MAX_SCHEDULED_REVIEW_ATTEMPTS,
   WINDOW_START,
   WINDOW_END,
   REPORT_START,

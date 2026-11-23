@@ -12,6 +12,8 @@ const {
   REVIEW_START,
   reportExistsToday,
   reviewedToday,
+  scheduledReviewAttempts,
+  MAX_SCHEDULED_REVIEW_ATTEMPTS,
 } = require('../src/schedule-window');
 
 // 2026-11-23 is a Monday (EST, UTC-5). 2026-07-?? summer tests use EDT (UTC-4).
@@ -106,4 +108,27 @@ test('reportExistsToday / reviewedToday read files in ET date terms', () => {
   assert.equal(reviewedToday(now, dir), true);
   // 2026-11-23T03:00Z is still Sunday 22:00 ET
   assert.equal(reviewedToday(new Date('2026-11-23T03:00:00Z'), dir), true);
+});
+
+test('reviewDue caps scheduled attempts at 2 per day', () => {
+  const sun = est('19:00', '2026-11-22');
+  assert.equal(MAX_SCHEDULED_REVIEW_ATTEMPTS, 2);
+  assert.deepEqual(reviewDue(sun, false, 0), {due: true});
+  assert.deepEqual(reviewDue(sun, false, 1), {due: true});
+  assert.deepEqual(reviewDue(sun, false, 2), {due: false, reason: 'attempts_exhausted'});
+  assert.deepEqual(reviewDue(sun, true, 5), {due: false, reason: 'already_done'});
+  assert.equal(reviewDue(est('17:00', '2026-11-22'), false, 9).reason, 'outside_window');
+});
+
+test('scheduledReviewAttempts counts today\'s review_scheduled_attempt markers only', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'swj-'));
+  const now = new Date('2026-11-22T23:30:00Z');
+  assert.equal(scheduledReviewAttempts(now, dir), 0);
+  const lines = [
+    {event: 'review_scheduled_attempt'}, {event: 'review_start'}, {event: 'review_scheduled_attempt'},
+    {event: 'review_skipped_schedule'},
+  ].map(r => JSON.stringify(r)).join('\n');
+  fs.writeFileSync(path.join(dir, '2026-11-22.jsonl'), `${lines}\nnot json\n`);
+  fs.writeFileSync(path.join(dir, '2026-11-15.jsonl'), `${JSON.stringify({event: 'review_scheduled_attempt'})}\n`);
+  assert.equal(scheduledReviewAttempts(now, dir), 2);
 });

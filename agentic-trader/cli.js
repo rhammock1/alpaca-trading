@@ -31,7 +31,9 @@
  * enforce-account  PAPER: set max_margin_multiplier=1 and no_shorting=true (safety-tightening only), then check
  */
 
-const {inTradingWindow, etClock, reportDue, reviewDue, reportExistsToday, reviewedToday} = require('./src/schedule-window');
+const {
+  inTradingWindow, etClock, reportDue, reviewDue, reportExistsToday, reviewedToday, scheduledReviewAttempts,
+} = require('./src/schedule-window');
 
 /* eslint-disable global-require */
 /**
@@ -139,12 +141,17 @@ async function main(argv) {
     }
     // Gate first: nothing else (trading modules, lock, network) is touched unless the job is due.
     const now = new Date();
-    const verdict = cmd === 'report' ? reportDue(now, reportExistsToday(now)) : reviewDue(now, reviewedToday(now));
+    const verdict = cmd === 'report' ? reportDue(now, reportExistsToday(now)) : reviewDue(now, reviewedToday(now), scheduledReviewAttempts(now));
     if(!verdict.due) {
       const {weekday, time} = etClock(now);
       const {Journal: GateJournal} = require('./src/journal'); // eslint-disable-line global-require
       new GateJournal({cycleId: `cli-${cmd}-schedule`}).write(`${cmd}_skipped_schedule`, {reason: verdict.reason, etWeekday: weekday, etTime: time});
       return;
+    }
+    if(cmd === 'review') {
+      // Marker before the run (and before any lock/trading module) so crashed attempts still count toward the cap.
+      const {Journal: GateJournal} = require('./src/journal'); // eslint-disable-line global-require
+      new GateJournal({cycleId: 'cli-review-schedule'}).write('review_scheduled_attempt', {attempt: scheduledReviewAttempts(now) + 1});
     }
   }
   const mods = trading();
