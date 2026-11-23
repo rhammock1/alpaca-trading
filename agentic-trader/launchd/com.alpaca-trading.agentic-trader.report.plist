@@ -18,6 +18,7 @@
 		<string>/Users/smokeybear/.volta/tools/image/node/24.21.0/bin/node</string>
 		<string>/Users/smokeybear/side_projects/alpaca-trading/agentic-trader/cli.js</string>
 		<string>report</string>
+		<string>--scheduled</string>
 	</array>
 	<key>RunAtLoad</key>
 	<false/>
@@ -25,49 +26,8 @@
 	<string>/Users/smokeybear/side_projects/alpaca-trading/agentic-trader/logs/launchd-report.err.log</string>
 	<key>StandardOutPath</key>
 	<string>/Users/smokeybear/side_projects/alpaca-trading/agentic-trader/logs/launchd-report.out.log</string>
-	<key>StartCalendarInterval</key>
-	<array>
-		<dict>
-			<key>Hour</key>
-			<integer>16</integer>
-			<key>Minute</key>
-			<integer>20</integer>
-			<key>Weekday</key>
-			<integer>1</integer>
-		</dict>
-		<dict>
-			<key>Hour</key>
-			<integer>16</integer>
-			<key>Minute</key>
-			<integer>20</integer>
-			<key>Weekday</key>
-			<integer>2</integer>
-		</dict>
-		<dict>
-			<key>Hour</key>
-			<integer>16</integer>
-			<key>Minute</key>
-			<integer>20</integer>
-			<key>Weekday</key>
-			<integer>3</integer>
-		</dict>
-		<dict>
-			<key>Hour</key>
-			<integer>16</integer>
-			<key>Minute</key>
-			<integer>20</integer>
-			<key>Weekday</key>
-			<integer>4</integer>
-		</dict>
-		<dict>
-			<key>Hour</key>
-			<integer>16</integer>
-			<key>Minute</key>
-			<integer>20</integer>
-			<key>Weekday</key>
-			<integer>5</integer>
-		</dict>
-	</array>
+	<key>StartInterval</key>
+	<integer>1800</integer>
 	<key>WorkingDirectory</key>
 	<string>/Users/smokeybear/side_projects/alpaca-trading</string>
 </dict>

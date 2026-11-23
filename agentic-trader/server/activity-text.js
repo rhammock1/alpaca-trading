@@ -578,6 +578,8 @@ const FILTERED_EVENTS = Object.freeze({
   gate_approved: 'always followed by `order_submitted` (or `dry_run_not_submitted`)',
   monitor_start: 'run bookkeeping',
   monitor_skipped_outside_window: 'scheduled monitor tick outside the 9:40-15:40 ET weekday window; nothing ran',
+  report_skipped_schedule: 'scheduled report tick outside Mon-Fri 16:20-23:59 ET, or already written today; nothing ran',
+  review_skipped_schedule: 'scheduled review tick outside Sunday 18:00-23:59 ET, or plan already saved today; nothing ran',
   monitor_end: 'run bookkeeping; the latest one feeds the Overview status pill',
   review_start: 'run bookkeeping',
   review_error: 'the `review_end` item carries the same error',
