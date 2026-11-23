@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {DecisionEngine, StubDecisionEngine, PLAN_SCHEMA} = require('../decision-engine');
+const {DecisionEngine, StubDecisionEngine, PLAN_SCHEMA, PLAN_SYSTEM_PROMPT} = require('../decision-engine');
 const {SpendTracker, costOf, worstCaseCost, WEB_SEARCH_USD_PER_REQUEST} = require('../src/spend');
 const {loadSources} = require('../src/sources');
 
@@ -503,4 +503,9 @@ test('stub review never proposes a buy of a held symbol', async () => {
   const res = await new StubDecisionEngine().review(ctx);
   const buys = res.output.actions.filter(a => a.action === 'buy');
   assert.deepEqual(buys.map(a => a.symbol), ['AAA', 'BBB', 'CCC']);
+});
+
+test('system prompt tells Claude how to treat ownerGuidance', () => {
+  assert.match(PLAN_SYSTEM_PROMPT, /ownerGuidance/);
+  assert.match(PLAN_SYSTEM_PROMPT, /risk gate still decides/);
 });

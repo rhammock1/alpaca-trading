@@ -1,0 +1,333 @@
+# Agentic swing trader (PAPER ONLY)
+
+Claude writes a weekly plan. Plain code executes it. A deterministic risk gate decides every order. Only
+gate-approved limit orders reach Alpaca's **paper** API. Live trading is not implemented (see
+[Path to live](#path-to-live)).
+
+The trader acts on a **$1,000 sleeve** of the paper account (see [The sleeve](#the-sleeve)), holding a handful of
+positions for days to weeks. Claude is called once a week, plus a few capped check-ins when a trigger fires.
+
+## Architecture
+
+| Job | When (ET) | Calls Claude? | What it does |
+|---|---|---|---|
+| `cli.js review` | Sunday 18:00 | Yes (deep, `effort: high`) | Gathers data, asks Claude for a plan, validates it in code, saves `state/plan.json`. Places no orders. Writes `reports/review-<date>.md` and a 3-line phone summary. |
+| `cli.js monitor` | Mon-Fri every 30 min from 9:45 to 15:15, plus 15:30 | Only on a trigger | Executes the plan in code through the gate and submits approved limit orders. May fire one capped check-in. |
+| `cli.js report` | Mon-Fri 16:20 | No | `reports/<date>.md` plus a 3-line phone summary. |
+
+```
+cli.js monitor
+  1. lock               state/cycle.lock (O_EXCL); one review/monitor run at a time
+  2. risk-limits.json   load; refuse if writable, unknown keys, above hard caps, or live flag set
+     sources.json       load; refuse if writable
+  3. KILL_SWITCH        if the file exists: stop before any network call
+  4. credentials        Alpaca paper keys (.env); Anthropic key from the macOS Keychain
+                        no Anthropic key => code-only entries and exits still run, check-ins are skipped
+  5. account guard      PATCH /v2/account/configurations -> max_margin_multiplier=1, no_shorting=true
+  6. snapshot (code)    clock, account, positions, open orders, fills, assets, quotes
+  7. ledger             fills -> state/cost-basis.json; realized P&L; loss alerts and re-buy cooldowns
+  8. plan execution     state/plan.json -> intents: entries (price at or under limitPriceMax),
+                        stop / target / review_by exits, trims
+  9. triggers           code-only: -8% from entry, -5% on the day, new EDGAR 8-K/10-Q/10-K, earnings
+                        within 2 trading days, review_by reached, entry price reached with fresh news
+ 10. check-in (maybe)   narrow Claude call about the triggering symbols; its plan changes are validated
+ 11. FRESH snapshot     re-read, then
+ 12. risk gate          evaluate() in src/risk-gate.js: pure function of (intents, snapshot, frozen limits)
+ 13. paper broker       submits only gate-approved objects (WeakSet token): limit / day / regular hours
+ 14. journal            logs/<ET-date>.jsonl
+```
+
+Exits are executed by code from the stops and targets Claude chose in advance. A price can gap through a stop
+between monitor runs or overnight; the sell happens at the next run. Sells still pass the gate (held shares
+only, no same-day sells).
+
+### What the gate allows
+- **Buy**: an eligible (not OTC, not leveraged/inverse, enough dollar volume and price, not on the denylist),
+  active, tradable US equity or ETF; limit order only; regular hours, not within
+  `noNewOrdersMinutesBeforeClose` of the close. Quantity is fractional (4 decimals) only when
+  `allowFractional` is on and the asset is fractionable, otherwise whole shares. Position size is scaled by
+  the plan's confidence, and a buy needs at least `minConfidenceForBuy`. Paid only from **estimated settled
+  cash**: `min(cash − open-buy notional, buying_power, non_marginable_buying_power) − sell proceeds from the
+  last `unsettledLookbackDays` − pending transfers out − `cashReserveUsd`, reduced cumulatively across a batch.
+  Limits on the notional per order, minimum order size, total deployed capital, open positions, new buys per
+  week, orders per day and intents per run all apply. A symbol sold at a loss is blocked from re-buying for
+  `lossRebuyCooldownDays`.
+- **Sell**: only a symbol held long, at most `min(qty, qty_available)`, and not a symbol bought today (no day
+  trades). No eligibility or confidence check: a held position can always be exited.
+
+### What it rejects
+Shorting, options, crypto, margin, notional orders, market orders (Claude cannot set an order type; the broker
+always sends `limit`), extended hours, unknown or extra fields, non-numeric or out-of-range values, malformed
+output, stale data, unknown state, duplicate symbols and symbols with an open order. Unknown state fails closed
+(for example an unknown kill-switch state counts as on).
+
+Halts come in two kinds. A **full halt** (kill switch, failed account checks, stale snapshot, market closed,
+settled cash or positions unknown) stops everything. A **buy halt** (daily loss limit, sticky
+`state/halt-<date>.json`, drawdown halt, unknown day P&L) rejects buys but lets sells and exits continue.
+The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-water mark and stays until you run
+`resume`.
+
+### Why Claude has no path around the gate
+- Claude gets no tools that touch the broker. Its output is JSON parsed as untrusted data: every field is
+  checked in `src/plan.js` with no coercion, and sources are grounded against the data code supplied and the
+  domains in `sources.json`. Nothing it outputs is executed or written to the limits file.
+- Plans become **intents** in code, and intents only reach the broker through `evaluate()`.
+- Limits live in `risk-limits.json`. The path is hardcoded in `src/paths.js`, the parsed object is deep-frozen,
+  and `src/limits.js` holds hard caps that override it. The file must be mode 444. That only guards against
+  **accidental** writes: the agent runs as the file's owner and could chmod it back. Making the file
+  root-owned is a **requirement before live**. `sources.json` has the same protection.
+- Only one run at a time: `state/cycle.lock` is created with O_EXCL. A lock whose pid is alive is never
+  broken; a lock with a dead pid, or with no readable pid and over 15 minutes old, is. If a hung process
+  leaves it, delete `state/cycle.lock` by hand. The daily report flags a held or old lock.
+- `PaperBroker` can make two writes only: `POST /v2/orders` with a gate-approved object, and a PATCH to the
+  account configuration that can only tighten it. The trading URL is the constant
+  `https://paper-api.alpaca.markets`, and keys starting with `AK` (live) are refused.
+
+## Files
+
+| Path | Purpose |
+|---|---|
+| `cli.js` | `monitor`, `review`, `report`, `check`, `limits use`, `resume`, `enforce-account`, `serve` (`cycle` is retired and exits 2) |
+| `risk-limits.json` | all risk limits (chmod 444) |
+| `limit-presets/` | `conservative`, `standard`, `aggressive`; applied with `limits use` |
+| `sources.json` | approved domains Claude may cite and search (chmod 444) |
+| `config.json` | non-safety settings: model, effort, token limits, spend cap, check-in caps, trigger thresholds, universe size, notify paths |
+| `src/risk-gate.js`, `src/eligibility.js` | the gate and the security eligibility rules |
+| `src/limits.js`, `src/limits-cli.js` | limits loading, validation, hard caps; `limits use` and `resume` |
+| `src/account-guard.js`, `src/broker.js` | account config enforcement and settled-cash estimate; paper-only Alpaca client |
+| `src/monitor.js`, `src/executor.js`, `src/triggers.js` | monitor run, plan to intents, trigger detection and check-ins |
+| `src/review.js`, `src/plan.js`, `src/grounding.js`, `src/universe.js`, `src/features.js` | weekly review, plan validation and storage, source grounding, candidate selection, indicators |
+| `src/ledger.js` | fills to cost basis, realized P&L, loss alerts, cooldowns, high-water mark |
+| `src/cycle.js`, `src/lock.js` | snapshot building and order submission helpers; exclusive lock |
+| `decision-engine.js`, `data-sources/` | Claude calls (and the offline stub engine); EDGAR, FRED and news clients |
+| `src/spend.js` | Anthropic usage to USD (tokens and web-search fees), monthly cap |
+| `src/report.js`, `src/notify.js` | daily report and phone summary |
+| `src/journal.js` | JSONL journal with secret redaction |
+| `server/` | read-only app server for the Swing Trader iPhone app (`cli.js serve`); contract in `server/API.md` |
+| `launchd/*.plist` | `review`, `monitor` and `report` schedules, and the `app-server` job (never auto-loaded) |
+| `legacy-original/` | pre-change copies of every existing file this work rewrote or edited |
+| `test/` | `npm run agent:test` |
+| `logs/`, `state/`, `reports/` | runtime output (gitignored) |
+
+Key state files: `state/plan.json` (the plan), `state/cost-basis.json` (per-symbol quantity and average
+cost), `state/anthropic-usage-<YYYY-MM>.json` (spend), `state/checkins-<ISO week>.json` (check-in counts),
+`state/halt-<date>.json` and the drawdown halt and high-water-mark files, `state/baseline.json` (the sleeve's start
+and SPY's price then, for the benchmark).
+
+## Setup
+
+1. `npm install`, then create your config and edit its `notify.paths` to point at your `notify` CLI:
+   ```sh
+   cp agentic-trader/config.example.json agentic-trader/config.json
+   ```
+2. **No reset needed: the trader uses a $1,000 sleeve of the paper account.** The first non-dry `monitor`,
+   `review` or `report` run reconciles fills and starts the sleeve (`state/cost-basis.json` records its start
+   date and $1,000 starting capital, from `risk-limits.json` `sleeveStartingCapitalUsd`). Until then, buys fail
+   closed with "sleeve not started", including in dry runs on a fresh state directory. If
+   `state/equity-hwm.json` ever holds an account-sized value (for example from an older build that measured the
+   whole account), run `npm run agent:resume` before trading so the high-water mark restarts on the sleeve.
+   An older `state/baseline.json` that holds the account's equity is replaced by the sleeve's on the next report
+   (the old one is kept as `state/baseline.account-<date>.json`).
+
+   **Why the paper account isn't reset:** Alpaca only lets you delete the paper account and create a new one
+   (new keys, a fresh balance of your choosing), and the old paper history goes with it. A $1,000 sleeve
+   avoids that churn and keeps the history; the cost is that the trader must never see or use the rest of the
+   account's money, which the code enforces (see [The sleeve](#the-sleeve)). If you do recreate the account
+   later, delete `state/equity-hwm.json`, `state/baseline.json`, `state/drawdown-halt.json` and
+   `state/cost-basis.json` (whichever exist), update the keys in `.env`, and run `npm run agent:resume`.
+3. **Lower the paper account's options level to 0** in the dashboard. The configurations API has no field for
+   it, and the gate rejects options regardless.
+4. Alpaca **paper** keys go in the project `.env` as `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`.
+5. Anthropic key, stored in the login Keychain only. Don't export it or put it in a shell rc file:
+   ```sh
+   security add-generic-password -U -a "$USER" -s anthropic-api-key -w
+   ```
+   (`-w` with no value prompts for it, so the key never lands in shell history.) Without the key, the monitor
+   still runs code-only entries and exits, but never checks in; the review degrades to a dry run (no plan saved).
+6. Add two more lines to `.env`:
+   ```
+   FRED_API_KEY=<free key from fred.stlouisfed.org>
+   SEC_USER_AGENT=Your Name you@example.com
+   ```
+   `SEC_USER_AGENT` is the "Name email" string SEC EDGAR requires. Without them the review and monitor skip
+   FRED and EDGAR (journaled as `fred_skipped` / `edgar_skipped`).
+7. Phone notifications go through the separate `notify` project (default paths are in `config.json`
+   `notify.paths`). Run `notify --init`, set `IMESSAGE_HANDLE` as that tool describes, then `notify --check`
+   and send a test message. Without it, notifications are skipped, never an error.
+8. Review `sources.json` and the `standard` limits (`risk-limits.json`). To change sources:
+   ```sh
+   chmod 644 agentic-trader/sources.json   # edit, then
+   chmod 444 agentic-trader/sources.json
+   ```
+   The sha256 of both files is journaled on every run.
+9. `npm run agent:check` (read-only health check), then `node agentic-trader/cli.js enforce-account` to set
+   multiplier 1 and no shorting.
+10. Dry runs, in this order:
+    - `npm run agent:test`
+    - `npm run agent:review:dry` (validates a plan, saves nothing; add `-- --llm` for a real Claude call,
+      `-- --offline` for fixture data)
+    - `npm run agent:monitor:dry` (`--dry-run --simulate-open`: everything except submitting orders, with the
+      market treated as open)
+    - during market hours, once a plan exists: `npm run agent:monitor`, then check `logs/<date>.jsonl` and the
+      Alpaca paper dashboard. Confirm that a fractional limit order actually fills.
+    - `npm run agent:report -- --no-notify`
+11. Scheduling, only once the dry runs look right. The plists are not loaded for you:
+    ```sh
+    cp agentic-trader/launchd/*.plist ~/Library/LaunchAgents/
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.review.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.monitor.plist
+    launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.report.plist
+    ```
+    Times are local; this Mac runs US Eastern. Review Sunday 18:00. Monitor Mon-Fri every 30 min from 9:45 to
+    15:15, plus 15:30. Report Mon-Fri 16:20. The plists pin the Volta node binary
+    `~/.volta/tools/image/node/24.21.0/bin/node`; update them if Node changes. To unload:
+    `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.monitor` (and `.review`, `.report`).
+
+## The sleeve
+
+The paper account holds about $418k, but the trader behaves as if it had a $1,000 account of its own. The sleeve
+is computed from the cost-basis ledger and the broker's positions and open orders, never from account equity:
+
+- **Cash** = starting capital + realized P&L - cost of held positions - open buy orders. **Equity** = cash +
+  open buys + market value of positions.
+- Buys are capped by sleeve cash (and by settled cash, whichever is lower), by the $1,000 deployment budget
+  and by the other gate limits. The drawdown halt measures sleeve equity.
+- If the sleeve can't be computed (a position with no cost basis, a corrupt ledger, an unknown realized P&L),
+  it is "unknown": every buy is rejected and the daily report shows `Sleeve: unknown (<reason>)` under Halts and
+  alerts. Sells still work.
+- Claude's contexts carry the sleeve's equity, available cash and starting capital, never the account's.
+- The daily report's Performance section shows the sleeve against SPY since its start date, plus a separate
+  line for the paper account ("not the trader's money"). `state/baseline.json` is the sleeve's start: its date,
+  $1,000, and SPY's close that day (`spyPriceApprox: true` until that close is available).
+- The sleeve starts on the first paper (non-dry) run. On that run, fills dated before the start day are marked
+  as seen and journaled as `fill_pre_sleeve_ignored`; they never touch the ledger, P&L or cooldowns.
+- `sleeveStartingCapitalUsd` is read only when the sleeve starts. Changing it afterwards has no effect on the
+  stored sleeve (`sleeve.startingCapitalUsd` in `state/cost-basis.json`).
+
+### Repairing an unknown sleeve
+
+1. **Read the reason.** The daily report shows `Sleeve: unknown (<reason>)` under Halts and alerts and in
+   Performance. The journal (`logs/<date>.jsonl`) has the matching event: `cost_basis_unknown` (a sell with no
+   cost basis), `sell_exceeds_book` (a sell larger than the ledger's quantity), or the reason names a position
+   with no or a mismatched cost-basis entry.
+2. **Stop everything that writes state.** `touch agentic-trader/KILL_SWITCH` stops the monitor and the review,
+   but not the daily report, which also reconciles the ledger. Unload all three schedules with
+   `launchctl bootout` (see Setup) and make sure no `state/cycle.lock` is present before editing.
+3. **Back up the file** before editing:
+   `cp agentic-trader/state/cost-basis.json agentic-trader/state/cost-basis.json.bak-$(date +%Y%m%d-%H%M%S)`.
+4. **Edit `state/cost-basis.json`** (valid JSON; leave `applied`, `invalid` and `pendingCooldowns` alone):
+   - `book`: one entry per held symbol, `{"SYMBOL": {"qty": <number>, "avgCost": <number>}}`, with `qty` equal to
+     the broker position's qty. Remove entries for symbols no longer held.
+   - `sleeve.realizedPnlUsd`: add the realized P&L the ledger missed (a number, dollars).
+   - `sleeve.realizedUnknown`: set to `false` once the P&L above is right. It never clears by itself.
+5. **Check and restart**: run `npm run agent:report` (the sleeve should read as known), then remove
+   `KILL_SWITCH` and bootstrap the schedules again.
+
+## Operating
+
+- **Kill switch**: `touch agentic-trader/KILL_SWITCH` stops the monitor and the review before any network call.
+  Remove the file to resume. Open orders are left alone; cancel them in the Alpaca dashboard if needed.
+- **Changing limits**: `npm run agent:limits -- <conservative|standard|aggressive>` (same as
+  `node agentic-trader/cli.js limits use <preset>`). It works only at an interactive terminal, asks you to type
+  the preset name, and replaces `risk-limits.json` with the preset (chmod 444). The change is journaled.
+  Editing by hand still works: `chmod 644`, edit, `chmod 444`.
+- **Resume after a halt**: the drawdown halt keeps buying off until `npm run agent:resume`
+  (`cli.js resume`), which clears the halt and resets the equity high-water mark (to the sleeve's equity). Review what happened first.
+  The daily-loss halt clears itself the next ET day.
+- **Spend**: `config.json` `llm.monthlySpendCapUsd` is $50 a month, tracked in
+  `state/anthropic-usage-<YYYY-MM>.json` (tokens and web-search fees). Every call is pre-checked against its
+  worst-case cost. When the cap is near, check-ins stop first; code-executed exits keep running. Server-side
+  refusal fallbacks are on (`llm.useServerSideFallbacks`).
+- **Check-ins and triggers**: at most `checkIns.maxPerDay` (2) and `checkIns.maxPerWeek` (6) check-ins. Each
+  trigger (type and symbol, or filing) fires at most once per ET day. Over the cap, the trigger is journaled
+  (`checkin_deferred`, `trigger_suppressed`) and left for the next weekly review. Thresholds are in
+  `config.json` `triggers`.
+- **Alerts**: every realized loss, a drawdown or daily-loss halt, an unreadable fill, a missing Anthropic key
+  and suspected bad ticks go to the phone immediately. The weekly review sends 3 lines, and the daily report
+  sends 3 lines (day P&L and losses first). The full text is in `reports/`. Every alert is redacted (keys,
+  tokens and the SEC User-Agent never reach the phone or the journal). Also:
+  - Sent every time: a failed sell order (`Trader: stop sell of MSFT failed: ...`, also for target, exit and
+    trim), and each sale whose cost basis is unknown (`Trader: sold MSFT with unknown cost basis — check the
+    dashboard for P&L`, once per fill).
+  - Once per ET day (deduped in `state/alerts-<date>.json`): a monitor or review run that stopped trading
+    (`Trader: monitor stopped: ...` / `Trader: weekly review stopped: ...` for missing credentials, a failed
+    account-config check, a failed snapshot or pre-gate snapshot, or a `risk-limits.json` / `sources.json` that
+    is writable or invalid), no plan (`Trader: no plan ...`), a run skipped because `state/cycle.lock` is held,
+    a failed fill reconcile (monitor, review or report), a failed check-in, an unreadable equity high-water mark
+    (`Trader: equity high-water mark unreadable — buys halted; run resume after checking`), a held symbol with
+    no stop or target in the plan (`Trader: MSFT has no stop/target in the plan`), and a stop or target that
+    could not be sent because an order is already resting on the symbol (the trader never cancels orders;
+    cancel it in the dashboard).
+  - A failed daily report sends `Daily report failed: ...` and the command exits non-zero.
+  Dry runs journal these as `alert_dry_run` instead of sending them.
+- **Exit pricing and order cap**: stop and target sells are both limit orders at the quote less
+  `maxLimitDeviationPct`, so they fill rather than rest. Sells are exempt from `maxOrdersPerDay` (they still
+  count toward it, so later buys can hit the cap).
+- **Stops survive holds and trims**: a `hold` with no `exit_plan`, or a `trim`, keeps the previous stop and
+  target for that symbol (a trim can also set its own). The report takes `state/cycle.lock` while it reconciles
+  fills; if the lock is held it skips the reconcile (journaled `reconcile_skipped_locked`) and still renders.
+- **Spend file**: an unreadable `state/anthropic-usage-<YYYY-MM>.json` counts as the cap reached (no Claude
+  calls) until you repair it (deleting it resets the month's tally to $0); it is journaled as
+  `spend_file_unreadable`.
+- **Daily report** (`reports/<date>.md`): positions with losers first (quantity, average cost, price,
+  unrealized P&L, stop, target, thesis, review_by), realized P&L, orders and top rejection reasons, plan
+  status, check-ins, halts and alerts, spend, and the benchmark against SPY since the first report. Symbols
+  whose cost basis is unknown (for example a position that predates the ledger) are flagged; selling them
+  realizes no P&L until the basis is known.
+- **PDT note**: Alpaca's paper account API no longer returns `pattern_day_trader` or `daytrade_count`. The
+  guard refuses on an explicit flag, and when the field is absent it proceeds only if `blockSameDaySells` is
+  true, so the agent can never make a day trade.
+
+## App server
+
+`node agentic-trader/cli.js serve` is a read-only JSON API for the Swing Trader iPhone app (`ios/SwingTrader/`). It
+shows the sleeve, holdings, plan and activity, plus bars and quotes from Alpaca market data. The contract is
+[`server/API.md`](server/API.md); the full phone and Apple-side setup is in
+[`ios/SwingTrader/README.md`](../ios/SwingTrader/README.md).
+
+- **Read-only.** Its module graph never loads `src/broker.js`, and it never places orders, changes limits, edits the
+  plan or ledger, or takes `state/cycle.lock`. Its only write is the APNs devices file that `notify` reads
+  (`~/.config/notify/apns-devices.json`), when the phone registers for push.
+- **Network.** It binds only to `server.bindAddress` (the Mac's WireGuard IP) and `server.port` (default 8787) from
+  `config.json`, and refuses `0.0.0.0`, `::` and loopback. If the address isn't up yet, it logs and retries every
+  30 s. Plain HTTP; WireGuard encrypts the traffic.
+- **Auth.** Every request except `GET /v1/health` needs `Authorization: Bearer <token>`. The token (at least 32
+  characters) lives in the Keychain service `trader-app-token`; the server refuses to start without it:
+  ```sh
+  openssl rand -hex 32 | pbcopy
+  security add-generic-password -U -a "$USER" -s trader-app-token -w   # -w last: prompts; paste twice
+  ```
+- **Running it.** Set `server.bindAddress` in `config.json`, then load the plist (it isn't loaded for you):
+  ```sh
+  cp agentic-trader/launchd/com.alpaca-trading.agentic-trader.app-server.plist ~/Library/LaunchAgents/
+  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.app-server.plist
+  ```
+  It starts at login and restarts if it exits. Check it with `curl http://<WireGuard IP>:8787/v1/health`. Startup
+  refusals go to `logs/launchd-app-server.err.log`; the server's own events go to `logs/app-server/`. To stop it:
+  `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.app-server`.
+- **Push.** The trader's alerts reach the phone through `notify`'s `apns` channel, first in
+  `NOTIFY_CHANNELS="apns imessage ntfy"` with `NOTIFY_MODE=fallback`, so iMessage fires only if push fails. The
+  APNs key lives in the Keychain service `apns-auth-key`. `npm run agent:test` covers the server.
+
+## Path to live
+
+Not implemented, deliberately. Before even writing that code, all of the following should be true:
+
+1. Weeks of paper journals reviewed: the gate rejection mix makes sense, there are no `order_error`
+   surprises, realized losses and stops behaved as planned, and the daily reports beat or knowingly trail SPY.
+2. An external review of `src/risk-gate.js`, `src/broker.js` and `src/account-guard.js`.
+3. `risk-limits.json` and `sources.json` owned by root (`sudo chown root:wheel`, mode 444), so the agent user
+   cannot chmod them back.
+4. A **live** brokerage account that is a **cash account** (not margin), funded with **$1,000** (the size
+   this system is designed and tuned for), so the broker itself cannot extend credit. Options and shorting
+   disabled at the broker, and no other strategies trading it.
+5. **Fractional limit orders verified on the live account.** Fractional support, order types and
+   time-in-force rules were confirmed on paper only; place and fill a small fractional day limit order live
+   before trusting the sizing.
+6. The live gate must use **broker-reported settled cash**, not the estimate in `src/account-guard.js`, and
+   verify that unsettled funds are never spent.
+7. Code that requires all three of: `liveTrading.enabled: true` plus `mode: "live"` in the root-owned limits
+   file; a separate live key in its own Keychain item (never in `.env`); and an interactive typed confirmation
+   at the start of each session. The live jobs would not be schedulable without it.
+8. The retired strategies (`index.js` programs 1-4, which used market orders and shorting) are removed before
+   any live key exists on this machine.

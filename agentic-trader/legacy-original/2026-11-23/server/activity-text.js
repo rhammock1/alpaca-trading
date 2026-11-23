@@ -1,0 +1,639 @@
+/*
+ * Journal events -> plain-English Activity items ({kind, title, body}). Pure: no I/O.
+ *
+ * Every event name the trader writes is either in EVENT_TEXT (shown; a mapper may still return null for a record that
+ * another item already covers) or in FILTERED_EVENTS (never shown, with the reason; also listed in server/API.md).
+ * Anything else is shown as an `info` item titled with the raw event name, so a new event is never dropped silently.
+ * test/server-state.test.js greps the producers and fails when a new event name is in neither table.
+ */
+
+const {num} = require('../src/sleeve');
+
+const KINDS = Object.freeze(['order', 'alert', 'checkin', 'rejected', 'info']);
+const MINUS = '−';
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+/**
+ * @description "$1,234.56" for a finite number (absolute value), "$?" otherwise.
+ * @param {*} v
+ * @returns {string}
+ */
+function usd(v) {
+  const n = num(v);
+  if(!Number.isFinite(n)) {
+    return '$?';
+  }
+  return `$${Math.abs(n).toLocaleString('en-US', {minimumFractionDigits: 2, maximumFractionDigits: 2})}`;
+}
+
+/**
+ * @description "+$1.00" / "−$1.00".
+ * @param {*} v
+ * @returns {string}
+ */
+function signedUsd(v) {
+  const n = num(v);
+  if(!Number.isFinite(n)) {
+    return '$?';
+  }
+  return `${n < 0 ? MINUS : '+'}${usd(n)}`;
+}
+
+/**
+ * @description "+1.2%" / "−7.0%" from a value already in percent.
+ * @param {*} v
+ * @returns {string}
+ */
+function signedPct(v) {
+  const n = num(v);
+  if(!Number.isFinite(n)) {
+    return '?%';
+  }
+  return `${n < 0 ? MINUS : '+'}${Math.abs(n).toFixed(1)}%`;
+}
+
+/**
+ * @description Share quantity with up to 4 decimals, trailing zeros trimmed.
+ * @param {*} v
+ * @returns {string}
+ */
+function shares(v) {
+  const n = num(v);
+  return Number.isFinite(n) ? String(Number(n.toFixed(4))) : '?';
+}
+
+/**
+ * @description "Jan 2" for YYYY-MM-DD; the input itself otherwise.
+ * @param {*} day
+ * @returns {string}
+ */
+function shortDate(day) {
+  const m = typeof day === 'string' ? /^(\d{4})-(\d{2})-(\d{2})/.exec(day) : null;
+  return m ? `${MONTHS[Number(m[2]) - 1]} ${Number(m[3])}` : String(day || '?');
+}
+
+/**
+ * @description A string field, or a fallback.
+ * @param {*} v
+ * @param {string} [fallback]
+ * @returns {string}
+ */
+function text(v, fallback = '') {
+  if(typeof v === 'string' && v) {
+    return v;
+  }
+  if(typeof v === 'number' && Number.isFinite(v)) {
+    return String(v);
+  }
+  return fallback;
+}
+
+/**
+ * @description Upper-cases the first letter.
+ * @param {string} s
+ * @returns {string}
+ */
+const sentence = s => (s ? s[0].toUpperCase() + s.slice(1) : s);
+
+/**
+ * @description The record's symbol, or "unknown symbol".
+ * @param {Object} r
+ * @returns {string}
+ */
+const sym = r => text(r && r.symbol, 'unknown symbol');
+
+/**
+ * @description Joins a list of reason strings into one sentence-cased line.
+ * @param {*} reasons
+ * @returns {string}
+ */
+function reasonsText(reasons) {
+  const list = Array.isArray(reasons) ? reasons.map(x => text(x)).filter(Boolean) : [];
+  return list.length ? sentence(list.join('; ')) : 'No reason recorded';
+}
+
+/**
+ * @description Order kind from a client order id `swg-<cycle>-<kind>-<n>`.
+ * @param {*} clientOrderId
+ * @returns {string} kind, or ''
+ */
+function orderKind(clientOrderId) {
+  const m = typeof clientOrderId === 'string' ? /^swg-.*-([a-z_]+)-\d+$/.exec(clientOrderId) : null;
+  return m ? m[1] : '';
+}
+
+/**
+ * @description "error" or "reason" text of a record.
+ * @param {Object} r
+ * @param {string} fallback
+ * @returns {string}
+ */
+const detail = (r, fallback) => sentence(text(r.error, text(r.reason, fallback)));
+
+/**
+ * @description One-line description of a plan entry accepted by a check-in.
+ * @param {Object} e
+ * @returns {string}
+ */
+function entryText(e) {
+  const parts = [`${text(e && e.action, 'update').toUpperCase()} ${sym(e)}`];
+  const ep = e && e.exitPlan;
+  if(ep && typeof ep === 'object') {
+    parts.push(`stop ${usd(ep.stopPrice)}`, `target ${usd(ep.targetPrice)}`);
+  }
+  if(e && Number.isFinite(num(e.targetUsd))) {
+    parts.push(`to ${usd(e.targetUsd)}`);
+  }
+  return parts.join(' · ');
+}
+
+/**
+ * @description Words for one monitor trigger.
+ * @param {Object} t trigger record
+ * @returns {string}
+ */
+function triggerText(t) {
+  const d = (t && t.detail) || {};
+  switch(t && t.type) {
+    case 'new_filing': {
+      const filings = Array.isArray(d.filings) ? d.filings : [];
+      const forms = [...new Set(filings.map(f => text(f && f.form)).filter(Boolean))];
+      return forms.length ? `new ${forms.join('/')}` : 'new filing';
+    }
+    case 'drop_from_entry':
+      return Number.isFinite(num(d.changePct)) ? `down ${Math.abs(num(d.changePct)).toFixed(1)}% from entry` : 'drop from entry';
+    case 'drop_on_day':
+      return Number.isFinite(num(d.changePct)) ? `down ${Math.abs(num(d.changePct)).toFixed(1)}% today` : 'drop today';
+    case 'review_due':
+      return 'review date reached';
+    case 'entry_reached_with_news':
+      return 'entry price reached with fresh news';
+    case 'suspected_split_or_bad_tick':
+      return 'suspected split or bad tick';
+    default:
+      return text(t && t.type, 'trigger').replace(/_/g, ' ');
+  }
+}
+
+/**
+ * @description The check-in item built from a check-in llm_decision and its run's trigger and plan records.
+ * @param {Object} r llm_decision record (kind check_in)
+ * @param {Object} ctx {cycleRecords}
+ * @returns {Object} item fields
+ */
+function checkInItem(r, ctx) {
+  const cycle = Array.isArray(ctx.cycleRecords) ? ctx.cycleRecords : [];
+  const triggers = cycle.filter(x => x.event === 'trigger' && String(x.ts) <= String(r.ts));
+  const accepted = cycle.filter(x => x.event === 'plan_accepted' && x.origin === 'checkin' && x.entry
+    && String(x.ts) >= String(r.ts));
+  const rejected = cycle.filter(x => x.event === 'plan_rejected' && x.origin === 'checkin' && String(x.ts) >= String(r.ts));
+  const symbols = [...new Set([
+    ...triggers.flatMap(t => (Array.isArray(t.symbols) ? t.symbols : [])),
+    ...accepted.map(a => a.entry.symbol),
+  ].filter(s => typeof s === 'string' && s))];
+  const parts = [];
+  if(triggers.length) {
+    parts.push(`Trigger: ${[...new Set(triggers.map(triggerText))].join('; ')}.`);
+  }
+  if(r.error && !accepted.length) {
+    parts.push(`No usable output (${text(r.error, 'unknown error')}).`);
+  }
+  if(accepted.length) {
+    parts.push(`${accepted.map(a => entryText(a.entry)).join('; ')}.`);
+  }
+  if(rejected.length) {
+    parts.push(`${rejected.length} rejected.`);
+  }
+  const meta = r.meta && typeof r.meta === 'object' ? r.meta : {};
+  const searches = num(meta.webSearchRequests);
+  const cost = [];
+  if(Number.isFinite(searches) && searches > 0) {
+    cost.push(`${searches} search${searches === 1 ? '' : 'es'}`);
+  }
+  if(Number.isFinite(num(meta.costUsd))) {
+    cost.push(usd(meta.costUsd));
+  }
+  if(cost.length) {
+    parts.push(cost.join(' · '));
+  }
+  return {
+    kind: 'checkin',
+    title: symbols.length ? `Check-in · ${symbols.join(', ')}` : 'Check-in',
+    body: parts.join(' ') || 'Claude check-in ran',
+  };
+}
+
+/*
+ * Executor plan_event types -> item. Each takes (symbol, detail).
+ */
+const PLAN_EVENT_TEXT = Object.freeze({
+  zero_qty_skipped: s => ({kind: 'info', title: `${s} order skipped`, body: 'The quantity rounded to zero'}),
+  no_quote: s => ({kind: 'info', title: `${s}: no price`, body: 'No recent quote, so nothing was done for it'}),
+  suspected_split_or_bad_tick: (s, d) => ({
+    kind: 'alert',
+    title: `${s}: price looks wrong`,
+    body: `Price ${usd(d.ref)} is far below the previous close ${usd(d.prevClose)} (split or bad tick?). `
+      + 'Auto-sell suppressed',
+  }),
+  buy_skipped_sell_pending: s => ({kind: 'info', title: `${s} buy skipped`, body: 'A sell for this symbol is pending'}),
+  entry_expired: (s, d) => ({
+    kind: 'info',
+    title: `${s} entry expired`,
+    body: `Valid until ${shortDate(d.validUntil)} passed without a fill`,
+  }),
+  entry_not_reached: (s, d) => ({
+    kind: 'info',
+    title: `${s} entry not reached`,
+    body: `Price ${usd(d.ref)} is above the ${usd(d.limitPriceMax)} limit, so it's not chasing`,
+  }),
+  below_min_order: (s, d) => ({
+    kind: 'info',
+    title: `${s} order too small`,
+    body: `${usd(d.want)} is below the ${usd(d.min)} minimum order`,
+  }),
+  stop_hit: (s, d) => ({kind: 'info', title: `${s} hit its stop`, body: `Price ${usd(d.ref)} at or below the ${usd(d.stopPrice)} stop`}),
+  target_hit: (s, d) => ({
+    kind: 'info',
+    title: `${s} reached its target`,
+    body: `Price ${usd(d.ref)} at or above the ${usd(d.targetPrice)} target`,
+  }),
+  stop_suppressed_open_order: s => ({
+    kind: 'alert',
+    title: `${s} stop not acted on`,
+    body: 'An open order already exists for this symbol, so the stop sell was not placed',
+  }),
+  review_due: (s, d) => ({kind: 'info', title: `${s} review due`, body: `Review-by date ${shortDate(d.reviewBy)} reached`}),
+});
+
+/**
+ * @description Per-day order facts: orders with a fill record, each order's limit price, and each sell order's
+ *   realized P&L record (realized_loss preferred over realized_pnl).
+ * @param {Object[]} records One ET date's journal records.
+ * @returns {{filled: Set<string>, limits: Map<string, *>, realized: Map<string, Object>}}
+ */
+function tradeContext(records) {
+  const out = {filled: new Set(), limits: new Map(), realized: new Map()};
+  for(const r of Array.isArray(records) ? records : []) {
+    const id = r && r.orderId !== undefined && r.orderId !== null ? String(r.orderId) : '';
+    if(id && r.event === 'fill') {
+      out.filled.add(id);
+    } else if(id && r.event === 'order_submitted') {
+      out.limits.set(id, r.limitPrice);
+    } else if(id && (r.event === 'realized_loss' || (r.event === 'realized_pnl' && !out.realized.has(id)))) {
+      out.realized.set(id, r);
+    }
+  }
+  return out;
+}
+
+const NO_TRADES = Object.freeze({filled: new Set(), limits: new Map(), realized: new Map()});
+
+/**
+ * @description The ctx's trade facts, or empty ones.
+ * @param {Object} ctx
+ * @returns {Object}
+ */
+const tradesOf = ctx => (ctx && ctx.trades) || NO_TRADES;
+
+/**
+ * @description Loss-rebuy cooldown date for a realized loss, when it is not before the loss.
+ * @param {Object} r realized record
+ * @param {Object} ctx {cooldowns}
+ * @returns {(string|null)}
+ */
+function cooldownUntil(r, ctx) {
+  const cooldowns = (ctx && ctx.cooldowns) || {};
+  const until = cooldowns[r.symbol];
+  return typeof until === 'string' && until >= String(r.ts).slice(0, 10) ? until : null;
+}
+
+/*
+ * Shown events: name -> (record, ctx) => {kind, title, body} | null.
+ */
+const EVENT_TEXT = Object.freeze({
+  // ---- orders and fills
+  fill: (r, ctx) => {
+    const trades = tradesOf(ctx);
+    const kind = orderKind(r.clientOrderId);
+    const qty = num(r.filledQty);
+    const price = num(r.filledAvgPrice);
+    const id = text(r.orderId);
+    const limit = id ? trades.limits.get(id) : undefined;
+    const limitText = Number.isFinite(num(limit)) ? ` (limit ${usd(limit)})` : '';
+    const title = `${r.side === 'sell' ? 'Sold' : 'Bought'} ${sym(r)}${kind ? ` · ${kind}` : ''}`;
+    const realized = r.side === 'sell' && id ? trades.realized.get(id) : undefined;
+    if(!realized) {
+      return {kind: 'order', title, body: `${shares(qty)} sh at ${usd(price)}${limitText} · ${usd(qty * price)}`};
+    }
+    const pnl = num(realized.pnlUsd);
+    const loss = pnl < 0;
+    const until = loss ? cooldownUntil(realized, ctx) : null;
+    return {
+      kind: loss ? 'alert' : 'order',
+      title: `${title} · ${pnl === 0 ? 'break-even' : signedUsd(pnl)}`,
+      body: `${shares(qty)} sh at ${usd(price)}${limitText} · avg cost ${usd(realized.avgCost)}`
+        + ` · ${signedPct(realized.pnlPct)}${until ? ` · no buying back until ${shortDate(until)}` : ''}`,
+    };
+  },
+  order_submitted: (r, ctx) => {
+    if(r.orderId && tradesOf(ctx).filled.has(String(r.orderId))) {
+      return null; // the fill item shows this order
+    }
+    const kind = orderKind(r.clientOrderId);
+    return {
+      kind: 'order',
+      title: `Order placed · ${text(r.side, 'order')} ${sym(r)}`,
+      body: `${shares(r.qty)} sh, limit ${usd(r.limitPrice)}${kind ? ` · ${kind}` : ''}`,
+    };
+  },
+  order_error: r => ({
+    kind: 'alert',
+    title: `Order failed · ${text(r.side, 'order')} ${sym(r)}`,
+    body: `${r.kind ? `${text(r.kind)}: ` : ''}${detail(r, 'unknown error')}`,
+  }),
+  dry_run_not_submitted: r => ({
+    kind: 'info',
+    title: `Dry run · would ${text(r.side, 'trade')} ${sym(r)}`,
+    body: `${shares(r.qty)} sh, limit ${usd(r.limitPrice)}${r.kind ? ` · ${text(r.kind)}` : ''}`,
+  }),
+  // Realized P&L is folded into the sell fill item when that fill is journaled the same day; otherwise it stands alone.
+  realized_pnl: (r, ctx) => {
+    const pnl = num(r.pnlUsd);
+    if(pnl < 0 || (r.orderId && tradesOf(ctx).filled.has(String(r.orderId)))) {
+      return null; // realized_loss, or the sell fill item, carries it
+    }
+    return {
+      kind: 'order',
+      title: pnl === 0 ? `Closed ${sym(r)} at break-even` : `Gain: ${sym(r)} ${signedUsd(pnl)} (${signedPct(r.pnlPct)})`
+        + `${r.kind ? ` · ${text(r.kind)}` : ''}`,
+      body: `${shares(r.qty)} sh at ${usd(r.price)} · avg cost ${usd(r.avgCost)}`,
+    };
+  },
+  realized_loss: (r, ctx) => {
+    if(r.orderId && tradesOf(ctx).filled.has(String(r.orderId))) {
+      return null; // the sell fill item carries it
+    }
+    const until = cooldownUntil(r, ctx);
+    return {
+      kind: 'alert',
+      title: `Loss: ${sym(r)} ${signedUsd(-Math.abs(num(r.pnlUsd)))} (${signedPct(-Math.abs(num(r.pnlPct)))})`
+        + `${r.kind ? ` · ${text(r.kind)}` : ''}`,
+      body: `${shares(r.qty)} sh at ${usd(r.price)} · avg cost ${usd(r.avgCost)}`
+        + `${until ? ` · no buying back until ${shortDate(until)}` : ''}`,
+    };
+  },
+  // ---- rejections
+  gate_rejected: (r) => {
+    const i = r.intent && typeof r.intent === 'object' ? r.intent : {};
+    return {kind: 'rejected', title: `Gate rejected · ${sym(i)} ${text(i.side, 'order')}`, body: reasonsText(r.reasons)};
+  },
+  plan_rejected: (r) => {
+    const a = r.action && typeof r.action === 'object' ? r.action : null;
+    const who = a ? `${sym(a)} ${text(a.action, 'action')}` : '(unreadable action)';
+    return {
+      kind: 'rejected',
+      title: `${r.origin === 'checkin' ? 'Check-in' : 'Plan'} rejected · ${who}`,
+      body: reasonsText(r.reasons),
+    };
+  },
+  // ---- Claude runs
+  llm_decision: (r, ctx) => (r.kind === 'check_in' ? checkInItem(r, ctx || {}) : null), // reviews: see review_end
+  review_end: (r) => {
+    const dry = r.mode === 'dry-run' ? ' (dry run)' : '';
+    if(r.halted || r.error) {
+      return {
+        kind: 'alert',
+        title: `Weekly review ${r.halted ? 'stopped' : 'failed'}${dry}`,
+        body: sentence(text(r.error, text(r.halted, 'unknown problem'))),
+      };
+    }
+    const cost = Number.isFinite(num(r.costUsd)) ? ` · ${usd(r.costUsd)}` : '';
+    return {
+      kind: 'checkin',
+      title: `Weekly review${dry}`,
+      body: `${text(r.accepted, '0')} accepted, ${text(r.rejected, '0')} rejected${cost}`,
+    };
+  },
+  checkin_deferred: r => ({
+    kind: 'info',
+    title: `Check-in deferred${Array.isArray(r.symbols) && r.symbols.length ? ` · ${r.symbols.join(', ')}` : ''}`,
+    body: detail(r, 'Check-in limit reached'),
+  }),
+  checkin_skipped_no_key: r => ({
+    kind: 'info',
+    title: `Check-in skipped${Array.isArray(r.symbols) && r.symbols.length ? ` · ${r.symbols.join(', ')}` : ''}`,
+    body: 'No Anthropic key in Keychain',
+  }),
+  checkin_no_output: r => ({kind: 'alert', title: 'Check-in returned nothing usable', body: detail(r, 'No model output')}),
+  checkin_error: r => ({kind: 'alert', title: 'Check-in failed', body: `${detail(r, 'Unknown error')}. Plan exits still running`}),
+  // ---- halts and run problems
+  halt: r => ({kind: 'alert', title: 'Trading halted', body: detail(r, 'Halted')}),
+  daily_halt: r => ({
+    kind: 'alert',
+    title: 'Daily loss halt',
+    body: `Day P&L ${signedUsd(r.dayPnlUsd)} hit the daily loss limit; no new buys until tomorrow`,
+  }),
+  drawdown_halt: r => ({
+    kind: 'alert',
+    title: 'Drawdown halt',
+    body: `Equity ${usd(r.equity)} is ${Number.isFinite(num(r.drawdownPct)) ? (num(r.drawdownPct) * 100).toFixed(1) : '?'}% `
+      + `below the ${usd(r.hwm)} high; buying stopped until resume`,
+  }),
+  buying_resumed: r => ({
+    kind: 'info',
+    title: 'Buying resumed',
+    body: r.haltCleared ? 'Drawdown halt cleared; high-water mark reset' : 'High-water mark reset',
+  }),
+  abort: r => ({kind: 'alert', title: 'Run stopped', body: `${detail(r, 'Stopped')}${r.reason && r.error ? ` (${text(r.error)})` : ''}`}),
+  monitor_error: r => ({kind: 'alert', title: 'Monitor failed', body: detail(r, 'Unknown error')}),
+  report_error: r => ({kind: 'alert', title: 'Daily report failed', body: detail(r, 'Unknown error')}),
+  deadline_exceeded: r => ({
+    kind: 'alert',
+    title: 'Run hit its deadline',
+    body: `${text(r.skipped, 'Some')} approved orders were not submitted`,
+  }),
+  degrade_to_dry_run: r => ({kind: 'alert', title: 'Review ran as a dry run', body: detail(r, 'No Anthropic key')}),
+  anthropic_key_missing: () => ({
+    kind: 'alert',
+    title: 'Check-ins disabled',
+    body: 'No Anthropic key in Keychain; plan exits still running',
+  }),
+  no_plan: () => ({kind: 'alert', title: 'No plan', body: 'The monitor places no orders until a weekly review saves one'}),
+  position_unprotected: r => ({
+    kind: 'alert',
+    title: `${sym(r)} has no stop or target`,
+    body: 'The plan has no exit plan for this held position',
+  }),
+  plan_unreadable: r => ({kind: 'alert', title: 'Plan unreadable', body: detail(r, 'state/plan.json could not be read')}),
+  plan_save_failed: r => ({kind: 'alert', title: 'Plan not saved', body: detail(r, 'Unknown error')}),
+  plan_merge_failed: r => ({kind: 'alert', title: 'Check-in plan merge failed', body: detail(r, 'Unknown error')}),
+  plan_mark_failed: r => ({kind: 'alert', title: 'Plan update failed', body: detail(r, 'Unknown error')}),
+  notify_failed: r => ({kind: 'alert', title: 'Notification failed', body: detail(r, 'Unknown error')}),
+  reconcile_error: r => ({kind: 'alert', title: 'Fill reconcile failed', body: detail(r, 'Unknown error')}),
+  cost_basis_unknown: r => ({
+    kind: 'alert',
+    title: `Cost basis unknown · ${sym(r)}`,
+    body: `${shares(r.qty)} sh at ${usd(r.price)} could not be matched to a cost basis`,
+  }),
+  sell_exceeds_book: r => ({
+    kind: 'alert',
+    title: `Sell larger than the book · ${sym(r)}`,
+    body: `${shares(r.excessQty)} sh more than the cost basis holds; realized P&L is now unknown`,
+  }),
+  fill_invalid: r => ({
+    kind: 'alert',
+    title: `Unusable fill · ${sym(r)}`,
+    body: `Side ${text(r.side, '?')}, `
+    + `qty ${text(r.qty, '?')}, price ${text(r.price, '?')}`,
+  }),
+  hwm_unreadable: () => ({
+    kind: 'alert',
+    title: 'High-water mark unreadable',
+    body: 'Buys halted; run resume after checking',
+  }),
+  spend_file_unreadable: r => ({
+    kind: 'alert',
+    title: 'Claude spend file unreadable',
+    body: `${detail(r, 'Unreadable')}; treated as monthly cap reached`,
+  }),
+  loss_sales_unreadable: () => ({
+    kind: 'alert',
+    title: 'Loss cooldowns unreadable',
+    body: 'Buys of recently sold losers may be blocked until it is fixed',
+  }),
+  limits_changed: r => ({
+    kind: 'alert',
+    title: 'Risk limits changed',
+    body: r.changed === false ? `Preset ${text(r.preset, '?')} already matched; no change` : `Now using the ${text(r.preset, '?')} preset`,
+  }),
+  // ---- informational
+  report: (r) => {
+    const p = r.perf && typeof r.perf === 'object' ? r.perf : null;
+    const known = p && Number.isFinite(num(p.sinceBaselineRet)) && Number.isFinite(num(p.spySinceBaselineRet));
+    return {
+      kind: 'info',
+      title: 'Daily report',
+      body: known
+        ? `Sleeve ${signedPct(num(p.sinceBaselineRet) * 100)} since ${shortDate(p.baselineDate)} vs SPY `
+        + `${signedPct(num(p.spySinceBaselineRet) * 100)}`
+        : 'Report written',
+    };
+  },
+  baseline_replaced_for_sleeve: () => ({
+    kind: 'info',
+    title: 'Performance start reset',
+    body: 'The since-start baseline now tracks the sleeve',
+  }),
+  hwm_skipped_sleeve_unknown: r => ({kind: 'info', title: 'Drawdown check skipped', body: `Sleeve unknown: ${reasonsText(r.reasons)}`}),
+  hwm_unknown_equity: () => ({kind: 'info', title: 'Drawdown check skipped', body: 'Equity was unknown'}),
+  skip_locked: () => ({kind: 'info', title: 'Run skipped', body: 'Another run held the lock'}),
+  reconcile_skipped_locked: () => ({kind: 'info', title: 'Fill reconcile skipped', body: 'Another run held the lock'}),
+  stale_lock_removed: () => ({kind: 'info', title: 'Stale lock removed', body: 'A lock left by a crashed run was cleared'}),
+  offline_fallback: r => ({kind: 'info', title: 'Ran offline', body: detail(r, 'Fixture data used')}),
+  alert_state_unreadable: r => ({kind: 'info', title: 'Alert state unreadable', body: detail(r, 'Unreadable')}),
+  alert_state_write_failed: r => ({kind: 'info', title: 'Alert state not saved', body: detail(r, 'Write failed')}),
+  triggers_seen_unreadable: r => ({kind: 'info', title: 'Trigger state unreadable', body: detail(r, 'Unreadable')}),
+  edgar_seen_unreadable: r => ({kind: 'info', title: 'Filing state unreadable', body: detail(r, 'Unreadable')}),
+  edgar_error: r => ({kind: 'info', title: `SEC data unavailable${r.symbol ? ` · ${sym(r)}` : ''}`, body: detail(r, 'Unknown error')}),
+  fred_series_failed: r => ({
+    kind: 'info',
+    title: `FRED data unavailable${r.series ? ` · ${text(r.series)}` : ''}`,
+    body: detail(r, 'Unknown error'),
+  }),
+  news_error: r => ({kind: 'info', title: 'News unavailable', body: detail(r, 'Unknown error')}),
+  context_error: r => ({
+    kind: 'info',
+    title: `Data unavailable${r.source ? ` · ${text(r.source)}` : ''}`,
+    body: detail(r, 'Unknown error'),
+  }),
+  asset_lookup_failed: r => ({kind: 'info', title: `Asset lookup failed · ${sym(r)}`, body: detail(r, 'Unknown error')}),
+  unparseable_line: () => ({kind: 'info', title: 'Unreadable journal line', body: 'A journal line could not be parsed'}),
+  plan_event: (r) => {
+    const fn = PLAN_EVENT_TEXT[r.type];
+    const d = r.detail && typeof r.detail === 'object' ? r.detail : {};
+    return fn ? fn(sym(r), d) : {kind: 'info', title: `Plan event · ${sym(r)}`, body: text(r.type, 'unknown').replace(/_/g, ' ')};
+  },
+});
+
+/*
+ * Events never shown in Activity, with the reason (mirrored in server/API.md).
+ */
+const FILTERED_EVENTS = Object.freeze({
+  account_config: 'account configuration check; a failing check surfaces as `abort`',
+  account_snapshot: 'per-run raw account snapshot (raw account figures are never shown)',
+  alert_dry_run: 'dry-run alert that was not sent',
+  candidates: 'weekly review research bookkeeping',
+  candidate_skipped: 'weekly review research bookkeeping',
+  candidate_cap_exceeded_by_held: 'weekly review research bookkeeping',
+  context: 'weekly review research bookkeeping',
+  edgar_seeded: 'data-source bookkeeping',
+  edgar_skipped: 'data-source bookkeeping (offline or no SEC user agent)',
+  fred_skipped: 'data-source bookkeeping (offline or no FRED key)',
+  fill_pre_sleeve_ignored: 'fill from before the sleeve started; not the trader\'s activity',
+  gate_approved: 'always followed by `order_submitted` (or `dry_run_not_submitted`)',
+  monitor_start: 'run bookkeeping',
+  monitor_end: 'run bookkeeping; the latest one feeds the Overview status pill',
+  review_start: 'run bookkeeping',
+  review_error: 'the `review_end` item carries the same error',
+  review_no_output: 'the `review_end` item carries the same error',
+  review_malformed_output: 'the `review_end` item carries the same error',
+  notify: 'push delivery record for an item already in the feed',
+  notify_flags_unsupported: 'notify CLI capability note',
+  plan_accepted: 'accepted entries are on the Plan tab and in the weekly review / check-in item',
+  plan_dry_run: 'dry-run bookkeeping',
+  plan_merge_dry_run: 'dry-run bookkeeping',
+  plan_merged: 'summarised by the check-in item',
+  plan_saved: 'summarised by the weekly review item',
+  plan_recomputed: 'internal re-run after a check-in',
+  reconcile_skipped: 'dry runs write no ledger state',
+  trigger: 'shown inside the check-in item for the same run',
+  trigger_suppressed: 'the symbol was already checked in today',
+});
+
+/**
+ * @description Maps one journal record to an item's {kind, title, body}, or null when it is filtered or covered by
+ *   another item.
+ * @param {Object} record Journal record ({ts, cycleId, event, ...}).
+ * @param {{cycleRecords?: Object[], cooldowns?: Object, trades?: Object}} ctx (trades: tradeContext(dayRecords))
+ * @returns {({kind: string, title: string, body: string}|null)}
+ */
+function describeRecord(record, ctx = {}) {
+  const r = record && typeof record === 'object' ? record : {};
+  const name = text(r.event, 'unknown_event');
+  if(Object.prototype.hasOwnProperty.call(FILTERED_EVENTS, name)) {
+    return null;
+  }
+  if(!Object.prototype.hasOwnProperty.call(EVENT_TEXT, name)) {
+    return {kind: 'info', title: name, body: `Journal event ${name}`};
+  }
+  const out = EVENT_TEXT[name](r, ctx);
+  if(!out) {
+    return null;
+  }
+  return {kind: KINDS.includes(out.kind) ? out.kind : 'info', title: String(out.title), body: String(out.body)};
+}
+
+/**
+ * @description Key under which repeated records collapse to the latest one per ET day (plan events repeat every
+ *   monitor run; a fill is re-journaled as it grows), or null.
+ * @param {Object} r Journal record.
+ * @returns {(string|null)}
+ */
+function collapseKey(r) {
+  if(r && r.event === 'fill' && text(r.orderId)) {
+    return `fill|${text(r.orderId)}`; // a partial fill is journaled again as it grows
+  }
+  return r && r.event === 'plan_event' ? `plan_event|${text(r.type)}|${text(r.symbol)}` : null;
+}
+
+module.exports = {
+  EVENT_TEXT,
+  FILTERED_EVENTS,
+  PLAN_EVENT_TEXT,
+  KINDS,
+  describeRecord,
+  collapseKey,
+  tradeContext,
+  orderKind,
+  shortDate,
+};

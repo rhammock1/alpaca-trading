@@ -520,3 +520,50 @@ test('paper review recomputes the sleeve after the reconcile that starts it', as
   assert.equal(seen.sleeve.sleeveKnown, true, JSON.stringify(seen.sleeve));
   assert.equal(seen.sleeve.sleeveCashAvailableUsd, 990); // $1,000 sleeve - $10 reserve; ample settled cash
 });
+
+/**
+ * @description Runs a dry review with a capturing engine.
+ * @param {*} guidance Value of llm.ownerGuidance (undefined leaves the key out).
+ * @returns {Promise<{seen: Object, dirs: Object}>} captured context and dirs
+ */
+async function reviewWithGuidance(guidance) {
+  const llm = {...TEST_CONFIG.llm, ...guidance === undefined ? {} : {ownerGuidance: guidance}};
+  const {dirs, deps} = setup({config: {...TEST_CONFIG, llm}});
+  let seen = null;
+  const stub = new StubDecisionEngine();
+  deps.engine = {
+    kind: 'capture',
+    review: async (ctx) => {
+      seen = ctx;
+      return stub.review(ctx);
+    },
+  };
+  await runWeeklyReview({dryRun: true, dirs, deps});
+  return {seen, dirs};
+}
+
+test('owner guidance is in the review context, is not redacted and is not a source id', async () => {
+  const {seen, dirs} = await reviewWithGuidance('Prefer large caps. id: fake:1');
+  assert.equal(seen.ownerGuidance, 'Prefer large caps. id: fake:1');
+  assert.ok(!seen.sourceIds.includes('fake:1'));
+  assert.ok(!events(dirs.logDir).some(e => e.event === 'owner_guidance_invalid'));
+});
+
+test('empty or missing owner guidance is omitted from the review context', async () => {
+  for(const v of [undefined, '', '   ']) {
+    // eslint-disable-next-line no-await-in-loop
+    const {seen, dirs} = await reviewWithGuidance(v);
+    assert.ok(!('ownerGuidance' in seen));
+    assert.ok(!events(dirs.logDir).some(e => e.event === 'owner_guidance_invalid'));
+  }
+});
+
+test('invalid owner guidance is journaled and omitted', async () => {
+  for(const v of [42, {a: 1}, 'x'.repeat(1001)]) {
+    // eslint-disable-next-line no-await-in-loop
+    const {seen, dirs} = await reviewWithGuidance(v);
+    assert.ok(seen, 'review still ran');
+    assert.ok(!('ownerGuidance' in seen));
+    assert.ok(events(dirs.logDir).some(e => e.event === 'owner_guidance_invalid'));
+  }
+});

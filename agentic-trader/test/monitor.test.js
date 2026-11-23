@@ -960,3 +960,23 @@ test('check-in context with an unknown sleeve says so and offers no cash', async
   assert.equal(sleeve.sleeveCashAvailableUsd, 0);
   assert.doesNotMatch(JSON.stringify(engine.calls[0]), /418205|418000|400000/);
 });
+
+test('check-in context carries owner guidance when set and omits it otherwise', async () => {
+  const positions = [position('MSFT', 1, 400, 360)];
+  for(const guidance of ['Be patient with MSFT.', undefined, 7]) {
+    const engine = counting(new StubDecisionEngine());
+    const llm = {...TEST_CONFIG.llm, ...guidance === undefined ? {} : {ownerGuidance: guidance}};
+    const broker = new TestBroker({positions, prices: {MSFT: 360}});
+    const {dirs, deps} = setup({broker, engine, config: {...TEST_CONFIG, llm}});
+    writePlan(dirs.stateDir, [hold('MSFT', 300, 500)]);
+    // eslint-disable-next-line no-await-in-loop
+    await runMonitor({dirs, deps});
+    assert.equal(engine.calls.length, 1);
+    if(typeof guidance === 'string') {
+      assert.equal(engine.calls[0].ownerGuidance, guidance);
+    } else {
+      assert.ok(!('ownerGuidance' in engine.calls[0]));
+    }
+    assert.equal(events(dirs.logDir).some(e => e.event === 'owner_guidance_invalid'), guidance === 7);
+  }
+});

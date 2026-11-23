@@ -234,6 +234,10 @@ is computed from the cost-basis ledger and the broker's positions and open order
 - **Resume after a halt**: the drawdown halt keeps buying off until `npm run agent:resume`
   (`cli.js resume`), which clears the halt and resets the equity high-water mark (to the sleeve's equity). Review what happened first.
   The daily-loss halt clears itself the next ET day.
+- **Owner guidance**: `config.json` `llm.ownerGuidance` (optional string, up to 1000 characters) is a note passed to
+  Claude in every weekly review and check-in. Claude follows it only where it doesn't conflict with the prompt rules,
+  grounding or limits; the risk gate still decides. Empty or missing means none; an invalid value is ignored and
+  journaled as `owner_guidance_invalid`.
 - **Spend**: `config.json` `llm.monthlySpendCapUsd` is $50 a month, tracked in
   `state/anthropic-usage-<YYYY-MM>.json` (tokens and web-search fees). Every call is pre-checked against its
   worst-case cost. When the cap is near, check-ins stop first; code-executed exits keep running. Server-side

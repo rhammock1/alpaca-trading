@@ -289,6 +289,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `fred_series_failed` | info | FRED data unavailable · SERIES |
 | `news_error` | info | News unavailable |
 | `context_error` | info | Data unavailable · source |
+| `owner_guidance_invalid` | info | Owner guidance ignored |
 | `asset_lookup_failed` | info | Asset lookup failed · SYM |
 | `unparseable_line` | info | Unreadable journal line |
 | `plan_event` | by type | See below |

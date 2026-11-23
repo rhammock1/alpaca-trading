@@ -546,6 +546,11 @@ const EVENT_TEXT = Object.freeze({
     title: `Data unavailable${r.source ? ` · ${text(r.source)}` : ''}`,
     body: detail(r, 'Unknown error'),
   }),
+  owner_guidance_invalid: () => ({
+    kind: 'info',
+    title: 'Owner guidance ignored',
+    body: 'llm.ownerGuidance is not a string of at most 1000 characters',
+  }),
   asset_lookup_failed: r => ({kind: 'info', title: `Asset lookup failed · ${sym(r)}`, body: detail(r, 'Unknown error')}),
   unparseable_line: () => ({kind: 'info', title: 'Unreadable journal line', body: 'A journal line could not be parsed'}),
   plan_event: (r) => {

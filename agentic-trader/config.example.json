@@ -7,7 +7,9 @@
     "reviewMaxTokens": 32000,
     "checkInMaxTokens": 12000,
     "useServerSideFallbacks": true,
-    "monthlySpendCapUsd": 50
+    "monthlySpendCapUsd": 50,
+    "_ownerGuidanceComment": "Optional note (max 1000 chars) passed to Claude in every review and check-in; empty means none.",
+    "ownerGuidance": ""
   },
   "web": {
     "reviewSearchMaxUses": 8,

@@ -38,6 +38,7 @@ const {loadLimits} = require('./limits');
 const {loadSources} = require('./sources');
 const {acquireLock} = require('./lock');
 const {Journal, redact, redactClip} = require('./journal');
+const {ownerGuidanceFrom} = require('./guidance');
 const {sendNotification, notifyOnce, alertDaily} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
@@ -370,12 +371,14 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
   } catch(err) {
     journal.write('context_error', {source: 'bars', error: err.message});
   }
+  const ownerGuidance = ownerGuidanceFrom(config, journal);
   const context = {
     kind: 'check_in',
     reviewId,
     today,
     now: now().toISOString(),
     dataNote: DATA_NOTE,
+    ...ownerGuidance ? {ownerGuidance} : {},
     symbols,
     triggers,
     limits: {

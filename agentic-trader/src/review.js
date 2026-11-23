@@ -14,6 +14,7 @@ const {loadLimits} = require('./limits');
 const {loadSources} = require('./sources');
 const {acquireLock} = require('./lock');
 const {Journal, redact, redactClip} = require('./journal');
+const {ownerGuidanceFrom} = require('./guidance');
 const {sendNotification, notifyOnce, alertDaily} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
@@ -451,12 +452,14 @@ async function reviewBody(run) {
 
   const cooldowns = loadCooldowns(stateDir);
   const deployed = positions.reduce((a, p) => a + Math.max(p.marketValue, 0), 0);
+  const ownerGuidance = ownerGuidanceFrom(config, journal);
   const context = {
     kind: 'weekly_review',
     reviewId,
     today: etDate(now()),
     now: now().toISOString(),
     dataNote: DATA_NOTE,
+    ...ownerGuidance ? {ownerGuidance} : {},
     limits: {
       maxDeployedCapitalUsd: limits.maxDeployedCapitalUsd,
       maxPositionUsd: limits.maxPositionPctOfBudget * limits.maxDeployedCapitalUsd,
