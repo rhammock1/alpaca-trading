@@ -63,6 +63,11 @@ const CANCEL_TAGS = new Map([
 const MAX_QTY_DECIMALS = Object.freeze({buy: 4, sell: 9});
 
 /**
+ * A request that was refused here, before anything was sent, so it certainly did nothing at Alpaca.
+ */
+class NotSentError extends Error {}
+
+/**
  * @description Formats a qty as a plain decimal string (never exponent notation), trailing zeros trimmed.
  *   Throws if the string would not round-trip to exactly the same number.
  * @param {number} qty Quantity.
@@ -76,7 +81,7 @@ function formatQty(qty, side) {
     s = s.replace(/0+$/, '').replace(/\.$/, '');
   }
   if(!/^\d+(\.\d+)?$/.test(s) || Number(s) !== qty) {
-    throw new Error(`refusing to submit: qty ${String(qty).slice(0, 30)} cannot be formatted as a plain decimal`);
+    throw new NotSentError(`refusing to submit: qty ${String(qty).slice(0, 30)} cannot be formatted as a plain decimal`);
   }
   return s;
 }
@@ -90,12 +95,12 @@ function formatQty(qty, side) {
  */
 function assertSubmittableQty(qty, side) {
   if(side !== 'buy' && side !== 'sell') {
-    throw new Error(`refusing to submit: side ${String(side).slice(0, 20)} is not buy or sell (qty check)`);
+    throw new NotSentError(`refusing to submit: side ${String(side).slice(0, 20)} is not buy or sell (qty check)`);
   }
   const dp = MAX_QTY_DECIMALS[side];
   const scale = 10 ** dp;
   if(typeof qty !== 'number' || !Number.isFinite(qty) || !(qty > 0) || Math.round(qty * scale) / scale !== qty) {
-    throw new Error(`refusing to submit: qty ${String(qty).slice(0, 30)} is not a positive number with at most ${dp} decimals`);
+    throw new NotSentError(`refusing to submit: qty ${String(qty).slice(0, 30)} is not a positive number with at most ${dp} decimals`);
   }
   return formatQty(qty, side);
 }
@@ -302,25 +307,25 @@ class PaperBroker {
       const isConfig = method === 'PATCH' && pathAndQuery === '/v2/account/configurations' && capability === CONFIG_WRITE;
       const isCancel = method === 'DELETE' && CANCEL_PATH_RE.test(pathAndQuery) && capability === CANCEL_WRITE;
       if(!isOrder && !isConfig && !isCancel) {
-        throw new Error(`refusing ${method} ${pathAndQuery.split('?')[0]}: not an allowed write`);
+        throw new NotSentError(`refusing ${method} ${pathAndQuery.split('?')[0]}: not an allowed write`);
       }
     }
     if(base !== PAPER_TRADING_BASE_URL && base !== MARKET_DATA_BASE_URL) {
-      throw new Error('refusing request to non-paper base URL');
+      throw new NotSentError('refusing request to non-paper base URL');
     }
     if(base === MARKET_DATA_BASE_URL && method !== 'GET') {
-      throw new Error('market data API is read-only');
+      throw new NotSentError('market data API is read-only');
     }
     if(typeof pathAndQuery !== 'string' || !/^\/v[0-9a-z]+\//.test(pathAndQuery) || pathAndQuery.includes('..')) {
-      throw new Error('refusing request: path must start with /v<N>/ and contain no ".."');
+      throw new NotSentError('refusing request: path must start with /v<N>/ and contain no ".."');
     }
     const url = `${base}${pathAndQuery}`;
     if(!url.startsWith(`${PAPER_TRADING_BASE_URL}/`) && !url.startsWith(`${MARKET_DATA_BASE_URL}/`)) {
-      throw new Error('refusing request: URL escaped the allowed base');
+      throw new NotSentError('refusing request: URL escaped the allowed base');
     }
     const transport = transports.get(this);
     if(!transport) {
-      throw new Error('broker transport missing');
+      throw new NotSentError('broker transport missing');
     }
     const payload = body ? JSON.stringify(body) : undefined;
     const {res, text} = await attemptWithReadRetries(transport, url, method, payload, capability === POLL_READ);
@@ -538,18 +543,18 @@ class PaperBroker {
   }
 
   /**
-   * @description Submits a gate-approved order. Anything not produced by the risk gate is refused.
+   * @description Submits a gate-approved order. Anything not produced by the risk gate is refused (NotSentError).
    * @param {Object} approved
    * @returns {Promise<Object>} Alpaca order
    */
   submitOrder(approved) {
     if(!isGateApproved(approved)) {
-      throw new Error('refusing to submit an order that did not come from the risk gate');
+      throw new NotSentError('refusing to submit an order that did not come from the risk gate');
     }
     const {symbol, side, qty, limitPrice, clientOrderId} = approved;
     const qtyString = assertSubmittableQty(qty, side);
     if(!(side === 'buy' || side === 'sell') || !(limitPrice > 0) || typeof clientOrderId !== 'string' || !clientOrderId) {
-      throw new Error('refusing to submit: approved order failed broker-side invariant check');
+      throw new NotSentError('refusing to submit: approved order failed broker-side invariant check');
     }
     return this.trading('POST', '/v2/orders', {
       symbol,
@@ -621,6 +626,7 @@ class PaperBroker {
 module.exports = {
   PaperBroker,
   BrokerError,
+  NotSentError,
   CancelUnknownError,
   PAPER_TRADING_BASE_URL,
   MARKET_DATA_BASE_URL,

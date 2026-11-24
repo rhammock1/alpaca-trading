@@ -338,3 +338,15 @@ test('fingerprint: a longer file keeps the print of its start, and any other cha
   fs.appendFileSync(path.join(dir, 'ledger.jsonl'), JSON.stringify(lines[0]));
   assert.deepEqual(fingerprint(loadLedger(dir).rows), fingerprint(longer));
 });
+
+test('an adjustment may name the order it settles', () => {
+  const dir = tmp();
+  appendFill(dir, adjustment());
+  appendFill(dir, adjustment({id: 'adj-2', orderId: 'o9'}));
+  const [plain, named] = readLedger(dir);
+  assert.equal('orderId' in plain, false);
+  assert.equal(named.orderId, 'o9');
+  for(const orderId of ['', 5, {}, null]) {
+    assert.throws(() => appendFill(dir, adjustment({id: 'adj-3', orderId})), /orderId/);
+  }
+});

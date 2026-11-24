@@ -153,7 +153,8 @@ const textOrNull = (v, name) => (v === null ? null : requireText(v, name));
  * @param {*} line Candidate.
  * @returns {Object} the line with exactly the documented keys:
  *   fill: {v, type: 'fill', fillId, orderId, clientOrderId, agent, symbol, side, qty, price, time, planEntryId, kind};
- *   adjustment: {v, type: 'adjustment', id, agent, symbol, side, qty, price, time, reason}
+ *   adjustment: {v, type: 'adjustment', id, agent, symbol, side, qty, price, time, reason}, plus orderId when it settles
+ *   shares that order filled whose activity never appeared
  */
 function validateLine(line) {
   if(!line || typeof line !== 'object' || Array.isArray(line) || line.v !== 1) {
@@ -182,7 +183,8 @@ function validateLine(line) {
   parseTime(time);
   const common = {agent, symbol, side, qty, price, time};
   if(type === 'adjustment') {
-    return {v, type, id: requireText(line.id, 'id'), ...common, reason: requireText(line.reason, 'reason')};
+    const out = {v, type, id: requireText(line.id, 'id'), ...common, reason: requireText(line.reason, 'reason')};
+    return line.orderId === undefined ? out : {...out, orderId: requireText(line.orderId, 'orderId')};
   }
   return {
     v,

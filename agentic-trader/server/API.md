@@ -270,6 +270,10 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `sell_exceeds_book` | alert | Sell larger than the book · SYM |
 | `fill_invalid` | alert | Unusable fill · SYM |
 | `fill_held_back` | alert | Fill held back · SYM |
+| `fill_held_back_dropped` | info | Held-back fill dropped · SYM |
+| `fill_covered_by_adjustment` | info | Late fill already adjusted · SYM |
+| `fills_missing` | alert | Fills missing · SYM |
+| `history_unread` | info | Older history could not be read |
 | `fill_conflict` | alert | Fill changed after it was counted |
 | `ledger_oversell` | alert | Sell larger than the lots · SYM |
 | `ledger_truncated_line` | info | Ledger has an unfinished line |

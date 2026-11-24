@@ -742,3 +742,21 @@ test('credentials must be printable non-space ASCII, and the refusal never quote
   assert.throws(() => new PaperBroker({...CREDS, keyId: 'AKLIVE'}, none), /LIVE key/);
   assert.throws(() => new PaperBroker({...CREDS, secretKey: ''}, none), /missing/);
 });
+
+test('submitOrder marks what it refuses before sending anything, and nothing else', async () => {
+  const {NotSentError} = require('../src/broker'); // eslint-disable-line global-require
+  const {broker, calls} = scripted([new TypeError('fetch failed')]);
+  for(const bad of [undefined, null, {}, {...approvedOrder()}, 'x']) {
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(async () => broker.submitOrder(bad), NotSentError);
+  }
+  assert.throws(() => broker.submitOrder({}), /did not come from the risk gate/);
+  assert.equal(calls.length, 0);
+  const wasSent = e => !(e instanceof NotSentError) && /fetch failed/.test(e.message);
+  await assert.rejects(broker.submitOrder(approvedOrder()), wasSent);
+  assert.equal(calls.length, 1);
+  await assert.rejects(broker.trading('POST', '/v2/orders', {}), NotSentError);
+  const fixture = new FixtureBroker();
+  await assert.rejects(fixture.submitOrder({}), NotSentError);
+  await assert.rejects(fixture.submitOrder(approvedOrder()), NotSentError);
+});

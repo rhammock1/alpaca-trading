@@ -492,6 +492,22 @@ const EVENT_TEXT = Object.freeze({
     title: r.symbol ? `Fill held back · ${sym(r)}` : 'Fill held back',
     body: `${detail(r, 'Its order could not be read')}. Not counted until it can be`,
   }),
+  fill_held_back_dropped: r => ({
+    kind: 'info',
+    title: r.symbol ? `Held-back fill dropped · ${sym(r)}` : 'Held-back fill dropped',
+    body: detail(r, 'By the owner'),
+  }),
+  fill_covered_by_adjustment: r => ({
+    kind: 'info',
+    title: `Late fill already adjusted · ${sym(r)}`,
+    body: 'An adjustment stands for it; not counted again',
+  }),
+  fills_missing: r => ({
+    kind: 'alert',
+    title: r.symbol ? `Fills missing · ${sym(r)}` : 'Fills missing',
+    body: `${shares(r.qty)} sh filled over a day ago have not appeared`,
+  }),
+  history_unread: r => ({kind: 'info', title: 'Older history could not be read', body: detail(r, 'Tried again next run')}),
   fill_conflict: r => ({
     kind: 'alert',
     title: 'Fill changed after it was counted',

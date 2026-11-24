@@ -5,7 +5,7 @@
  */
 
 const {isGateApproved, isGateApprovedCancel} = require('./risk-gate');
-const {BrokerError, assertCancellable, assertSubmittableQty, clampTop} = require('./broker');
+const {BrokerError, NotSentError, assertCancellable, assertSubmittableQty, clampTop} = require('./broker');
 
 const FIXTURE_BAR_COUNT = 280;
 
@@ -256,10 +256,10 @@ class FixtureBroker {
    */
   async submitOrder(approved) {
     if(!isGateApproved(approved)) {
-      throw new Error('refusing to submit an order that did not come from the risk gate');
+      throw new NotSentError('refusing to submit an order that did not come from the risk gate');
     }
     assertSubmittableQty(approved.qty, approved.side);
-    throw new Error('fixture broker cannot submit orders');
+    throw new NotSentError('fixture broker cannot submit orders');
   }
 
   /**
