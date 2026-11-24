@@ -1,0 +1,233 @@
+/*
+ * Loads and validates risk-limits.json.
+ *
+ * Invariants:
+ *  - The file path is a constant (paths.js), never taken from any writable config.
+ *  - The file must have no write permission bits (chmod 444). This only protects against ACCIDENTAL
+ *    writes: the agent runs as the file's owner, so any code in this process could chmod it back. It is
+ *    not a security boundary. For any future live phase the file must be owned by root (see README
+ *    "Path to live"), which the agent user cannot change.
+ *  - Unknown keys are refused (catches typos that would silently disable a limit).
+ *  - Every value is bounded by HARD_CAPS compiled into this file; a config above a cap is refused.
+ *  - liveTrading.enabled === true is refused: live trading is not implemented in this phase.
+ *  - The returned object is deep-frozen.
+ */
+
+const fs = require('fs');
+const crypto = require('crypto');
+const {RISK_LIMITS_PATH} = require('./paths');
+
+const HARD_CAPS = Object.freeze({
+  maxNotionalPerOrderUsd: 10000,
+  maxDeployedCapitalUsd: 50000,
+  maxPositionPctOfBudget: 0.5,
+  maxOrdersPerDay: 50,
+  maxOpenPositions: 25,
+  maxNewBuysPerWeek: 30,
+  maxProposalsPerCycle: 20,
+  maxLimitDeviationPct: 0.05,
+  drawdownHaltPct: 0.5,
+  maxQuoteAgeSeconds: 3600,
+  maxSnapshotAgeSeconds: 600,
+  sleeveStartingCapitalUsd: 50000,
+});
+
+const SYMBOL_RE = /^[A-Z]{1,5}(\.[A-Z])?$/;
+
+const SCHEMA = Object.freeze({
+  version: 'number',
+  mode: 'string',
+  maxNotionalPerOrderUsd: 'number',
+  maxDeployedCapitalUsd: 'number',
+  sleeveStartingCapitalUsd: 'number',
+  maxPositionPctOfBudget: 'number',
+  maxOrdersPerDay: 'number',
+  maxNewBuysPerWeek: 'number',
+  dailyLossLimitUsd: 'number',
+  drawdownHaltPct: 'number',
+  lossRebuyCooldownDays: 'number',
+  minConfidenceForBuy: 'number',
+  minAvgDollarVolumeUsd: 'number',
+  minOrderNotionalUsd: 'number',
+  maxOpenPositions: 'number',
+  maxProposalsPerCycle: 'number',
+  cashReserveUsd: 'number',
+  minSharePriceUsd: 'number',
+  allowFractional: 'boolean',
+  maxLimitDeviationPct: 'number',
+  maxQuoteAgeSeconds: 'number',
+  maxSnapshotAgeSeconds: 'number',
+  noNewOrdersMinutesBeforeClose: 'number',
+  blockSameDaySells: 'boolean',
+  unsettledLookbackDays: 'number',
+  symbolDenylist: 'array',
+  liveTrading: 'object',
+  _comment: 'string',
+});
+
+// [key, min, max, integer]: inclusive range checks (exclusive lower bounds are handled separately).
+const RANGES = Object.freeze([
+  ['maxOpenPositions', 1, 25, true],
+  ['maxNewBuysPerWeek', 1, 30, true],
+  ['maxOrdersPerDay', 1, 50, true],
+  ['maxProposalsPerCycle', 1, 20, true],
+  ['drawdownHaltPct', 0.02, 0.5, false],
+  ['lossRebuyCooldownDays', 31, 365, true],
+  ['minConfidenceForBuy', 0.5, 0.95, false],
+  ['minAvgDollarVolumeUsd', 1000000, Infinity, false],
+  ['minSharePriceUsd', 1, Infinity, false],
+  ['minOrderNotionalUsd', 1, Infinity, false],
+  ['sleeveStartingCapitalUsd', 100, 50000, false],
+]);
+
+class LimitsError extends Error {}
+
+/**
+ * @description Recursively freezes an object.
+ * @param {Object} obj
+ * @returns {Object}
+ */
+function deepFreeze(obj) {
+  Object.values(obj).forEach((v) => {
+    if(v && typeof v === 'object' && !Object.isFrozen(v)) {
+      deepFreeze(v);
+    }
+  });
+  return Object.freeze(obj);
+}
+
+/**
+ * @description Validates a parsed limits object. Throws LimitsError listing every problem.
+ * @param {Object} raw
+ * @returns {Object} deep-frozen limits
+ */
+function validateLimits(raw) {
+  const errors = [];
+  if(!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new LimitsError('risk limits must be a JSON object');
+  }
+  for(const key of Object.keys(raw)) {
+    if(!(key in SCHEMA)) {
+      errors.push(`unknown key "${key}"`);
+    }
+  }
+  for(const [key, type] of Object.entries(SCHEMA)) {
+    if(key === '_comment') {
+      continue;
+    }
+    const v = raw[key];
+    if(v === undefined) {
+      errors.push(`missing key "${key}"`);
+      // eslint-disable-next-line valid-typeof
+    } else if(type === 'array' ? !Array.isArray(v) : (typeof v !== type || v === null)) {
+      errors.push(`"${key}" must be ${type}`);
+    } else if(type === 'number' && !Number.isFinite(v)) {
+      errors.push(`"${key}" must be finite`);
+    }
+  }
+  if(errors.length) {
+    throw new LimitsError(`invalid risk limits: ${errors.join('; ')}`);
+  }
+
+  if(raw.version !== 2) {
+    errors.push('version must be 2');
+  }
+  if(raw.mode !== 'paper') {
+    errors.push('mode must be "paper" (live trading is not available in this phase)');
+  }
+  if(raw.liveTrading.enabled !== false) {
+    errors.push('liveTrading.enabled must be false: live trading is disabled in this build (see README "Path to live")');
+  }
+  const positive = ['maxNotionalPerOrderUsd', 'maxDeployedCapitalUsd', 'maxPositionPctOfBudget',
+    'dailyLossLimitUsd', 'maxLimitDeviationPct', 'maxQuoteAgeSeconds', 'maxSnapshotAgeSeconds'];
+  for(const k of positive) {
+    if(!(raw[k] > 0)) {
+      errors.push(`"${k}" must be > 0`);
+    }
+  }
+  for(const k of ['cashReserveUsd', 'noNewOrdersMinutesBeforeClose', 'unsettledLookbackDays']) {
+    if(!(raw[k] >= 0)) {
+      errors.push(`"${k}" must be >= 0`);
+    }
+  }
+  for(const [k, min, max, integer] of RANGES) {
+    if(!(raw[k] >= min && raw[k] <= max)) {
+      errors.push(`"${k}" must be between ${min} and ${max}`);
+    }
+    if(integer && !Number.isInteger(raw[k])) {
+      errors.push(`"${k}" must be an integer`);
+    }
+  }
+  for(const [k, cap] of Object.entries(HARD_CAPS)) {
+    if(raw[k] > cap) {
+      errors.push(`"${k}"=${raw[k]} exceeds hard cap ${cap}`);
+    }
+  }
+  if(raw.maxNotionalPerOrderUsd > raw.maxDeployedCapitalUsd) {
+    errors.push('maxNotionalPerOrderUsd must be <= maxDeployedCapitalUsd');
+  }
+  if(!(raw.sleeveStartingCapitalUsd >= raw.maxDeployedCapitalUsd)) {
+    errors.push('sleeveStartingCapitalUsd must be >= maxDeployedCapitalUsd');
+  }
+  if(!(raw.minOrderNotionalUsd < raw.maxNotionalPerOrderUsd)) {
+    errors.push('minOrderNotionalUsd must be < maxNotionalPerOrderUsd');
+  }
+  if(raw.dailyLossLimitUsd > raw.maxDeployedCapitalUsd) {
+    errors.push('dailyLossLimitUsd must be <= maxDeployedCapitalUsd');
+  }
+  if(raw.unsettledLookbackDays < 2) {
+    errors.push('unsettledLookbackDays must be >= 2 (T+1 settlement plus a buffer)');
+  }
+  for(const s of raw.symbolDenylist) {
+    if(typeof s !== 'string' || !SYMBOL_RE.test(s)) {
+      errors.push(`symbolDenylist entry ${JSON.stringify(s)} is not a plain US equity symbol`);
+    }
+  }
+  if(errors.length) {
+    throw new LimitsError(`invalid risk limits: ${errors.join('; ')}`);
+  }
+  const copy = JSON.parse(JSON.stringify(raw));
+  copy.symbolDenylist = [...new Set(copy.symbolDenylist)];
+  return deepFreeze(copy);
+}
+
+/**
+ * @description Reads risk-limits.json from its fixed path, verifies it is not writable, validates it.
+ * @param {Object} [opts]
+ * @param {string} [opts.filePath] - only overridable for tests
+ * @returns {{limits: Object, sha256: string, path: string}}
+ */
+function loadLimits({filePath = RISK_LIMITS_PATH} = {}) {
+  if(!fs.existsSync(filePath)) {
+    throw new LimitsError(`risk limits file not found at ${filePath}`);
+  }
+  const stat = fs.statSync(filePath);
+  // eslint-disable-next-line no-bitwise
+  if(stat.mode & 0o222) {
+    throw new LimitsError(`${filePath} is writable (mode ${(stat.mode & 0o777).toString(8)}). Run: chmod 444 "${filePath}"`);
+  }
+  let writable = true;
+  try {
+    fs.accessSync(filePath, fs.constants.W_OK);
+  } catch(err) {
+    writable = false;
+  }
+  if(writable) {
+    throw new LimitsError(`${filePath} is writable by this process; refusing to trade`);
+  }
+  const text = fs.readFileSync(filePath, 'utf8');
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch(err) {
+    throw new LimitsError(`risk limits file is not valid JSON: ${err.message}`);
+  }
+  return {
+    limits: validateLimits(parsed),
+    sha256: crypto.createHash('sha256').update(text).digest('hex'),
+    path: filePath,
+    ownerUid: stat.uid,
+  };
+}
+
+module.exports = {loadLimits, validateLimits, LimitsError, HARD_CAPS, SYMBOL_RE};

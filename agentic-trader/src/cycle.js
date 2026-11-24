@@ -10,7 +10,7 @@ const {loadLimits} = require('./limits');
 const {checkAccount, estimateSettledCash} = require('./account-guard');
 const {reconcileFillsAndLedger, loadCooldowns, loadSleeve} = require('./ledger');
 const {computeSleeve} = require('./sleeve');
-const {computeFeatures} = require('./features');
+const {featuresForSymbol} = require('./features');
 const {sendNotification} = require('./notify');
 const {readJournal, redactClip} = require('./journal');
 const {etDate, etMidnight} = require('./time');
@@ -131,11 +131,12 @@ function readDrawdownState(stateDir, equity, limits) {
  *   yields no values (buys of those symbols then fail eligibility: fail closed).
  * @param {Object} broker Broker with getDailyBars.
  * @param {string[]} symbols Symbols.
+ * @param {Object} limits Frozen limits (newListingSymbols gets the new-listing exception).
  * @param {Date} now Clock reading.
  * @param {Object} journal Journal.
  * @returns {Promise<Object<string, number>>} symbol -> average dollar volume
  */
-async function avgDollarVolumes(broker, symbols, now, journal) {
+async function avgDollarVolumes(broker, symbols, limits, now, journal) {
   const out = {};
   if(!symbols.length) {
     return out;
@@ -143,7 +144,7 @@ async function avgDollarVolumes(broker, symbols, now, journal) {
   try {
     const bars = await broker.getDailyBars(symbols, new Date(now.getTime() - (ADV_BARS_DAYS * DAY_MS)));
     for(const s of symbols) {
-      const adv = computeFeatures((bars || {})[s] || []).avgDollarVolume20d;
+      const adv = featuresForSymbol(s, (bars || {})[s] || [], limits).avgDollarVolume20d;
       if(Number.isFinite(adv)) {
         out[s] = adv;
       }
@@ -218,7 +219,7 @@ async function buildSnapshot(broker, limits, {
       quotes[s] = {price: snap.latestTrade.p, timestamp: snap.latestTrade.t};
     }
   }
-  const avgDollarVolume20d = await avgDollarVolumes(broker, Object.keys(quotes), now, journal);
+  const avgDollarVolume20d = await avgDollarVolumes(broker, Object.keys(quotes), limits, now, journal);
 
   const journalSubmitted = readJournal(today, logDir).filter(r => r.event === 'order_submitted').length;
   const todayOrders = ordersThisWeek.filter(o => etDate(new Date(o.created_at)) === today);

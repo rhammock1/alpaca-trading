@@ -392,7 +392,7 @@ test('a pinned symbol that is not eligible is journaled and listed in the report
   assert.ok(ev.find(e => e.symbol === 'ANT').reasons.includes('average dollar volume unknown'));
   const report = fs.readFileSync(path.join(dirs.reportDir, fs.readdirSync(dirs.reportDir)[0]), 'utf8');
   assert.match(report, /Pinned but not eligible: ANT \([^)]*average dollar volume unknown[^)]*\), /);
-  assert.match(report, /TSLA \(symbol is on the denylist\)/);
+  assert.match(report, /TSLA \(symbol is on the denylist; name matches denied term/);
 });
 
 test('report has no pinned line when nothing pinned is ineligible', async () => {
@@ -611,4 +611,52 @@ test('invalid owner guidance is journaled and omitted', async () => {
     assert.ok(!('ownerGuidance' in seen));
     assert.ok(events(dirs.logDir).some(e => e.event === 'owner_guidance_invalid'));
   }
+});
+
+test('the review context hides denied symbols and names everywhere unless held', async () => {
+  const run = async (positions) => {
+    const broker = new FixtureBroker({positions, prices: {TSLA: 250, NEWD: 40}});
+    const real = broker.getAsset.bind(broker);
+    broker.getAsset = async (s) => {
+      if(s === 'GONE') {
+        throw new Error('404');
+      }
+      return {...await real(s), name: s === 'NEWD' ? 'T3 Defense Inc. Common Stock' : `${s.toLowerCase()} co`};
+    };
+    broker.getOpenOrders = async () => ['TSLA', 'NEWD', 'AAPL'].map(symbol => (
+      {symbol, side: 'buy', qty: '1', filled_qty: '0', limit_price: '10', type: 'limit'}));
+    const {dirs, deps} = setup({broker});
+    let seen = null;
+    const inner = new StubDecisionEngine();
+    deps.engine = {
+      kind: inner.kind,
+      review: async (ctx) => {
+        seen = ctx;
+        return inner.review(ctx);
+      },
+    };
+    fs.writeFileSync(path.join(dirs.stateDir, 'loss-sales.json'), JSON.stringify({TSLA: '2027-01-01', NEWD: '2027-01-01', AAPL: '2027-01-01', GONE: '2027-01-01'}));
+    await runWeeklyReview({dryRun: true, dirs, deps});
+    return seen;
+  };
+  const ctx = await run([]);
+  assert.ok(!/TSLA|NEWD|Defense/.test(JSON.stringify(ctx)), JSON.stringify(ctx));
+  assert.deepEqual(Object.keys(ctx.lossCooldownUntil), ['AAPL', 'GONE']);
+  assert.deepEqual(ctx.openOrders.map(o => o.symbol), ['AAPL']);
+
+  const position = symbol => ({
+    symbol,
+    qty: '1',
+    qty_available: '1',
+    side: 'long',
+    asset_class: 'us_equity',
+    market_value: '40',
+    avg_entry_price: '40',
+    current_price: '40',
+    unrealized_plpc: '0',
+  });
+  const held = await run([position('TSLA'), position('NEWD')]);
+  assert.deepEqual(held.positions.map(p => p.symbol), ['TSLA', 'NEWD']);
+  assert.deepEqual(held.openOrders.map(o => o.symbol), ['TSLA', 'NEWD', 'AAPL']);
+  assert.equal(held.candidates.find(c => c.symbol === 'NEWD').eligible, false);
 });

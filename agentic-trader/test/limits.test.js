@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {validateLimits} = require('../src/limits');
+const {validateLimits, loadLimits} = require('../src/limits');
 const {applyPreset, resumeBuying} = require('../src/limits-cli');
 
 const PRESETS_DIR = path.join(__dirname, '..', 'limit-presets');
@@ -146,15 +146,83 @@ test('resumeBuying removes state/drawdown-halt.json and resets the high-water ma
   assert.equal(fs.readdirSync(stateDir).length, 1, 'no temp files left behind');
 });
 
-test('every preset and the shipped risk-limits.json carry the Musk-company denylist; shipped equals standard', () => {
-  const denylist = ['TSLA', 'SPCX', 'TSLP', 'XSHP', 'XAIW'];
-  for(const name of ['conservative', 'standard', 'aggressive']) {
-    assert.deepEqual(preset(name).symbolDenylist, denylist, name);
-  }
+const MUSK = ['TSLA', 'SPCX', 'TSLP', 'XSHP', 'XAIW'];
+const FUNDS = ('META METAM MTAW FBY FBYY METW PLTR PLTY PLTW PLYY PLIB TSLY TSLW TSYY TSII TSL TEST TLA TSIB YSPC XVMT '
+  + 'XVPT XVSP XVTS MEA MEIB PLA').split(' ');
+const DEFENSE = ('LMT NOC RTX GD LHX HII BA LDOS KTOS AVAV CACI SAIC BAH TXT CW MRCY DRS PSN AMTM VVX KRMN VOYG BWXT OSK '
+  + 'RCAT UMAC ONDS DCO MOG.A ESLT NPK BBAI DFNS TDG HEI GE HON HWM RKLB AIR ATRO FITE ITA PPA XAR SHLD MISL EUAD IDEF '
+  + 'GCAD WAR JEDI NATO KDEF WDEF ARMY SHLA FOWF ARKX WEPN WDAF WDGF XDEF DUTY AMMO').split(' ');
+const NAMES = ['Tesla', 'TSLA', 'SpaceX', 'Space Exploration', 'SPCX', 'Meta Platforms', 'META', 'Palantir', 'PLTR',
+  'defense', 'defence', 'military', 'missile', 'missiles', 'munitions', 'armament', 'warfare', 'drone', 'drones'];
+
+test('every preset and the shipped risk-limits.json carry the three exclusion lists; shipped equals standard', () => {
   const shippedPath = path.join(__dirname, '..', 'risk-limits.json');
-  assert.deepEqual(JSON.parse(fs.readFileSync(shippedPath, 'utf8')).symbolDenylist, denylist);
+  const shipped = JSON.parse(fs.readFileSync(shippedPath, 'utf8'));
+  for(const raw of [preset('conservative'), preset('standard'), preset('aggressive'), shipped]) {
+    assert.equal(raw.version, 2);
+    assert.deepEqual(raw.symbolDenylist, [...MUSK, ...FUNDS, ...DEFENSE]);
+    assert.deepEqual(raw.nameDenylist, NAMES);
+    assert.deepEqual(raw.newListingSymbols, ['ANT']);
+    const limits = validateLimits(raw);
+    for(const k of ['symbolDenylist', 'nameDenylist', 'newListingSymbols']) {
+      assert.deepEqual([...limits[k]], raw[k], `${k} has no duplicates`);
+      assert.ok(Object.isFrozen(limits[k]), k);
+    }
+  }
   assert.equal(
     fs.readFileSync(shippedPath, 'utf8'),
     fs.readFileSync(path.join(PRESETS_DIR, 'standard.json'), 'utf8'),
   );
+});
+
+test('limits use preserves the three exclusion lists whichever preset is applied', async () => {
+  for(const presetName of ['conservative', 'standard', 'aggressive']) {
+    const {limitsPath} = tempLimits();
+    // eslint-disable-next-line no-await-in-loop
+    await applyPreset({presetName, isTTY: true, confirm: async () => presetName, limitsPath, presetsDir: PRESETS_DIR});
+    const {limits} = loadLimits({filePath: limitsPath});
+    assert.deepEqual([...limits.symbolDenylist], [...MUSK, ...FUNDS, ...DEFENSE], presetName);
+    assert.deepEqual([...limits.nameDenylist], NAMES, presetName);
+    assert.deepEqual([...limits.newListingSymbols], ['ANT'], presetName);
+  }
+});
+
+test('nameDenylist is required, validated, capped and deduped', () => {
+  const {nameDenylist, ...missing} = preset('standard');
+  assert.ok(nameDenylist.length);
+  assert.throws(() => validateLimits(missing), /missing key "nameDenylist"/);
+  const withNames = v => validateLimits({...preset('standard'), nameDenylist: v});
+  for(const bad of ['x', {0: 'Tesla'}, null, 5]) {
+    assert.throws(() => withNames(bad), /"nameDenylist" must be array/, JSON.stringify(bad));
+  }
+  for(const bad of ['a', '', '  ', ' Tesla', 'Tesla ', '-x', 'x'.repeat(41), 'Te.la', '(a+)+$', 'a|b', 'café', 'a\tb',
+    'a\nb', 'a_b', 5, null, ['Tesla'], {}]) {
+    assert.throws(() => withNames([bad]), /nameDenylist entry/, JSON.stringify(bad));
+  }
+  assert.deepEqual(
+    [...withNames(['ab', 'x'.repeat(40), 'AT&T', 'Lock-heed', 'T3 Def']).nameDenylist],
+    ['ab', 'x'.repeat(40), 'AT&T', 'Lock-heed', 'T3 Def'],
+  );
+  assert.deepEqual([...withNames(['Tesla', 'Tesla', 'TESLA', 'Meta']).nameDenylist], ['Tesla', 'Meta']);
+  const many = n => Array.from({length: n}, (_, i) => `term ${i}`);
+  assert.equal(withNames(many(60)).nameDenylist.length, 60);
+  assert.throws(() => withNames(many(61)), /nameDenylist.*60/);
+});
+
+test('newListingSymbols is required, validated, capped and deduped', () => {
+  const {newListingSymbols, ...missing} = preset('standard');
+  assert.deepEqual(newListingSymbols, ['ANT']);
+  assert.throws(() => validateLimits(missing), /missing key "newListingSymbols"/);
+  const withNew = v => validateLimits({...preset('standard'), newListingSymbols: v});
+  for(const bad of ['ANT', null, 5, {0: 'ANT'}]) {
+    assert.throws(() => withNew(bad), /"newListingSymbols" must be array/, JSON.stringify(bad));
+  }
+  for(const bad of ['ant', 'BTC/USD', '', 'TOOLONG', 5, null, ['ANT']]) {
+    assert.throws(() => withNew([bad]), /newListingSymbols entry/, JSON.stringify(bad));
+  }
+  assert.deepEqual([...withNew(['ANT', 'ANT', 'BRK.B']).newListingSymbols], ['ANT', 'BRK.B']);
+  assert.deepEqual([...withNew([]).newListingSymbols], []);
+  const many = n => Array.from({length: n}, (_, i) => `N${String.fromCharCode(65 + i)}`);
+  assert.equal(withNew(many(10)).newListingSymbols.length, 10);
+  assert.throws(() => withNew(many(11)), /newListingSymbols.*10/);
 });

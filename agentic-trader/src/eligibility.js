@@ -31,6 +31,57 @@ function isLeveragedOrInverse(symbol, assetName) {
   return typeof assetName === 'string' && LEVERAGED_NAME_RE.test(assetName);
 }
 
+// Compiled matchers per frozen nameDenylist array (an unfrozen list could change, so it is never cached).
+const matcherCache = new WeakMap();
+
+/**
+ * @description Case-insensitive whole-word/phrase matcher for one denied term. Regex metacharacters are literal, any
+ *   run of whitespace matches a space, and the neighbours must not be letters or digits ("Defensive" is not "defense").
+ * @param {string} term Denied term.
+ * @returns {RegExp} matcher (stateless: no g or y flag)
+ */
+function termMatcher(term) {
+  const body = term.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&').replace(/\s+/g, '\\s+');
+  return new RegExp(`(?<![\\p{L}\\p{N}])${body}(?![\\p{L}\\p{N}])`, 'iu');
+}
+
+/**
+ * @description Denied terms that appear in an asset name. A missing or non-string name matches nothing (the risk gate
+ *   separately rejects buys with an unknown name).
+ * @param {*} assetName Asset name.
+ * @param {string[]} terms limits.nameDenylist.
+ * @returns {string[]} matching terms
+ */
+function deniedNameTerms(assetName, terms) {
+  let matchers = matcherCache.get(terms);
+  if(!matchers) {
+    matchers = terms.map(term => ({term, re: termMatcher(term)}));
+    if(Object.isFrozen(terms)) {
+      matcherCache.set(terms, matchers);
+    }
+  }
+  return typeof assetName === 'string' ? matchers.filter(m => m.re.test(assetName)).map(m => m.term) : [];
+}
+
+/**
+ * @description The owner's exclusions only: why a symbol or asset name is denied (empty means not denied).
+ * @param {{symbol: string, name: *}} security Symbol and asset name (name may be unknown).
+ * @param {Object} limits Frozen limits.
+ * @returns {string[]} reasons
+ */
+function deniedReasons({symbol, name}, limits) {
+  const reasons = limits.symbolDenylist.includes(symbol) ? ['symbol is on the denylist'] : [];
+  return reasons.concat(deniedNameTerms(name, limits.nameDenylist).map(t => `name matches denied term "${t}"`));
+}
+
+/**
+ * @description True when a symbol or asset name is excluded by the owner's lists.
+ * @param {{symbol: string, name: *}} security Symbol and asset name (name may be unknown).
+ * @param {Object} limits Frozen limits.
+ * @returns {boolean} whether it is denied
+ */
+const isDenied = (security, limits) => deniedReasons(security, limits).length > 0;
+
 /**
  * @description All reasons a security is ineligible; an empty array means eligible.
  * @param {{symbol: string, asset: object, price: number, avgDollarVolume20d: number}} candidate Candidate data.
@@ -62,13 +113,11 @@ function eligibilityReasons({symbol, asset, price, avgDollarVolume20d}, limits) 
   } else if(avgDollarVolume20d < limits.minAvgDollarVolumeUsd) {
     reasons.push(`average dollar volume ${avgDollarVolume20d} below minimum ${limits.minAvgDollarVolumeUsd}`);
   }
-  if(limits.symbolDenylist.includes(symbol)) {
-    reasons.push('symbol is on the denylist');
-  }
+  reasons.push(...deniedReasons({symbol, name: a.name}, limits));
   if(isLeveragedOrInverse(symbol, a.name)) {
     reasons.push('leveraged or inverse product');
   }
   return reasons;
 }
 
-module.exports = {eligibilityReasons, isLeveragedOrInverse, ALLOWED_EXCHANGES, LEVERAGED_DENYLIST};
+module.exports = {eligibilityReasons, isDenied, isLeveragedOrInverse, ALLOWED_EXCHANGES, LEVERAGED_DENYLIST};

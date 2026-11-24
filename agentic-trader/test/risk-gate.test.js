@@ -1,7 +1,12 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {evaluate, isGateApproved, maxPositionUsdFor} = require('../src/risk-gate');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const {assertSubmittableQty, formatQty, PaperBroker} = require('../src/broker');
+const {evaluate, isGateApproved, maxPositionUsdFor} = require('../src/risk-gate');
+const {buildSnapshot} = require('../src/cycle');
+const {FixtureBroker} = require('../src/fixture-broker');
 const {NOW, makeLimits, makeSnapshot} = require('./helpers');
 
 const limits = makeLimits();
@@ -722,5 +727,87 @@ test('duplicate position rows or null rows halt the batch', () => {
 test('negative or non-finite settled cash halts', () => {
   for(const v of [-5, 'abc', null, Infinity]) {
     assert.equal(run([sell()], {settledCashUsd: v}).approved.length, 0, String(v));
+  }
+});
+
+// ---------------------------------------------------------------- exclusions by name, new listings
+
+/**
+ * @description A snapshot where `symbol` is a quoted, liquid NASDAQ asset with the given name.
+ * @param {string} symbol Symbol.
+ * @param {*} name Asset name.
+ * @param {Object} [overrides] Snapshot overrides.
+ * @returns {Object} snapshot
+ */
+function snapWith(symbol, name, overrides = {}) {
+  const s = makeSnapshot(overrides);
+  s.assets[symbol] = {...s.assets.MSFT, name};
+  s.avgDollarVolume20d[symbol] = 5e8;
+  s.quotes[symbol] = {...s.quotes.MSFT, price: 100};
+  return s;
+}
+
+test('a denied name is rejected for buys but a held one can always be sold', () => {
+  const positions = [{symbol: 'NEWD', qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '100'}];
+  for(const name of ['T3 Defense Inc. Common Stock', 'YieldMax TSLA Option Income Strategy ETF',
+    'Meta Platforms, Inc. Class A Common Stock']) {
+    const s = snapWith('NEWD', name, {positions});
+    rejectedWith(runSnap([buy({symbol: 'NEWD', qty: 1, limit_price: 100})], s), /name matches denied term/);
+    approvedAll(runSnap([sell({symbol: 'NEWD', limit_price: 100})], s));
+  }
+  approvedAll(runSnap([buy({symbol: 'NEWD', qty: 1, limit_price: 100})], snapWith('NEWD', 'Vanguard Consumer Defensive ETF')));
+});
+
+test('a non-string asset name never throws and stays rejected for buys', () => {
+  for(const name of [undefined, null, 5]) {
+    rejectedWith(runSnap([buy({symbol: 'NEWD', qty: 1, limit_price: 100})], snapWith('NEWD', name)), /asset name unknown/);
+  }
+});
+
+test('every shipped denied symbol: buy rejected, held sell approved', () => {
+  for(const symbol of limits.symbolDenylist) {
+    const positions = [{symbol, qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '100'}];
+    const s = snapWith(symbol, 'Plain Name Inc', {positions});
+    rejectedWith(runSnap([buy({symbol, qty: 1, limit_price: 100})], s), /denylist/);
+    approvedAll(runSnap([sell({symbol, limit_price: 100})], s));
+  }
+});
+
+test('buildSnapshot + gate: ANT is bought with 3+ bars, a non-listed new symbol needs 20', async () => {
+  const bars = n => Array.from({length: n}, (_, i) => ({t: `2026-10-${String(i + 1).padStart(2, '0')}`, o: 100, h: 101, l: 99, c: 100, v: 1e6}));
+  for(const n of [2, 3, 4, 19, 20]) {
+    const broker = new FixtureBroker({prices: {ANT: 100, NEWCO: 100, TSLA: 100}});
+    broker.getAsset = async s => ({symbol: s, name: `${s} Corp`, class: 'us_equity', status: 'active', tradable: true, exchange: 'NASDAQ', fractionable: true});
+    broker.getDailyBars = async syms => Object.fromEntries(syms.map(s => [s, bars(n)]));
+    // eslint-disable-next-line no-await-in-loop
+    const built = await buildSnapshot(broker, limits, {
+      symbols: ['ANT', 'NEWCO'],
+      accountGuard: {reasons: []},
+      journal: {write: () => {}},
+      stateDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gate-')),
+      logDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gate-')),
+      persistHalt: false,
+      killSwitchPath: path.join(os.tmpdir(), 'no-such-kill-switch'),
+    });
+    assert.equal(built.avgDollarVolume20d.ANT, n >= 3 ? 1e8 : undefined, `ANT ${n}`);
+    assert.equal(built.avgDollarVolume20d.NEWCO, n >= 20 ? 1e8 : undefined, `NEWCO ${n}`);
+    const s = makeSnapshot();
+    Object.assign(s.assets, built.assets);
+    for(const sym of ['ANT', 'NEWCO']) {
+      s.quotes[sym] = {...s.quotes.MSFT, price: 100};
+    }
+    s.avgDollarVolume20d = {...s.avgDollarVolume20d, ...built.avgDollarVolume20d};
+    const ant = runSnap([buy({symbol: 'ANT', qty: 1, limit_price: 100})], s);
+    const other = runSnap([buy({symbol: 'NEWCO', qty: 1, limit_price: 100})], s);
+    if(n >= 3) {
+      approvedAll(ant);
+    } else {
+      rejectedWith(ant, /dollar volume unknown/);
+    }
+    if(n >= 20) {
+      approvedAll(other);
+    } else {
+      rejectedWith(other, /dollar volume unknown/);
+    }
   }
 });

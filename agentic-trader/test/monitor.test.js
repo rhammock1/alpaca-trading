@@ -980,3 +980,29 @@ test('check-in context carries owner guidance when set and omits it otherwise', 
     assert.equal(events(dirs.logDir).some(e => e.event === 'owner_guidance_invalid'), guidance === 7);
   }
 });
+
+test('check-ins never show Claude a denied symbol or name unless it is held', async () => {
+  const old = new Date(Date.now() - (3 * 86400e3)).toISOString();
+  const stale = entry => ({...entry, createdAt: old});
+  const plan = [stale(buy('TSLA', 300, 100)), stale(buy('NEWD', 50, 100)), stale(buy('NVDA', 185, 100))];
+  const assets = {NEWD: {name: 'T3 Defense Inc. Common Stock'}, TSLA: {name: 'Plain Name Inc'}};
+  const prices = {TSLA: 250, NEWD: 40, NVDA: 180};
+
+  const engine = counting(new StubDecisionEngine());
+  const {dirs, deps} = setup({broker: new TestBroker({prices, assets}), engine});
+  writePlan(dirs.stateDir, plan);
+  await runMonitor({dirs, deps});
+  assert.equal(engine.calls.length, 1);
+  assert.deepEqual(engine.calls[0].symbols, ['NVDA']);
+  assert.ok(!/TSLA|NEWD|Defense/.test(JSON.stringify(engine.calls[0])), JSON.stringify(engine.calls[0]));
+  const ev = events(dirs.logDir).filter(e => e.event === 'trigger_suppressed' && /denied/.test(e.reason));
+  assert.deepEqual(ev.map(e => e.symbols[0]).sort(), ['NEWD', 'TSLA']);
+
+  const engine2 = counting(new StubDecisionEngine());
+  const positions = [position('TSLA', 0.1, 300, 250), position('NEWD', 1, 50, 40)];
+  const second = setup({broker: new TestBroker({positions, prices, assets}), engine: engine2});
+  writePlan(second.dirs.stateDir, []);
+  await runMonitor(second);
+  assert.equal(engine2.calls.length, 1);
+  assert.deepEqual([...engine2.calls[0].symbols].sort(), ['NEWD', 'TSLA']);
+});

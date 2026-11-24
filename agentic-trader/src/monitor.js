@@ -52,7 +52,8 @@ const {loadPlan, validatePlanOutput, mergeCheckIn, updateEntries, withInheritedE
 const {planIntents} = require('./executor');
 const {evaluate, maxPositionUsdFor} = require('./risk-gate');
 const {detectTriggers} = require('./triggers');
-const {computeFeatures} = require('./features');
+const {featuresForSymbol} = require('./features');
+const {isDenied} = require('./eligibility');
 const {collectIds, gatherNews, positionRows, alertUnprotected, fallbackNotify} = require('./review');
 const {SpendTracker} = require('./spend');
 const {STATE_DIR, LOG_DIR, KILL_SWITCH_PATH} = require('./paths');
@@ -324,6 +325,26 @@ function filterSeenTriggers(triggers, {stateDir, journal, today}) {
 }
 
 /**
+ * @description Drops triggers for excluded symbols (symbolDenylist / nameDenylist) that are not held, so Claude never
+ *   sees them in a check-in. Held symbols always pass: their exits still need attention.
+ * @param {Object[]} triggers Triggers (one symbol each).
+ * @param {Object} ctx {snapshot, limits, journal}.
+ * @returns {Object[]} triggers Claude may see
+ */
+function dropDeniedTriggers(triggers, {snapshot, limits, journal}) {
+  const held = new Set(snapshot.positions.map(p => p.symbol));
+  const assets = snapshot.assets || {};
+  const denied = s => !held.has(s) && isDenied({symbol: s, name: (assets[s] || {}).name}, limits);
+  return triggers.filter((t) => {
+    const drop = t.symbols.some(denied);
+    if(drop) {
+      journal.write('trigger_suppressed', {type: t.type, symbols: t.symbols, reason: 'symbol or name is denied'});
+    }
+    return !drop;
+  });
+}
+
+/**
  * @description Records triggers as used for a check-in today (not in dry-run).
  * @param {Object[]} triggers Triggers that went to a check-in.
  * @param {Object} seen Current seen map.
@@ -392,7 +413,7 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
     symbolData: symbols.map(s => ({
       symbol: s,
       held: held.has(s),
-      features: computeFeatures((bars || {})[s] || []),
+      features: featuresForSymbol(s, (bars || {})[s] || [], limits),
       news: news[s] || [],
       newFilings: edgarNew[s] || [],
     })),
@@ -493,7 +514,7 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
  * @returns {Promise<{plan: Object}>} the plan to execute (unchanged unless a check-in merged entries)
  */
 async function triggerPhase(run, {plan, intents, events, snapshot, anthropicKey, dataCfg}) {
-  const {journal, deps, offline, stateDir, isDry, broker, now, config, today, summary} = run;
+  const {journal, deps, offline, stateDir, isDry, broker, now, config, limits, today, summary} = run;
   const held = snapshot.positions.map(p => p.symbol);
   let edgarNew = {};
   if(offline) {
@@ -507,7 +528,8 @@ async function triggerPhase(run, {plan, intents, events, snapshot, anthropicKey,
   }
   const buySymbols = [...new Set(intents.filter(i => i.side === 'buy').map(i => i.symbol))];
   const news = buySymbols.length ? await gatherNews(broker, buySymbols, now(), journal) : {};
-  const triggers = detectTriggers({snapshot, plan, events, edgarNew, intents, news, config, today});
+  const detected = detectTriggers({snapshot, plan, events, edgarNew, intents, news, config, today});
+  const triggers = dropDeniedTriggers(detected, {snapshot, limits, journal});
   for(const t of triggers) {
     journal.write('trigger', t);
   }

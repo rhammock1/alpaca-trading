@@ -40,15 +40,36 @@ function cleanBars(bars) {
   return [...byT.values()].sort((a, b) => (a.t < b.t ? -1 : Number(a.t > b.t)));
 }
 
+// New-listing exception (limits.newListingSymbols): fewest daily bars that make the dollar volume known.
+const NEW_LISTING_MIN_BARS = 3;
+
+/**
+ * @description Average dollar volume of a new listing with fewer than 20 bars: the mean close x volume of all its bars,
+ *   or null (unknown) with fewer than 3 bars or any value that is not a finite, non-negative number.
+ * @param {Object[]} bars Clean bars, fewer than 20.
+ * @returns {number|null} average dollar volume
+ */
+function newListingDollarVolume(bars) {
+  const ok = x => typeof x === 'number' && Number.isFinite(x) && x >= 0;
+  if(bars.length < NEW_LISTING_MIN_BARS || !bars.every(b => ok(b.c) && ok(b.v))) {
+    return null;
+  }
+  const avg = mean(bars.map(b => b.c * b.v));
+  return Number.isFinite(avg) ? avg : null;
+}
+
 /**
  * @description Computes features from daily bars (oldest to newest).
  *   ATR14% is the simple (not Wilder) mean of true range over the last 14 bars divided by the last close, x100.
  *   volTrendPct is the 5-bar vs 60-bar average volume change. from52wHighPct uses the max high over up to the
- *   last 252 bars and needs at least 200 bars. avgDollarVolume20d is the mean of close x volume over 20 bars.
+ *   last 252 bars and needs at least 200 bars. avgDollarVolume20d is the mean of close x volume over 20 bars
+ *   (with newListing, over the bars available when there are 3 to 19 of them).
  * @param {Array<{c: number, h: number, l: number, v: number, t: string}>} rawBars Daily bars.
+ * @param {Object} [opts] Options.
+ * @param {boolean} [opts.newListing] Apply the new-listing volume exception.
  * @returns {Object} features
  */
-function computeFeatures(rawBars) {
+function computeFeatures(rawBars, {newListing = false} = {}) {
   const bars = cleanBars(rawBars);
   const n = bars.length;
   const closes = bars.map(b => Number(b.c));
@@ -73,7 +94,10 @@ function computeFeatures(rawBars) {
 
   const high52 = n >= 200 ? Math.max(...bars.slice(-252).map(b => Number(b.h))) : null;
   const from52wHighPct = Number.isFinite(high52) && last !== null ? pctChange(last, high52) : null;
-  const avgDollarVolume20d = n >= 20 ? mean(bars.slice(-20).map(b => Number(b.c) * Number(b.v))) : null;
+  let avgDollarVolume20d = newListing === true ? newListingDollarVolume(bars) : null;
+  if(n >= 20) {
+    avgDollarVolume20d = mean(bars.slice(-20).map(b => Number(b.c) * Number(b.v)));
+  }
 
   return {
     last,
@@ -89,4 +113,16 @@ function computeFeatures(rawBars) {
   };
 }
 
-module.exports = {computeFeatures};
+/**
+ * @description computeFeatures for a symbol under the limits: the new-listing exception applies only to
+ *   limits.newListingSymbols. Every path that feeds eligibility (candidates and the gate's snapshot) must use this.
+ * @param {string} symbol Symbol.
+ * @param {Object[]} bars Daily bars.
+ * @param {Object} limits Frozen limits.
+ * @returns {Object} features
+ */
+function featuresForSymbol(symbol, bars, limits) {
+  return computeFeatures(bars, {newListing: limits.newListingSymbols.includes(symbol)});
+}
+
+module.exports = {computeFeatures, featuresForSymbol};

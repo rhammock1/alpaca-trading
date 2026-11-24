@@ -24,6 +24,7 @@ const {buildSnapshot, loadAgentConfig, snapshotSleeve} = require('./cycle');
 const {reconcileFillsAndLedger, loadCooldowns} = require('./ledger');
 const {sleeveContext} = require('./sleeve');
 const {buildCandidates} = require('./universe');
+const {isDenied} = require('./eligibility');
 const {validatePlanOutput, savePlan, loadPlan, unprotectedHeldSymbols} = require('./plan');
 const {SpendTracker} = require('./spend');
 const {etDate} = require('./time');
@@ -113,6 +114,36 @@ function positionRows(positions) {
     marketValue: Number(p.market_value),
     unrealizedPlPct: Number((Number(p.unrealized_plpc) * 100).toFixed(2)),
   }));
+}
+
+/**
+ * @description Excluded symbols (by symbol or asset name) among unheld ones, so open orders and loss cooldowns don't
+ *   show them to Claude. When an asset lookup fails only the symbol is checked.
+ * @param {Object} broker Broker with getAsset.
+ * @param {string[]} symbols Symbols (duplicates allowed).
+ * @param {Set<string>} held Held symbols (never denied here).
+ * @param {Object} limits Frozen limits.
+ * @returns {Promise<Set<string>>} denied symbols
+ */
+async function deniedUnheld(broker, symbols, held, limits) {
+  const denied = new Set();
+  for(const symbol of new Set(symbols)) {
+    if(!held.has(symbol)) {
+      let name;
+      if(!isDenied({symbol}, limits)) {
+        try {
+          // eslint-disable-next-line no-await-in-loop
+          ({name} = await broker.getAsset(symbol));
+        } catch(err) {
+          name = undefined;
+        }
+      }
+      if(isDenied({symbol, name}, limits)) {
+        denied.add(symbol);
+      }
+    }
+  }
+  return denied;
 }
 
 /**
@@ -459,7 +490,9 @@ async function reviewBody(run) {
     journal.write('fred_skipped', {reason: 'FRED_API_KEY not set'});
   }
 
-  const cooldowns = loadCooldowns(stateDir);
+  const cooldowns = loadCooldowns(stateDir) || {};
+  const otherSymbols = [...Object.keys(cooldowns), ...snapshot.openOrders.map(o => o.symbol)];
+  const denied = await deniedUnheld(broker, otherSymbols, held, limits);
   const deployed = positions.reduce((a, p) => a + Math.max(p.marketValue, 0), 0);
   const ownerGuidance = ownerGuidanceFrom(config, journal);
   const context = {
@@ -484,8 +517,9 @@ async function reviewBody(run) {
       budgetRemainingUsd: Number(Math.max(limits.maxDeployedCapitalUsd - deployed, 0).toFixed(2)),
     },
     positions,
-    openOrders: snapshot.openOrders.map(o => ({symbol: o.symbol, side: o.side, qty: o.qty, limitPrice: o.limit_price})),
-    lossCooldownUntil: cooldowns || {},
+    openOrders: snapshot.openOrders.filter(o => !denied.has(o.symbol))
+      .map(o => ({symbol: o.symbol, side: o.side, qty: o.qty, limitPrice: o.limit_price})),
+    lossCooldownUntil: Object.fromEntries(Object.entries(cooldowns).filter(([s]) => !denied.has(s))),
     candidates: candidates.map(c => ({
       symbol: c.symbol,
       name: c.name,
