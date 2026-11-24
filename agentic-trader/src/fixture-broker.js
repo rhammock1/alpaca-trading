@@ -5,11 +5,34 @@
  */
 
 const {isGateApproved, isGateApprovedCancel} = require('./risk-gate');
-const {assertCancellable, assertSubmittableQty, clampTop} = require('./broker');
+const {BrokerError, assertCancellable, assertSubmittableQty, clampTop} = require('./broker');
 
 const FIXTURE_BAR_COUNT = 280;
 
+/**
+ * @description Copies a row, so callers cannot change the fixture. Anything that is not an object is returned as it is.
+ * @param {*} row Row.
+ * @returns {*} copy
+ */
+const copyRow = row => (row && typeof row === 'object' ? {...row} : row);
+
+/**
+ * @description Rows after an instant, as Alpaca filters them: exclusive. A row without a readable time is kept, so tests
+ *   can return malformed rows.
+ * @param {Array} rows Rows.
+ * @param {string} key Timestamp field.
+ * @param {Date} [after] Instant.
+ * @returns {Array} copies
+ */
+const rowsAfter = (rows, key, after) =>
+  rows.filter(r => !(after && Date.parse(r && r[key]) <= after.getTime())).map(copyRow);
+
 class FixtureBroker {
+  /**
+   * @param {Object} [overrides] Replaces parts of the default account: config, account, clock, prices (merged),
+   *   positions, and orders (getOrder, getOrdersSince), openOrders (getOpenOrders, getOrder) and fills
+   *   (getFillActivitiesSince), which are empty by default. All of them can also be changed later through `state`.
+   */
   constructor(overrides = {}) {
     const now = new Date();
     this.mode = 'fixture';
@@ -52,6 +75,9 @@ class FixtureBroker {
         unrealized_plpc: '0.05',
       }],
       prices: {SPY: 600, QQQ: 520, AAPL: 230, MSFT: 420, NVDA: 180, ...overrides.prices || {}},
+      orders: overrides.orders || [],
+      openOrders: overrides.openOrders || [],
+      fills: overrides.fills || [],
     };
   }
 
@@ -87,19 +113,39 @@ class FixtureBroker {
   }
 
   async getOpenOrders() {
-    return []; 
+    return this.state.openOrders.map(copyRow);
   }
 
-  async getOrdersSince() {
-    return []; 
+  /**
+   * @param {Date} [after] Orders submitted after this instant.
+   * @returns {Promise<Object[]>} orders
+   */
+  async getOrdersSince(after) {
+    return rowsAfter(this.state.orders, 'submitted_at', after);
   }
 
-  async getOrder() {
-    throw new Error('fixture broker has no orders'); 
+  /**
+   * @param {string} id Order id.
+   * @returns {Promise<Object>} the order; rejects (404) when there is none
+   */
+  async getOrder(id) {
+    const all = [...this.state.orders, ...this.state.openOrders];
+    if(!all.length) {
+      throw new Error('fixture broker has no orders');
+    }
+    const order = all.find(o => o && o.id === id);
+    if(!order) {
+      throw new BrokerError('order not found', 404, null);
+    }
+    return copyRow(order);
   }
 
-  async getFillActivitiesSince() {
-    return []; 
+  /**
+   * @param {Date} [after] Fills after this instant.
+   * @returns {Promise<Object[]>} FILL activities
+   */
+  async getFillActivitiesSince(after) {
+    return rowsAfter(this.state.fills, 'transaction_time', after);
   }
 
   async getSnapshots(symbols) {

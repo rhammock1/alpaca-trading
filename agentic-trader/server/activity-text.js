@@ -487,6 +487,41 @@ const EVENT_TEXT = Object.freeze({
     body: `Side ${text(r.side, '?')}, `
     + `qty ${text(r.qty, '?')}, price ${text(r.price, '?')}`,
   }),
+  fill_held_back: r => ({
+    kind: 'alert',
+    title: r.symbol ? `Fill held back · ${sym(r)}` : 'Fill held back',
+    body: `${detail(r, 'Its order could not be read')}. Not counted until it can be`,
+  }),
+  fill_conflict: r => ({
+    kind: 'alert',
+    title: 'Fill changed after it was counted',
+    body: detail(r, 'It differs from the ledger'),
+  }),
+  ledger_oversell: r => ({
+    kind: 'alert',
+    title: `Sell larger than the lots · ${sym(r)}`,
+    body: `${shares(r.qty)} sh more than the ledger holds`,
+  }),
+  ledger_truncated_line: () => ({
+    kind: 'info',
+    title: 'Ledger has an unfinished line',
+    body: 'Ignored; its fill is read again',
+  }),
+  ledger_line_repaired: () => ({kind: 'info', title: 'Ledger repaired', body: 'An unfinished last line was removed'}),
+  ledger_migrated: r => ({kind: 'info', title: 'Ledger created', body: `${text(r.fills, '?')} fills matched the cost basis`}),
+  order_agent_cache_unreadable: () => ({
+    kind: 'info',
+    title: 'Order owner list unreadable',
+    body: 'Rebuilt by looking the orders up again',
+  }),
+  order_malformed: () => ({kind: 'info', title: 'Unusable order from Alpaca', body: 'Left out'}),
+  order_refresh_failed: r => ({kind: 'info', title: 'Order could not be re-read', body: detail(r, 'Its shares stay reserved')}),
+  position_malformed: r => ({
+    kind: 'info',
+    title: 'Unusable position from Alpaca',
+    body: r.symbol ? `${sym(r)}: ${detail(r, 'left out')}` : 'Left out',
+  }),
+  position_price_missing: r => ({kind: 'info', title: `No Alpaca price · ${sym(r)}`, body: 'Its market value is unknown'}),
   hwm_unreadable: () => ({
     kind: 'alert',
     title: 'High-water mark unreadable',

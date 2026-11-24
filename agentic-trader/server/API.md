@@ -269,6 +269,17 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `cost_basis_unknown` | alert | Cost basis unknown · SYM |
 | `sell_exceeds_book` | alert | Sell larger than the book · SYM |
 | `fill_invalid` | alert | Unusable fill · SYM |
+| `fill_held_back` | alert | Fill held back · SYM |
+| `fill_conflict` | alert | Fill changed after it was counted |
+| `ledger_oversell` | alert | Sell larger than the lots · SYM |
+| `ledger_truncated_line` | info | Ledger has an unfinished line |
+| `ledger_line_repaired` | info | Ledger repaired |
+| `ledger_migrated` | info | Ledger created |
+| `order_agent_cache_unreadable` | info | Order owner list unreadable |
+| `order_malformed` | info | Unusable order from Alpaca |
+| `order_refresh_failed` | info | Order could not be re-read |
+| `position_malformed` | info | Unusable position from Alpaca |
+| `position_price_missing` | info | No Alpaca price · SYM |
 | `hwm_unreadable` | alert | High-water mark unreadable |
 | `spend_file_unreadable` | alert | Claude spend file unreadable |
 | `loss_sales_unreadable` | alert | Loss cooldowns unreadable |
