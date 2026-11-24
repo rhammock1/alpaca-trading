@@ -281,8 +281,9 @@ async function buildSnapshot(broker, limits, {
     account,
     positions,
     openOrders,
-    // Ids of every order Alpaca listed (open, or created this week in any state).
-    orderIds: [...openOrders, ...ordersThisWeek].map(o => o.id),
+    // Every order Alpaca listed (created this week in any state, or open), by id.
+    orderStates: Object.fromEntries([...ordersThisWeek, ...openOrders]
+      .map(o => [o.id, {status: o.status, filledQty: Number(o.filled_qty) || 0}])),
     ordersSubmittedToday: Math.max(todayOrders.length, journalSubmitted),
     // Union of today's buy FILL activities (authoritative) and today's orders with any filled quantity.
     symbolsBoughtToday: [...new Set([

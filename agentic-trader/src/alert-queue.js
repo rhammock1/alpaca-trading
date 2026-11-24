@@ -8,7 +8,7 @@
  */
 
 const {redact, redactClip} = require('./journal');
-const {markAlertSent} = require('./notify');
+const {markAlertSent, NO_NOTIFY} = require('./notify');
 const {pidAlive} = require('./lock');
 const {addPending, donePending, failPending, readPending, clearIfEmpty} = require('./pending-alerts');
 
@@ -51,10 +51,11 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
   };
 
   /**
-   * @description Sends one alert and records the outcome. Never throws.
+   * @description Sends one alert and records the outcome. Never throws. A send that timed out may have been delivered, so it
+   *   is recorded as sent. A muted sender (--no-notify) is no attempt: nothing is recorded, a durable alert stays pending.
    * @param {Object} item {message, opts, id, durable, mark}.
    * @param {Object} [extra] Extra send options.
-   * @returns {boolean} whether it was sent
+   * @returns {string} 'sent', 'timedOut', 'failed' or 'muted'
    */
   const deliver = (item, extra = {}) => {
     let res;
@@ -67,20 +68,28 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
     } catch(err) {
       error = err.message;
     }
+    inFlight.delete(item.id);
+    if(error === NO_NOTIFY.reason) {
+      return 'muted';
+    }
+    const timedOut = !!res && res.timedOut === true;
+    const isSent = error === null || timedOut;
     if(res && res.flagsUnsupported) {
       journal.write('notify_flags_unsupported', {title: item.opts && item.opts.title});
     }
-    if(error !== null && (item.durable || !res)) {
+    if(error !== null && (item.durable || !res || timedOut)) {
       journal.write('notify_failed', {title: item.opts && item.opts.title, error: redactClip(error, 200)});
     }
-    if(error === null && item.mark && stateDir !== null && !isDry) {
+    if(isSent && item.mark && stateDir !== null && !isDry) {
       tryWrite(() => markAlertSent(stateDir, item.mark.file, item.mark.key, journal));
     }
     if(item.durable) {
-      inFlight.delete(item.id);
-      tryWrite(() => (error === null ? donePending : failPending)(stateDir, item.id));
+      tryWrite(() => (isSent ? donePending : failPending)(stateDir, item.id));
     }
-    return error === null;
+    if(error === null) {
+      return 'sent';
+    }
+    return timedOut ? 'timedOut' : 'failed';
   };
 
   return {
@@ -110,7 +119,11 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
         queue.push(item);
         return {deferred: true};
       }
-      return durable ? {sent: deliver(item)} : send(message, opts);
+      if(!durable) {
+        return send(message, opts);
+      }
+      const outcome = deliver(item);
+      return {sent: outcome === 'sent' || outcome === 'timedOut'};
     },
     release: () => {
       held = false;
@@ -130,7 +143,7 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
     },
     /**
      * @description Sends what an earlier run could not. Call it when a run starts: each send is bounded, and the first
-     *   failure ends it, so it cannot hold up the exits. Skips alerts a live process is about to send itself.
+     *   one that does not get through ends it, so it cannot hold up the exits. Skips alerts a live process is about to send itself.
      */
     drain: () => {
       if(!canPersist) {
@@ -140,7 +153,7 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
       const young = p => Date.now() - Date.parse(p.at) < OWNER_GRACE_MS;
       const owned = p => (mine(p) ? inFlight.has(p.id) : pidAlive(p.pid) && young(p));
       for(const p of readPending(stateDir).filter(x => !owned(x))) {
-        if(!deliver({...p, durable: true}, {timeoutMs: SHORT_TIMEOUT_MS})) {
+        if(deliver({...p, durable: true}, {timeoutMs: SHORT_TIMEOUT_MS}) !== 'sent') {
           break;
         }
       }

@@ -383,10 +383,11 @@ test('a check-in that throws does not stop exits from being submitted', async ()
       throw new Error('engine exploded sk-test-not-a-real-key');
     },
   };
-  // Down 10% from entry (trigger) and below the stop.
-  const broker = new TestBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360}});
+  // MSFT is below its stop; XOM, down 10% from entry and above its stop, is the trigger (a position being sold is not).
+  const positions = [position('MSFT', 3, 400, 360), position('XOM', 1, 100, 90)];
+  const broker = new TestBroker({positions, prices: {MSFT: 360, XOM: 90}});
   const {dirs, deps, notes} = setup({broker, engine});
-  writePlan(dirs.stateDir, [hold('MSFT', 370, 500)]);
+  writePlan(dirs.stateDir, [hold('MSFT', 370, 500), hold('XOM', 50, 200)]);
   const res = await runMonitor({dirs, deps});
   assert.equal(res.halted, undefined);
   assert.deepEqual(broker.submitted.map(o => [o.symbol, o.kind]), [['MSFT', 'stop']]);
@@ -597,10 +598,11 @@ test('dry-run never calls submitOrder', async () => {
 
 test('without an Anthropic key the monitor stays in paper mode: exits submit, check-ins skipped', async () => {
   const engine = counting(new StubDecisionEngine());
-  // Down 10% from entry (a trigger) and below the stop.
-  const mk = () => new TestBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360}});
+  // MSFT is below its stop; XOM, down 10% from entry and above its stop, is the trigger (a position being sold is not).
+  const positions = [position('MSFT', 3, 400, 360), position('XOM', 1, 100, 90)];
+  const mk = () => new TestBroker({positions, prices: {MSFT: 360, XOM: 90}});
   const {dirs, deps, notes} = setup({broker: mk(), anthropicKey: null, engine});
-  const planPath = writePlan(dirs.stateDir, [hold('MSFT', 370, 500)]);
+  const planPath = writePlan(dirs.stateDir, [hold('MSFT', 370, 500), hold('XOM', 50, 200)]);
   const before = fs.readFileSync(planPath, 'utf8');
   const res = await runMonitor({dirs, deps});
   assert.equal(res.mode, 'paper');

@@ -2,8 +2,8 @@
  * The monitor's two stages under the account lock, and what they share. See monitor.js for the whole flow.
  *
  * Rules both stages keep:
- *  - Reconcile and the account configuration come BEFORE the snapshot; after it there is no network read until the gate
- *    has decided, so slow reads age nothing the gate looks at.
+ *  - Reconcile and the account configuration come BEFORE the snapshot; after it the only network read until the gate has
+ *    decided is the short second look at the prices of stops and targets, so slow reads age nothing the gate looks at.
  *  - What fails along the way (reconcile, high-water mark, a later account configuration read) halts buys, never sells.
  */
 
@@ -13,8 +13,9 @@ const {enforceAccountConfig} = require('./account-guard');
 const {buildSnapshot, readDrawdownState, submitApproved, sleeveEquity} = require('./cycle');
 const {reconcileFillsAndLedger, updateHighWaterMark} = require('./ledger');
 const {updateEntries} = require('./plan');
-const {planIntents} = require('./executor');
+const {planIntents, ceilCents} = require('./executor');
 const {evaluate, maxPositionUsdFor} = require('./risk-gate');
+const {withDeadline} = require('./deadline');
 const {alertUnprotected, loadLimitsAndSources} = require('./review');
 const {activeKillSwitch} = require('./agents');
 const {etDate} = require('./time');
@@ -25,6 +26,8 @@ const {planText, readPlan, planCheckIn, commitCheckIn, checkInFailed} = require(
 const GATE_LOCK_WAIT_MS = 200000;
 const FILLED_FRACTION = 0.95;
 const EXIT_KINDS = new Set(['stop', 'target', 'exit', 'trim']);
+// Sells that one price triggers. The others (a plan's exit or trim) need no second look.
+const PRICE_KINDS = new Set(['stop', 'target']);
 // Another run of this agent may have submitted an order moments ago that Alpaca's lists don't show yet.
 const RECENT_ORDER_MS = 60e3;
 
@@ -274,27 +277,31 @@ function journalPlanEvents(run, events) {
 
 /**
  * @description Leaves out intents for a symbol that another run of this agent submitted an order for moments ago: a run
- *   that waited for the lock reads the account right after that submission, when Alpaca may show neither the order nor
- *   its fill, and would repeat it. A sell is only held back while Alpaca's lists don't show that order. The next run picks
- *   the symbol up again.
+ *   that waited for the lock reads the account right after that submission, when Alpaca may not show the order, its fill or
+ *   the changed position yet, and would repeat it. A buy is always held back; a sell after an order Alpaca does not list,
+ *   or after a sell that (partly) filled, whose position may lag. The next run picks the symbol up again.
  * @param {Object} run Run state.
  * @param {Object[]} intents Intents.
- * @param {Object} snapshot Snapshot (orderIds).
+ * @param {Object} snapshot Snapshot (orderStates).
  * @returns {Object[]} intents to gate
  */
 function dropRecentlyOrdered(run, intents, snapshot) {
   const {journal, logDir, summary, today} = run;
   const now = Date.now();
-  const listed = new Set(snapshot.orderIds || []);
-  const recent = new Map(); // symbol -> whether every recent order for it is listed
+  const listed = snapshot.orderStates || {};
+  const blocksSell = (r) => {
+    const order = Object.prototype.hasOwnProperty.call(listed, r.orderId) ? listed[r.orderId] : null;
+    return !order || (r.side !== 'buy' && (order.status === 'filled' || order.filledQty > 0));
+  };
+  const recent = new Map(); // symbol -> whether a sell is held back too
   for(const r of readJournal(today, logDir)) {
     const age = now - Date.parse(r.ts);
     if(r.event === 'order_submitted' && r.cycleId !== summary.runId && age >= 0 && age < RECENT_ORDER_MS) {
-      recent.set(r.symbol, listed.has(r.orderId) && recent.get(r.symbol) !== false);
+      recent.set(r.symbol, blocksSell(r) || recent.get(r.symbol) === true);
     }
   }
   return intents.filter((i) => {
-    const skip = recent.has(i.symbol) && (i.side !== 'sell' || !recent.get(i.symbol));
+    const skip = recent.has(i.symbol) && (i.side !== 'sell' || recent.get(i.symbol));
     if(skip) {
       journal.write('order_skipped_recent', {symbol: i.symbol, side: i.side, kind: i.kind, reason: 'another run just ordered it'});
     }
@@ -304,8 +311,9 @@ function dropRecentlyOrdered(run, intents, snapshot) {
 
 /**
  * @description What may go to the gate: not a symbol this run already sent an order for (a sell is never repeated, and a
- *   symbol is never bought and sold in one run), no buys when something halted them or beyond the run's intent cap.
- * @param {Object} run Run state (ordered: symbols sent so far; gated: intents gated so far).
+ *   symbol is never bought and sold in one run), no buys when something halted them, beyond the run's intent cap, or whose
+ *   news could not be read.
+ * @param {Object} run Run state (ordered: symbols sent so far; gated: intents gated so far; newsKnown).
  * @param {Object[]} intents Intents.
  * @param {Object} snapshot Snapshot.
  * @returns {Object[]} intents
@@ -326,6 +334,10 @@ function allowedIntents(run, intents, snapshot) {
     if(buyHalts.length) {
       return reject(i, ['buys halted', ...buyHalts]);
     }
+    if(!run.newsKnown.has(i.symbol)) {
+      journal.write('buy_held_no_news', {symbol: i.symbol, kind: i.kind});
+      return false;
+    }
     if(run.gated > 0 && room <= 0) {
       return reject(i, [`more than maxProposalsPerCycle (${limits.maxProposalsPerCycle}) intents`]);
     }
@@ -335,41 +347,124 @@ function allowedIntents(run, intents, snapshot) {
 }
 
 /**
- * @description Gates the intents and submits what was approved (or, dry, journals it).
+ * @description Journals a refused intent and, for an exit, alerts once per symbol and day.
+ * @param {Object} run Run state.
+ * @param {Object} intent Intent.
+ * @param {string[]} reasons Reasons.
+ * @returns {void}
+ */
+function refuse(run, intent, reasons) {
+  run.journal.write('gate_rejected', {intent, reasons});
+  run.summary.rejected += 1;
+  const i = intent || {};
+  if(i.side === 'sell' && EXIT_KINDS.has(i.kind)) {
+    const reason = reasons.find(x => x !== 'batch halted') || reasons[0] || 'unknown';
+    notifyOnce(
+      run,
+      `exit-alerts-${run.today}.json`,
+      i.symbol,
+      `Couldn't sell ${i.symbol}: ${reason}`,
+      'Trader alert',
+      {thread: 'ops', priority: 'high'},
+      true,
+    );
+  }
+}
+
+/**
+ * @description Reads quotes again, quickly: two attempts, each bounded.
+ * @param {Object} run Run state.
+ * @param {string[]} symbols Symbols.
+ * @returns {Promise<{quotes: Object, error: (string|null)}>} quotes as the broker returns them ({} when both attempts failed)
+ */
+async function readQuotesAgain({broker, deadlines}, symbols) {
+  const read = () => broker.getSnapshots(symbols, {quick: true});
+  let error = null;
+  for(let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      const {expired, value} = await withDeadline(deadlines.secondLookMs, 0, read);
+      if(!expired) {
+        return {quotes: value || {}, error: null};
+      }
+      error = 'timed out';
+    } catch(err) {
+      error = redactClip(err.message, 200);
+    }
+  }
+  return {quotes: {}, error};
+}
+
+/**
+ * @description A second look at the price before a stop or target is sold, so that one bad print cannot do it. A price that
+ *   has moved back by more than the sell band (maxLimitDeviationPct) refuses the sell; otherwise the sell is priced, and
+ *   gated, on the second price. When there is no usable second price, it goes out on the first.
  * @param {Object} run Run state.
  * @param {Object[]} intents Intents.
- * @param {Object} snapshot Fresh snapshot.
+ * @param {Object} snapshot Snapshot.
+ * @returns {Promise<{intents: Object[], snapshot: Object}>} what to gate, with the second prices in place
+ */
+async function secondLook(run, intents, snapshot) {
+  const {journal, limits, simulateOpen} = run;
+  const isWatched = i => i.side === 'sell' && PRICE_KINDS.has(i.kind);
+  const symbols = [...new Set(intents.filter(isWatched).map(i => i.symbol))];
+  if(!symbols.length) {
+    return {intents, snapshot};
+  }
+  const read = await readQuotesAgain(run, symbols);
+  const quotes = {...snapshot.quotes};
+  const out = [];
+  const unread = [];
+  const band = limits.maxLimitDeviationPct;
+  for(const i of intents) {
+    const first = snapshot.quotes[i.symbol];
+    const trade = isWatched(i) && read.quotes[i.symbol] ? read.quotes[i.symbol].latestTrade : null;
+    const price = trade ? trade.p : NaN;
+    const isUsable = Number.isFinite(price) && price > 0
+      && (simulateOpen || Date.parse(trade.t) >= Date.parse(first.timestamp));
+    if(!isWatched(i)) {
+      out.push(i);
+    } else if(!isUsable) {
+      unread.push(i.symbol);
+      out.push(i);
+    } else if(i.kind === 'stop' ? price > first.price * (1 + band) : price < first.price * (1 - band)) {
+      refuse(run, i, [`price moved from ${first.price} to ${price} between two reads (more than ${band * 100}%)`]);
+    } else {
+      quotes[i.symbol] = {price, timestamp: simulateOpen ? first.timestamp : trade.t};
+      out.push({...i, limit_price: ceilCents(price * (1 - band))});
+    }
+  }
+  if(unread.length) {
+    journal.write('second_quote_failed', {symbols: unread, error: read.error || 'no usable price'});
+  }
+  return {intents: out, snapshot: {...snapshot, quotes}};
+}
+
+/**
+ * @description Gates the intents (stops and targets after a second look) and submits what was approved (or, dry, journals
+ *   it).
+ * @param {Object} run Run state.
+ * @param {Object[]} wanted Intents.
+ * @param {Object} taken Fresh snapshot.
  * @param {{startedAt: number, cycleId: string}} opts When this stage began (the submit deadline counts from here), and the
  *   id its client order ids carry (different per stage, so they never repeat).
  * @returns {Promise<Object>} gate result
  */
-async function gateAndSubmit(run, intents, snapshot, {startedAt, cycleId}) {
-  const {journal, summary, limits, today, isDry, broker, killSwitchPath, notify} = run;
+async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId}) {
+  const {journal, summary, limits, isDry, broker, killSwitchPath, notify} = run;
+  const {intents, snapshot} = await secondLook(run, wanted, taken);
   const result = evaluate({intents}, snapshot, limits, {now: new Date(), cycleId});
   for(const r of result.rejected) {
-    journal.write('gate_rejected', {intent: r.intent, reasons: r.reasons});
-    const i = r.intent || {};
-    if(i.side === 'sell' && EXIT_KINDS.has(i.kind)) {
-      const reason = r.reasons.find(x => x !== 'batch halted') || r.reasons[0] || 'unknown';
-      notifyOnce(
-        run,
-        `exit-alerts-${today}.json`,
-        i.symbol,
-        `Couldn't sell ${i.symbol}: ${reason}`,
-        'Trader alert',
-        {thread: 'ops', priority: 'high'},
-        true,
-      );
-    }
+    refuse(run, r.intent, r.reasons);
   }
   for(const a of result.approved) {
     journal.write('gate_approved', {order: a});
   }
   summary.approved += result.approved.length;
-  summary.rejected += result.rejected.length;
   run.gated += intents.length;
   // Counted as sent even if the submit fails: it may have reached Alpaca all the same.
   result.approved.forEach(a => run.ordered.add(a.symbol));
+  result.approved.filter(a => a.side === 'sell').forEach(a => run.soldQty.set(a.symbol, a.qty));
 
   if(isDry) {
     for(const a of result.approved) {
@@ -415,8 +510,9 @@ function alertAboutExits(run, plan, snapshot, events) {
  * @param {Object} result Gate result.
  * @returns {Object} summary
  */
-function endRun({journal, summary}, result) {
-  const out = {...summary, haltReasons: result.haltReasons, buyHaltReasons: result.buyHaltReasons};
+function endRun({journal, summary, buyHalts}, result) {
+  const buyHaltReasons = [...new Set([...buyHalts, ...result.buyHaltReasons])];
+  const out = {...summary, haltReasons: result.haltReasons, buyHaltReasons};
   journal.write('monitor_end', out);
   return out;
 }
@@ -486,20 +582,23 @@ async function firstStage(run, data) {
   const plan = markEntries(read.plan, snapshot, run);
   const {intents, events} = planIntents(plan, snapshot, run.limits, {today: run.today});
   journalPlanEvents(run, events);
+  alertAboutExits(run, plan, snapshot, events);
+  const opts = {startedAt, cycleId: summary.runId};
+  const sells = intents.filter(i => i.side === 'sell');
+  await gateAndSubmit(run, allowedIntents(run, sells, snapshot), snapshot, opts);
   let request = null;
   try {
     request = planCheckIn(run, {plan, snapshot, intents, events, data});
   } catch(err) {
     checkInFailed(run, err);
   }
-  alertAboutExits(run, plan, snapshot, events);
-  const now = request ? intents.filter(i => i.side === 'sell') : intents;
-  const allowed = allowedIntents(run, now, snapshot);
-  const result = await gateAndSubmit(run, allowed, snapshot, {startedAt, cycleId: summary.runId});
   if(!request) {
-    return {done: endRun(run, result)};
+    // The sells just sent count toward the day's orders, as they do when the gate sees them in one batch with the buys.
+    const after = {...snapshot, ordersSubmittedToday: snapshot.ordersSubmittedToday + run.ordered.size};
+    const buys = allowedIntents(run, intents.filter(i => i.side === 'buy'), after);
+    return {done: endRun(run, await gateAndSubmit(run, buys, after, opts))};
   }
-  const unsent = now.map(i => i.symbol).filter(s => !run.ordered.has(s));
+  const unsent = sells.map(i => i.symbol).filter(s => !run.ordered.has(s));
   return {request: {...request, planOnDisk: planText(stateDir)}, unsent};
 }
 
@@ -527,11 +626,12 @@ async function lastStage(run, pending, {waitedMs}) {
     return out;
   }
   const {limits, limitsSha256, sourcesSha256} = loaded;
-  Object.assign(run, loaded, {buyHalts: [], accountGuard: {reasons: []}});
+  Object.assign(run, loaded, {buyHalts: []});
   journal.write('account_lock_reacquired', {waitedMs, limitsSha256, sourcesSha256});
   try {
     await checkAccountConfig(run);
   } catch(err) {
+    // The last known answer stands: an account found unsafe stays unsafe (sells too); otherwise only buys pay for this.
     run.buyHalts.push('account configuration could not be re-read');
     journal.write('context_error', {source: 'account_config', error: redactClip(err.message, 200)});
   }

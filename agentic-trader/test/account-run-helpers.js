@@ -261,7 +261,24 @@ async function until(cond) {
   assert.ok(cond(), 'condition never held');
 }
 
+// A check-in needs something to ask about that is not just being sold: XOM is held, down 10% (a trigger), above its stop.
+const XOM_HOLD = hold('XOM', 50, 200);
+const XOM_BOOK = {MSFT: {qty: 1, avgCost: 400}, XOM: {qty: 1, avgCost: 100}};
+
+/**
+ * @description A broker holding 1 MSFT (400) at a price, and XOM, which triggers a check-in of its own.
+ * @param {number} price MSFT price.
+ * @returns {LiveBroker} broker
+ */
+const withTrigger = price => new LiveBroker({
+  positions: [position('MSFT', 1, 400, price), position('XOM', 1, 100, 90)],
+  prices: {MSFT: price, XOM: 90, NVDA: 180, AAPL: 200},
+});
+
 module.exports = {
+  XOM_HOLD,
+  XOM_BOOK,
+  withTrigger,
   TODAY,
   tmp,
   sleep,

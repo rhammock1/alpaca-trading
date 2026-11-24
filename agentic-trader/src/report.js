@@ -21,7 +21,7 @@ const {computeSleeve, num} = require('./sleeve');
 const {accountPhase} = require('./account-phase');
 const {createAlertQueue} = require('./alert-queue');
 const {loadLimits} = require('./limits');
-const {sendNotification, alertDaily} = require('./notify');
+const {sendNotification, alertDaily, NO_NOTIFY} = require('./notify');
 
 /**
  * @description Current cycle-lock status, for the report.
@@ -452,7 +452,8 @@ function readJsonOrNull(file) {
  */
 async function reconcileLocked({broker, journal, stateDir, limits, alertCtx, lockOpts}) {
   const {isDry} = alertCtx;
-  const alerts = createAlertQueue(alertCtx.notify, journal, {stateDir, isDry});
+  // --no-notify (isDry): durable alerts are stored for a later run.
+  const alerts = createAlertQueue(isDry ? () => NO_NOTIFY : alertCtx.notify, journal, {stateDir});
   const {notify} = alerts;
   alerts.drain();
   try {

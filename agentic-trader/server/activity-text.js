@@ -588,6 +588,12 @@ const EVENT_TEXT = Object.freeze({
   }),
   hwm_skipped_sleeve_unknown: r => ({kind: 'info', title: 'Drawdown check skipped', body: `Sleeve unknown: ${reasonsText(r.reasons)}`}),
   hwm_unknown_equity: () => ({kind: 'info', title: 'Drawdown check skipped', body: 'Equity was unknown'}),
+  second_quote_failed: r => ({
+    kind: 'info',
+    title: 'Second price check unavailable',
+    body: `Sold on the first price${Array.isArray(r.symbols) ? `: ${r.symbols.map(x => text(x)).join(', ')}` : ''}`,
+  }),
+  buy_held_no_news: r => ({kind: 'info', title: `Buy held back · ${sym(r)}`, body: 'Its news could not be read'}),
   hwm_update_failed: r => ({kind: 'alert', title: 'High-water mark not saved', body: detail(r, 'Buys halted for that run')}),
   watchdog_expired: r => ({
     kind: 'alert',

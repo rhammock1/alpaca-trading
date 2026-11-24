@@ -58,6 +58,7 @@ function trading() {
     ...require('./src/credentials'),
     ...require('./src/limits-cli'),
     ...require('./src/journal'),
+    ...require('./src/notify'),
     ...require('./src/account-guard'),
   };
 }
@@ -194,7 +195,7 @@ async function main(argv) {
   }
   const mods = trading();
   const {applyPreset, readlineConfirm, Journal, resumeBuying, runMonitor, runWeeklyReview, runReport} = mods;
-  const {loadAlpacaPaperCredentials, enforceAccountConfig, loadLimits, PaperBroker} = mods;
+  const {loadAlpacaPaperCredentials, enforceAccountConfig, loadLimits, PaperBroker, NO_NOTIFY} = mods;
   if(cmd === 'limits') {
     if(positional[0] !== 'use' || positional.length !== 2) {
       throw new Error('usage: limits use <preset>');
@@ -224,7 +225,7 @@ async function main(argv) {
     if(!dryRun && (flags.has('--simulate-open') || flags.has('--offline'))) {
       throw new Error('--simulate-open and --offline require --dry-run');
     }
-    const deps = flags.has('--no-notify') ? {notify: () => ({sent: false, reason: '--no-notify'})} : {};
+    const deps = flags.has('--no-notify') ? {notify: () => NO_NOTIFY} : {};
     const summary = await runMonitor({dryRun, simulateOpen: flags.has('--simulate-open'), offline: flags.has('--offline'), deps});
     console.log(`\nSUMMARY ${JSON.stringify(summary)}`);
   } else if(cmd === 'review') {
@@ -235,7 +236,7 @@ async function main(argv) {
     if(!dryRun && (flags.has('--llm') || flags.has('--offline'))) {
       throw new Error('--llm and --offline require --dry-run');
     }
-    const deps = flags.has('--no-notify') ? {notify: () => ({sent: false, reason: '--no-notify'})} : {};
+    const deps = flags.has('--no-notify') ? {notify: () => NO_NOTIFY} : {};
     const summary = await runWeeklyReview({
       dryRun,
       useLlm: flags.has('--llm'),

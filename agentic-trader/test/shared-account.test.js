@@ -34,6 +34,9 @@ const {
   setup,
   checkInSetup,
   withNews,
+  withTrigger,
+  XOM_HOLD,
+  XOM_BOOK,
   reviewSetup,
   until,
 } = require('./account-run-helpers');
@@ -221,12 +224,14 @@ test('account suspended during a check-in: the gate uses the account check made 
 });
 
 test('daily loss during a check-in halts buys; exits still go', async () => {
-  const broker = new LiveBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360, NVDA: 180}});
+  const broker = withTrigger(360);
   const s = checkInSetup(() => {
     broker.state.account.equity = String(Number(broker.state.account.last_equity) - 1000);
-  }, {broker, entries: [hold('MSFT', 370, 500), buy('NVDA', 185, 60)]});
-  writeLedger(s.dirs, {MSFT: {qty: 3, avgCost: 400}});
+    broker.setPrice('MSFT', 340);
+  }, {broker, entries: [hold('MSFT', 350, 500), XOM_HOLD, buy('NVDA', 185, 60)]});
+  writeLedger(s.dirs, XOM_BOOK);
   await runMonitor(s);
+  assert.equal(s.calls.length, 1);
   assert.deepEqual(broker.sent, [['MSFT', 'stop']]);
   assert.match(events(s.dirs, 'gate_rejected').find(r => r.intent.symbol === 'NVDA').reasons.join(), /daily loss/);
   assert.equal(s.notes.filter(n => /Daily loss halt/.test(n.message)).length, 1);
@@ -234,14 +239,17 @@ test('daily loss during a check-in halts buys; exits still go', async () => {
 
 test('halts another run writes during a check-in stop buys, not exits', async () => {
   for(const [file, body] of [[`halt-${TODAY}.json`, '{}'], ['drawdown-halt.json', '{}']]) {
-    const broker = new LiveBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360, NVDA: 180}});
+    const broker = withTrigger(360);
     const s = checkInSetup((ctx, {dirs}) => {
       fs.writeFileSync(path.join(dirs.stateDir, file), body);
-    }, {broker, entries: [hold('MSFT', 370, 500), buy('NVDA', 185, 60)]});
-    writeLedger(s.dirs, {MSFT: {qty: 3, avgCost: 400}});
+      broker.setPrice('MSFT', 340);
+    }, {broker, entries: [hold('MSFT', 350, 500), XOM_HOLD, buy('NVDA', 185, 60)]});
+    writeLedger(s.dirs, XOM_BOOK);
     // eslint-disable-next-line no-await-in-loop
     await runMonitor(s);
+    assert.equal(s.calls.length, 1);
     assert.deepEqual(broker.sent, [['MSFT', 'stop']], file);
+    assert.match(events(s.dirs, 'gate_rejected').find(r => r.intent.symbol === 'NVDA').reasons.join(), /halt/, file);
   }
 });
 
@@ -403,12 +411,12 @@ test('entry marks made by another run during a check-in survive the merge', asyn
 
 test('a whole monitor run inside another run\'s check-in: same trigger not handled twice, its orders not repeated', async () => {
   let inner = null;
-  const broker = new LiveBroker({positions: [position('MSFT', 1, 400, 360)], prices: {MSFT: 360, NVDA: 180}});
+  const broker = withTrigger(390);
   const s = checkInSetup(async (ctx, {dirs, deps}) => {
     broker.setPrice('MSFT', 340); // through the stop while the outer run waits for Claude
     inner = await runMonitor({dirs, deps});
-  }, {broker, entries: [hold('MSFT', 350, 500), buy('NVDA', 185, 60)]});
-  writeLedger(s.dirs, {MSFT: {qty: 1, avgCost: 400}});
+  }, {broker, entries: [hold('MSFT', 350, 500), XOM_HOLD, buy('NVDA', 185, 60)]});
+  writeLedger(s.dirs, XOM_BOOK);
   const outer = await runMonitor(s);
   assert.equal(s.calls.length, 1, 'one Claude call');
   assert.equal(inner.halted, undefined);
@@ -425,24 +433,25 @@ test('a whole monitor run inside another run\'s check-in: same trigger not handl
 
 test('check-in skipped while review.lock is held: journaled, exits still go, trigger and filing kept for later', async () => {
   const edgar = {recentFilings: async () => [{id: 'edgar:new', form: '8-K', filedAt: TODAY, description: 'd', url: 'u'}]};
-  const s = checkInSetup(() => [], {entries: [hold('MSFT', 370, 500)], edgar});
+  const broker = withTrigger(360);
+  const s = checkInSetup(() => [], {broker, entries: [hold('MSFT', 370, 500), XOM_HOLD], edgar});
   const seenFile = path.join(s.dirs.stateDir, 'edgar-seen.json');
-  fs.writeFileSync(seenFile, JSON.stringify({MSFT: ['edgar:old']}));
+  fs.writeFileSync(seenFile, JSON.stringify({XOM: ['edgar:old']}));
   const held = acquireLock(reviewLock(s.dirs), {label: 'weekly review'});
   const res = await runMonitor(s);
   assert.equal(res.halted, undefined);
   assert.equal(s.calls.length, 0);
   assert.deepEqual(s.deps.broker.sent, [['MSFT', 'stop']]);
   assert.equal(events(s.dirs, 'checkin_skipped_busy')[0].holder.label, 'weekly review');
-  assert.deepEqual(JSON.parse(fs.readFileSync(seenFile, 'utf8')), {MSFT: ['edgar:old']});
+  assert.deepEqual(JSON.parse(fs.readFileSync(seenFile, 'utf8')).XOM, ['edgar:old']);
   assert.equal(fs.existsSync(path.join(s.dirs.stateDir, `triggers-seen-${TODAY}.json`)), false);
   assert.ok(fs.existsSync(reviewLock(s.dirs)), 'not ours to remove');
   held.release();
-  s.deps.broker = new LiveBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360}});
+  s.deps.broker = withTrigger(400);
   await runMonitor(s);
   assert.equal(s.calls.length, 1, 'picked up by the next run');
   assert.deepEqual(s.calls[0].symbolData[0].newFilings.map(f => f.id), ['edgar:new']);
-  assert.ok(JSON.parse(fs.readFileSync(seenFile, 'utf8')).MSFT.includes('edgar:new'));
+  assert.ok(JSON.parse(fs.readFileSync(seenFile, 'utf8')).XOM.includes('edgar:new'));
 });
 
 /**
@@ -541,8 +550,9 @@ test('account lock not free after a check-in with nothing to sell: no exit alert
 test('review.lock and the account lock are released when the check-in throws', async () => {
   const s = checkInSetup(() => {
     throw new Error('engine exploded');
-  }, {entries: [hold('MSFT', 370, 500)]});
+  }, {broker: withTrigger(360), entries: [hold('MSFT', 370, 500), XOM_HOLD]});
   await runMonitor(s);
+  assert.equal(events(s.dirs, 'checkin_error').length, 1);
   assert.deepEqual(s.deps.broker.sent, [['MSFT', 'stop']]);
   assert.equal(fs.existsSync(reviewLock(s.dirs)), false);
   assert.equal(fs.existsSync(cycleLock(s.dirs)), false);

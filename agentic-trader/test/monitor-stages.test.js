@@ -16,6 +16,7 @@ const h = require('./account-run-helpers');
 
 const {TODAY, sleep, cycleLock, reviewLock, events, readPlan, addDays, position, LiveBroker, hold, buy} = h;
 const {writePlan, writeLedger, act, decision, setup, checkInSetup, withNews, reviewSetup} = h;
+const {withTrigger, XOM_HOLD, XOM_BOOK} = h;
 
 const held = (price, extra = {}) => new LiveBroker({
   positions: [position('MSFT', 1, 400, price)],
@@ -29,8 +30,8 @@ test('a stop is sold before Claude is asked, in the same lock hold as its snapsh
   const seen = {};
   const s = checkInSetup((ctx, {deps}) => {
     seen.sentBeforeCall = deps.broker.sent;
-  }, {entries: [hold('MSFT', 370, 500), buy('NVDA', 185, 60)], broker: held(360)});
-  writeLedger(s.dirs, BOOK);
+  }, {entries: [hold('MSFT', 370, 500), XOM_HOLD, buy('NVDA', 185, 60)], broker: withTrigger(360)});
+  writeLedger(s.dirs, XOM_BOOK);
   await runMonitor(s);
   assert.equal(s.calls.length, 1);
   assert.deepEqual(seen.sentBeforeCall, [['MSFT', 'stop']], 'sold before the call; the buy waits for Claude');
@@ -45,8 +46,10 @@ test('client order ids never repeat between the two stages', async () => {
     positions: [position('MSFT', 3, 400, 360), position('AAPL', 1, 200, 200)],
     prices: {MSFT: 360, AAPL: 200},
   });
-  const s = checkInSetup(() => broker.setPrice('AAPL', 150), {broker, entries: [hold('MSFT', 370, 500), hold('AAPL', 180, 300)]});
-  broker.state.prices.AAPL = 200;
+  broker.state.positions.push(position('XOM', 1, 100, 90));
+  broker.state.prices.XOM = 90;
+  const entries = [hold('MSFT', 370, 500), hold('AAPL', 180, 300), XOM_HOLD];
+  const s = checkInSetup(() => broker.setPrice('AAPL', 150), {broker, entries});
   await runMonitor(s);
   assert.deepEqual(broker.sent, [['MSFT', 'stop'], ['AAPL', 'stop']]);
   assert.equal(new Set(broker.submitted.map(o => o.clientOrderId)).size, 2);
@@ -87,32 +90,34 @@ test('no Claude: the lock is not free for anyone between the snapshot and the ex
   };
   await runMonitor({dirs, deps});
   assert.deepEqual(broker.sent, [['MSFT', 'stop']]);
-  assert.deepEqual(taken, [false]);
+  assert.ok(taken.length >= 1 && taken.every(x => x === false), taken.join());
 });
 
 test('a symbol sold before the call is not ordered again after it, and no false resting-order alert goes out', async () => {
-  const broker = held(360);
+  const broker = withTrigger(360);
   broker.showOrders = true;
   const s = checkInSetup((ctx, {deps}) => {
-    deps.broker.state.positions = [{...position('MSFT', 1, 400, 360), qty_available: '0'}];
-    return [act({symbol: 'MSFT', action: 'exit'})];
-  }, {broker, entries: [hold('MSFT', 370, 500)]});
+    deps.broker.state.positions = [{...position('MSFT', 1, 400, 360), qty_available: '0'}, position('XOM', 1, 100, 90)];
+  }, {broker, entries: [hold('MSFT', 370, 500), XOM_HOLD]});
   await runMonitor(s);
+  assert.equal(s.calls.length, 1);
   assert.deepEqual(broker.sent, [['MSFT', 'stop']]);
   const falseAlerts = s.notes.filter(n => /open order is resting|Couldn't sell/.test(n.message));
   assert.deepEqual(falseAlerts, []);
 
-  const lagging = held(360); // Alpaca shows neither the order nor the fill yet
-  const t = checkInSetup(() => [act({symbol: 'MSFT', action: 'exit'})], {broker: lagging, entries: [hold('MSFT', 370, 500)]});
+  const lagging = withTrigger(360); // Alpaca shows neither the order nor the fill yet
+  const t = checkInSetup(() => [], {broker: lagging, entries: [hold('MSFT', 370, 500), XOM_HOLD]});
   await runMonitor(t);
+  assert.equal(t.calls.length, 1);
   assert.deepEqual(lagging.sent, [['MSFT', 'stop']]);
 });
 
 test('a stop resting on this run\'s own order is not reported as held back', async () => {
-  const broker = held(360);
+  const broker = withTrigger(360);
   broker.showOrders = true;
-  const s = checkInSetup(() => [], {broker, entries: [hold('MSFT', 370, 500)]});
+  const s = checkInSetup(() => [], {broker, entries: [hold('MSFT', 370, 500), XOM_HOLD]});
   await runMonitor(s);
+  assert.equal(s.calls.length, 1);
   assert.deepEqual(broker.sent, [['MSFT', 'stop']]);
   assert.equal(events(s.dirs, 'plan_event').filter(e => e.type === 'stop_suppressed_open_order').length, 0);
   assert.equal(s.notes.filter(n => /open order is resting/.test(n.message)).length, 0, JSON.stringify(s.notes));
@@ -120,14 +125,12 @@ test('a stop resting on this run\'s own order is not reported as held back', asy
 
 test('the intent cap counts both stages for buys, and never holds back a sell of the second', async () => {
   const run = async (aaplAfter) => {
-    const broker = new LiveBroker({
-      positions: [position('MSFT', 1, 400, 360), position('AAPL', 1, 200, 200)],
-      prices: {MSFT: 360, AAPL: 200, NVDA: 180},
-    });
+    const broker = withTrigger(360);
+    broker.state.positions.push(position('AAPL', 1, 200, 200));
     const limits = {limits: makeLimits({maxProposalsPerCycle: 1}), sha256: 'x'};
-    const entries = [hold('MSFT', 370, 500), hold('AAPL', 180, 300), buy('NVDA', 185, 60)];
+    const entries = [hold('MSFT', 370, 500), hold('AAPL', 180, 300), XOM_HOLD, buy('NVDA', 185, 60)];
     const s = checkInSetup(() => broker.setPrice('AAPL', aaplAfter), {broker, limits, entries});
-    writeLedger(s.dirs, {...BOOK, AAPL: {qty: 1, avgCost: 200}});
+    writeLedger(s.dirs, {...XOM_BOOK, AAPL: {qty: 1, avgCost: 200}});
     await runMonitor(s);
     const rejected = events(s.dirs, 'gate_rejected').find(r => r.intent.symbol === 'NVDA');
     assert.match(rejected.reasons.join(), /maxProposalsPerCycle/);
@@ -156,8 +159,10 @@ test('a sell the gate refused before the call is tried again after it', async ()
 });
 
 test('a price that recovers during the call does not undo the stop: it was already acted on', async () => {
-  const s = checkInSetup((ctx, {deps}) => deps.broker.setPrice('MSFT', 380), {entries: [hold('MSFT', 370, 500)]});
+  const broker = withTrigger(360);
+  const s = checkInSetup(() => broker.setPrice('MSFT', 380), {broker, entries: [hold('MSFT', 370, 500), XOM_HOLD]});
   await runMonitor(s);
+  assert.equal(s.calls.length, 1);
   assert.deepEqual(s.deps.broker.sent, [['MSFT', 'stop']]);
 });
 
@@ -168,7 +173,7 @@ test('hung trigger data (EDGAR, news) is given up on: exits still go', async () 
   writePlan(dirs, [hold('MSFT', 397, 500)]);
   await runMonitor({dirs, deps});
   assert.deepEqual(broker.sent, [['MSFT', 'stop']]);
-  assert.ok(events(dirs, 'context_error').some(e => e.source === 'trigger_data'));
+  assert.ok(events(dirs, 'context_error').some(e => e.source === 'trigger_filings'));
 });
 
 test('trigger detection failing does not stop exits or buys', async () => {
@@ -283,7 +288,7 @@ function breakHwmWrites(dirs) {
   };
 }
 
-test('account configuration reasons from before the call are not used after it', async () => {
+test('account configuration reasons from before the call stand when it cannot be re-read', async () => {
   let down = false;
   const broker = held(360);
   broker.state.config.suspend_trade = true;
@@ -298,8 +303,8 @@ test('account configuration reasons from before the call are not used after it',
     down = true;
   }, {broker, entries: [hold('MSFT', 370, 500)]});
   await runMonitor(s);
-  assert.equal(events(s.dirs, 'gate_rejected').length, 1, 'refused before the call');
-  assert.deepEqual(broker.sent, [['MSFT', 'stop']], 'unknown afterwards: buys halt, sells do not');
+  assert.equal(events(s.dirs, 'gate_rejected').length, 2, 'refused before the call and after it');
+  assert.deepEqual(broker.sent, [], 'last known unsafe');
 });
 
 test('reconcile or high-water mark failing after a check-in halts buys only', async () => {
@@ -353,8 +358,8 @@ test('a high-water mark write that throws never stops a stop in the first stage'
   assert.deepEqual(broker.sent, [['MSFT', 'stop']]);
 });
 
-test('no broker read happens between the gate\'s snapshot and its first order', async () => {
-  const broker = held(360);
+test('no broker read but the second look happens between the gate\'s snapshot and its first order', async () => {
+  const broker = withTrigger(360);
   const reads = [];
   for(const m of ['getAccountConfigurations', 'getFillActivitiesSince', 'getOrdersSince', 'getSnapshots', 'getDailyBars',
     'getNews', 'getPositions', 'getAsset', 'getOrder']) {
@@ -370,16 +375,12 @@ test('no broker read happens between the gate\'s snapshot and its first order', 
     tail.push(reads.slice(reads.lastIndexOf('getPositions')));
     return submitOrder.call(broker, a);
   };
-  const s = checkInSetup(() => broker.setPrice('AAPL', 150), {broker, entries: [hold('MSFT', 370, 500), buy('NVDA', 185, 60)]});
-  writeLedger(s.dirs, BOOK);
+  const s = checkInSetup(() => [], {broker, entries: [hold('MSFT', 370, 500), XOM_HOLD, buy('NVDA', 185, 60)]});
+  writeLedger(s.dirs, XOM_BOOK);
   await runMonitor(s);
-  assert.equal(tail.length, 2);
-  for(const after of tail) {
-    // The snapshot itself ends with quotes and bars; nothing follows it.
-    const last = after.lastIndexOf('getDailyBars');
-    assert.deepEqual(after.slice(last + 1), [], after.join());
-    assert.ok(!after.includes('getAccountConfigurations'), after.join());
-  }
+  // The snapshot itself ends with quotes and bars; only a stop's second look at its price follows it.
+  assert.deepEqual(tail.map(after => after.slice(after.lastIndexOf('getDailyBars') + 1)), [['getSnapshots'], []]);
+  tail.forEach(after => assert.ok(!after.includes('getAccountConfigurations'), after.join()));
 });
 
 // ---------------------------------------------------------------- I3: filings

@@ -30,8 +30,10 @@ cli.js monitor
   7. ledger             fills -> state/cost-basis.json; realized P&L; loss alerts and re-buy cooldowns
   8. plan execution     state/plan.json -> intents: entries (price at or under limitPriceMax),
                         stop / target / review_by exits, trims
-                        SELLS are gated and sent here, before Claude is asked; with no check-in to make, buys
-                        too, and the run ends (steps 12-14) without releasing the lock
+                        SELLS are gated and sent here, before Claude is asked; a stop or target first gets a
+                        second look at its price (moved back by more than maxLimitDeviationPct: not sold; no
+                        second price: sold on the first). With no check-in to make, buys go too, and the run
+                        ends (steps 12-14) without releasing the lock. A buy whose news could not be read waits
   9. triggers           code-only: -8% from entry, -5% on the day, new EDGAR 8-K/10-Q/10-K, earnings
                         within 2 trading days, review_by reached, entry price reached with fresh news
  10. check-in (maybe)   narrow Claude call about the triggering symbols; its plan changes are validated

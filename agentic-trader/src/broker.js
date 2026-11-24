@@ -30,7 +30,7 @@ const MARKET_DATA_BASE_URL = 'https://data.alpaca.markets';
 const ORDER_WRITE = Symbol('order-write');
 const CONFIG_WRITE = Symbol('config-write');
 const CANCEL_WRITE = Symbol('cancel-write');
-// Marks a GET as a cancel poll (one attempt, short timeout). Not a write capability: it unlocks nothing.
+// Marks a GET as a cancel poll or a quick quote read (one attempt, short timeout). Not a write capability: it unlocks nothing.
 const POLL_READ = Symbol('poll-read');
 // Module-private per-instance transport (fetch + auth headers + sleep). Not reachable as properties of the broker.
 const transports = new WeakMap();
@@ -482,12 +482,15 @@ class PaperBroker {
 
   /**
    * @param {string[]} symbols
+   * @param {Object} [opts]
+   * @param {boolean} [opts.quick] One attempt with a short timeout (a second look at prices before an exit).
    */
-  async getSnapshots(symbols) {
+  async getSnapshots(symbols, {quick = false} = {}) {
     if(!symbols.length) {
       return {};
     }
-    return this.data(`/v2/stocks/snapshots?feed=iex&symbols=${encodeURIComponent(symbols.join(','))}`);
+    const p = `/v2/stocks/snapshots?feed=iex&symbols=${encodeURIComponent(symbols.join(','))}`;
+    return this.request(MARKET_DATA_BASE_URL, 'GET', p, undefined, quick ? POLL_READ : undefined);
   }
 
   /**

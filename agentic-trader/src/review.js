@@ -190,9 +190,10 @@ function proposedSymbols(output) {
  * @param {string[]} symbols Symbols.
  * @param {Date} now Clock reading.
  * @param {Object} journal Journal.
+ * @param {Set<string>} [failed] Receives the symbols whose news could not be read.
  * @returns {Promise<Object<string, Object[]>>} symbol -> news items
  */
-async function gatherNews(broker, symbols, now, journal) {
+async function gatherNews(broker, symbols, now, journal, failed = new Set()) {
   const cutoff = now.getTime() - (NEWS_DAYS * DAY_MS);
   const bySymbol = {};
   for(let i = 0; i < symbols.length; i += NEWS_CHUNK) {
@@ -201,8 +202,13 @@ async function gatherNews(broker, symbols, now, journal) {
     try {
       // eslint-disable-next-line no-await-in-loop
       const res = await broker.getNews(chunk, NEWS_FETCH_LIMIT);
-      rows = res && Array.isArray(res.news) ? res.news : [];
+      if(res && Array.isArray(res.news)) {
+        rows = res.news;
+      } else {
+        chunk.forEach(s => failed.add(s));
+      }
     } catch(err) {
+      chunk.forEach(s => failed.add(s));
       journal.write('news_error', {symbols: chunk, error: err.message});
     }
     rows

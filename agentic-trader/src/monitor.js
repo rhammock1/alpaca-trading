@@ -6,9 +6,10 @@
  * Flow: limits + sources (hashes journaled) -> kill switch (before any network) -> config / credentials -> alerts left
  * by an earlier run -> EDGAR and news for the triggers (bounded), then
  *   1. ACCOUNT LOCK (firstStage): kill switch -> account guard (read-only in dry-run, tighten otherwise) -> ledger
- *      reconcile -> plan file -> snapshot -> high-water mark -> mark expired / filled entries -> planIntents -> triggers.
- *      SELLS go through the gate and are submitted now, before Claude is ever asked. With nothing to ask Claude, buys too,
- *      and the run is over without releasing the lock in between.
+ *      reconcile -> plan file -> snapshot -> high-water mark -> mark expired / filled entries -> planIntents.
+ *      SELLS go through the gate and are submitted now, before Claude is ever asked; stops and targets first get a second
+ *      look at the price. Then the triggers are judged (not for positions that are being sold completely). With nothing to
+ *      ask Claude, buys go too, and the run is over without releasing the lock in between.
  *   2. Only for a check-in: lock released, one combined Claude call, holding this agent's review.lock, under one overall
  *      deadline (deadline.js).
  *   3. ACCOUNT LOCK again (lastStage): kill switch -> limits + sources reloaded -> account guard -> reconcile -> plan file
@@ -183,6 +184,7 @@ async function monitorBody(run) {
   }
   run.alerts.drain();
   const data = await gatherTriggerData(run);
+  run.newsKnown = data.newsKnown;
   try {
     const first = await underLock(run, 'swing monitor', () => firstStage(run, data));
     if(first.lockTimeout) {
@@ -254,6 +256,8 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
     deadlines: deadlinesFor(deps.deadlines),
     buyHalts: [],
     ordered: new Set(),
+    soldQty: new Map(),
+    newsKnown: new Set(),
     gated: 0,
     reviewLock: null,
     marked: new Set(),

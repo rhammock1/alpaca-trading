@@ -8,8 +8,10 @@ const DEADLINES = Object.freeze({
   reviewMs: 15 * 60e3,
   // What an aborted call gets to clean up (record its cost) before it is left behind.
   graceMs: 5000,
-  // EDGAR and news reads before the first stage: exits wait for these, so not for long.
+  // EDGAR and news reads before the first stage, each: exits wait for these, so not for long.
   triggerDataMs: 30e3,
+  // One attempt of the second look at prices before a stop or target is sold.
+  secondLookMs: 5000,
 });
 
 /**

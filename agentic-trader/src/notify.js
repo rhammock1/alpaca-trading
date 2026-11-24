@@ -17,6 +17,8 @@ const DEFAULT_PATHS = [
 const MAX_MESSAGE = 1000;
 const SEND_TIMEOUT_MS = Number(process.env.NOTIFY_SEND_TIMEOUT_MS) || 60000; // env override is for tests
 const PROBE_TIMEOUT_MS = 5000;
+// What a muted sender (--no-notify) returns. It is not an attempt: pending alerts stay as they are.
+const NO_NOTIFY = Object.freeze({sent: false, reason: '--no-notify'});
 const THREADS = ['loss', 'halt', 'checkin', 'review', 'ops', 'report'];
 
 // Per binary: whether `--help` advertises --priority. An old notify does not reject unknown flags (it exits 0 and
@@ -72,9 +74,9 @@ function supportsFlags(bin, timeoutMs) {
  * @param {string} [opts.priority] 'high' or 'normal' (default).
  * @param {string} [opts.thread] Lock-screen group: loss, halt, checkin, review, ops or report.
  * @param {number} [opts.timeoutMs] Longest wait for the probe and, separately, for the send (default 5 s and 60 s).
- * @returns {{sent: boolean, path?: string, reason?: string, flagsUnsupported?: boolean}} flagsUnsupported is set only
- *   on the send that first discovered the binary lacks --priority/--thread (the flags are then left off). A failed
- *   send is never retried (a timeout could duplicate the alert).
+ * @returns {{sent: boolean, path?: string, reason?: string, flagsUnsupported?: boolean, timedOut?: boolean}} flagsUnsupported is set only
+ *   on the send that first discovered the binary lacks --priority/--thread (the flags are then left off). timedOut is
+ *   set when the CLI did not finish in time: it may have delivered, so callers treat the alert as sent.
  */
 function sendNotification(
   message,
@@ -103,7 +105,8 @@ function sendNotification(
     run(bin, [...base, ...flags, ...tail], timeoutMs);
     return {sent: true, path: bin, ...!useFlags && !known ? {flagsUnsupported: true} : {}};
   } catch(err) {
-    return {sent: false, path: bin, reason: `notify failed: ${redactClip(err.message, 200)}`};
+    const timedOut = err.code === 'ETIMEDOUT' ? {timedOut: true} : {};
+    return {sent: false, path: bin, reason: `notify failed: ${redactClip(err.message, 200)}`, ...timedOut};
   }
 }
 
@@ -191,8 +194,11 @@ function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, 
     journal.write('notify_failed', {key, error: redactClip(err.message, 200)});
     return false;
   }
-  if(res && res.sent === false) {
+  if(res && res.sent === false && !res.timedOut) {
     return false;
+  }
+  if(res && res.timedOut) {
+    journal.write('notify_failed', {key, error: redactClip(res.reason, 200)});
   }
   if(!res || !res.deferred) {
     markAlertSent(stateDir, fileName, key, journal);
@@ -214,4 +220,13 @@ function alertDaily(ctx, key, message, extra = {thread: 'ops'}) {
   return notifyOnce(ctx, `alerts-${today}.json`, key, message, 'Trader alert', extra);
 }
 
-module.exports = {sendNotification, notifyOnce, alertDaily, markAlertSent, resetFlagSupport, MAX_MESSAGE, THREADS};
+module.exports = {
+  sendNotification,
+  notifyOnce,
+  alertDaily,
+  markAlertSent,
+  resetFlagSupport,
+  NO_NOTIFY,
+  MAX_MESSAGE,
+  THREADS,
+};
