@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {runWeeklyReview, collectIds} = require('../src/review');
+const {runWeeklyReview, collectIds, lookupNames} = require('../src/review');
 const {FixtureBroker} = require('../src/fixture-broker');
 const {StubDecisionEngine} = require('../decision-engine');
 const {EdgarClient} = require('../data-sources/edgar');
@@ -728,4 +728,50 @@ test('name lookups for model-chosen symbols are bounded and skip malformed outpu
   const res = await runWeeklyReview({dryRun: true, dirs, deps});
   assert.equal(res.accepted, 0);
   assert.ok(lookups > 0 && lookups <= 30, String(lookups));
+});
+
+test('name lookups run 5 at a time and stop after 3 failures in total', async () => {
+  const symbols = Array.from({length: 30}, (_, i) => `Z${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`);
+  const limits = makeLimits();
+  let calls = 0;
+  const failing = {
+    getAsset: async () => {
+      calls += 1;
+      throw new Error('timeout');
+    },
+  };
+  assert.equal((await lookupNames(failing, symbols, limits)).size, 0);
+  assert.equal(calls, 5, 'one batch, then it stops');
+
+  // One failure per batch: the third failure is in batch 3, so 15 lookups.
+  calls = 0;
+  const flaky = {
+    getAsset: async (s) => {
+      calls += 1;
+      if(calls % 5 === 1) {
+        throw new Error('timeout');
+      }
+      return {name: `${s} co`};
+    },
+  };
+  assert.equal((await lookupNames(flaky, symbols, limits)).size, 12);
+  assert.equal(calls, 15);
+
+  let active = 0;
+  let peak = 0;
+  const slow = {
+    getAsset: async (s) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 2);
+      });
+      active -= 1;
+      return {name: `${s} co`};
+    },
+  };
+  const names = await lookupNames(slow, [...symbols, 'TSLA', symbols[0]], limits);
+  assert.equal(names.size, 30);
+  assert.equal(names.get('ZAA'), 'ZAA co');
+  assert.equal(peak, 5);
 });

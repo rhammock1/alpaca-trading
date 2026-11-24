@@ -252,3 +252,24 @@ test('names are normalized and spaces and hyphens in terms are interchangeable',
   assert.deepEqual(nameReasons('The Lock heed Co', hyphen), ['name matches denied term "Lock-heed"']);
   assert.deepEqual(nameReasons('Weaponry Co'), []);
 });
+
+test('trademark signs and zero-width characters neither hide nor join words', () => {
+  const cases = {
+    'Tesla™ Fund': 'Tesla',
+    'Palantir℠ ETF': 'Palantir',
+    'Tesla® Fund': 'Tesla',
+    'Tesla© Fund': 'Tesla',
+    'Tesla™Inc': 'Tesla',
+    'Tesla​Inc': 'Tesla',
+    'Meta​Platforms Inc': 'Meta Platforms',
+    'Space™ Exploration Co': 'Space Exploration',
+    'De­fense Co': 'defense',
+    'De​fense™ Co': 'defense',
+    'Ｔｅｓｌａ™ Fund': 'Tesla',
+  };
+  for(const [name, term] of Object.entries(cases)) {
+    assert.ok(nameReasons(name).includes(`name matches denied term "${term}"`), `${name}: ${nameReasons(name)}`);
+  }
+  assert.deepEqual(nameReasons('Palantir℠ ETF'), ['name matches denied term "Palantir"'], 'one reason per term');
+  assert.deepEqual(nameReasons('Acme™ Consumer Defensive® ETF'), []);
+});

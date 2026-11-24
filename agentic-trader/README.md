@@ -247,8 +247,8 @@ is computed from the cost-basis ledger and the broker's positions and open order
     Spaces and hyphens in a term are interchangeable. A buy also needs a known, non-blank asset name.
     Plan validation rejects buys and adds of excluded symbols and names and drops them from `researchNext`.
     Excluded symbols and names are kept out of Claude's candidates, open orders, cooldowns and check-ins unless held.
-  - `newListingSymbols`: up to 10 tickers (`ANT`) whose dollar volume may be averaged over the bars available (at least
-    3 with trades) until they have 20. They still need `minAvgDollarVolumeUsd` and every other rule, and the denylists win.
+  - `newListingSymbols`: up to 10 tickers (`ANT`) whose dollar volume may be averaged over the bars since their first
+    trade (at least 3 with trades; days without count as 0) until they have 20. They still need `minAvgDollarVolumeUsd` and every other rule, and the denylists win.
 - **Resume after a halt**: the drawdown halt keeps buying off until `npm run agent:resume`
   (`cli.js resume`), which clears the halt and resets the equity high-water mark (to the sleeve's equity). Review what happened first.
   The daily-loss halt clears itself the next ET day.

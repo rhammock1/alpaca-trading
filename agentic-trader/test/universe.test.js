@@ -452,3 +452,17 @@ test('new-listing exception: duplicate, non-finite or malformed bars leave the v
   }
   assert.equal(featuresForSymbol('ANT', undefined, limits).avgDollarVolume20d, null);
 });
+
+test('new-listing mean counts zero-volume days from the first traded bar on', () => {
+  const limits = makeLimits();
+  const adv = vols => featuresForSymbol('ANT', vols.map((v, i) => ({...series(19)[i], c: 100, v})), limits).avgDollarVolume20d;
+  const zeros = n => Array(n).fill(0);
+  const thin = adv([250000, 250000, 250000, ...zeros(16)]);
+  assert.equal(thin, 75e6 / 19);
+  assert.ok(thin < limits.minAvgDollarVolumeUsd);
+  assert.equal(adv([...zeros(16), 250000, 250000, 250000]), 25e6, 'days before the first trade are not counted');
+  assert.equal(adv([250000, 0, 250000, 250000]), 75e6 / 4);
+  assert.equal(adv([250000, 250000, ...zeros(17)]), null, 'only 2 traded bars');
+  assert.equal(adv([-1, 250000, 250000, 250000]), null);
+  assert.equal(adv([NaN, 250000, 250000, 250000]), null);
+});

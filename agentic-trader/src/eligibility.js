@@ -57,6 +57,22 @@ function normalizeName(assetName) {
 }
 
 /**
+ * @description The forms of an asset name each denied term is tried against: raw; normalized (invisible characters
+ *   removed); the same with trademark signs as spaces (NFKC would turn them into letters); and with invisible characters
+ *   as spaces too (removing a zero-width space can join two words).
+ * @param {*} assetName Asset name.
+ * @returns {string[]} variants (none for a non-string)
+ */
+function nameVariants(assetName) {
+  if(typeof assetName !== 'string') {
+    return [];
+  }
+  const unmarked = assetName.replace(/[\u2122\u2120\u00ae\u00a9]/g, ' ');
+  const spaced = unmarked.replace(/\p{Cf}/gu, ' ').normalize('NFKC');
+  return [assetName, normalizeName(assetName), normalizeName(unmarked), spaced];
+}
+
+/**
  * @description True when the asset name is known: a string with at least one letter or digit. Without one the
  *   name-based exclusions can't be checked, so buys need it.
  * @param {*} assetName Asset name.
@@ -79,8 +95,8 @@ function deniedNameTerms(assetName, terms) {
       matcherCache.set(terms, matchers);
     }
   }
-  const name = normalizeName(assetName);
-  return matchers.filter(m => m.re.test(name)).map(m => m.term);
+  const variants = nameVariants(assetName);
+  return matchers.filter(m => variants.some(v => m.re.test(v))).map(m => m.term);
 }
 
 /**
