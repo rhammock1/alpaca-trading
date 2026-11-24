@@ -68,7 +68,7 @@ test('broker refuses live-looking keys', () => {
   assert.throws(() => new PaperBroker({keyId: 'AKXXXXXXXXXXXX', secretKey: 'x'}), /LIVE key/);
 });
 
-test('broker only talks to the paper endpoint, and only allows the two write calls', async () => {
+test('broker only talks to the paper endpoint, and only allows the submit, config and cancel writes', async () => {
   const calls = [];
   const fake = async (url, init) => {
     calls.push({url, method: init.method, body: init.body});
@@ -79,6 +79,13 @@ test('broker only talks to the paper endpoint, and only allows the two write cal
   assert.ok(calls[0].url.startsWith(`${PAPER_TRADING_BASE_URL}/v2/account`));
   await assert.rejects(b.trading('POST', '/v2/orders', {symbol: 'SPY', qty: '1', side: 'buy', type: 'market'}), /not an allowed write/);
   await assert.rejects(b.trading('DELETE', '/v2/positions'), /not an allowed write/);
+  const orderPath = '/v2/orders/61e69015-8549-4bfd-b9c3-01e75843f47d';
+  await assert.rejects(b.trading('DELETE', '/v2/orders'), /not an allowed write/);
+  await assert.rejects(b.trading('DELETE', orderPath), /not an allowed write/);
+  await assert.rejects(b.trading('DELETE', orderPath, undefined, Symbol('cancel-write')), /not an allowed write/);
+  await assert.rejects(b.trading('PATCH', '/v2/account/configurations', {no_shorting: true}), /not an allowed write/);
+  await assert.rejects(b.cancelOrder({orderId: orderPath.slice(-36)}), /did not come from the risk gate/);
+  assert.equal(calls.length, 1, 'refused writes never reach fetch');
   await assert.rejects(b.request('https://api.alpaca.markets', 'GET', '/v2/account'), /non-paper/);
   assert.throws(() => b.patchAccountConfigurations({max_margin_multiplier: '4'}), /only safety-tightening/);
   assert.throws(() => b.patchAccountConfigurations({no_shorting: false}), /only safety-tightening/);

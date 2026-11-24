@@ -11,9 +11,10 @@
  * - cancelOrder() is the only other order write. It accepts only objects issued by the risk gate's approveCancel
  *   (isGateApprovedCancel), re-checks them here (assertCancellable: UUID order id, swg-/day- tag, reason allowed for
  *   that side and tag), and can only send DELETE /v2/orders/<uuid>. It never cancels an untagged order, and there is
- *   no cancel-all. It re-reads the order afterwards, because the order may have filled first.
- * - Reads (GET) retry up to twice on a network failure, timeout, 429, 502, 503 or 504. Writes (POST, PATCH, DELETE)
- *   make exactly one attempt.
+ *   no cancel-all. It re-reads the order afterwards, because the order may have filled first. Those reads are bounded
+ *   (5 polls, one attempt and 5 s each): if none succeeds it throws CancelUnknownError (code CANCEL_UNKNOWN).
+ * - Other reads (GET) retry up to twice on a network failure, timeout, 429, 502, 503 or 504. Writes (POST, PATCH,
+ *   DELETE) make exactly one attempt.
  *
  * LIVE TRADING IS INTENTIONALLY NOT IMPLEMENTED. See README "Path to live" for what would be required
  * (explicit config flag + separate live key + interactive confirmation). Nothing here reads live keys or
@@ -28,16 +29,19 @@ const MARKET_DATA_BASE_URL = 'https://data.alpaca.markets';
 const ORDER_WRITE = Symbol('order-write');
 const CONFIG_WRITE = Symbol('config-write');
 const CANCEL_WRITE = Symbol('cancel-write');
+// Marks a GET as a cancel poll (one attempt, short timeout). Not a write capability: it unlocks nothing.
+const POLL_READ = Symbol('poll-read');
 // Module-private per-instance transport (fetch + auth headers + sleep). Not reachable as properties of the broker.
 const transports = new WeakMap();
 const ACTIVITIES_PAGE_SIZE = 100;
 const ACTIVITIES_MAX_PAGES = 20;
 const REQUEST_TIMEOUT_MS = 20000;
-// Waits before the 2nd and 3rd attempt of a GET. Nothing else is ever attempted twice.
+// Waits before the 2nd and 3rd attempt of a GET (except cancel polls). Nothing else is ever attempted twice.
 const READ_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 const CANCEL_POLLS = 5;
 const CANCEL_POLL_DELAY_MS = 400;
+const CANCEL_POLL_TIMEOUT_MS = 5000;
 const TERMINAL_ORDER_STATUSES = new Set(['filled', 'canceled', 'expired', 'rejected', 'replaced']);
 
 const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
@@ -131,14 +135,15 @@ function defaultSleep(ms) {
  * @param {string} url Checked URL.
  * @param {string} method HTTP method.
  * @param {string} [payload] Serialised JSON body.
+ * @param {number} [timeoutMs] Timeout.
  * @returns {Promise<Object>} Response (body not read yet). Rejects on a network failure or timeout.
  */
-function send(transport, url, method, payload) {
+function send(transport, url, method, payload, timeoutMs = REQUEST_TIMEOUT_MS) {
   return transport.fetch(url, {
     method,
     headers: {...transport.headers, ...payload ? {'Content-Type': 'application/json'} : {}},
     body: payload,
-    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+    signal: AbortSignal.timeout(timeoutMs),
   });
 }
 
@@ -150,16 +155,22 @@ function send(transport, url, method, payload) {
 const isFinalClientError = status => status >= 400 && status < 500 && status !== 429;
 
 /**
- * @description Attempts a GET up to 3 times (see READ_RETRY_DELAYS_MS); any other method exactly once.
+ * @description Attempts a GET up to 3 times (see READ_RETRY_DELAYS_MS), a cancel poll once with a short timeout, and
+ *   any other method exactly once.
  * @param {Object} transport Private transport {fetch, headers, sleep}.
  * @param {string} url Checked URL.
  * @param {string} method HTTP method.
  * @param {string} [payload] Serialised JSON body.
+ * @param {boolean} [isPoll] Whether this GET is a cancel poll. Ignored for every other method.
  * @returns {Promise<{res: Object, text: string}>} Last response, or rejects with the last network failure.
  */
-async function attemptWithReadRetries(transport, url, method, payload) {
+async function attemptWithReadRetries(transport, url, method, payload, isPoll = false) {
   if(method !== 'GET') {
     const res = await send(transport, url, method, payload);
+    return {res, text: await res.text()};
+  }
+  if(isPoll) {
+    const res = await send(transport, url, method, payload, CANCEL_POLL_TIMEOUT_MS);
     return {res, text: await res.text()};
   }
   const {sleep} = transport;
@@ -206,6 +217,23 @@ class BrokerError extends Error {
 }
 
 /**
+ * A cancel was requested, but no re-read of the order succeeded, so it may be open, filled or cancelled. Carries only
+ * the ids: never the underlying error, whose text could quote a request header.
+ */
+class CancelUnknownError extends Error {
+  /**
+   * @param {string} orderId Alpaca order id.
+   * @param {string} clientOrderId Client order id.
+   */
+  constructor(orderId, clientOrderId) {
+    super(`cancel was requested but the order state is unknown: order ${orderId} (${clientOrderId})`);
+    this.code = 'CANCEL_UNKNOWN';
+    this.orderId = orderId;
+    this.clientOrderId = clientOrderId;
+  }
+}
+
+/**
  * @description Throws: documents (and enforces) that live trading cannot be reached in this build.
  */
 function assertLiveTradingUnavailable() {
@@ -244,7 +272,7 @@ class PaperBroker {
    * @param {string} method
    * @param {string} pathAndQuery
    * @param {Object} [body]
-   * @param {symbol} [capability] Module-private capability for a write.
+   * @param {symbol} [capability] Module-private capability for a write, or POLL_READ for a cancel poll.
    * @returns {Promise<*>}
    */
   async request(base, method, pathAndQuery, body, capability) {
@@ -274,7 +302,7 @@ class PaperBroker {
       throw new Error('broker transport missing');
     }
     const payload = body ? JSON.stringify(body) : undefined;
-    const {res, text} = await attemptWithReadRetries(transport, url, method, payload);
+    const {res, text} = await attemptWithReadRetries(transport, url, method, payload, capability === POLL_READ);
     let parsed = null;
     try {
       parsed = text ? JSON.parse(text) : null;
@@ -468,30 +496,48 @@ class PaperBroker {
   /**
    * @description Cancels one order with a gate-issued cancel, then re-reads it. Anything not issued by approveCancel
    *   is refused. The DELETE is sent once. A 404 or 422 (already filled or cancelled) is not an error; any other
-   *   failure throws, as does a re-read that fails.
+   *   failure throws. Bounded: at most 1 DELETE and 5 GETs. A failed or unusable read uses up its poll; if all 5
+   *   fail it throws CancelUnknownError (code CANCEL_UNKNOWN).
    * @param {Object} cancel Frozen cancel from the risk gate's approveCancel.
-   * @returns {Promise<Object>} The re-read Alpaca order. It may have filled first, or still not be terminal after the
-   *   polls: the caller must check its status and filled_qty.
+   * @returns {Promise<Object>} The last good re-read of the Alpaca order. It may have filled first, or still not be
+   *   terminal after the polls: the caller must check its status and filled_qty.
    */
   async cancelOrder(cancel) {
     if(!isGateApprovedCancel(cancel)) {
       throw new Error('refusing to cancel: the cancel did not come from the risk gate');
     }
     const orderId = assertCancellable(cancel);
+    const path = `/v2/orders/${orderId}`;
     try {
-      await this.trading('DELETE', `/v2/orders/${orderId}`, undefined, CANCEL_WRITE);
+      await this.trading('DELETE', path, undefined, CANCEL_WRITE);
     } catch(err) {
       if(!(err instanceof BrokerError) || (err.status !== 404 && err.status !== 422)) {
         throw err;
       }
     }
     const {sleep} = transports.get(this);
-    let order = await this.getOrder(orderId);
-    for(let poll = 1; poll < CANCEL_POLLS && !(order && TERMINAL_ORDER_STATUSES.has(order.status)); poll += 1) {
-      // eslint-disable-next-line no-await-in-loop
-      await sleep(CANCEL_POLL_DELAY_MS);
-      // eslint-disable-next-line no-await-in-loop
-      order = await this.getOrder(orderId);
+    let order = null;
+    for(let poll = 0; poll < CANCEL_POLLS; poll += 1) {
+      if(poll > 0) {
+        // eslint-disable-next-line no-await-in-loop
+        await sleep(CANCEL_POLL_DELAY_MS);
+      }
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const read = await this.trading('GET', path, undefined, POLL_READ);
+        // An empty or unparseable body says nothing about the order: a failed poll.
+        if(read && typeof read.status === 'string') {
+          order = read;
+        }
+      } catch(err) {
+        // A failed poll: the next one may succeed.
+      }
+      if(order && TERMINAL_ORDER_STATUSES.has(order.status)) {
+        return order;
+      }
+    }
+    if(!order) {
+      throw new CancelUnknownError(orderId, cancel.clientOrderId);
     }
     return order;
   }
@@ -500,6 +546,7 @@ class PaperBroker {
 module.exports = {
   PaperBroker,
   BrokerError,
+  CancelUnknownError,
   PAPER_TRADING_BASE_URL,
   MARKET_DATA_BASE_URL,
   assertLiveTradingUnavailable,

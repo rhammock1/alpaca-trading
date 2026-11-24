@@ -1,6 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {PaperBroker, BrokerError, assertCancellable} = require('../src/broker');
+const {inspect} = require('node:util');
+const {PaperBroker, BrokerError, CancelUnknownError, assertCancellable} = require('../src/broker');
 const {PAPER_TRADING_BASE_URL, MARKET_DATA_BASE_URL} = require('../src/broker');
 const {FixtureBroker} = require('../src/fixture-broker');
 const {approveCancel, evaluate, isGateApproved, isGateApprovedCancel} = require('../src/risk-gate');
@@ -427,14 +428,92 @@ test('other DELETE failures throw without a re-read', async () => {
   }
 });
 
-test('the polls after a cancel retry as reads, and a re-read that keeps failing throws', async () => {
+test('a failed poll read counts as one poll, is not retried, and the loop goes on', async () => {
   const canceled = openOrder({status: 'canceled'});
-  const a = scripted([res(204), new TypeError('fetch failed'), res(200, canceled)]);
-  assert.deepEqual(await a.broker.cancelOrder(approve().cancel), canceled);
-  assert.deepEqual(a.calls.map(c => c.method), ['DELETE', 'GET', 'GET']);
-  const b = scripted([res(404, {message: 'not found'})]);
-  await assert.rejects(b.broker.cancelOrder(approve().cancel), err => err.status === 404);
-  assert.deepEqual(b.calls.map(c => c.method), ['DELETE', 'GET']);
+  const failures = [...retryableFailures(), res(404, {message: 'x'}), res(500, {message: 'x'}), res(200), res(200, {})];
+  for(const failure of failures) {
+    const {broker, calls, sleeps} = scripted([res(204), failure, res(200, canceled)]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await broker.cancelOrder(approve().cancel), canceled);
+    assert.deepEqual(calls.map(c => c.method), ['DELETE', 'GET', 'GET']);
+    assert.deepEqual(sleeps, [400]);
+  }
+});
+
+test('when later polls fail, cancel returns the last good read', async () => {
+  const pending = openOrder({status: 'pending_cancel'});
+  const {broker, calls, sleeps} = scripted([res(204), res(200, pending), new TypeError('fetch failed')]);
+  assert.deepEqual(await broker.cancelOrder(approve().cancel), pending);
+  assert.equal(calls.length, 6);
+  assert.deepEqual(sleeps, [400, 400, 400, 400]);
+});
+
+test('all polls failing throws CANCEL_UNKNOWN after exactly 1 DELETE and 5 GETs', async () => {
+  // An error that (like an invalid-header error) quotes a credential must not reach the caller.
+  const leaky = new TypeError(`invalid header ${CREDS.secretKey} ${CREDS.keyId}`);
+  for(const deleted of [res(204), res(404, {message: 'x'}), res(422, {message: 'x'})]) {
+    for(const failure of [leaky, res(503, {message: CREDS.secretKey}), res(404, {message: 'x'}), res(200)]) {
+      const {broker, calls, sleeps} = scripted([deleted, failure]);
+      // eslint-disable-next-line no-await-in-loop
+      const err = await broker.cancelOrder(approve().cancel).then(() => null, e => e);
+      assert.ok(err instanceof CancelUnknownError);
+      assert.equal(err.code, 'CANCEL_UNKNOWN');
+      assert.equal(err.orderId, ID);
+      assert.equal(err.clientOrderId, 'swg-c1-entry-0');
+      assert.match(err.message, /cancel was requested but the order state is unknown/);
+      const text = inspect(err, {showHidden: true, depth: 10});
+      assert.equal(text.includes(CREDS.secretKey) || text.includes(CREDS.keyId), false);
+      assert.deepEqual(calls.map(c => c.method), ['DELETE', 'GET', 'GET', 'GET', 'GET', 'GET']);
+      assert.deepEqual(sleeps, [400, 400, 400, 400]);
+    }
+  }
+});
+
+test('poll reads time out after 5 s; the DELETE and ordinary reads keep 20 s', async (t) => {
+  const real = AbortSignal.timeout.bind(AbortSignal);
+  const timeouts = [];
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    timeouts.push(ms);
+    return real(ms);
+  });
+  const timedOut = new DOMException('timeout', 'TimeoutError');
+  const a = scripted([res(204), timedOut, res(200, openOrder({status: 'canceled'}))]);
+  await a.broker.cancelOrder(approve().cancel);
+  assert.deepEqual(timeouts, [20000, 5000, 5000]);
+  timeouts.length = 0;
+  const b = scripted([res(503, {}), res(200, openOrder())]);
+  await b.broker.getOrder(ID);
+  assert.deepEqual(timeouts, [20000, 20000]);
+});
+
+test('the public getOrder keeps its retries, and callers cannot select single-attempt reads', async () => {
+  for(const extra of [[], [Symbol('poll-read')], [{single: true}]]) {
+    const {broker, calls, sleeps} = scripted([new TypeError('fetch failed'), res(503, {}), res(200, openOrder())]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await broker.getOrder(ID, ...extra), openOrder());
+    assert.equal(calls.length, 3);
+    assert.deepEqual(sleeps, [500, 1500]);
+  }
+});
+
+test('the poll-read capability unlocks no write', async () => {
+  const {broker, calls} = scripted([res(200, {})]);
+  const caps = [];
+  broker.trading = (method, p, body, cap) => {
+    caps.push({method, cap});
+    return Promise.resolve(openOrder({status: 'canceled'}));
+  };
+  await broker.cancelOrder(approve().cancel);
+  const poll = caps.find(c => c.method === 'GET').cap;
+  assert.equal(typeof poll, 'symbol');
+  assert.notEqual(poll, caps.find(c => c.method === 'DELETE').cap);
+  const writes = [['DELETE', `/v2/orders/${ID}`], ['POST', '/v2/orders'], ['PATCH', '/v2/account/configurations']];
+  for(const [method, p] of writes) {
+    const attempt = broker.request(PAPER_TRADING_BASE_URL, method, p, undefined, poll);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(attempt, /not an allowed write/);
+  }
+  assert.equal(calls.length, 0);
 });
 
 test('broker-side cancel checks hold on their own, without the gate', () => {
