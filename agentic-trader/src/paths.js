@@ -18,6 +18,8 @@ module.exports = Object.freeze({
   KILL_SWITCH_PATH: path.join(AGENT_DIR, 'KILL_SWITCH'),
   LOG_DIR: path.join(AGENT_DIR, 'logs'),
   STATE_DIR: path.join(AGENT_DIR, 'state'),
+  // One lock for the whole Alpaca account, so every agent uses swing's (src/account-lock.js).
+  ACCOUNT_LOCK_PATH: path.join(AGENT_DIR, 'state', 'cycle.lock'),
   REPORT_DIR: path.join(AGENT_DIR, 'reports'),
   DOTENV_PATH: path.join(PROJECT_ROOT, '.env'),
 });

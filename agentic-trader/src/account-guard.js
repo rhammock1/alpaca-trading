@@ -5,7 +5,7 @@
  *   no_shorting=true (and max_options_trading_level=0 when that field exists), then re-reads to verify.
  * checkAccount(): pure function; refuses to trade on multiplier > 1, shorting enabled, negative cash,
  *   pattern-day-trader flag, blocked/inactive account, buying power above cash (margin present),
- *   short market value, or a day-trade count near the PDT threshold.
+ *   short market value, or a day-trade count near the PDT threshold. In paper mode the day-trade flags only warn.
  * estimateSettledCash(): pure function; conservative estimate of settled, non-margin cash.
  */
 
@@ -58,17 +58,64 @@ async function enforceAccountConfig(broker, {readOnly}) {
 }
 
 /**
+ * @description Whether limits are for paper trading with live trading explicitly off. Anything unclear is not paper.
+ * @param {Object} limits Limits.
+ * @returns {boolean} paper mode
+ */
+const isPaperMode = limits => !!limits && limits.mode === 'paper' && !!limits.liveTrading
+  && limits.liveTrading.enabled === false;
+
+/**
+ * @description The account's day-trade (PDT) flags. Alpaca has retired the rule and the flags are account-wide, so in
+ *   paper mode they are warnings; same-day selling is governed by each agent's blockSameDaySells alone.
+ * @param {Object} account Alpaca account.
+ * @param {boolean} paper Paper mode.
+ * @param {boolean} blockSameDaySells From the read-only limits.
+ * @returns {{reasons: string[], warnings: string[]}} refusals and warnings
+ */
+function dayTradeFlags(account, paper, blockSameDaySells) {
+  const reasons = [];
+  const warnings = [];
+  const flag = account.pattern_day_trader;
+  const count = num(account.daytrade_count);
+  if(paper) {
+    if(flag === undefined) {
+      warnings.push('pattern_day_trader was not reported (ignored in paper mode)');
+    } else if(flag !== false) {
+      warnings.push(`pattern_day_trader is ${JSON.stringify(flag)} (ignored in paper mode)`);
+    }
+    if(Number.isFinite(count) ? count >= 3 : 'daytrade_count' in account) {
+      warnings.push(`daytrade_count is ${account.daytrade_count} (ignored in paper mode)`);
+    }
+    return {reasons, warnings};
+  }
+  if(flag === undefined) {
+    if(blockSameDaySells) {
+      warnings.push('broker did not report pattern_day_trader; relying on blockSameDaySells (no day trades possible)');
+    } else {
+      reasons.push('broker did not report pattern_day_trader and blockSameDaySells is off');
+    }
+  } else if(flag !== false) {
+    reasons.push(`account is flagged as pattern day trader (pattern_day_trader=${JSON.stringify(flag)})`);
+  }
+  if(Number.isFinite(count) && count >= 3) {
+    reasons.push(`daytrade_count is ${count} (PDT threshold risk)`);
+  }
+  return {reasons, warnings};
+}
+
+/**
  * @description Pure account-state validation.
- *   PDT: refuse if pattern_day_trader is true or any non-boolean value. Alpaca's paper API (as of
- *   2026-11) no longer returns pattern_day_trader/daytrade_count at all; when the field is absent we only
- *   continue if the read-only limits block same-day sells (so the agent can never make a day trade), and
- *   we surface a warning.
+ *   PDT outside paper mode: refuse if pattern_day_trader is true or any non-boolean value, or daytrade_count is 3 or
+ *   more; when the field is absent, continue only if the read-only limits block same-day sells. In paper mode these
+ *   are warnings (dayTradeFlags).
  * @param {Object} account - Alpaca /v2/account response
  * @param {Object} [opts]
  * @param {boolean} [opts.blockSameDaySells] - from the read-only limits
+ * @param {boolean} [opts.paper] - isPaperMode(limits); only exactly true counts
  * @returns {{ok: boolean, reasons: string[], warnings: string[]}}
  */
-function checkAccount(account, {blockSameDaySells = false} = {}) {
+function checkAccount(account, {blockSameDaySells = false, paper = false} = {}) {
   const reasons = [];
   const warnings = [];
   if(!account || typeof account !== 'object') {
@@ -88,15 +135,9 @@ function checkAccount(account, {blockSameDaySells = false} = {}) {
   } else if(cash < 0) {
     reasons.push(`cash balance is negative (${cash})`);
   }
-  if(!('pattern_day_trader' in account) || account.pattern_day_trader === undefined) {
-    if(blockSameDaySells) {
-      warnings.push('broker did not report pattern_day_trader; relying on blockSameDaySells (no day trades possible)');
-    } else {
-      reasons.push('broker did not report pattern_day_trader and blockSameDaySells is off');
-    }
-  } else if(account.pattern_day_trader !== false) {
-    reasons.push(`account is flagged as pattern day trader (pattern_day_trader=${JSON.stringify(account.pattern_day_trader)})`);
-  }
+  const dayTrades = dayTradeFlags(account, paper === true, blockSameDaySells);
+  reasons.push(...dayTrades.reasons);
+  warnings.push(...dayTrades.warnings);
   if(account.trading_blocked === true || account.account_blocked === true || account.trade_suspended_by_user === true) {
     reasons.push('account trading is blocked or suspended');
   }
@@ -109,10 +150,6 @@ function checkAccount(account, {blockSameDaySells = false} = {}) {
   const shortMv = num(account.short_market_value);
   if(Number.isFinite(shortMv) && shortMv !== 0) {
     reasons.push(`short market value is ${shortMv}`);
-  }
-  const dtc = num(account.daytrade_count);
-  if(Number.isFinite(dtc) && dtc >= 3) {
-    reasons.push(`daytrade_count is ${dtc} (PDT threshold risk)`);
   }
   if(account.currency && account.currency !== 'USD') {
     reasons.push(`account currency ${account.currency}`);
@@ -169,4 +206,4 @@ function estimateSettledCash(account, fillActivities, openOrders) {
   };
 }
 
-module.exports = {enforceAccountConfig, checkAccount, estimateSettledCash};
+module.exports = {enforceAccountConfig, checkAccount, isPaperMode, estimateSettledCash};

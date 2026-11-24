@@ -16,6 +16,7 @@ const DEFAULT_PATHS = [
 ];
 const MAX_MESSAGE = 1000;
 const SEND_TIMEOUT_MS = Number(process.env.NOTIFY_SEND_TIMEOUT_MS) || 60000; // env override is for tests
+const PROBE_TIMEOUT_MS = 5000;
 const THREADS = ['loss', 'halt', 'checkin', 'review', 'ops', 'report'];
 
 // Per binary: whether `--help` advertises --priority. An old notify does not reject unknown flags (it exits 0 and
@@ -34,24 +35,26 @@ function resetFlagSupport() {
  * @description Runs the notify CLI once.
  * @param {string} bin Executable.
  * @param {string[]} args Arguments.
+ * @param {number} timeoutMs Longest wait.
  * @returns {void}
  */
-function run(bin, args) {
-  execFileSync(bin, args, {stdio: ['ignore', 'ignore', 'pipe'], timeout: SEND_TIMEOUT_MS});
+function run(bin, args, timeoutMs) {
+  execFileSync(bin, args, {stdio: ['ignore', 'ignore', 'pipe'], timeout: timeoutMs});
 }
 
 /**
  * @description Whether the binary supports --priority/--thread, from its `--help` text, probed once per process. A
  *   failed or timed-out probe is inconclusive: assume supported and do not cache, so it is probed again next time.
  * @param {string} bin Executable.
+ * @param {number} timeoutMs Longest wait.
  * @returns {boolean} supported
  */
-function supportsFlags(bin) {
+function supportsFlags(bin, timeoutMs) {
   if(flagSupport.has(bin)) {
     return flagSupport.get(bin);
   }
   try {
-    const help = execFileSync(bin, ['--help'], {stdio: ['ignore', 'pipe', 'ignore'], timeout: 5000, encoding: 'utf8'});
+    const help = execFileSync(bin, ['--help'], {stdio: ['ignore', 'pipe', 'ignore'], timeout: timeoutMs, encoding: 'utf8'});
     const supported = help.includes('--priority');
     flagSupport.set(bin, supported);
     return supported;
@@ -68,13 +71,14 @@ function supportsFlags(bin) {
  * @param {string[]} [opts.paths]
  * @param {string} [opts.priority] 'high' or 'normal' (default).
  * @param {string} [opts.thread] Lock-screen group: loss, halt, checkin, review, ops or report.
+ * @param {number} [opts.timeoutMs] Longest wait for the probe and, separately, for the send (default 5 s and 60 s).
  * @returns {{sent: boolean, path?: string, reason?: string, flagsUnsupported?: boolean}} flagsUnsupported is set only
  *   on the send that first discovered the binary lacks --priority/--thread (the flags are then left off). A failed
  *   send is never retried (a timeout could duplicate the alert).
  */
 function sendNotification(
   message,
-  {title = 'Agentic trader', paths = DEFAULT_PATHS, priority = 'normal', thread} = {},
+  {title = 'Agentic trader', paths = DEFAULT_PATHS, priority = 'normal', thread, timeoutMs = SEND_TIMEOUT_MS} = {},
 ) {
   const bin = (paths || DEFAULT_PATHS).find((p) => {
     try {
@@ -91,12 +95,12 @@ function sendNotification(
   const base = ['--title', redact(String(title))];
   const tail = ['--', text];
   const known = flagSupport.has(bin);
-  const useFlags = supportsFlags(bin);
+  const useFlags = supportsFlags(bin, Math.min(PROBE_TIMEOUT_MS, timeoutMs));
   const flags = useFlags
     ? ['--priority', priority === 'high' ? 'high' : 'normal', ...thread ? ['--thread', String(thread)] : []]
     : [];
   try {
-    run(bin, [...base, ...flags, ...tail]);
+    run(bin, [...base, ...flags, ...tail], timeoutMs);
     return {sent: true, path: bin, ...!useFlags && !known ? {flagsUnsupported: true} : {}};
   } catch(err) {
     return {sent: false, path: bin, reason: `notify failed: ${redactClip(err.message, 200)}`};

@@ -3,7 +3,7 @@
  * gating against the same cash/shares or racing the spend cap.
  *
  * Rules:
- *  - The lock is created with O_EXCL ('wx') and holds {pid, startedAt, token}.
+ *  - The lock is created with O_EXCL ('wx') and holds {pid, startedAt, token} and, when given, {label}.
  *  - A lock whose recorded pid is ALIVE is never broken, however old it is. (A hung or pid-reused holder
  *    therefore blocks cycles until a human removes the file; the cycle itself also has a deadline after
  *    which it submits nothing, see cycle.js CYCLE_DEADLINE_MS.)
@@ -135,16 +135,22 @@ function breakStale(lockPath, seen, now) {
  * @param {string} lockPath
  * @param {Object} [opts]
  * @param {number} [opts.now]
+ * @param {string} [opts.label] Who holds it, for people and messages.
  * @returns {{acquired: boolean, release?: Function, holder?: Object, staleRemoved?: Object}}
  */
-function acquireLock(lockPath, {now = Date.now()} = {}) {
+function acquireLock(lockPath, {now = Date.now(), label} = {}) {
   fs.mkdirSync(path.dirname(lockPath), {recursive: true});
   let staleRemoved = null;
   let lastHolder = null;
   for(let attempt = 0; attempt < MAX_ATTEMPTS; attempt += 1) {
     try {
       const fd = fs.openSync(lockPath, 'wx');
-      const info = {pid: process.pid, startedAt: new Date(now).toISOString(), token: crypto.randomBytes(8).toString('hex')};
+      const info = {
+        pid: process.pid,
+        startedAt: new Date(now).toISOString(),
+        token: crypto.randomBytes(8).toString('hex'),
+        ...label ? {label: String(label)} : {},
+      };
       fs.writeSync(fd, JSON.stringify(info));
       fs.closeSync(fd);
       const mine = JSON.stringify(info);

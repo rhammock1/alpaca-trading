@@ -7,7 +7,7 @@
 const fs = require('fs');
 const path = require('path');
 const {loadLimits} = require('./limits');
-const {checkAccount, estimateSettledCash} = require('./account-guard');
+const {checkAccount, estimateSettledCash, isPaperMode} = require('./account-guard');
 const {reconcileFillsAndLedger, loadCooldowns, loadSleeve} = require('./ledger');
 const {computeSleeve} = require('./sleeve');
 const {featuresForSymbol} = require('./features');
@@ -157,7 +157,30 @@ async function avgDollarVolumes(broker, symbols, limits, now, journal) {
 }
 
 /**
+ * @description Journals account warnings (the day-trade flags in paper mode), each once per ET day. What was already
+ *   journaled today is read from the journal, so dry runs write no state for it. Numbers are ignored when comparing, so
+ *   a daytrade_count that grows is still one warning a day.
+ * @param {string[]} warnings From checkAccount.
+ * @param {string} today ET date.
+ * @param {string} logDir Journal directory.
+ * @param {Object} journal Journal.
+ * @returns {void}
+ */
+function journalWarningsOnce(warnings, today, logDir, journal) {
+  if(!warnings.length) {
+    return;
+  }
+  const key = w => String(w).replace(/[\d.]+/g, '#');
+  const seen = new Set(readJournal(today, logDir).filter(r => r.event === 'account_guard_warning').map(r => key(r.warning)));
+  for(const warning of warnings.filter(w => !seen.has(key(w)))) {
+    journal.write('account_guard_warning', {warning});
+  }
+}
+
+/**
  * @description Builds the broker snapshot the risk gate evaluates against. Code only, no LLM input.
+ *   takenAt is the time BEFORE the first account read: retried reads can take a minute each, and the gate's age check
+ *   must see that.
  *   Adds the swing-trader fields: sleeve ({known, reasons, cashUsd, equityUsd}, see snapshotSleeve),
  *   drawdownHaltActive (read-only from stored state against sleeve equity; the monitor replaces it with
  *   updateHighWaterMark's result in paper mode), buySymbolsThisWeek (buy orders created since Monday 00:00 ET),
@@ -190,7 +213,8 @@ async function buildSnapshot(broker, limits, {
     broker.getFillActivitiesSince(new Date(now.getTime() - (limits.unsettledLookbackDays * DAY_MS))),
   ]);
 
-  const acct = checkAccount(account, {blockSameDaySells: limits.blockSameDaySells});
+  const acct = checkAccount(account, {blockSameDaySells: limits.blockSameDaySells, paper: isPaperMode(limits)});
+  journalWarningsOnce(acct.warnings, today, logDir, journal);
   const guardReasons = [...accountGuard.reasons, ...acct.reasons];
   const {settledCashUsd, detail: cashDetail} = estimateSettledCash(account, fills, openOrders);
 
@@ -242,7 +266,7 @@ async function buildSnapshot(broker, limits, {
   const sleeve = snapshotSleeve(stateDir, positions, openOrders);
 
   return {
-    takenAt: new Date().toISOString(),
+    takenAt: now.toISOString(),
     killSwitchActive: activeKillSwitch(killSwitchPath) !== null,
     dailyHaltActive,
     dailyHaltNew,
