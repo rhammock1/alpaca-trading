@@ -195,12 +195,13 @@ function journalWarningsOnce(warnings, today, logDir, journal) {
  * @param {string} [opts.stateDir] State directory.
  * @param {string} [opts.logDir] Journal directory.
  * @param {boolean} [opts.persistHalt] Write the sticky daily-loss halt file (false in dry runs).
+ * @param {Function} [opts.beforeDailyHalt] Called with the day P&L just before that file is written, to alert.
  * @param {string|string[]} [opts.killSwitchPath] Kill switch path(s); any that exists is on. Default swing's.
  * @returns {Promise<Object>} snapshot
  */
 async function buildSnapshot(broker, limits, {
   symbols, accountGuard, journal, stateDir = STATE_DIR, logDir = LOG_DIR, persistHalt = true,
-  killSwitchPath = getAgent('swing').killSwitchPaths,
+  killSwitchPath = getAgent('swing').killSwitchPaths, beforeDailyHalt = null,
 }) {
   const now = new Date();
   const today = etDate(now);
@@ -256,6 +257,9 @@ async function buildSnapshot(broker, limits, {
   let dailyHaltNew = false;
   if(!dailyHaltActive && Number.isFinite(dayPnlUsd) && dayPnlUsd <= -limits.dailyLossLimitUsd) {
     if(persistHalt) {
+      if(beforeDailyHalt) {
+        beforeDailyHalt(dayPnlUsd);
+      }
       writeDailyHalt(`day P&L ${dayPnlUsd.toFixed(2)} <= -${limits.dailyLossLimitUsd}`, stateDir);
       journal.write('daily_halt', {dayPnlUsd});
       dailyHaltNew = true;
@@ -277,6 +281,8 @@ async function buildSnapshot(broker, limits, {
     account,
     positions,
     openOrders,
+    // Ids of every order Alpaca listed (open, or created this week in any state).
+    orderIds: [...openOrders, ...ordersThisWeek].map(o => o.id),
     ordersSubmittedToday: Math.max(todayOrders.length, journalSubmitted),
     // Union of today's buy FILL activities (authoritative) and today's orders with any filled quantity.
     symbolsBoughtToday: [...new Set([
@@ -365,6 +371,7 @@ async function submitApproved({
           notify(
             `Trader: ${a.kind} sell of ${a.symbol} failed: ${redactClip(err.message, 150)}`,
             {title: 'Trader alert', thread: 'ops', priority: 'high'},
+            {id: `sell_failed:${a.clientOrderId}`, durable: true},
           );
         } catch(e) {
           journal.write('notify_failed', {symbol: a.symbol, error: redactClip(e.message, 200)});

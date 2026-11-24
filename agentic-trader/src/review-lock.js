@@ -3,8 +3,8 @@
  * state directory and is held from before the call until its result is saved, so it also keeps the agent's monthly
  * Claude cap (checked before, recorded after each call) and its check-in state to one writer.
  *
- * Same rules as every lock (lock.js): a live process's lock is never broken. Nobody waits for it. Lock order is
- * review.lock first, then the account lock; it is never taken while holding the account lock.
+ * Same rules as every lock (lock.js): a live process's lock is never broken. Nobody ever waits for it, so it cannot
+ * deadlock with the account lock: the monitor tries it while holding that lock, a review before taking it.
  */
 
 const path = require('path');

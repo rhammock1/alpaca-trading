@@ -157,9 +157,31 @@ class SpendTracker {
    */
   record(usage, models) {
     const cost = costOf(usage, models);
+    this.add(cost, usage);
+    return cost;
+  }
+
+  /**
+   * @description Records a call whose real usage will never be known (abandoned at its deadline) at its worst-case cost,
+   *   so the cap errs on the side of stopping early.
+   * @param {number} costUsd Worst-case cost.
+   * @returns {number} the cost
+   */
+  recordWorstCase(costUsd) {
+    this.add(costUsd, {});
+    return costUsd;
+  }
+
+  /**
+   * @description Adds one call to the month's file.
+   * @param {number} cost USD.
+   * @param {Object} usage Token usage ({} when unknown).
+   * @returns {void}
+   */
+  add(cost, usage) {
     const s = this.read();
     if(s.unreadable) {
-      return cost; // never overwrite a corrupt file with a smaller total: it stays fail-closed until repaired
+      return; // never overwrite a corrupt file with a smaller total: it stays fail-closed until repaired
     }
     s.totalUsd = Number((s.totalUsd + cost).toFixed(6));
     s.calls += 1;
@@ -171,7 +193,6 @@ class SpendTracker {
     const tmp = `${this.file()}.tmp`;
     fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
     fs.renameSync(tmp, this.file());
-    return cost;
   }
 }
 

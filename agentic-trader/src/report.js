@@ -105,7 +105,7 @@ const HALT_EVENTS = ['halt', 'daily_halt', 'drawdown_halt', 'plan_unreadable', '
   'hwm_unreadable', 'loss_sales_unreadable', 'reconcile_error', 'deadline_exceeded', 'plan_save_failed',
   'plan_mark_failed', 'plan_merge_failed', 'review_error', 'review_no_output', 'position_unprotected',
   'spend_file_unreadable', 'report_error', 'reconcile_skipped_locked', 'notify_failed', 'watchdog_expired',
-  'review_not_saved', 'review_skipped_busy', 'checkin_skipped_busy', 'checkin_discarded'];
+  'hwm_update_failed', 'review_not_saved', 'review_skipped_busy', 'checkin_skipped_busy', 'checkin_discarded'];
 // plan_event types (executor) shown under "Halts and alerts".
 const HALT_PLAN_EVENTS = ['stop_suppressed_open_order', 'suspected_split_or_bad_tick'];
 
@@ -451,9 +451,10 @@ function readJsonOrNull(file) {
  * @returns {Promise<void>}
  */
 async function reconcileLocked({broker, journal, stateDir, limits, alertCtx, lockOpts}) {
-  const alerts = createAlertQueue(alertCtx.notify, journal);
-  const {notify} = alerts;
   const {isDry} = alertCtx;
+  const alerts = createAlertQueue(alertCtx.notify, journal, {stateDir, isDry});
+  const {notify} = alerts;
+  alerts.drain();
   try {
     await accountPhase({label: 'swing report', stateDir, journal, alerts, isDry, opts: lockOpts}, async () => {
       await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits});

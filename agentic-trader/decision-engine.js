@@ -320,19 +320,21 @@ class DecisionEngine {
   /**
    * @description Weekly review: full plan, web_search and web_fetch allowed.
    * @param {Object} context
+   * @param {{signal?: AbortSignal}} [opts] signal: the planning deadline.
    * @returns {Promise<Object>} EngineResult
    */
-  review(context) {
-    return this.plan('review', context);
+  review(context, {signal} = {}) {
+    return this.plan('review', context, signal);
   }
 
   /**
    * @description Check-in: narrow plan update, web_search only.
    * @param {Object} context
+   * @param {{signal?: AbortSignal}} [opts] signal: the planning deadline.
    * @returns {Promise<Object>} EngineResult
    */
-  checkIn(context) {
-    return this.plan('checkIn', context);
+  checkIn(context, {signal} = {}) {
+    return this.plan('checkIn', context, signal);
   }
 
   /**
@@ -407,20 +409,21 @@ class DecisionEngine {
    * @description Runs a review or check-in. Never throws for API problems; returns {output: null, error}.
    * @param {'review'|'checkIn'} kind
    * @param {Object} context
+   * @param {AbortSignal} [signal] Deadline: aborts the request in flight and prevents retries and further requests.
    * @returns {Promise<Object>} EngineResult
    */
-  async plan(kind, context) {
+  async plan(kind, context, signal) {
     const s = this.settings(kind);
     const userMessage = buildPlanUserMessage(kind, context);
     const startPath = this.outputPath;
-    const first = await this.run(kind, s, userMessage, startPath);
+    const first = await this.run(kind, s, userMessage, startPath, signal);
     const {structuredRefused} = first;
     delete first.structuredRefused;
     if(!structuredRefused || startPath !== 'json_schema') {
       return first;
     }
     // Structured outputs refused alongside the server tools: fall back to the strict submit_plan tool.
-    const second = await this.run(kind, s, userMessage, 'submit_plan');
+    const second = await this.run(kind, s, userMessage, 'submit_plan', signal);
     delete second.structuredRefused;
     if(second.output) {
       this.outputPath = 'submit_plan';
@@ -476,10 +479,11 @@ class DecisionEngine {
    * @param {Object} s - settings()
    * @param {string} userMessage
    * @param {'json_schema'|'submit_plan'} outputPath
+   * @param {AbortSignal} [signal] Deadline. A request cut short by it is charged at its worst case.
    * @returns {Promise<Object>} EngineResult, with structuredRefused set when the first request got a 400 that
    *   names structured outputs or citations
    */
-  async run(kind, s, userMessage, outputPath) {
+  async run(kind, s, userMessage, outputPath, signal) {
     const {model} = this.cfg;
     const params = this.buildParams(s, userMessage, outputPath);
     const estInput = Math.ceil((JSON.stringify(params.system).length + userMessage.length
@@ -499,7 +503,11 @@ class DecisionEngine {
     const finish = extra => ({output: null, retrievedUrls: [...new Set(urls)], ...extra, meta});
     let assistantContent = [];
 
+    const expired = () => !!signal && signal.aborted;
     for(let attempt = 0; attempt <= MAX_CONTINUATIONS; attempt++) {
+      if(expired()) {
+        return finish({error: 'planning deadline reached'});
+      }
       const estThisRequest = estInput + Math.ceil(JSON.stringify(assistantContent).length / 3);
       const worst = worstCaseCost(model, estThisRequest, s.maxTokens, {searches: s.searches, fetches: s.fetches});
       const budget = this.budgetCheck(kind, worst, estThisRequest);
@@ -514,8 +522,12 @@ class DecisionEngine {
       let response;
       try {
         // eslint-disable-next-line no-await-in-loop
-        response = await this.client.beta.messages.stream({...params, messages}).finalMessage();
+        response = await this.client.beta.messages.stream({...params, messages}, {signal}).finalMessage();
       } catch(err) {
+        if(expired()) {
+          meta.costUsd = Number((meta.costUsd + this.spend.recordWorstCase(worst)).toFixed(5));
+          return finish({error: 'planning deadline reached'});
+        }
         const structuredRefused = attempt === 0 && err instanceof Anthropic.BadRequestError
           && STRUCTURED_REFUSAL_RE.test(String(err.message));
         return finish({error: describeApiError(err), structuredRefused});

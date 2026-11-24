@@ -1,0 +1,57 @@
+/*
+ * Overall deadlines, so a hung planning call cannot keep its run (and so the next scheduled one) waiting for long.
+ */
+
+const DEADLINES = Object.freeze({
+  // Whole planning call, including its data, retries and continuations.
+  checkInMs: 5 * 60e3,
+  reviewMs: 15 * 60e3,
+  // What an aborted call gets to clean up (record its cost) before it is left behind.
+  graceMs: 5000,
+  // EDGAR and news reads before the first stage: exits wait for these, so not for long.
+  triggerDataMs: 30e3,
+});
+
+/**
+ * @description Runs fn with an abort signal that fires after ms. A call that has not settled graceMs after that is left
+ *   behind: whatever it does later must check the signal.
+ * @param {number} ms Deadline.
+ * @param {number} graceMs Extra time to settle once aborted.
+ * @param {Function} fn (signal) => Promise.
+ * @returns {Promise<{expired: boolean, value: *}>} value is undefined when the call was left behind. Rejects with fn's
+ *   error, unless the deadline had passed.
+ */
+async function withDeadline(ms, graceMs, fn) {
+  const ctl = new AbortController();
+  const timers = [];
+  // These timers keep the process alive on purpose: a hung promise alone would not, and the run has to go on.
+  const left = new Promise((resolve) => {
+    timers.push(setTimeout(() => {
+      ctl.abort();
+      timers.push(setTimeout(() => resolve({expired: true, value: undefined}), graceMs));
+    }, ms));
+  });
+  const call = (async () => fn(ctl.signal))().then(
+    value => ({expired: ctl.signal.aborted, value}),
+    (err) => {
+      if(ctl.signal.aborted) {
+        return {expired: true, value: undefined};
+      }
+      throw err;
+    },
+  );
+  try {
+    return await Promise.race([call, left]);
+  } finally {
+    timers.forEach(clearTimeout);
+  }
+}
+
+/**
+ * @description Deadlines with a caller's overrides (tests).
+ * @param {Object} [over] Overrides.
+ * @returns {Object} deadlines
+ */
+const deadlinesFor = over => ({...DEADLINES, ...over || {}});
+
+module.exports = {withDeadline, deadlinesFor, DEADLINES};

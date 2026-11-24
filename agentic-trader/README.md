@@ -17,22 +17,26 @@ positions for days to weeks. Claude is called once a week, plus a few capped che
 
 ```
 cli.js monitor
-  1. (locking)          steps 5-8 and 11-14 hold the account lock (state/cycle.lock, shared by both agents; a run
-                        waits up to 90 s for it); steps 9-10 run without it, the check-in under state/review.lock
+  1. (locking)          steps 5-9 and 11-14 each hold the account lock (state/cycle.lock, shared by both agents; a
+                        monitor waits up to 200 s for it). EDGAR and news for the triggers are read before it. The
+                        check-in runs without it, under state/review.lock, for at most 5 minutes
   2. risk-limits.json   load; refuse if writable, unknown keys, above hard caps, or live flag set
      sources.json       load; refuse if writable
   3. KILL_SWITCH        if it or KILL_SWITCH_swing exists: stop before any network call
   4. credentials        Alpaca paper keys (.env); Anthropic key from the macOS Keychain
                         no Anthropic key => code-only entries and exits still run, check-ins are skipped
   5. account guard      PATCH /v2/account/configurations -> max_margin_multiplier=1, no_shorting=true
-  6. snapshot (code)    clock, account, positions, open orders, fills, assets, quotes
+  6. ledger, snapshot   fills first (step 7), then the snapshot (code): clock, account, positions, open orders, fills, assets, quotes
   7. ledger             fills -> state/cost-basis.json; realized P&L; loss alerts and re-buy cooldowns
   8. plan execution     state/plan.json -> intents: entries (price at or under limitPriceMax),
                         stop / target / review_by exits, trims
+                        SELLS are gated and sent here, before Claude is asked; with no check-in to make, buys
+                        too, and the run ends (steps 12-14) without releasing the lock
   9. triggers           code-only: -8% from entry, -5% on the day, new EDGAR 8-K/10-Q/10-K, earnings
                         within 2 trading days, review_by reached, entry price reached with fresh news
  10. check-in (maybe)   narrow Claude call about the triggering symbols; its plan changes are validated
- 11. FRESH snapshot     kill switch, limits, plan and account re-read (after a check-in also reconcile), then
+ 11. FRESH snapshot     only after a check-in: kill switch, limits, account, fills and plan re-read, then, for what
+                        was not ordered yet,
  12. risk gate          evaluate() in src/risk-gate.js: pure function of (intents, snapshot, frozen limits)
  13. paper broker       submits only gate-approved objects (WeakSet token): limit / day / regular hours
  14. journal            logs/<ET-date>.jsonl
@@ -78,14 +82,16 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
   **accidental** writes: the agent runs as the file's owner and could chmod it back. Making the file
   root-owned is a **requirement before live**. `sources.json` has the same protection.
 - Only one run touches the account at a time: `state/cycle.lock` is created with O_EXCL and shared by both
-  agents. It is held for snapshot, reconcile, gate and submit, never during a Claude call; a run waits up to
-  90 s for it, then skips (`skip_locked`). A lock whose pid is alive is never broken; a lock with a dead pid, or
+  agents. It is held for snapshot, reconcile, gate and submit, never during a Claude call; a run waits for
+  it (90 s; the monitor 200 s, longer than the watchdog), then skips (`skip_locked`). A lock whose pid is alive is never broken; a lock with a dead pid, or
   with no readable pid and over 15 minutes old, is. A run that holds it for 3 minutes is ended (exit 70,
-  `watchdog_expired`, one alert), which frees it. Alerts raised under the lock are sent once it is released.
+  `watchdog_expired`, one alert), which frees it. Alerts raised under the lock are sent once it is released;
+  losses, halts and failed exits are first written to `state/pending-alerts.jsonl`, and a later run sends what a
+  crash left there.
 - Only one planning call at a time per agent: `state/review.lock` is held from before a review's or check-in's
   Claude call until its result is saved. A second review, or a check-in, is skipped (`review_skipped_busy`,
   `checkin_skipped_busy`). Same dead-process rule; a hung planning process blocks planning (not trading) until it
-  is stopped.
+  is stopped. Calls are abandoned after 5 minutes (check-in) or 15 (review), counted at their worst-case cost.
 - `PaperBroker` can make two writes only: `POST /v2/orders` with a gate-approved object, and a PATCH to the
   account configuration that can only tighten it. The trading URL is the constant
   `https://paper-api.alpaca.markets`, and keys starting with `AK` (live) are refused.
@@ -102,12 +108,13 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/risk-gate.js`, `src/eligibility.js` | the gate and the security eligibility rules |
 | `src/limits.js`, `src/limits-cli.js` | limits loading, validation, hard caps; `limits use` and `resume` |
 | `src/account-guard.js`, `src/broker.js` | account config enforcement and settled-cash estimate; paper-only Alpaca client |
-| `src/monitor.js`, `src/executor.js`, `src/triggers.js` | monitor run, plan to intents, trigger detection and check-ins |
+| `src/monitor.js`, `src/monitor-stages.js`, `src/check-in.js`, `src/executor.js`, `src/triggers.js` | monitor run, plan to intents, trigger detection and check-ins |
 | `src/review.js`, `src/plan.js`, `src/grounding.js`, `src/universe.js`, `src/features.js` | weekly review, plan validation and storage, source grounding, candidate selection, indicators |
 | `src/ledger.js` | fills to cost basis, realized P&L, loss alerts, cooldowns, high-water mark |
 | `src/cycle.js`, `src/lock.js` | snapshot building and order submission helpers; exclusive lock |
 | `src/account-lock.js`, `src/account-phase.js`, `src/review-lock.js` | the shared account lock; a stretch of work under it; one planning call per agent |
-| `src/watchdog.js`, `src/alert-queue.js` | ends a run that holds the account lock too long; alerts held back until the lock is free |
+| `src/watchdog.js`, `src/deadline.js` | ends a run that holds the account lock too long; bounds planning calls |
+| `src/alert-queue.js`, `src/pending-alerts.js` | alerts held back until the lock is free; those that must survive a crash |
 | `decision-engine.js`, `data-sources/` | Claude calls (and the offline stub engine); EDGAR, FRED and news clients |
 | `src/spend.js` | Anthropic usage to USD (tokens and web-search fees), monthly cap |
 | `src/report.js`, `src/notify.js` | daily report and phone summary |

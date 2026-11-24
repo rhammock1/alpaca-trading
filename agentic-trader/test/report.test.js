@@ -219,7 +219,7 @@ test('halts and alerts section lists every alert event the producers emit', () =
   const names = ['hwm_unreadable', 'loss_sales_unreadable', 'reconcile_error', 'deadline_exceeded', 'plan_save_failed',
     'plan_mark_failed', 'plan_merge_failed', 'review_error', 'review_no_output', 'review_malformed_output',
     'position_unprotected', 'spend_file_unreadable', 'report_error', 'reconcile_skipped_locked', 'notify_failed',
-    'watchdog_expired', 'review_not_saved', 'review_skipped_busy', 'checkin_skipped_busy', 'checkin_discarded'];
+    'watchdog_expired', 'hwm_update_failed', 'review_not_saved', 'review_skipped_busy', 'checkin_skipped_busy', 'checkin_discarded'];
   const records = names.map(event => ({event, error: `why ${event}`}));
   records.push({event: 'plan_event', type: 'stop_suppressed_open_order', symbol: 'AAA', detail: {kind: 'stop'}});
   const {md} = buildDailyReport({records, plan: null, positions: [], costBasis: null, spend: null, date: DATE});

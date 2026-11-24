@@ -517,3 +517,53 @@ test('system prompt states the owner exclusions without listing symbols', () => 
   assert.match(line.replace(/\s+/g, ' '), /will be rejected/);
   assert.ok(!/TSLA|PLTR|LMT|SPCX/.test(PLAN_SYSTEM_PROMPT));
 });
+
+// ---------------------------------------------------------------- planning deadline
+
+/**
+ * @description An engine whose fetch never answers until its signal aborts.
+ * @returns {Object} {hung, spend, calls}
+ */
+function hangingEngine() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'engine-hang-'));
+  const spend = new SpendTracker({monthlyCapUsd: 50, dir});
+  const calls = [];
+  const fetchImpl = (url, opts) => new Promise((resolve, reject) => {
+    calls.push(url);
+    opts.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), {name: 'AbortError'})));
+  });
+  const hung = new DecisionEngine({
+    apiKey: 'sk-test',
+    llmConfig: {model: MODEL},
+    spend,
+    domains,
+    clientOptions: {fetch: fetchImpl},
+  });
+  return {hung, spend, calls};
+}
+
+test('an aborted call ends at once, is not retried, and its worst-case cost counts toward the cap', async () => {
+  for(const method of ['checkIn', 'review']) {
+    const {hung, spend, calls} = hangingEngine();
+    const ctl = new AbortController();
+    setTimeout(() => ctl.abort(), 30);
+    // eslint-disable-next-line no-await-in-loop
+    const res = await hung[method]({today: '2026-11-19', candidates: [], positions: [], sourceIds: []}, {signal: ctl.signal});
+    assert.equal(res.output, null);
+    assert.match(res.error, /deadline/);
+    assert.equal(calls.length, 1);
+    const usage = spend.read();
+    assert.ok(usage.totalUsd > 0.1, JSON.stringify(usage));
+    assert.ok(Math.abs(res.meta.costUsd - usage.totalUsd) < 1e-4);
+  }
+});
+
+test('a deadline that has already passed sends nothing and costs nothing', async () => {
+  const {hung, spend, calls} = hangingEngine();
+  const ctl = new AbortController();
+  ctl.abort();
+  const res = await hung.checkIn({today: '2026-11-19', positions: [], sourceIds: []}, {signal: ctl.signal});
+  assert.match(res.error, /deadline/);
+  assert.equal(calls.length, 0);
+  assert.equal(spend.read().totalUsd, 0);
+});

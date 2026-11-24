@@ -124,18 +124,46 @@ function readAlertState(file) {
 }
 
 /**
+ * @description Records that a once-a-day alert was sent. A failed write is journaled (at worst it is sent twice).
+ * @param {string} stateDir State directory.
+ * @param {string} fileName State file name.
+ * @param {string} key Dedupe key.
+ * @param {Object} journal Journal.
+ * @returns {void}
+ */
+function markAlertSent(stateDir, fileName, key, journal) {
+  const file = path.join(stateDir, fileName);
+  let state;
+  try {
+    state = readAlertState(file);
+  } catch(err) {
+    state = {};
+  }
+  try {
+    fs.mkdirSync(stateDir, {recursive: true});
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    fs.writeFileSync(tmp, `${JSON.stringify({...state, [key]: new Date().toISOString()})}\n`);
+    fs.renameSync(tmp, file);
+  } catch(err) {
+    journal.write('alert_state_write_failed', {file: fileName, error: err.message});
+  }
+}
+
+/**
  * @description Notifies once per key per state file (callers name the file per ET date, e.g. alerts-<date>.json).
  *   The message is redacted. Dry runs journal alert_dry_run instead of sending. An unreadable state file is
- *   journaled and treated as empty (the alert is sent, at worst twice); a failed state write is journaled.
+ *   journaled and treated as empty (the alert is sent, at worst twice). The key is recorded once the alert has been
+ *   sent: here, or by the alert queue when it is holding alerts back; an alert that was not sent is not recorded.
  * @param {Object} ctx {stateDir, journal, isDry, notify}.
  * @param {string} fileName State file name.
  * @param {string} key Dedupe key.
  * @param {string} message Message.
  * @param {string} title Title.
  * @param {Object} [extra] {thread, priority} passed through to notify.
- * @returns {boolean} whether the alert was sent now
+ * @param {boolean} [durable] Must survive a crash before it is sent (see alert-queue.js).
+ * @returns {boolean} whether the alert was sent (or queued) now
  */
-function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, title, extra = {}) {
+function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, title, extra = {}, durable = false) {
   const text = redact(String(message));
   if(isDry) {
     journal.write('alert_dry_run', {key, message: text});
@@ -152,21 +180,22 @@ function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, 
   if(state[key]) {
     return false;
   }
+  let res;
   try {
-    const res = notify(text, {title, ...extra});
+    const mark = {file: fileName, key};
+    res = notify(text, {title, ...extra}, {id: `${fileName}:${key}`, mark, durable});
     if(res && res.flagsUnsupported) {
       journal.write('notify_flags_unsupported', {key});
     }
   } catch(err) {
     journal.write('notify_failed', {key, error: redactClip(err.message, 200)});
+    return false;
   }
-  try {
-    fs.mkdirSync(stateDir, {recursive: true});
-    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify({...state, [key]: new Date().toISOString()})}\n`);
-    fs.renameSync(tmp, file);
-  } catch(err) {
-    journal.write('alert_state_write_failed', {file: fileName, error: err.message});
+  if(res && res.sent === false) {
+    return false;
+  }
+  if(!res || !res.deferred) {
+    markAlertSent(stateDir, fileName, key, journal);
   }
   return true;
 }
@@ -178,11 +207,11 @@ function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, 
  * @param {string} key Dedupe key.
  * @param {string} message Message.
  * @param {Object} [extra] {thread, priority} passed through to notify (default thread ops, normal priority).
- * @returns {boolean} whether the alert was sent now
+ * @returns {boolean} whether the alert was sent (or queued) now
  */
 function alertDaily(ctx, key, message, extra = {thread: 'ops'}) {
   const today = ctx.today || etDate(ctx.now ? ctx.now() : new Date());
   return notifyOnce(ctx, `alerts-${today}.json`, key, message, 'Trader alert', extra);
 }
 
-module.exports = {sendNotification, notifyOnce, alertDaily, resetFlagSupport, MAX_MESSAGE, THREADS};
+module.exports = {sendNotification, notifyOnce, alertDaily, markAlertSent, resetFlagSupport, MAX_MESSAGE, THREADS};

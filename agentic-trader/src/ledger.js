@@ -355,6 +355,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
       notify(
         `Trader: sold ${f.symbol} with unknown cost basis \u2014 check the dashboard for P&L`,
         {title: 'Trader', thread: 'loss', priority: 'high'},
+        {id: `unknown_cost:${f.id}`, durable: true},
       );
     }
     if(f.side === 'sell' && known && Number(f.qty) - known.qty > QTY_EPSILON) {
@@ -377,6 +378,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
         notify(
           `Loss: ${r.symbol} \u2212$${Math.abs(r.pnlUsd).toFixed(2)} (\u2212${Math.abs(r.pnlPct).toFixed(1)}%) \u2014 ${kind}`,
           {title: 'Trader loss', thread: 'loss', priority: 'high'},
+          {id: `loss:${f.id}`, durable: true},
         );
       }
     }
@@ -449,13 +451,15 @@ function updateHighWaterMark({equity, stateDir, limits, journal, notify}) {
   const drawdownPct = hwm > 0 ? (hwm - eq) / hwm : 0;
   let active = haltExists;
   if(!active && eq <= hwm * (1 - limits.drawdownHaltPct)) {
-    writeJsonState(haltFile, {at: new Date().toISOString(), hwm, equity: eq, drawdownPct});
-    journal.write('drawdown_halt', {hwm, equity: eq, drawdownPct});
+    // Before the state change, so a crash in between repeats the alert instead of losing it.
     notify(
       `Drawdown halt: equity $${eq.toFixed(2)} is ${(drawdownPct * 100).toFixed(1)}% below high-water $${hwm.toFixed(2)}. `
       + 'Buying stopped until resume.',
       {title: 'Trader halt', thread: 'halt', priority: 'high'},
+      {id: `drawdown_halt:${hwm}`, durable: true},
     );
+    writeJsonState(haltFile, {at: new Date().toISOString(), hwm, equity: eq, drawdownPct});
+    journal.write('drawdown_halt', {hwm, equity: eq, drawdownPct});
     active = true;
   }
   return {hwm, drawdownPct, drawdownHaltActive: active};

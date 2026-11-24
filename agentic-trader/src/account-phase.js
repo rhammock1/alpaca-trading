@@ -6,9 +6,6 @@
 const {withAccountLock, accountLockPathFor} = require('./account-lock');
 const {startWatchdog, WATCHDOG_MS} = require('./watchdog');
 
-// The notify CLI is probed and run, each bounded by this, so the alert ends well before the watchdog's hard exit.
-const ALERT_TIMEOUT_MS = 4000;
-
 /**
  * @description Runs fn under the account lock. Throws LOCK_TIMEOUT when the lock stays held.
  * @param {Object} p Parameters.
@@ -37,15 +34,8 @@ async function accountPhase({label, stateDir, journal, alerts, isDry = false, op
       journal.write('alert_dry_run', {key: 'watchdog_expired', message});
       return;
     }
-    // This alert first; then, if there is time, what the lock was holding back (also in the journal entry above).
-    const first = {message, opts: {title: 'Trader alert', thread: 'ops', priority: 'high'}};
-    for(const a of [first, ...unsent]) {
-      try {
-        alerts.send(a.message, {...a.opts, timeoutMs: ALERT_TIMEOUT_MS});
-      } catch(err) {
-        // best effort
-      }
-    }
+    // This alert first; then, if there is time, what the lock was holding back (durable ones stay pending otherwise).
+    alerts.flushUrgent({message, opts: {title: 'Trader alert', thread: 'ops', priority: 'high'}});
   };
   const onAcquired = ({staleRemoved}) => {
     if(staleRemoved) {

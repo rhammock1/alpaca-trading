@@ -1,0 +1,581 @@
+/*
+ * The monitor's two stages under the account lock, and what they share. See monitor.js for the whole flow.
+ *
+ * Rules both stages keep:
+ *  - Reconcile and the account configuration come BEFORE the snapshot; after it there is no network read until the gate
+ *    has decided, so slow reads age nothing the gate looks at.
+ *  - What fails along the way (reconcile, high-water mark, a later account configuration read) halts buys, never sells.
+ */
+
+const {redactClip, readJournal} = require('./journal');
+const {notifyOnce, alertDaily} = require('./notify');
+const {enforceAccountConfig} = require('./account-guard');
+const {buildSnapshot, readDrawdownState, submitApproved, sleeveEquity} = require('./cycle');
+const {reconcileFillsAndLedger, updateHighWaterMark} = require('./ledger');
+const {updateEntries} = require('./plan');
+const {planIntents} = require('./executor');
+const {evaluate, maxPositionUsdFor} = require('./risk-gate');
+const {alertUnprotected, loadLimitsAndSources} = require('./review');
+const {activeKillSwitch} = require('./agents');
+const {etDate} = require('./time');
+const {planText, readPlan, planCheckIn, commitCheckIn, checkInFailed} = require('./check-in');
+
+// Longer than the watchdog needs to end a hung holder (180 s, plus its hard exit), so a gate never gives up on a lock that
+// is about to be freed.
+const GATE_LOCK_WAIT_MS = 200000;
+const FILLED_FRACTION = 0.95;
+const EXIT_KINDS = new Set(['stop', 'target', 'exit', 'trim']);
+// Another run of this agent may have submitted an order moments ago that Alpaca's lists don't show yet.
+const RECENT_ORDER_MS = 60e3;
+
+/**
+ * @description Journals an abort, alerts once per ET day (keyed by the reason) and returns the halted summary.
+ * @param {Object} run Run state.
+ * @param {string} reason Human reason (also the alert text).
+ * @param {string} halted Summary `halted` value.
+ * @param {*} [err] Error, if any.
+ * @returns {Object} summary
+ */
+function abortRun(run, reason, halted, err) {
+  const error = err === undefined ? undefined : redactClip(err && err.message ? err.message : err, 300);
+  run.journal.write('abort', {reason, ...error === undefined ? {} : {error}});
+  alertDaily(run, `abort:${halted}`, `Trader: monitor stopped: ${reason}${error ? ` (${redactClip(error, 100)})` : ''}`);
+  return {...run.summary, halted};
+}
+
+/**
+ * @description Journals the halt and returns the summary when a kill switch is on.
+ * @param {Object} run Run state.
+ * @param {string} reason Journal reason.
+ * @returns {Object|null} summary, or null when every kill switch is off
+ */
+function haltIfKilled(run, reason) {
+  const killSwitch = activeKillSwitch(run.killSwitchPath);
+  if(!killSwitch) {
+    return null;
+  }
+  run.journal.write('halt', {reason, path: killSwitch});
+  return {...run.summary, halted: 'kill switch'};
+}
+
+/**
+ * @description Updates active buy/add entries BEFORE intents are computed (so a just-filled entry cannot buy again):
+ *   - filled: the held position's market value is >= 95% of min(targetUsd, maxPositionUsdFor(confidence));
+ *   - buy window closed (entry.validUntil < today) and the symbol is held: becomes an active 'hold' (entry and
+ *     targetUsd null, same exitPlan), so a partly filled position keeps its stop/target protection;
+ *   - buy window closed and not held: expired.
+ *   Changes apply in memory always and are persisted (one atomic write) unless dry. A failed write is journaled and
+ *   the in-memory plan is still used for this run.
+ * @param {Object} plan Plan.
+ * @param {Object} snapshot Snapshot.
+ * @param {Object} run {stateDir, journal, isDry, limits, today, marked}. `marked` (ids journaled so far) keeps a run that
+ *   marks twice (before and after the check-in) from journaling the same mark twice in a dry run.
+ * @returns {Object} the updated plan
+ */
+function markEntries(plan, snapshot, {stateDir, journal, isDry, limits, today, marked}) {
+  const positions = new Map((snapshot.positions || []).map(p => [p.symbol, p]));
+  const updates = [];
+  for(const e of plan.entries) {
+    if(e.status !== 'active' || (e.action !== 'buy' && e.action !== 'add') || !e.entry) {
+      continue; // eslint-disable-line no-continue
+    }
+    const pos = positions.get(e.symbol);
+    const goal = Math.min(e.targetUsd, maxPositionUsdFor(e.confidence, limits));
+    let next = null;
+    if(pos && Number(pos.market_value) >= FILLED_FRACTION * goal) {
+      next = {...e, status: 'filled'};
+    } else if(e.entry.validUntil < today) {
+      next = pos ? {...e, action: 'hold', entry: null, targetUsd: null} : {...e, status: 'expired'};
+    }
+    if(next) {
+      updates.push(next);
+      const change = next.status === 'active' ? 'converted_to_hold' : next.status;
+      if(!marked.has(`${e.id}:${change}`)) {
+        marked.add(`${e.id}:${change}`);
+        journal.write(isDry ? 'plan_entry_mark_dry_run' : 'plan_entry_marked', {id: e.id, symbol: e.symbol, change});
+      }
+    }
+  }
+  if(!updates.length) {
+    return plan;
+  }
+  const byId = new Map(updates.map(u => [u.id, u]));
+  const inMemory = {...plan, entries: plan.entries.map(e => byId.get(e.id) || e)};
+  if(isDry) {
+    return inMemory;
+  }
+  try {
+    return updateEntries(plan, updates, stateDir);
+  } catch(err) {
+    journal.write('plan_mark_failed', {ids: updates.map(u => u.id), error: err.message});
+    return inMemory;
+  }
+}
+
+/**
+ * @description Ends the run when there is no usable plan.
+ * @param {Object} run Run state.
+ * @param {{plan: Object, error: string}} read From readPlan.
+ * @returns {Object|null} summary, or null when the plan is usable
+ */
+function endWithoutPlan(run, {plan, error}) {
+  const {journal, summary, today} = run;
+  if(error !== null) {
+    journal.write('plan_unreadable', {error});
+    notifyOnce(
+      run,
+      `alerts-${today}.json`,
+      'plan_unreadable',
+      'Trader: plan.json unreadable; no buys or plan exits until the next weekly review',
+      'Trader',
+      {thread: 'ops'},
+    );
+    journal.write('monitor_end', {...summary, plan: 'unreadable'});
+    return {...summary, plan: 'unreadable'};
+  }
+  if(!plan) {
+    journal.write('no_plan', {reason: 'no state/plan.json; exits need a plan, so nothing is submitted'});
+    alertDaily(run, 'no_plan', 'Trader: no plan (state/plan.json missing); the monitor places no orders until a weekly '
+      + 'review saves one');
+    journal.write('monitor_end', {...summary, plan: 'none'});
+    return {...summary, plan: 'none'};
+  }
+  return null;
+}
+
+/**
+ * @description Checks (and in paper runs tightens) the account configuration. Sets run.accountGuard, which the gate uses.
+ * @param {Object} run Run state.
+ * @returns {Promise<void>} Rejects when the configuration cannot be read or tightened.
+ */
+async function checkAccountConfig(run) {
+  const {broker, isDry, journal} = run;
+  const res = await enforceAccountConfig(broker, {readOnly: isDry});
+  run.accountGuard = {reasons: res.reasons};
+  journal.write('account_config', {
+    ok: res.ok,
+    reasons: res.reasons,
+    changed: res.changed,
+    max_margin_multiplier: res.config.max_margin_multiplier,
+    no_shorting: res.config.no_shorting,
+  });
+}
+
+/**
+ * @description A snapshot of the account, held symbols and the given symbols. Alerts (before it is written) when it starts a daily loss
+ *   halt.
+ * @param {Object} run Run state.
+ * @param {string[]} symbols Symbols to quote besides held ones.
+ * @returns {Promise<Object>} snapshot
+ */
+async function takeSnapshot(run, symbols) {
+  const {broker, limits, accountGuard, journal, stateDir, logDir, killSwitchPath, isDry, simulateOpen, notify} = run;
+  const opts = {symbols: [...new Set(symbols)], accountGuard, journal, stateDir, logDir, killSwitchPath};
+  const beforeDailyHalt = pnl => notify(
+    `Daily loss halt: day P&L $${pnl.toFixed(2)} (limit -$${limits.dailyLossLimitUsd}). `
+    + 'Buying stopped for today; exits continue.',
+    {title: 'Trader halt', thread: 'halt', priority: 'high'},
+    {id: `daily_halt:${etDate()}`, durable: true},
+  );
+  const snap = await buildSnapshot(broker, limits, {...opts, persistHalt: !isDry, beforeDailyHalt});
+  if(simulateOpen) {
+    const nowIso = new Date().toISOString();
+    const nextClose = new Date(Date.now() + (3 * 3600e3)).toISOString();
+    snap.clock = {...snap.clock, is_open: true, next_close: nextClose, simulated: true};
+    for(const q of Object.values(snap.quotes)) {
+      q.timestamp = nowIso;
+    }
+  }
+  return snap;
+}
+
+/**
+ * @description Symbols of a plan that still matter.
+ * @param {Object|null} plan Plan.
+ * @returns {string[]} symbols
+ */
+const planSymbols = plan => (plan ? plan.entries.filter(e => e.status !== 'superseded').map(e => e.symbol) : []);
+
+/**
+ * @description Reconciles fills into the ledger (paper runs). A failure halts buys for this stage: losses and cooldowns may
+ *   be missing.
+ * @param {Object} run Run state (buyHalts is added to).
+ * @returns {Promise<void>}
+ */
+async function reconcile(run) {
+  const {broker, journal, stateDir, notify, limits, fixtureFallback, isDry} = run;
+  if(isDry || fixtureFallback) {
+    return;
+  }
+  try {
+    await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits});
+  } catch(err) {
+    run.buyHalts.push('fill reconcile failed');
+    journal.write('reconcile_error', {error: redactClip(err.message, 300)});
+    alertDaily(run, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
+      + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
+  }
+}
+
+/**
+ * @description Updates the high-water mark (paper runs) on SLEEVE equity; the ledger notifies once when the drawdown halt
+ *   trips. An unknown sleeve never touches the mark: with a mark present buys halt (non-numeric equity rule); with none,
+ *   nothing is seeded. A failure halts buys for this stage.
+ * @param {Object} run Run state (buyHalts is added to).
+ * @param {Object} snapshot Snapshot (drawdownHaltActive is replaced).
+ * @returns {void}
+ */
+function updateDrawdown(run, snapshot) {
+  const {journal, stateDir, notify, limits, isDry} = run;
+  if(isDry) {
+    return;
+  }
+  const equity = sleeveEquity(snapshot.sleeve);
+  if(!Number.isFinite(equity)) {
+    journal.write('hwm_skipped_sleeve_unknown', {reasons: snapshot.sleeve.reasons});
+    snapshot.drawdownHaltActive = readDrawdownState(stateDir, NaN, limits);
+    return;
+  }
+  try {
+    snapshot.drawdownHaltActive = updateHighWaterMark({equity, stateDir, limits, journal, notify}).drawdownHaltActive;
+  } catch(err) {
+    run.buyHalts.push('high-water mark update failed');
+    journal.write('hwm_update_failed', {error: redactClip(err.message, 300)});
+    alertDaily(run, 'hwm_update_failed', `Trader: equity high-water mark not saved (${redactClip(err.message, 100)}); `
+      + 'no buys this run. Exits continue.');
+  }
+}
+
+/**
+ * @description Journals plan events not journaled yet this run, and alerts on suspected splits.
+ * @param {Object} run Run state.
+ * @param {Object[]} events From planIntents.
+ * @returns {void}
+ */
+function journalPlanEvents(run, events) {
+  const {journal, today, seenEvents} = run;
+  const key = e => `${e.type}:${e.symbol}`;
+  for(const e of events.filter(x => !seenEvents.has(key(x)))) {
+    journal.write('plan_event', e);
+  }
+  events.forEach(e => seenEvents.add(key(e)));
+  for(const e of events.filter(x => x.type === 'suspected_split_or_bad_tick')) {
+    notifyOnce(
+      run,
+      `alerts-${today}.json`,
+      `split:${e.symbol}`,
+      `Trader: ${e.symbol} price ${e.detail.ref} is far below previous close ${e.detail.prevClose} `
+      + '(split or bad tick?). Auto-sell suppressed.',
+      'Trader alert',
+      {thread: 'ops', priority: 'high'},
+    );
+  }
+}
+
+/**
+ * @description Leaves out intents for a symbol that another run of this agent submitted an order for moments ago: a run
+ *   that waited for the lock reads the account right after that submission, when Alpaca may show neither the order nor
+ *   its fill, and would repeat it. A sell is only held back while Alpaca's lists don't show that order. The next run picks
+ *   the symbol up again.
+ * @param {Object} run Run state.
+ * @param {Object[]} intents Intents.
+ * @param {Object} snapshot Snapshot (orderIds).
+ * @returns {Object[]} intents to gate
+ */
+function dropRecentlyOrdered(run, intents, snapshot) {
+  const {journal, logDir, summary, today} = run;
+  const now = Date.now();
+  const listed = new Set(snapshot.orderIds || []);
+  const recent = new Map(); // symbol -> whether every recent order for it is listed
+  for(const r of readJournal(today, logDir)) {
+    const age = now - Date.parse(r.ts);
+    if(r.event === 'order_submitted' && r.cycleId !== summary.runId && age >= 0 && age < RECENT_ORDER_MS) {
+      recent.set(r.symbol, listed.has(r.orderId) && recent.get(r.symbol) !== false);
+    }
+  }
+  return intents.filter((i) => {
+    const skip = recent.has(i.symbol) && (i.side !== 'sell' || !recent.get(i.symbol));
+    if(skip) {
+      journal.write('order_skipped_recent', {symbol: i.symbol, side: i.side, kind: i.kind, reason: 'another run just ordered it'});
+    }
+    return !skip;
+  });
+}
+
+/**
+ * @description What may go to the gate: not a symbol this run already sent an order for (a sell is never repeated, and a
+ *   symbol is never bought and sold in one run), no buys when something halted them or beyond the run's intent cap.
+ * @param {Object} run Run state (ordered: symbols sent so far; gated: intents gated so far).
+ * @param {Object[]} intents Intents.
+ * @param {Object} snapshot Snapshot.
+ * @returns {Object[]} intents
+ */
+function allowedIntents(run, intents, snapshot) {
+  const {journal, limits, ordered, buyHalts, summary} = run;
+  const left = dropRecentlyOrdered(run, intents.filter(i => !ordered.has(i.symbol)), snapshot);
+  const reject = (intent, reasons) => {
+    journal.write('gate_rejected', {intent, reasons});
+    summary.rejected += 1;
+    return false;
+  };
+  let room = limits.maxProposalsPerCycle - run.gated - left.filter(i => i.side === 'sell').length;
+  return left.filter((i) => {
+    if(i.side !== 'buy') {
+      return true;
+    }
+    if(buyHalts.length) {
+      return reject(i, ['buys halted', ...buyHalts]);
+    }
+    if(run.gated > 0 && room <= 0) {
+      return reject(i, [`more than maxProposalsPerCycle (${limits.maxProposalsPerCycle}) intents`]);
+    }
+    room -= 1;
+    return true;
+  });
+}
+
+/**
+ * @description Gates the intents and submits what was approved (or, dry, journals it).
+ * @param {Object} run Run state.
+ * @param {Object[]} intents Intents.
+ * @param {Object} snapshot Fresh snapshot.
+ * @param {{startedAt: number, cycleId: string}} opts When this stage began (the submit deadline counts from here), and the
+ *   id its client order ids carry (different per stage, so they never repeat).
+ * @returns {Promise<Object>} gate result
+ */
+async function gateAndSubmit(run, intents, snapshot, {startedAt, cycleId}) {
+  const {journal, summary, limits, today, isDry, broker, killSwitchPath, notify} = run;
+  const result = evaluate({intents}, snapshot, limits, {now: new Date(), cycleId});
+  for(const r of result.rejected) {
+    journal.write('gate_rejected', {intent: r.intent, reasons: r.reasons});
+    const i = r.intent || {};
+    if(i.side === 'sell' && EXIT_KINDS.has(i.kind)) {
+      const reason = r.reasons.find(x => x !== 'batch halted') || r.reasons[0] || 'unknown';
+      notifyOnce(
+        run,
+        `exit-alerts-${today}.json`,
+        i.symbol,
+        `Couldn't sell ${i.symbol}: ${reason}`,
+        'Trader alert',
+        {thread: 'ops', priority: 'high'},
+        true,
+      );
+    }
+  }
+  for(const a of result.approved) {
+    journal.write('gate_approved', {order: a});
+  }
+  summary.approved += result.approved.length;
+  summary.rejected += result.rejected.length;
+  run.gated += intents.length;
+  // Counted as sent even if the submit fails: it may have reached Alpaca all the same.
+  result.approved.forEach(a => run.ordered.add(a.symbol));
+
+  if(isDry) {
+    for(const a of result.approved) {
+      journal.write('dry_run_not_submitted', {symbol: a.symbol, side: a.side, qty: a.qty, limitPrice: a.limitPrice, kind: a.kind});
+    }
+  } else {
+    const {approved} = result;
+    const {errors} = summary;
+    const cycleStartedAt = startedAt;
+    const submitted = await submitApproved({approved, broker, journal, cycleStartedAt, errors, killSwitchPath, notify});
+    summary.submitted += submitted.length;
+  }
+  return result;
+}
+
+/**
+ * @description Alerts (once a day each) for held symbols without a stop and for exits blocked by a resting order.
+ * @param {Object} run Run state.
+ * @param {Object} plan Plan.
+ * @param {Object} snapshot Snapshot.
+ * @param {Object[]} events Plan events.
+ * @returns {void}
+ */
+function alertAboutExits(run, plan, snapshot, events) {
+  alertUnprotected(run, plan, snapshot.positions.map(p => p.symbol), run.today);
+  for(const e of events.filter(x => x.type === 'stop_suppressed_open_order')) {
+    notifyOnce(
+      run,
+      `alerts-${run.today}.json`,
+      `suppressed:${e.symbol}`,
+      `Trader: ${e.symbol} ${e.detail.kind} not sent: an open order is resting on it. `
+      + 'Check the dashboard (the trader cannot cancel orders).',
+      'Trader alert',
+      {thread: 'ops', priority: 'high'},
+      true,
+    );
+  }
+}
+
+/**
+ * @description Ends a run: journals monitor_end.
+ * @param {Object} run Run state.
+ * @param {Object} result Gate result.
+ * @returns {Object} summary
+ */
+function endRun({journal, summary}, result) {
+  const out = {...summary, haltReasons: result.haltReasons, buyHaltReasons: result.buyHaltReasons};
+  journal.write('monitor_end', out);
+  return out;
+}
+
+/**
+ * @description First stage, under the account lock: books up to date, snapshot, plan. Sells are gated and submitted here,
+ *   before Claude is ever asked. With nothing to ask, buys are too and the run is over, all in this one lock hold.
+ * @param {Object} run Run state.
+ * @param {Object} data Trigger data (gatherTriggerData).
+ * @returns {Promise<{done: Object}|Object>} {done: summary} when the run ends here, else {request, unsent}: the check-in
+ *   to make, and the symbols whose sells were not approved
+ */
+async function firstStage(run, data) {
+  const {stateDir, journal, isDry, anthropicKey, summary} = run;
+  const startedAt = Date.now();
+  // The wait for the lock can be long enough for the owner to have pulled the switch.
+  const killed = haltIfKilled(run, 'kill switch file present');
+  if(killed) {
+    return {done: killed};
+  }
+  try {
+    await checkAccountConfig(run);
+  } catch(err) {
+    return {done: abortRun(run, 'account configuration check failed', 'account config check failed', err)};
+  }
+  if(isDry) {
+    journal.write('reconcile_skipped', {reason: 'dry run writes no ledger state'});
+  }
+  await reconcile(run);
+  const read = readPlan(stateDir);
+  let snapshot;
+  try {
+    snapshot = await takeSnapshot(run, planSymbols(read.plan));
+  } catch(err) {
+    return {done: abortRun(run, 'snapshot failed', 'snapshot failed', err)};
+  }
+  journal.write('account_snapshot', {
+    accountOk: snapshot.accountGuard.ok,
+    accountReasons: snapshot.accountGuard.reasons,
+    accountWarnings: snapshot.accountGuard.warnings,
+    marketOpen: snapshot.clock.is_open,
+    simulatedClock: !!snapshot.clock.simulated,
+    equity: snapshot.account.equity,
+    lastEquity: snapshot.account.last_equity,
+    cash: snapshot.account.cash,
+    settledCashUsd: snapshot.settledCashUsd,
+    positions: snapshot.positions.map(p => ({symbol: p.symbol, qty: p.qty, marketValue: p.market_value})),
+    openOrders: snapshot.openOrders.length,
+    ordersSubmittedToday: snapshot.ordersSubmittedToday,
+    buySymbolsThisWeek: snapshot.buySymbolsThisWeek,
+    dayPnlUsd: snapshot.dayPnlUsd,
+    dailyHaltActive: snapshot.dailyHaltActive,
+    cooldownsKnown: snapshot.lossCooldownUntil !== null,
+    sleeve: snapshot.sleeve,
+  });
+  run.today = snapshot.todayEtDate;
+  updateDrawdown(run, snapshot);
+  const noPlan = endWithoutPlan(run, read);
+  if(noPlan) {
+    return {done: noPlan};
+  }
+  if(!anthropicKey && !isDry) {
+    journal.write('anthropic_key_missing', {reason: 'Anthropic key not found in Keychain (service anthropic-api-key)'});
+    const message = 'Trader: no Anthropic key — check-ins disabled, plan exits still running';
+    notifyOnce(run, `alerts-${run.today}.json`, 'no_anthropic_key', message, 'Trader', {thread: 'ops'});
+  }
+  const plan = markEntries(read.plan, snapshot, run);
+  const {intents, events} = planIntents(plan, snapshot, run.limits, {today: run.today});
+  journalPlanEvents(run, events);
+  let request = null;
+  try {
+    request = planCheckIn(run, {plan, snapshot, intents, events, data});
+  } catch(err) {
+    checkInFailed(run, err);
+  }
+  alertAboutExits(run, plan, snapshot, events);
+  const now = request ? intents.filter(i => i.side === 'sell') : intents;
+  const allowed = allowedIntents(run, now, snapshot);
+  const result = await gateAndSubmit(run, allowed, snapshot, {startedAt, cycleId: summary.runId});
+  if(!request) {
+    return {done: endRun(run, result)};
+  }
+  const unsent = now.map(i => i.symbol).filter(s => !run.ordered.has(s));
+  return {request: {...request, planOnDisk: planText(stateDir)}, unsent};
+}
+
+/**
+ * @description Last stage, only after a check-in was attempted, under the account lock: everything is read again, the
+ *   answer (if any) is merged, and the remaining intents go through the gate.
+ * @param {Object} run Run state.
+ * @param {Object|null} pending Check-in to apply.
+ * @param {Object} lockInfo {waitedMs}.
+ * @returns {Promise<Object>} summary
+ */
+async function lastStage(run, pending, {waitedMs}) {
+  const {journal, deps, stateDir, summary} = run;
+  const startedAt = Date.now();
+  const killed = haltIfKilled(run, 'kill switch appeared before the gate');
+  if(killed) {
+    return killed;
+  }
+  let loaded;
+  try {
+    loaded = loadLimitsAndSources(deps);
+  } catch(err) {
+    const out = abortRun(run, 'risk limits or sources failed to load', 'limits or sources unreadable', err);
+    journal.write('monitor_end', out);
+    return out;
+  }
+  const {limits, limitsSha256, sourcesSha256} = loaded;
+  Object.assign(run, loaded, {buyHalts: [], accountGuard: {reasons: []}});
+  journal.write('account_lock_reacquired', {waitedMs, limitsSha256, sourcesSha256});
+  try {
+    await checkAccountConfig(run);
+  } catch(err) {
+    run.buyHalts.push('account configuration could not be re-read');
+    journal.write('context_error', {source: 'account_config', error: redactClip(err.message, 200)});
+  }
+  await reconcile(run);
+  const read = readPlan(stateDir);
+  let snapshot;
+  try {
+    snapshot = await takeSnapshot(run, [...planSymbols(read.plan), ...pending ? pending.symbols : []]);
+  } catch(err) {
+    return abortRun(run, 'pre-gate snapshot failed; nothing more submitted', 'pre-gate snapshot failed', err);
+  }
+  run.today = snapshot.todayEtDate;
+  updateDrawdown(run, snapshot);
+  const noPlan = endWithoutPlan(run, read);
+  if(noPlan) {
+    return noPlan;
+  }
+
+  const before = markEntries(read.plan, snapshot, run);
+  let plan = before;
+  let planned;
+  if(pending) {
+    try {
+      plan = commitCheckIn(run, pending, before, snapshot);
+      planned = planIntents(plan, snapshot, limits, {today: run.today});
+    } catch(err) {
+      checkInFailed(run, err);
+      plan = before;
+    }
+  }
+  if(!planned) {
+    planned = planIntents(plan, snapshot, limits, {today: run.today});
+  }
+  const {intents} = planned;
+  // A stop this run already sent rests on its own order: not a stop that was held back.
+  const events = planned.events.filter(e => !(e.type === 'stop_suppressed_open_order' && run.ordered.has(e.symbol)));
+  journalPlanEvents(run, events);
+  if(plan !== before) {
+    journal.write('plan_recomputed', {intents: intents.length, events: events.length});
+  }
+  alertAboutExits(run, plan, snapshot, events);
+  const allowed = allowedIntents(run, intents, snapshot);
+  const result = await gateAndSubmit(run, allowed, snapshot, {startedAt, cycleId: `${summary.runId}s2`});
+  return endRun(run, result);
+}
+
+module.exports = {firstStage, lastStage, abortRun, haltIfKilled, GATE_LOCK_WAIT_MS};

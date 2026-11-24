@@ -5,222 +5,38 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
 const {runMonitor} = require('../src/monitor');
 const {runWeeklyReview} = require('../src/review');
 const {runReport} = require('../src/report');
 const {acquireLock} = require('../src/lock');
-const {FixtureBroker} = require('../src/fixture-broker');
-const {isGateApproved} = require('../src/risk-gate');
-const {StubDecisionEngine} = require('../decision-engine');
 const {SpendTracker} = require('../src/spend');
 const {WATCHDOG_EXIT_CODE} = require('../src/watchdog');
-const {readJournal} = require('../src/journal');
 const {etDate} = require('../src/time');
 const {makeLimits} = require('./helpers');
 
-const TODAY = etDate();
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'shared-'));
-const sleep = ms => new Promise((resolve) => {
-  setTimeout(resolve, ms);
-});
-const cycleLock = dirs => path.join(dirs.stateDir, 'cycle.lock');
-const reviewLock = dirs => path.join(dirs.stateDir, 'review.lock');
-const events = (dirs, name) => readJournal(etDate(), dirs.logDir).filter(e => !name || e.event === name);
-const readPlan = dirs => JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'plan.json'), 'utf8'));
-
-const CONFIG = Object.freeze({
-  llm: {model: 'claude-opus-5-5', monthlySpendCapUsd: 50},
-  web: {},
-  universe: {maxCandidates: 40, edgarTopCandidates: 15, pinnedSymbols: []},
-  checkIns: {maxPerDay: 2, maxPerWeek: 6},
-  triggers: {dropFromEntryPct: 8, dropOnDayPct: 5},
-  barsLookbackDays: 380,
-  notify: {paths: []},
-});
-
-/**
- * @description Adds whole days to a YYYY-MM-DD date.
- * @param {string} day Date.
- * @param {number} n Days.
- * @returns {string} date
- */
-function addDays(day, n) {
-  const d = new Date(`${day}T12:00:00Z`);
-  d.setUTCDate(d.getUTCDate() + n);
-  return d.toISOString().slice(0, 10);
-}
-
-/**
- * @description A held position row.
- * @param {string} symbol Symbol.
- * @param {number} qty Quantity.
- * @param {number} avg Average entry price.
- * @param {number} price Current price.
- * @returns {Object} position
- */
-const position = (symbol, qty, avg, price) => ({
-  symbol,
-  qty: String(qty),
-  qty_available: String(qty),
-  side: 'long',
-  asset_class: 'us_equity',
-  market_value: String(qty * price),
-  avg_entry_price: String(avg),
-  current_price: String(price),
-  unrealized_plpc: String((price / avg) - 1),
-});
-
-/** Fixture broker with an open market that records gate-approved submissions. */
-class LiveBroker extends FixtureBroker {
-  /** @param {Object} [o] FixtureBroker overrides. */
-  constructor(o = {}) {
-    super({clock: {is_open: true, next_close: new Date(Date.now() + (5 * 3600e3)).toISOString()}, positions: [], ...o});
-    this.submitted = [];
-  }
-
-  /**
-   * @param {Object} a Approved order.
-   * @returns {Promise<Object>} broker order
-   */
-  async submitOrder(a) {
-    assert.ok(isGateApproved(a), 'only gate-approved orders');
-    this.submitted.push(a);
-    const order = {id: `o${this.submitted.length}`, client_order_id: a.clientOrderId, symbol: a.symbol, side: a.side};
-    return {...order, qty: String(a.qty), limit_price: String(a.limitPrice), type: 'limit', status: 'accepted'};
-  }
-
-  /**
-   * @description Sets a symbol's price everywhere the fixture shows it.
-   * @param {string} symbol Symbol.
-   * @param {number} price Price.
-   */
-  setPrice(symbol, price) {
-    this.state.prices[symbol] = price;
-    this.state.positions = this.state.positions.map(p => (p.symbol === symbol
-      ? position(symbol, Number(p.qty), Number(p.avg_entry_price), price) : p));
-  }
-
-  /** @returns {Array} [symbol, kind] of every submission */
-  get sent() {
-    return this.submitted.map(o => [o.symbol, o.kind]);
-  }
-}
-
-/**
- * @description A plan entry.
- * @param {Object} o Overrides.
- * @returns {Object} entry
- */
-const entry = o => ({
-  id: `rv1-${o.symbol}`,
-  action: 'hold',
-  targetUsd: null,
-  entry: null,
-  exitPlan: null,
-  thesis: 'test thesis',
-  confidence: 0.9,
-  sources: [],
-  createdAt: new Date().toISOString(),
-  origin: 'review',
-  status: 'active',
-  ...o,
-});
-const exits = (stopPrice, targetPrice) => ({stopPrice, targetPrice, reviewBy: addDays(TODAY, 10)});
-const hold = (symbol, stop, target) => entry({symbol, exitPlan: exits(stop, target)});
-const buy = (symbol, max, targetUsd) => entry({
-  symbol,
-  action: 'buy',
-  targetUsd,
-  entry: {limitPriceMax: max, validUntil: addDays(TODAY, 3)},
-  exitPlan: exits(max * 0.9, max * 1.2),
-  sources: [{type: 'id', value: 'news:1'}],
-});
-
-/**
- * @description Writes plan.json.
- * @param {Object} dirs Directories.
- * @param {Object[]} entries Entries.
- * @param {Object} [over] Plan overrides.
- */
-function writePlan(dirs, entries, over = {}) {
-  const base = {version: 1, reviewId: 'rv1', createdAt: '2026-11-01T00:00:00.000Z', marketView: '', notes: '', researchNext: []};
-  fs.writeFileSync(path.join(dirs.stateDir, 'plan.json'), JSON.stringify({...base, ...over, entries}));
-}
-
-/**
- * @description Writes a ledger with a started $5,000 sleeve, so buys are possible.
- * @param {Object} dirs Directories.
- * @param {Object} book {SYMBOL: {qty, avgCost}}.
- */
-function writeLedger(dirs, book) {
-  fs.writeFileSync(path.join(dirs.stateDir, 'cost-basis.json'), JSON.stringify({
-    book,
-    applied: {},
-    invalid: {},
-    pendingCooldowns: {},
-    sleeve: {startDate: '2026-11-18', startingCapitalUsd: 5000, realizedPnlUsd: 0, realizedUnknown: false},
-  }));
-}
-
-/**
- * @description One model action.
- * @param {Object} o Overrides.
- * @returns {Object} action
- */
-const act = o => ({target_usd: null, entry: null, exit_plan: null, thesis: 't', confidence: 0.9, sources: [], ...o});
-const output = actions => ({market_view: 'm', actions, research_next: [], notes_for_next_review: ''});
-const decision = actions => ({output: output(actions), retrievedUrls: [], meta: {costUsd: 0.1}});
-
-/**
- * @description Temp dirs and injected dependencies.
- * @param {Object} [over] Dependency overrides.
- * @returns {{dirs: Object, deps: Object, notes: Object[]}} setup
- */
-function setup(over = {}) {
-  const dirs = {stateDir: tmp(), logDir: tmp(), reportDir: tmp()};
-  const notes = [];
-  const deps = {
-    broker: new LiveBroker(),
-    engine: new StubDecisionEngine(),
-    anthropicKey: 'sk-test-not-a-real-key',
-    dataSourceConfig: {secUserAgent: null, fredApiKey: null},
-    limits: {limits: makeLimits(), sha256: 'limits-sha'},
-    sources: {domains: ['sec.gov', 'reuters.com'], sha256: 'sources-sha'},
-    config: CONFIG,
-    notify: (message, opts) => notes.push({message, ...opts}),
-    killSwitchPath: path.join(tmp(), 'KILL_SWITCH'),
-    accountLock: {waitMs: 0},
-    ...over,
-  };
-  return {dirs, deps, notes};
-}
-
-/**
- * @description A monitor set up so MSFT (held, 3 at 400, now 360) fires a check-in, and one engine callback.
- * @param {Function} during Called with (ctx, s) inside the Claude call; returns the model's actions.
- * @param {Object} [o] {entries, broker, ...dependency overrides}.
- * @returns {Object} setup
- */
-function checkInSetup(during, {entries, broker, ...over} = {}) {
-  const calls = [];
-  const engine = {
-    kind: 'test',
-    checkIn: async (ctx) => {
-      calls.push(ctx);
-      return decision(await during(ctx, s) || []); // eslint-disable-line no-use-before-define
-    },
-  };
-  const s = setup({
-    broker: broker || new LiveBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360}}),
-    engine,
-    ...over,
-  });
-  s.calls = calls;
-  writePlan(s.dirs, entries || [hold('MSFT', 300, 500)]);
-  return s;
-}
+const {
+  TODAY,
+  sleep,
+  cycleLock,
+  reviewLock,
+  events,
+  readPlan,
+  addDays,
+  position,
+  LiveBroker,
+  hold,
+  buy,
+  writePlan,
+  writeLedger,
+  act,
+  decision,
+  setup,
+  checkInSetup,
+  withNews,
+  reviewSetup,
+  until,
+} = require('./account-run-helpers');
 
 // ---------------------------------------------------------------- the lock around a run
 
@@ -286,19 +102,6 @@ test('report waits for the account lock before reconciling', async () => {
 });
 
 // ---------------------------------------------------------------- watchdog
-
-/**
- * @description Waits until a condition holds.
- * @param {Function} cond Condition.
- * @returns {Promise<void>} Resolves when it holds.
- */
-async function until(cond) {
-  for(let i = 0; i < 400 && !cond(); i += 1) {
-    // eslint-disable-next-line no-await-in-loop
-    await sleep(10);
-  }
-  assert.ok(cond(), 'condition never held');
-}
 
 for(const [what, hang] of [['snapshot', 'getPositions'], ['submit', 'submitOrder'], ['reconcile', 'getFillActivitiesSince']]) {
   test(`watchdog: a hung ${what} ends the process, alerts once and leaves the lock`, async () => {
@@ -367,11 +170,11 @@ test('check-in: the account lock is free during the call, review.lock is held, b
   assert.equal(fs.existsSync(reviewLock(s.dirs)), false);
 });
 
-test('kill switch during a check-in: nothing merged, nothing submitted', async () => {
+test('kill switch during a check-in: nothing merged, nothing more submitted', async () => {
   const s = checkInSetup((ctx, {deps}) => {
     fs.writeFileSync(deps.killSwitchPath, '');
     return [act({symbol: 'MSFT', action: 'exit'})];
-  }, {entries: [hold('MSFT', 370, 500)]});
+  });
   const before = fs.readFileSync(path.join(s.dirs.stateDir, 'plan.json'), 'utf8');
   const res = await runMonitor(s);
   assert.equal(res.halted, 'kill switch');
@@ -380,14 +183,15 @@ test('kill switch during a check-in: nothing merged, nothing submitted', async (
   assert.ok(events(s.dirs, 'halt').length >= 1);
 });
 
-test('limits that become unreadable during a check-in stop the run before anything is submitted', async () => {
+test('limits that become unreadable during a check-in stop the run before anything more is submitted', async () => {
   const s = checkInSetup((ctx, {deps}) => {
     Object.defineProperty(deps, 'limits', {
       get: () => {
         throw new Error('risk-limits.json is writable');
       },
     });
-  }, {entries: [hold('MSFT', 370, 500)]});
+    return [act({symbol: 'MSFT', action: 'exit'})];
+  });
   const res = await runMonitor(s);
   assert.equal(res.halted, 'limits or sources unreadable');
   assert.equal(s.deps.broker.submitted.length, 0);
@@ -406,10 +210,11 @@ test('limits changed during a check-in are the ones the gate uses', async () => 
   assert.equal(events(s.dirs, 'account_lock_reacquired')[0].limitsSha256, 'new');
 });
 
-test('account suspended during a check-in: the fresh account check stops the orders', async () => {
+test('account suspended during a check-in: the gate uses the account check made after the call', async () => {
   const s = checkInSetup((ctx, {deps}) => {
     deps.broker.state.config.suspend_trade = true;
-  }, {entries: [hold('MSFT', 370, 500)]});
+    return [act({symbol: 'MSFT', action: 'exit'})];
+  });
   await runMonitor(s);
   assert.equal(s.deps.broker.submitted.length, 0);
   assert.ok(events(s.dirs, 'gate_rejected')[0].reasons.some(r => /suspended/.test(r)));
@@ -452,7 +257,7 @@ test('position sold during a check-in: no second sell, and the hold for it is no
   const s = checkInSetup((ctx, {deps}) => {
     deps.broker.state.positions = [];
     return [act({symbol: 'MSFT', action: 'hold', exit_plan: {stop_price: 200, target_price: 600, review_by: addDays(TODAY, 9)}})];
-  }, {entries: [hold('MSFT', 370, 500)]});
+  });
   await runMonitor(s);
   assert.equal(s.deps.broker.submitted.length, 0);
   assert.equal(events(s.dirs, 'plan_merged').length, 0);
@@ -470,23 +275,19 @@ test('position sold during a check-in: a buy decided while it was held is droppe
       exit_plan: {stop_price: 330, target_price: 420, review_by: addDays(TODAY, 20)},
       sources: [{type: 'id', value: ctx.sourceIds[0]}],
     })];
-  }, {broker: withNews(new LiveBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360}}))}); // eslint-disable-line no-use-before-define
+  }, {broker: withNews(new LiveBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360}}))});
   await runMonitor(s);
   assert.equal(s.deps.broker.submitted.length, 0);
   assert.match(events(s.dirs, 'checkin_discarded')[0].reason, /position changed/);
   assert.equal(readPlan(s.dirs).entries[0].action, 'hold');
 });
 
-test('price moved during a check-in: exits follow the fresh price, both ways', async () => {
-  const up = checkInSetup((ctx, {deps}) => deps.broker.setPrice('MSFT', 380), {entries: [hold('MSFT', 370, 500)]});
-  await runMonitor(up);
-  assert.deepEqual(up.deps.broker.sent, [], 'back above the stop');
-
-  const down = checkInSetup((ctx, {deps}) => deps.broker.setPrice('MSFT', 340), {entries: [hold('MSFT', 350, 500)]});
-  await runMonitor(down);
-  assert.deepEqual(down.deps.broker.sent, [['MSFT', 'stop']]);
-  assert.equal(down.deps.broker.submitted[0].referencePrice, 340);
-  assert.equal(events(down.dirs, 'plan_event').filter(e => e.type === 'stop_hit').length, 1);
+test('price falls through the stop during a check-in: sold after it, at the fresh price', async () => {
+  const s = checkInSetup((ctx, {deps}) => deps.broker.setPrice('MSFT', 340), {entries: [hold('MSFT', 350, 500)]});
+  await runMonitor(s);
+  assert.deepEqual(s.deps.broker.sent, [['MSFT', 'stop']]);
+  assert.equal(s.deps.broker.submitted[0].referencePrice, 340);
+  assert.equal(events(s.dirs, 'plan_event').filter(e => e.type === 'stop_hit').length, 1);
 });
 
 test('a fill during a check-in is in the books before the gate, and its loss alerts once', async () => {
@@ -502,16 +303,6 @@ test('a fill during a check-in is in the books before the gate, and its loss ale
   assert.equal(s.notes.filter(n => /^Loss: MSFT/.test(n.message)).length, 1);
   assert.deepEqual(broker.sent, [['NVDA', 'entry']], 'the sleeve is known again, so the buy goes');
 });
-
-/**
- * @description Gives a broker one news item per symbol so buys have an id to cite.
- * @param {Object} broker Broker.
- * @returns {Object} the broker
- */
-function withNews(broker) {
-  broker.getNews = async symbols => ({news: [{id: 7, headline: 'h', created_at: new Date().toISOString(), symbols, source: 'x'}]});
-  return broker;
-}
 
 /**
  * @description A grounded buy of NVDA from a check-in.
@@ -610,11 +401,14 @@ test('entry marks made by another run during a check-in survive the merge', asyn
   assert.equal(events(s.dirs, 'plan_merged').length, 1);
 });
 
-test('a whole monitor run inside another run\'s check-in: same trigger not handled twice, one sell', async () => {
+test('a whole monitor run inside another run\'s check-in: same trigger not handled twice, its orders not repeated', async () => {
   let inner = null;
+  const broker = new LiveBroker({positions: [position('MSFT', 1, 400, 360)], prices: {MSFT: 360, NVDA: 180}});
   const s = checkInSetup(async (ctx, {dirs, deps}) => {
+    broker.setPrice('MSFT', 340); // through the stop while the outer run waits for Claude
     inner = await runMonitor({dirs, deps});
-  }, {entries: [hold('MSFT', 370, 500)]});
+  }, {broker, entries: [hold('MSFT', 350, 500), buy('NVDA', 185, 60)]});
+  writeLedger(s.dirs, {MSFT: {qty: 1, avgCost: 400}});
   const outer = await runMonitor(s);
   assert.equal(s.calls.length, 1, 'one Claude call');
   assert.equal(inner.halted, undefined);
@@ -623,7 +417,8 @@ test('a whole monitor run inside another run\'s check-in: same trigger not handl
   const [skipped] = events(s.dirs, 'checkin_skipped_busy');
   assert.equal(skipped.cycleId, inner.runId);
   assert.equal(skipped.holder.pid, process.pid);
-  assert.deepEqual(s.deps.broker.sent, [['MSFT', 'stop']], 'the inner run sold; the outer run did not repeat it');
+  assert.deepEqual(broker.sent, [['MSFT', 'stop'], ['NVDA', 'entry']], 'all by the inner run');
+  assert.equal(events(s.dirs, 'order_skipped_recent').length, 2);
   const caps = fs.readdirSync(s.dirs.stateDir).find(f => f.startsWith('checkins-'));
   assert.equal(JSON.parse(fs.readFileSync(path.join(s.dirs.stateDir, caps), 'utf8')).days[TODAY], 1);
 });
@@ -651,26 +446,28 @@ test('check-in skipped while review.lock is held: journaled, exits still go, tri
 });
 
 /**
- * @description A broker whose news read (between trigger detection and review.lock) runs a callback once.
+ * @description A broker that runs a callback once, during a chosen read.
+ * @param {string} method Broker method.
  * @param {Function} cb Callback.
  * @returns {Object} broker
  */
-function brokerWithGap(cb) {
+function brokerWithGap(method, cb) {
   const broker = new LiveBroker({positions: [position('MSFT', 3, 400, 360)], prices: {MSFT: 360}});
+  const inner = broker[method] ? broker[method].bind(broker) : async () => ({news: []});
   let done = false;
-  broker.getNews = async () => {
+  broker[method] = async (...a) => {
     if(!done) {
       done = true;
       cb();
     }
-    return {news: []};
+    return inner(...a);
   };
   return broker;
 }
 
-test('a trigger another run checked in on just before we got review.lock is not checked in again', async () => {
+test('a trigger another run checked in on while we waited for the account lock is not checked in again', async () => {
   let s = null;
-  const broker = brokerWithGap(() => fs.writeFileSync(
+  const broker = brokerWithGap('getPositions', () => fs.writeFileSync(
     path.join(s.dirs.stateDir, `triggers-seen-${TODAY}.json`),
     JSON.stringify({'drop_from_entry:MSFT': 'x', 'drop_on_day:MSFT': 'x'}),
   ));
@@ -681,22 +478,27 @@ test('a trigger another run checked in on just before we got review.lock is not 
   assert.equal(events(s.dirs, 'trigger_suppressed').length, 1);
 });
 
-test('the check-in cap is re-read after getting review.lock', async () => {
+test('the check-in cap is read while holding review.lock; a capped run sends its buys at once', async () => {
   let s = null;
   const {isoWeek} = require('../src/monitor'); // eslint-disable-line global-require
-  const broker = brokerWithGap(() => fs.writeFileSync(
+  const broker = brokerWithGap('getPositions', () => fs.writeFileSync(
     path.join(s.dirs.stateDir, `checkins-${isoWeek(TODAY)}.json`),
     JSON.stringify({days: {[TODAY]: 2}}),
   ));
-  s = checkInSetup(() => [], {broker});
+  broker.state.prices.NVDA = 180;
+  broker.state.positions = [position('MSFT', 1, 400, 360)];
+  s = checkInSetup(() => [], {broker, entries: [hold('MSFT', 300, 500), buy('NVDA', 185, 60)]});
+  writeLedger(s.dirs, {MSFT: {qty: 1, avgCost: 400}});
   await runMonitor(s);
   assert.equal(s.calls.length, 0);
   assert.match(events(s.dirs, 'checkin_deferred')[0].reason, /daily check-in cap/);
+  assert.deepEqual(broker.sent, [['NVDA', 'entry']]);
+  assert.equal(events(s.dirs, 'account_lock_reacquired').length, 0);
 });
 
 test('a plan that changed before the call was made is not sent to Claude', async () => {
   let s = null;
-  const broker = brokerWithGap(() => writePlan(s.dirs, [hold('MSFT', 310, 520)], {reviewId: 'rv2'}));
+  const broker = brokerWithGap('getNews', () => writePlan(s.dirs, [hold('MSFT', 310, 520)], {reviewId: 'rv2'}));
   s = checkInSetup(() => [], {broker});
   await runMonitor(s);
   assert.equal(s.calls.length, 0);
@@ -704,12 +506,12 @@ test('a plan that changed before the call was made is not sent to Claude', async
   assert.equal(fs.existsSync(reviewLock(s.dirs)), false);
 });
 
-test('account lock not free after a check-in: journaled as skipped, nothing merged or submitted, both locks clean', async () => {
+test('account lock not free after a check-in: skipped, nothing merged, and an alert names the exits not sent', async () => {
   let held = null;
   const s = checkInSetup((ctx, {dirs}) => {
     held = acquireLock(cycleLock(dirs), {label: 'day runner'});
-    return [act({symbol: 'MSFT', action: 'exit'})];
-  }, {entries: [hold('MSFT', 370, 500)]});
+    return [act({symbol: 'MSFT', action: 'exit'}), act({symbol: 'NOTMINE', action: 'exit'})];
+  });
   const res = await runMonitor(s);
   assert.equal(res.halted, 'locked');
   assert.equal(s.deps.broker.submitted.length, 0);
@@ -718,7 +520,22 @@ test('account lock not free after a check-in: journaled as skipped, nothing merg
   assert.equal(readPlan(s.dirs).entries[0].action, 'hold');
   assert.equal(fs.existsSync(reviewLock(s.dirs)), false);
   assert.ok(fs.existsSync(cycleLock(s.dirs)), 'the holder keeps its lock');
+  const alert = s.notes.filter(n => /exits not sent/i.test(n.message));
+  assert.equal(alert.length, 1, JSON.stringify(s.notes));
+  assert.match(alert[0].message, /MSFT/);
+  assert.doesNotMatch(alert[0].message, /NOTMINE/);
+  assert.equal(alert[0].priority, 'high');
   held.release();
+});
+
+test('account lock not free after a check-in with nothing to sell: no exit alert', async () => {
+  let held = null;
+  const s = checkInSetup((ctx, {dirs}) => {
+    held = acquireLock(cycleLock(dirs));
+  });
+  await runMonitor(s);
+  held.release();
+  assert.equal(s.notes.filter(n => /exits not sent/i.test(n.message)).length, 0);
 });
 
 test('review.lock and the account lock are released when the check-in throws', async () => {
@@ -756,26 +573,6 @@ test('dry run takes the same locks, calls outside the lock, and leaves no state 
 });
 
 // ---------------------------------------------------------------- Claude outside the lock: reviews
-
-/**
- * @description A review set up with one engine callback.
- * @param {Function} during Called with (ctx, s) inside the Claude call; returns the model's actions.
- * @param {Object} [over] Dependency overrides.
- * @returns {Object} setup
- */
-function reviewSetup(during, over = {}) {
-  const calls = [];
-  const engine = {
-    kind: 'test',
-    review: async (ctx) => {
-      calls.push(ctx);
-      return decision(await during(ctx, s) || []); // eslint-disable-line no-use-before-define
-    },
-  };
-  const s = setup({broker: new LiveBroker({positions: [position('MSFT', 3, 400, 390)], prices: {MSFT: 390}}), engine, ...over});
-  s.calls = calls;
-  return s;
-}
 
 test('review: the account lock is free during the call and while gathering data, held for the snapshot and the save', async () => {
   const seen = {};
@@ -899,7 +696,7 @@ test('kill switch, limits or a failed snapshot after the review call leave the p
   for(const [change, why] of cases) {
     const s = reviewSetup((ctx, x) => {
       change(x);
-    });
+    }, {retryWait: async () => {}});
     writePlan(s.dirs, [hold('MSFT', 300, 500)]);
     // eslint-disable-next-line no-await-in-loop
     const res = await runWeeklyReview(s);

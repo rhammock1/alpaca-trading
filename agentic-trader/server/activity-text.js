@@ -588,6 +588,7 @@ const EVENT_TEXT = Object.freeze({
   }),
   hwm_skipped_sleeve_unknown: r => ({kind: 'info', title: 'Drawdown check skipped', body: `Sleeve unknown: ${reasonsText(r.reasons)}`}),
   hwm_unknown_equity: () => ({kind: 'info', title: 'Drawdown check skipped', body: 'Equity was unknown'}),
+  hwm_update_failed: r => ({kind: 'alert', title: 'High-water mark not saved', body: detail(r, 'Buys halted for that run')}),
   watchdog_expired: r => ({
     kind: 'alert',
     title: 'Hung run stopped',
@@ -607,7 +608,7 @@ const EVENT_TEXT = Object.freeze({
   order_skipped_recent: r => ({
     kind: 'info',
     title: `Order held back · ${sym(r)}`,
-    body: 'Another run had just placed an order for it',
+    body: sentence(text(r.reason, 'Another run had just placed an order for it')),
   }),
   account_guard_warning: r => ({kind: 'info', title: 'Account warning', body: sentence(text(r.warning, 'Unknown warning'))}),
   skip_locked: () => ({kind: 'info', title: 'Run skipped', body: 'Another run held the lock'}),

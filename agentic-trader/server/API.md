@@ -294,6 +294,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `baseline_replaced_for_sleeve` | info | Performance start reset |
 | `hwm_skipped_sleeve_unknown` | info | Drawdown check skipped |
 | `hwm_unknown_equity` | info | Drawdown check skipped |
+| `hwm_update_failed` | alert | High-water mark not saved |
 | `watchdog_expired` | alert | Hung run stopped |
 | `review_skipped_busy` | info | Weekly review skipped |
 | `checkin_skipped_busy` | info | Check-in skipped (body: reason) |

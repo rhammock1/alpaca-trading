@@ -70,4 +70,4 @@ function startWatchdog({ms = WATCHDOG_MS, onExpire, exit = null, hardExitMs = HA
   return () => clearTimeout(timer);
 }
 
-module.exports = {startWatchdog, WATCHDOG_MS, WATCHDOG_EXIT_CODE};
+module.exports = {startWatchdog, WATCHDOG_MS, HARD_EXIT_MS, WATCHDOG_EXIT_CODE};
