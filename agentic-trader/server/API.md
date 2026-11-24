@@ -287,6 +287,8 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `edgar_seen_unreadable` | info | Filing state unreadable |
 | `edgar_error` | info | SEC data unavailable · SYM |
 | `fred_series_failed` | info | FRED data unavailable · SERIES |
+| `screener_failed` | info | Stock screener unavailable · source |
+| `screener_empty` | info | Stock screener returned nothing · source |
 | `news_error` | info | News unavailable |
 | `context_error` | info | Data unavailable · source |
 | `owner_guidance_invalid` | info | Owner guidance ignored |

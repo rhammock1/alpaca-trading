@@ -357,6 +357,28 @@ test('one failed FRED series does not drop the other macro rows', async () => {
   assert.deepEqual(failed.map(e => e.series), ['DGS10']);
 });
 
+test('report warns when the stock screener failed or came back empty', async () => {
+  const {dirs, deps} = setup();
+  deps.broker.getMostActives = async () => {
+    throw new Error('400 invalid by');
+  };
+  deps.broker.getMovers = async () => ({gainers: [], losers: []});
+  await runWeeklyReview({dryRun: true, offline: true, dirs, deps});
+  const report = fs.readFileSync(path.join(dirs.reportDir, fs.readdirSync(dirs.reportDir)[0]), 'utf8');
+  assert.match(report, /Warning: stock screener unavailable \(most_actives\); candidates are incomplete\./);
+  assert.match(report, /Warning: stock screener returned nothing \(movers\); candidates are incomplete\./);
+  const ev = events(dirs.logDir);
+  assert.ok(ev.some(e => e.event === 'screener_failed' && e.source === 'most_actives'));
+  assert.ok(ev.some(e => e.event === 'screener_empty' && e.source === 'movers'));
+});
+
+test('report has no screener warning when the screeners work', async () => {
+  const {dirs, deps} = setup();
+  await runWeeklyReview({dryRun: true, offline: true, dirs, deps});
+  const report = fs.readFileSync(path.join(dirs.reportDir, fs.readdirSync(dirs.reportDir)[0]), 'utf8');
+  assert.ok(!/Warning: stock screener/.test(report));
+});
+
 test('offline non-dry review is refused against the real state directory', async () => {
   const {deps} = setup();
   await assert.rejects(runWeeklyReview({dryRun: false, offline: true, deps}), /offline/);

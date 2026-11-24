@@ -234,7 +234,7 @@ test('screener paths are v1beta1 data paths', async () => {
   await broker.getMostActives();
   await broker.getMovers(5);
   assert.deepEqual(urls, [
-    'https://data.alpaca.markets/v1beta1/screener/stocks/most-actives?by=dollar_volume&top=20',
+    'https://data.alpaca.markets/v1beta1/screener/stocks/most-actives?by=trades&top=20',
     'https://data.alpaca.markets/v1beta1/screener/stocks/movers?top=5',
   ]);
   const fb = new FixtureBroker();
@@ -242,6 +242,18 @@ test('screener paths are v1beta1 data paths', async () => {
   assert.equal(a.most_actives.length, 3);
   assert.deepEqual(await fb.getMostActives(3), a);
   assert.ok(Array.isArray((await fb.getMovers(2)).gainers));
+});
+
+test('most-actives sort key is one Alpaca accepts', async () => {
+  const urls = [];
+  const fetchImpl = async (url) => {
+    urls.push(url);
+    return {ok: true, status: 200, text: async () => '{"most_actives":[]}'};
+  };
+  await new PaperBroker({keyId: 'PKTEST', secretKey: 'secret'}, fetchImpl).getMostActives(50);
+  const by = new URL(urls[0]).searchParams.get('by');
+  assert.ok(['volume', 'trades'].includes(by), by);
+  assert.equal(new URL(urls[0]).searchParams.get('top'), '50');
 });
 
 test('fundamentals: TTM = FY + YTD - prior YTD when there is no standalone Q4', async () => {

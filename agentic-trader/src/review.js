@@ -229,6 +229,10 @@ function renderReport(r) {
     '- No orders are placed by the review.',
     '',
   ];
+  for(const issue of r.screenerIssues || []) {
+    const what = issue.kind === 'failed' ? 'unavailable' : 'returned nothing';
+    lines.push(`Warning: stock screener ${what} (${issue.source}); candidates are incomplete.`, '');
+  }
   if(r.error) {
     lines.push(`**Engine error:** ${r.error}`, '');
   }
@@ -409,7 +413,7 @@ async function reviewBody(run) {
   const positions = positionRows(snapshot.positions);
   const heldSymbols = positions.map(p => p.symbol);
   const held = new Set(heldSymbols);
-  const {candidates} = await buildCandidates({
+  const {candidates, screenerIssues} = await buildCandidates({
     broker,
     heldSymbols,
     researchNext: previousPlan ? previousPlan.researchNext : [],
@@ -542,6 +546,7 @@ async function reviewBody(run) {
     meta,
     costUsd: summary.costUsd,
     candidateCount: candidates.length,
+    screenerIssues,
     sourceIdCount: context.sourceIds.length,
     error: decision.error,
   };

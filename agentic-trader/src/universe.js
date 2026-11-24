@@ -1,15 +1,17 @@
 /*
- * Weekly candidate universe: held symbols, research picks, most-actives, movers and core ETFs, filtered by
+ * Weekly candidate universe: held symbols, research picks, core ETFs, most-actives and movers, filtered by
  * eligibility and annotated with computed features.
  */
 const {computeFeatures} = require('./features');
 const {eligibilityReasons} = require('./eligibility');
 const {SYMBOL_RE} = require('./limits');
+const {redactClip} = require('./journal');
 
 const CORE_ETFS = Object.freeze(['SPY', 'QQQ', 'IWM', 'DIA', 'VTI', 'XLK', 'XLF', 'XLE', 'XLV', 'XLI', 'XLY', 'XLP',
   'XLU', 'XLB', 'XLRE', 'XLC']);
 const BARS_SPAN_DAYS = 380;
 const BARS_CHUNK = 50;
+const SCREENER_TOP = 50;
 
 /**
  * @description Fetches bars in chunks of at most 50 symbols; a failed chunk journals and yields no bars.
@@ -34,28 +36,57 @@ async function fetchBars(broker, symbols, journal) {
 }
 
 /**
- * @description Builds the ordered, deduped, valid-symbol pool: held, research, actives, movers, core ETFs.
+ * @description Calls one screener. A rejection is journaled as screener_failed and degrades to {}; a response with
+ *   no symbols is journaled as screener_empty.
+ * @param {string} source 'most_actives' or 'movers'.
+ * @param {Function} call Zero-arg function returning the screener promise.
+ * @param {string[]} keys Response keys that hold symbol rows.
+ * @param {Object} journal Journal with write(event, data).
+ * @returns {Promise<{res: Object, issue: ?Object}>} response (or {}) and {source, kind: 'failed'|'empty'} or null
+ */
+async function screen(source, call, keys, journal) {
+  let res;
+  try {
+    res = await call() || {};
+  } catch(err) {
+    journal.write('screener_failed', {source, error: redactClip(err && err.message ? err.message : err, 300)});
+    return {res: {}, issue: {source, kind: 'failed'}};
+  }
+  if(!keys.some(k => Array.isArray(res[k]) && res[k].length)) {
+    journal.write('screener_empty', {source});
+    return {res, issue: {source, kind: 'empty'}};
+  }
+  return {res, issue: null};
+}
+
+/**
+ * @description Builds the ordered, deduped, valid-symbol pool: held, research, core ETFs, actives, movers.
  * @param {Object} args Inputs.
  * @param {Object} args.broker Broker.
  * @param {string[]} args.heldSymbols Held symbols.
  * @param {string[]} args.researchNext Research picks.
- * @returns {Promise<string[]>} symbols
+ * @param {Object} args.journal Journal with write(event, data).
+ * @returns {Promise<{symbols: string[], screenerIssues: Object[]}>} symbols and failed/empty screeners
  */
-async function poolSymbols({broker, heldSymbols, researchNext}) {
-  const [actives, movers] = await Promise.all([
-    broker.getMostActives(20).then(r => r || {}, () => ({})),
-    broker.getMovers(20).then(r => r || {}, () => ({})),
+async function poolSymbols({broker, heldSymbols, researchNext, journal}) {
+  const [a, m] = await Promise.all([
+    screen('most_actives', () => broker.getMostActives(SCREENER_TOP), ['most_actives'], journal),
+    screen('movers', () => broker.getMovers(SCREENER_TOP), ['gainers', 'losers'], journal),
   ]);
+  const actives = a.res;
+  const movers = m.res;
+  const screenerIssues = [a.issue, m.issue].filter(Boolean);
   const raw = [
     ...heldSymbols,
     ...Array.isArray(researchNext) ? researchNext : [],
+    ...CORE_ETFS,
     ...(actives.most_actives || []).map(r => r.symbol),
     ...(movers.gainers || []).map(r => r.symbol),
     ...(movers.losers || []).map(r => r.symbol),
-    ...CORE_ETFS,
   ];
   const held = new Set(heldSymbols);
-  return [...new Set(raw)].filter(s => held.has(s) || (typeof s === 'string' && SYMBOL_RE.test(s)));
+  const symbols = [...new Set(raw)].filter(s => held.has(s) || (typeof s === 'string' && SYMBOL_RE.test(s)));
+  return {symbols, screenerIssues};
 }
 
 /**
@@ -100,8 +131,9 @@ async function evaluate({broker, symbol, bars, isHeld, limits, journal}) {
 
 /**
  * @description Builds the weekly candidate list. Held symbols come first and are always included (flagged
- *   ineligible with reasons when data is missing or rules fail); other symbols must be eligible. Capped at
- *   total is capped at maxCandidates, except held symbols are exempt (they may exceed it).
+ *   ineligible with reasons when data is missing or rules fail); other symbols must be eligible. Order after held:
+ *   research picks, core ETFs, actives, gainers, losers. Total is capped at maxCandidates, except held symbols are
+ *   exempt (they may exceed it). screenerIssues lists screeners that failed or returned nothing.
  * @param {Object} args Inputs.
  * @param {Object} args.broker Broker with getAsset, getDailyBars, getMostActives, getMovers.
  * @param {string[]} args.heldSymbols Currently held symbols.
@@ -109,11 +141,11 @@ async function evaluate({broker, symbol, bars, isHeld, limits, journal}) {
  * @param {Object} args.limits Frozen limits.
  * @param {Object} args.journal Journal with write(event, data).
  * @param {number} [args.maxCandidates] Cap.
- * @returns {Promise<{candidates: Object[], avgDollarVolume20d: Object}>} result
+ * @returns {Promise<{candidates: Object[], avgDollarVolume20d: Object, screenerIssues: Object[]}>} result
  */
 async function buildCandidates({broker, heldSymbols, researchNext, limits, journal, maxCandidates = 40}) {
   const held = new Set(heldSymbols);
-  const symbols = await poolSymbols({broker, heldSymbols, researchNext});
+  const {symbols, screenerIssues} = await poolSymbols({broker, heldSymbols, researchNext, journal});
   const barsBySymbol = await fetchBars(broker, symbols, journal);
   const candidates = [];
   const avgDollarVolume20d = {};
@@ -134,7 +166,7 @@ async function buildCandidates({broker, heldSymbols, researchNext, limits, journ
       }
     }
   }
-  return {candidates, avgDollarVolume20d};
+  return {candidates, avgDollarVolume20d, screenerIssues};
 }
 
 module.exports = {buildCandidates, CORE_ETFS};

@@ -24,7 +24,7 @@ function series(n, start = 100, vol = 1e6) {
  * @returns {Object} broker
  */
 function stubBroker(opts = {}) {
-  const calls = {bars: []};
+  const calls = {bars: [], tops: []};
   return {
     calls,
     async getAsset(symbol) {
@@ -44,10 +44,18 @@ function stubBroker(opts = {}) {
       }
       return out;
     },
-    async getMostActives() {
+    async getMostActives(top) {
+      calls.tops.push(['actives', top]);
+      if(opts.activesFail) {
+        throw new Error(opts.activesFail);
+      }
       return {most_actives: (opts.actives || []).map(symbol => ({symbol}))};
     },
-    async getMovers() {
+    async getMovers(top) {
+      calls.tops.push(['movers', top]);
+      if(opts.moversFail) {
+        throw new Error(opts.moversFail);
+      }
       const wrap = list => (list || []).map(symbol => ({symbol}));
       return {gainers: wrap(opts.gainers), losers: wrap(opts.losers)};
     },
@@ -126,14 +134,78 @@ test('cap and ordering', async () => {
   const broker = stubBroker({actives: ['ACTA', 'ACTB'], gainers: ['GAINA'], losers: ['LOSEA']});
   const j = journal();
   const r = await buildCandidates({broker, heldSymbols: ['HELDA'], researchNext: ['RESA', 'bad!', 'HELDA'], limits: makeLimits(), journal: j});
-  assert.deepEqual(r.candidates.slice(0, 6).map(c => c.symbol), ['HELDA', 'RESA', 'ACTA', 'ACTB', 'GAINA', 'LOSEA']);
-  assert.equal(r.candidates[6].symbol, CORE_ETFS[0]);
-  assert.equal(r.candidates.length, 6 + CORE_ETFS.length);
+  const order = ['HELDA', 'RESA', ...CORE_ETFS, 'ACTA', 'ACTB', 'GAINA', 'LOSEA'];
+  assert.deepEqual(r.candidates.map(c => c.symbol), order);
   assert.ok(broker.calls.bars.every(c => c.length <= 50));
   assert.equal(typeof r.avgDollarVolume20d.HELDA, 'number');
 
   const capped = await buildCandidates({broker, heldSymbols: ['HELDA'], researchNext: ['RESA'], limits: makeLimits(), journal: journal(), maxCandidates: 3});
-  assert.deepEqual(capped.candidates.map(c => c.symbol), ['HELDA', 'RESA', 'ACTA']);
+  assert.deepEqual(capped.candidates.map(c => c.symbol), ['HELDA', 'RESA', CORE_ETFS[0]]);
+});
+
+test('screener requests ask for the top 50', async () => {
+  const broker = stubBroker();
+  await buildCandidates({broker, heldSymbols: [], researchNext: [], limits: makeLimits(), journal: journal()});
+  assert.deepEqual(broker.calls.tops, [['actives', 50], ['movers', 50]]);
+});
+
+test('individual stocks from actives reach the candidates', async () => {
+  const broker = stubBroker({actives: ['NVDA', 'MU'], gainers: ['AMD'], losers: ['INTC']});
+  const args = {heldSymbols: [], researchNext: [], limits: makeLimits(), journal: journal()};
+  const r = await buildCandidates({broker, ...args});
+  const syms = r.candidates.map(c => c.symbol);
+  for(const s of ['NVDA', 'MU', 'AMD', 'INTC']) {
+    assert.ok(syms.includes(s), s);
+  }
+});
+
+test('core ETFs survive when actives alone exceed the cap', async () => {
+  const actives = Array.from({length: 50}, (_, i) => `ACT${String.fromCharCode(65 + (i % 26))}${i < 26 ? '' : 'X'}`);
+  const broker = stubBroker({actives});
+  const args = {heldSymbols: [], researchNext: [], limits: makeLimits(), journal: journal()};
+  const r = await buildCandidates({broker, ...args});
+  assert.equal(r.candidates.length, 40);
+  const syms = r.candidates.map(c => c.symbol);
+  for(const etf of CORE_ETFS) {
+    assert.ok(syms.includes(etf), etf);
+  }
+  assert.equal(syms.length - CORE_ETFS.length, 24);
+});
+
+test('screener rejection is journaled, the list still builds, and the warning is returned', async () => {
+  const broker = stubBroker({activesFail: '400 invalid by: key=PKABCDEF12345678', gainers: ['GAINA']});
+  const j = journal();
+  const r = await buildCandidates({broker, heldSymbols: [], researchNext: [], limits: makeLimits(), journal: j});
+  const failed = j.events.filter(e => e.event === 'screener_failed');
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].data.source, 'most_actives');
+  assert.match(failed[0].data.error, /invalid by/);
+  assert.ok(failed[0].data.error.length <= 300);
+  const syms = r.candidates.map(c => c.symbol);
+  assert.ok(syms.includes('SPY') && syms.includes('GAINA'));
+  assert.deepEqual(r.screenerIssues, [{source: 'most_actives', kind: 'failed'}]);
+});
+
+test('movers rejection is journaled with its own source', async () => {
+  const broker = stubBroker({moversFail: 'boom', actives: ['ACTA']});
+  const j = journal();
+  const r = await buildCandidates({broker, heldSymbols: [], researchNext: [], limits: makeLimits(), journal: j});
+  assert.deepEqual(j.events.filter(e => e.event === 'screener_failed').map(e => e.data.source), ['movers']);
+  assert.ok(r.candidates.some(c => c.symbol === 'ACTA'));
+  assert.deepEqual(r.screenerIssues, [{source: 'movers', kind: 'failed'}]);
+});
+
+test('a screener that succeeds with zero symbols is journaled as empty', async () => {
+  const j = journal();
+  const args = {broker: stubBroker(), heldSymbols: [], researchNext: [], limits: makeLimits()};
+  const r = await buildCandidates({...args, journal: j});
+  assert.deepEqual(j.events.filter(e => e.event === 'screener_empty').map(e => e.data.source), ['most_actives', 'movers']);
+  assert.ok(!j.events.some(e => e.event === 'screener_failed'));
+  assert.deepEqual(r.screenerIssues, [{source: 'most_actives', kind: 'empty'}, {source: 'movers', kind: 'empty'}]);
+  const ok = journal();
+  const r2 = await buildCandidates({broker: stubBroker({actives: ['A'], gainers: ['B']}), heldSymbols: [], researchNext: [], limits: makeLimits(), journal: ok});
+  assert.ok(!ok.events.some(e => e.event.startsWith('screener_')));
+  assert.deepEqual(r2.screenerIssues, []);
 });
 
 test('held symbols are exempt from the cap', async () => {

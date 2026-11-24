@@ -540,6 +540,16 @@ const EVENT_TEXT = Object.freeze({
     title: `FRED data unavailable${r.series ? ` · ${text(r.series)}` : ''}`,
     body: detail(r, 'Unknown error'),
   }),
+  screener_failed: r => ({
+    kind: 'info',
+    title: `Stock screener unavailable${r.source ? ` · ${text(r.source).replace(/_/g, ' ')}` : ''}`,
+    body: detail(r, 'Unknown error'),
+  }),
+  screener_empty: r => ({
+    kind: 'info',
+    title: `Stock screener returned nothing${r.source ? ` · ${text(r.source).replace(/_/g, ' ')}` : ''}`,
+    body: 'Candidates may be incomplete',
+  }),
   news_error: r => ({kind: 'info', title: 'News unavailable', body: detail(r, 'Unknown error')}),
   context_error: r => ({
     kind: 'info',

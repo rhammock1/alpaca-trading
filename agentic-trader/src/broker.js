@@ -303,12 +303,12 @@ class PaperBroker {
   }
 
   /**
-   * @description Most active stocks by dollar volume (Alpaca screener, read-only).
+   * @description Most active stocks by trade count (Alpaca screener, read-only).
    * @param {number} [top] How many (integer 1-50, default 20).
    * @returns {Promise<Object>} {most_actives: [...]}
    */
   getMostActives(top = 20) {
-    return this.data(`/v1beta1/screener/stocks/most-actives?by=dollar_volume&top=${clampTop(top)}`);
+    return this.data(`/v1beta1/screener/stocks/most-actives?by=trades&top=${clampTop(top)}`);
   }
 
   /**
