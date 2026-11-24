@@ -99,7 +99,7 @@ async function check(agent) {
   const mods = trading();
   const {loadLimits, loadAnthropicKeyFromKeychain, loadAlpacaPaperCredentials} = mods;
   const {PaperBroker, enforceAccountConfig, checkAccount} = mods;
-  const out = {};
+  const out = {agent: agent.id};
   const {limits, sha256} = loadLimits({agent});
   out.limits = {ok: true, sha256, maxNotionalPerOrderUsd: limits.maxNotionalPerOrderUsd, maxDeployedCapitalUsd: limits.maxDeployedCapitalUsd};
   out.anthropicKeyInKeychain = !!loadAnthropicKeyFromKeychain();
@@ -211,7 +211,8 @@ async function main(argv) {
     }
     const res = resumeBuying({stateDir: agent.stateDir});
     new Journal({cycleId: 'cli-resume', dir: agent.logDir}).write('buying_resumed', {haltCleared: res.cleared});
-    console.log(res.cleared ? 'drawdown halt cleared; equity high-water mark reset' : 'no drawdown halt was active; equity high-water mark reset');
+    const halt = res.cleared ? 'drawdown halt cleared' : 'no drawdown halt was active';
+    console.log(`${agent.id}: ${halt}; equity high-water mark reset`);
   } else if(cmd === 'cycle') {
     console.log('cycle was replaced by monitor');
     process.exitCode = 2;

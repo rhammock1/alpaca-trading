@@ -20,7 +20,7 @@ const JOURNAL_CACHE_DAYS = 64;
 
 /**
  * @description Builds the state route handlers.
- * @param {{killSwitchPath?: string}} [opts] killSwitchPath for tests; defaults to swing's (shared and own).
+ * @param {{killSwitchPath?: (string|string[])}} [opts] killSwitchPath for tests; defaults to swing's (shared and own).
  * @returns {Object<string, Function>} handlers keyed by route name
  */
 function createStateRoutes({killSwitchPath = getAgent('swing').killSwitchPaths} = {}) {

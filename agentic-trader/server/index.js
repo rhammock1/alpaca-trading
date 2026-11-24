@@ -115,7 +115,7 @@ function addressIsOwned(addr, listInterfaces) {
  * @param {Function} [opts.listInterfaces] Defaults to os.networkInterfaces.
  * @param {number} [opts.retryMs] Defaults to 30 s.
  * @param {Object} [opts.journal] {write(event, data)}.
- * @param {string} [opts.killSwitchPath] Kill switch path for the state routes (tests only).
+ * @param {string|string[]} [opts.killSwitchPath] Kill switch path(s) for the state routes (tests only).
  * @returns {Promise<{ready: Promise<void>, address: Function, close: Function}>}
  */
 async function startServer({

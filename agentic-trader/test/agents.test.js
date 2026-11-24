@@ -457,13 +457,36 @@ test('cli: resume clears only the chosen agent', () => {
     fs.rmSync(logs.day, {recursive: true, force: true});
     const r = cli('resume', ...args);
     assert.equal(r.status, 0, r.stderr);
-    assert.match(r.stdout, /drawdown halt cleared/);
+    assert.match(r.stdout, new RegExp(`^${own}: drawdown halt cleared`, 'm'));
     assert.equal(fs.existsSync(halt(own)), false);
     assert.equal(fs.readFileSync(path.join(states[own], 'equity-hwm.json'), 'utf8'), '{"hwm":null}\n');
     assert.equal(fs.existsSync(halt(other)), true);
     assert.equal(fs.readFileSync(path.join(states[other], 'equity-hwm.json'), 'utf8'), '{"hwm":1234}');
     assert.equal(fs.existsSync(logs[own]), true);
     assert.equal(fs.existsSync(logs[other]), false);
+  }
+});
+
+test('cli: resume names the agent when no halt was active', () => {
+  const {cli} = sandbox();
+  const r = cli('resume');
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /^swing: no drawdown halt was active/m);
+});
+
+test('cli: check names the agent', () => {
+  const {dir, node} = sandbox();
+  fs.mkdirSync(path.join(dir, 'agents', 'day'), {recursive: true});
+  fs.copyFileSync(STANDARD, path.join(dir, 'agents', 'day', 'risk-limits.json'));
+  fs.chmodSync(path.join(dir, 'agents', 'day', 'risk-limits.json'), 0o444);
+  // Credential lookups are stubbed before cli.js loads them: no Keychain, no .env, no network.
+  const script = args => `
+    Object.assign(require('./src/credentials'), {loadAnthropicKeyFromKeychain: () => null, loadAlpacaPaperCredentials: () => null});
+    require('./cli').main(${JSON.stringify(args)});`;
+  for(const [args, id] of [[['check'], 'swing'], [['check', '--agent', 'swing'], 'swing'], [['check', '--agent', 'day'], 'day']]) {
+    const r = node(script(args));
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(JSON.parse(r.stdout).agent, id);
   }
 });
 
