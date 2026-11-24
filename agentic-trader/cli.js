@@ -98,7 +98,7 @@ function takeAgent(cmd, args) {
 async function check(agent) {
   const mods = trading();
   const {loadLimits, loadAnthropicKeyFromKeychain, loadAlpacaPaperCredentials} = mods;
-  const {PaperBroker, enforceAccountConfig, checkAccount} = mods;
+  const {PaperBroker, enforceAccountConfig, checkAccount, isPaperMode} = mods;
   const out = {agent: agent.id};
   const {limits, sha256} = loadLimits({agent});
   out.limits = {ok: true, sha256, maxNotionalPerOrderUsd: limits.maxNotionalPerOrderUsd, maxDeployedCapitalUsd: limits.maxDeployedCapitalUsd};
@@ -109,7 +109,7 @@ async function check(agent) {
     const broker = new PaperBroker(creds);
     const cfg = await enforceAccountConfig(broker, {readOnly: true});
     const account = await broker.getAccount();
-    const acct = checkAccount(account, {blockSameDaySells: limits.blockSameDaySells});
+    const acct = checkAccount(account, {blockSameDaySells: limits.blockSameDaySells, paper: isPaperMode(limits)});
     out.accountConfig = {ok: cfg.ok, reasons: cfg.reasons, max_margin_multiplier: cfg.config.max_margin_multiplier, no_shorting: cfg.config.no_shorting};
     out.account = {
       ok: acct.ok,
@@ -236,7 +236,13 @@ async function main(argv) {
       throw new Error('--llm and --offline require --dry-run');
     }
     const deps = flags.has('--no-notify') ? {notify: () => ({sent: false, reason: '--no-notify'})} : {};
-    const summary = await runWeeklyReview({dryRun, useLlm: flags.has('--llm'), offline: flags.has('--offline'), deps});
+    const summary = await runWeeklyReview({
+      dryRun,
+      useLlm: flags.has('--llm'),
+      offline: flags.has('--offline'),
+      scheduled: flags.has('--scheduled'),
+      deps,
+    });
     console.log(`\nSUMMARY ${JSON.stringify(summary)}`);
   } else if(cmd === 'report') {
     const {md, notified} = await runReport({notify: !flags.has('--no-notify')});

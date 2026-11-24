@@ -294,6 +294,12 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `baseline_replaced_for_sleeve` | info | Performance start reset |
 | `hwm_skipped_sleeve_unknown` | info | Drawdown check skipped |
 | `hwm_unknown_equity` | info | Drawdown check skipped |
+| `watchdog_expired` | alert | Hung run stopped |
+| `review_skipped_busy` | info | Weekly review skipped |
+| `checkin_skipped_busy` | info | Check-in skipped (body: reason) |
+| `checkin_discarded` | info | Check-in result dropped · SYM (body: reason) |
+| `order_skipped_recent` | info | Order held back · SYM |
+| `account_guard_warning` | info | Account warning (body: the warning; once a day) |
 | `skip_locked` | info | Run skipped |
 | `reconcile_skipped_locked` | info | Fill reconcile skipped |
 | `stale_lock_removed` | info | Stale lock removed |
@@ -338,6 +344,7 @@ event name and its body is `Journal event <name>`. A test greps every producer (
 
 | Event | Why |
 |---|---|
+| `account_lock_reacquired` | Run bookkeeping (account lock taken again after a Claude call). |
 | `account_config` | Account configuration check. A failing check surfaces as `abort`. |
 | `account_snapshot` | Per-run raw account snapshot. Raw account figures are never shown. |
 | `alert_dry_run` | A dry-run alert that wasn't sent. |
@@ -350,7 +357,7 @@ event name and its body is `Journal event <name>`. A test greps every producer (
 | `report_skipped_schedule`, `review_skipped_schedule` | A scheduled report/review tick outside its window (report Mon-Fri 16:20-23:59 ET, review Sunday 18:00-23:59 ET) or already done today. Nothing ran. |
 | `review_scheduled_attempt` | Marker written before each scheduled review run (max 2 per ET day; later ticks journal `review_skipped_schedule` with reason `attempts_exhausted`). |
 | `monitor_end` | Run bookkeeping. The latest one feeds `overview.status.lastMonitorRun`. |
-| `review_error`, `review_no_output`, `review_malformed_output` | The `review_end` item carries the same error. |
+| `review_error`, `review_no_output`, `review_malformed_output`, `review_not_saved` | The `review_end` item carries the same error. |
 | `notify` | A push delivery record for an item that's already in the feed. |
 | `notify_flags_unsupported` | A notify CLI capability note. |
 | `plan_accepted` | Accepted entries are on the Plan tab and in the weekly review or check-in item. |

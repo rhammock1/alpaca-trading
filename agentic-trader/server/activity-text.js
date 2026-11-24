@@ -588,6 +588,28 @@ const EVENT_TEXT = Object.freeze({
   }),
   hwm_skipped_sleeve_unknown: r => ({kind: 'info', title: 'Drawdown check skipped', body: `Sleeve unknown: ${reasonsText(r.reasons)}`}),
   hwm_unknown_equity: () => ({kind: 'info', title: 'Drawdown check skipped', body: 'Equity was unknown'}),
+  watchdog_expired: r => ({
+    kind: 'alert',
+    title: 'Hung run stopped',
+    body: `${text(r.label, 'A run')} held the account lock too long and was stopped`,
+  }),
+  review_skipped_busy: () => ({kind: 'info', title: 'Weekly review skipped', body: 'Another planning call was running'}),
+  checkin_skipped_busy: r => ({
+    kind: 'info',
+    title: 'Check-in skipped',
+    body: sentence(text(r.reason, 'Another planning call was running')),
+  }),
+  checkin_discarded: r => ({
+    kind: 'info',
+    title: `Check-in result dropped${r.symbol ? ` · ${sym(r)}` : ''}`,
+    body: sentence(text(r.reason, 'It was out of date')),
+  }),
+  order_skipped_recent: r => ({
+    kind: 'info',
+    title: `Order held back · ${sym(r)}`,
+    body: 'Another run had just placed an order for it',
+  }),
+  account_guard_warning: r => ({kind: 'info', title: 'Account warning', body: sentence(text(r.warning, 'Unknown warning'))}),
   skip_locked: () => ({kind: 'info', title: 'Run skipped', body: 'Another run held the lock'}),
   reconcile_skipped_locked: () => ({kind: 'info', title: 'Fill reconcile skipped', body: 'Another run held the lock'}),
   stale_lock_removed: () => ({kind: 'info', title: 'Stale lock removed', body: 'A lock left by a crashed run was cleared'}),
@@ -641,6 +663,7 @@ const EVENT_TEXT = Object.freeze({
  * Events never shown in Activity, with the reason (mirrored in server/API.md).
  */
 const FILTERED_EVENTS = Object.freeze({
+  account_lock_reacquired: 'run bookkeeping (account lock taken again after a Claude call)',
   account_config: 'account configuration check; a failing check surfaces as `abort`',
   account_snapshot: 'per-run raw account snapshot (raw account figures are never shown)',
   alert_dry_run: 'dry-run alert that was not sent',
@@ -662,6 +685,7 @@ const FILTERED_EVENTS = Object.freeze({
   review_start: 'run bookkeeping',
   review_error: 'the `review_end` item carries the same error',
   review_no_output: 'the `review_end` item carries the same error',
+  review_not_saved: 'the `review_end` item carries the same error',
   review_malformed_output: 'the `review_end` item carries the same error',
   notify: 'push delivery record for an item already in the feed',
   notify_flags_unsupported: 'notify CLI capability note',

@@ -641,8 +641,8 @@ test('kill switch stops the monitor before any network call', async () => {
   assert.equal(calls.length, 0);
 });
 
-test('two concurrent runMonitor calls produce exactly one run and release the lock', async () => {
-  const {dirs, deps} = setup();
+test('two concurrent runMonitor calls that do not wait produce exactly one run and release the lock', async () => {
+  const {dirs, deps} = setup({accountLock: {waitMs: 0}});
   const [a, b] = await Promise.all([runMonitor({dirs, deps}), runMonitor({dirs, deps})]);
   const locked = [a, b].filter(r => r.halted === 'locked');
   assert.equal(locked.length, 1, JSON.stringify([a, b]));
@@ -877,7 +877,7 @@ test('snapshot failure alerts once per day', async () => {
 
 test('skip_locked alerts once per day', async () => {
   const {acquireLock} = require('../src/lock'); // eslint-disable-line global-require
-  const {dirs, deps, notes} = setup();
+  const {dirs, deps, notes} = setup({accountLock: {waitMs: 0}});
   const lock = acquireLock(path.join(dirs.stateDir, 'cycle.lock'));
   try {
     assert.equal((await runMonitor({dirs, deps})).halted, 'locked');

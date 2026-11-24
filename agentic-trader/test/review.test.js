@@ -174,7 +174,7 @@ test('review skips EDGAR gracefully without SEC_USER_AGENT', async () => {
 });
 
 test('review respects lock', async () => {
-  const {dirs, deps} = setup();
+  const {dirs, deps} = setup({accountLock: {waitMs: 0}});
   const lock = acquireLock(path.join(dirs.stateDir, 'cycle.lock'));
   try {
     const res = await runWeeklyReview({dryRun: false, dirs, deps});
@@ -454,7 +454,7 @@ test('a writable limits file stops the review with a journaled abort and an aler
 });
 
 test('review skip_locked alerts once per day', async () => {
-  const {dirs, deps, notes} = setup();
+  const {dirs, deps, notes} = setup({accountLock: {waitMs: 0}});
   const lock = acquireLock(path.join(dirs.stateDir, 'cycle.lock'));
   try {
     await runWeeklyReview({dryRun: false, dirs, deps});
@@ -716,7 +716,7 @@ test('name lookups for model-chosen symbols are bounded and skip malformed outpu
     kind: 'x',
     review: async () => {
       deps.broker.getAsset = async (s) => {
-        lookups += 1;
+        lookups += s === 'MSFT' ? 0 : 1; // MSFT is held: the fresh snapshot before the save reads it
         return real(s);
       };
       const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];

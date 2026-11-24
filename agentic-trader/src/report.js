@@ -18,7 +18,8 @@ const {STATE_DIR, LOG_DIR, REPORT_DIR} = require('./paths');
 const {loadAgentConfig} = require('./cycle');
 const {reconcileFillsAndLedger, loadSleeve, writeFileAtomic} = require('./ledger');
 const {computeSleeve, num} = require('./sleeve');
-const {acquireLock} = require('./lock');
+const {accountPhase} = require('./account-phase');
+const {createAlertQueue} = require('./alert-queue');
 const {loadLimits} = require('./limits');
 const {sendNotification, alertDaily} = require('./notify');
 
@@ -103,7 +104,8 @@ const HALT_EVENTS = ['halt', 'daily_halt', 'drawdown_halt', 'plan_unreadable', '
   'order_error', 'checkin_error', 'checkin_skipped_no_key', 'anthropic_key_missing', 'review_malformed_output',
   'hwm_unreadable', 'loss_sales_unreadable', 'reconcile_error', 'deadline_exceeded', 'plan_save_failed',
   'plan_mark_failed', 'plan_merge_failed', 'review_error', 'review_no_output', 'position_unprotected',
-  'spend_file_unreadable', 'report_error', 'reconcile_skipped_locked', 'notify_failed'];
+  'spend_file_unreadable', 'report_error', 'reconcile_skipped_locked', 'notify_failed', 'watchdog_expired',
+  'review_not_saved', 'review_skipped_busy', 'checkin_skipped_busy', 'checkin_discarded'];
 // plan_event types (executor) shown under "Halts and alerts".
 const HALT_PLAN_EVENTS = ['stop_suppressed_open_order', 'suspected_split_or_bad_tick'];
 
@@ -442,29 +444,28 @@ function readJsonOrNull(file) {
 }
 
 /**
- * @description Reconciles fills into the ledger while holding state/cycle.lock (the ledger files are shared with the
- *   monitor and review). If another run holds the lock, the reconcile is skipped with a journal note; the report is
- *   still rendered from the current state. A reconcile failure is journaled and alerted once per ET day.
- * @param {Object} p {broker, journal, stateDir, limits, alertCtx}.
+ * @description Reconciles fills into the ledger while holding the account lock (the ledger files are shared with the
+ *   monitor and review), waiting for it first. If another run still holds it, the reconcile is skipped with a journal
+ *   note; the report is still rendered from the current state. A reconcile failure is journaled and alerted once per ET day.
+ * @param {Object} p {broker, journal, stateDir, limits, alertCtx, lockOpts}.
  * @returns {Promise<void>}
  */
-async function reconcileLocked({broker, journal, stateDir, limits, alertCtx}) {
-  const lock = acquireLock(path.join(stateDir, 'cycle.lock'));
-  if(!lock.acquired) {
-    journal.write('reconcile_skipped_locked', {reason: 'another run holds state/cycle.lock', holder: lock.holder});
-    return;
-  }
+async function reconcileLocked({broker, journal, stateDir, limits, alertCtx, lockOpts}) {
+  const alerts = createAlertQueue(alertCtx.notify, journal);
+  const {notify} = alerts;
+  const {isDry} = alertCtx;
   try {
-    if(lock.staleRemoved) {
-      journal.write('stale_lock_removed', {holder: lock.staleRemoved});
-    }
-    await reconcileFillsAndLedger({broker, journal, stateDir, notify: alertCtx.notify, limits});
+    await accountPhase({label: 'swing report', stateDir, journal, alerts, isDry, opts: lockOpts}, async () => {
+      await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits});
+    });
   } catch(err) {
+    if(err.code === 'LOCK_TIMEOUT') {
+      journal.write('reconcile_skipped_locked', {reason: err.message, holder: err.holder});
+      return;
+    }
     journal.write('reconcile_error', {error: redactClip(err.message, 300)});
     alertDaily(alertCtx, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
       + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
-  } finally {
-    lock.release();
   }
 }
 
@@ -595,7 +596,7 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   const config = deps.config || loadAgentConfig();
   const alertCtx = {stateDir, journal, isDry: !notify, notify: send, today: day};
 
-  await reconcileLocked({broker, journal, stateDir, limits, alertCtx});
+  await reconcileLocked({broker, journal, stateDir, limits, alertCtx, lockOpts: deps.accountLock});
 
   const [account, positions, snaps] = await Promise.all([
     broker.getAccount(), broker.getPositions(), broker.getSnapshots(['SPY']),
@@ -669,13 +670,13 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
 }
 
 /**
- * @description Generates the end-of-day report. Takes state/cycle.lock only while reconciling fills (skipped with a
- *   journal note when another run holds it). Any failure is journaled (report_error), alerted
+ * @description Generates the end-of-day report. Takes the account lock only while reconciling fills (skipped with a
+ *   journal note when another run holds it for too long). Any failure is journaled (report_error), alerted
  *   ("Daily report failed: ...", unless notify is false) and rethrown.
  * @param {Object} [opts]
  * @param {boolean} [opts.notify] Send the phone summary and alerts (false: --no-notify).
  * @param {Object} [opts.dirs] {stateDir, logDir, reportDir}; tests only.
- * @param {Object} [opts.deps] Injection for tests: broker, limits ({limits}), config, notify.
+ * @param {Object} [opts.deps] Injection for tests: broker, limits ({limits}), config, notify, accountLock.
  * @returns {Promise<Object>} {md, lines, notified}
  */
 async function runReport({notify = true, dirs = {}, deps = {}} = {}) {

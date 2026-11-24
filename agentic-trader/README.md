@@ -17,7 +17,8 @@ positions for days to weeks. Claude is called once a week, plus a few capped che
 
 ```
 cli.js monitor
-  1. lock               state/cycle.lock (O_EXCL); one review/monitor run at a time
+  1. (locking)          steps 5-8 and 11-14 hold the account lock (state/cycle.lock, shared by both agents; a run
+                        waits up to 90 s for it); steps 9-10 run without it, the check-in under state/review.lock
   2. risk-limits.json   load; refuse if writable, unknown keys, above hard caps, or live flag set
      sources.json       load; refuse if writable
   3. KILL_SWITCH        if it or KILL_SWITCH_swing exists: stop before any network call
@@ -31,7 +32,7 @@ cli.js monitor
   9. triggers           code-only: -8% from entry, -5% on the day, new EDGAR 8-K/10-Q/10-K, earnings
                         within 2 trading days, review_by reached, entry price reached with fresh news
  10. check-in (maybe)   narrow Claude call about the triggering symbols; its plan changes are validated
- 11. FRESH snapshot     re-read, then
+ 11. FRESH snapshot     kill switch, limits, plan and account re-read (after a check-in also reconcile), then
  12. risk gate          evaluate() in src/risk-gate.js: pure function of (intents, snapshot, frozen limits)
  13. paper broker       submits only gate-approved objects (WeakSet token): limit / day / regular hours
  14. journal            logs/<ET-date>.jsonl
@@ -76,9 +77,15 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
   and `src/limits.js` holds hard caps that override it. The file must be mode 444. That only guards against
   **accidental** writes: the agent runs as the file's owner and could chmod it back. Making the file
   root-owned is a **requirement before live**. `sources.json` has the same protection.
-- Only one run at a time: `state/cycle.lock` is created with O_EXCL. A lock whose pid is alive is never
-  broken; a lock with a dead pid, or with no readable pid and over 15 minutes old, is. If a hung process
-  leaves it, delete `state/cycle.lock` by hand. The daily report flags a held or old lock.
+- Only one run touches the account at a time: `state/cycle.lock` is created with O_EXCL and shared by both
+  agents. It is held for snapshot, reconcile, gate and submit, never during a Claude call; a run waits up to
+  90 s for it, then skips (`skip_locked`). A lock whose pid is alive is never broken; a lock with a dead pid, or
+  with no readable pid and over 15 minutes old, is. A run that holds it for 3 minutes is ended (exit 70,
+  `watchdog_expired`, one alert), which frees it. Alerts raised under the lock are sent once it is released.
+- Only one planning call at a time per agent: `state/review.lock` is held from before a review's or check-in's
+  Claude call until its result is saved. A second review, or a check-in, is skipped (`review_skipped_busy`,
+  `checkin_skipped_busy`). Same dead-process rule; a hung planning process blocks planning (not trading) until it
+  is stopped.
 - `PaperBroker` can make two writes only: `POST /v2/orders` with a gate-approved object, and a PATCH to the
   account configuration that can only tighten it. The trading URL is the constant
   `https://paper-api.alpaca.markets`, and keys starting with `AK` (live) are refused.
@@ -99,6 +106,8 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/review.js`, `src/plan.js`, `src/grounding.js`, `src/universe.js`, `src/features.js` | weekly review, plan validation and storage, source grounding, candidate selection, indicators |
 | `src/ledger.js` | fills to cost basis, realized P&L, loss alerts, cooldowns, high-water mark |
 | `src/cycle.js`, `src/lock.js` | snapshot building and order submission helpers; exclusive lock |
+| `src/account-lock.js`, `src/account-phase.js`, `src/review-lock.js` | the shared account lock; a stretch of work under it; one planning call per agent |
+| `src/watchdog.js`, `src/alert-queue.js` | ends a run that holds the account lock too long; alerts held back until the lock is free |
 | `decision-engine.js`, `data-sources/` | Claude calls (and the offline stub engine); EDGAR, FRED and news clients |
 | `src/spend.js` | Anthropic usage to USD (tokens and web-search fees), monthly cap |
 | `src/report.js`, `src/notify.js` | daily report and phone summary |
@@ -290,7 +299,7 @@ is computed from the cost-basis ledger and the broker's positions and open order
   count toward it, so later buys can hit the cap).
 - **Stops survive holds and trims**: a `hold` with no `exit_plan`, or a `trim`, keeps the previous stop and
   target for that symbol (a trim can also set its own). The report takes `state/cycle.lock` while it reconciles
-  fills; if the lock is held it skips the reconcile (journaled `reconcile_skipped_locked`) and still renders.
+  fills; if the lock stays held for 90 s it skips the reconcile (journaled `reconcile_skipped_locked`) and still renders.
 - **Spend file**: an unreadable `state/anthropic-usage-<YYYY-MM>.json` counts as the cap reached (no Claude
   calls) until you repair it (deleting it resets the month's tally to $0); it is journaled as
   `spend_file_unreadable`.
@@ -299,9 +308,10 @@ is computed from the cost-basis ledger and the broker's positions and open order
   status, check-ins, halts and alerts, spend, and the benchmark against SPY since the first report. Symbols
   whose cost basis is unknown (for example a position that predates the ledger) are flagged; selling them
   realizes no P&L until the basis is known.
-- **PDT note**: Alpaca's paper account API no longer returns `pattern_day_trader` or `daytrade_count`. The
-  guard refuses on an explicit flag, and when the field is absent it proceeds only if `blockSameDaySells` is
-  true, so the agent can never make a day trade.
+- **PDT note**: Alpaca's paper account API no longer returns `pattern_day_trader` or `daytrade_count`, and the
+  flags are account-wide. In paper mode they only warn (`account_guard_warning`, once a day); same-day selling is
+  governed by each agent's `blockSameDaySells`. In any other mode the guard refuses on an explicit flag, and when
+  the field is absent it proceeds only if `blockSameDaySells` is true.
 
 ## App server
 

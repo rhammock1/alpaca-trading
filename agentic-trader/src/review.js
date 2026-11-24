@@ -1,10 +1,16 @@
 /*
  * Weekly review (Sunday): code gathers the data, Claude returns a plan, code validates it and saves it.
- * The review places NO orders. It holds the same state/cycle.lock as the trading cycle so the two never overlap.
+ * The review places NO orders. It holds this agent's review.lock throughout (one planning call at a time) and the account
+ * lock only while it reads the account and while it saves, so trading runs go on during the Claude call.
  *
- * Flow: lock -> limits + sources (hashes journaled) -> kill switch -> credentials -> account (read-only) ->
- * snapshot -> ledger reconcile -> previous plan -> candidates -> news / EDGAR / FRED -> context -> engine.review ->
- * validatePlanOutput -> savePlan (or plan_dry_run) -> report -> phone summary.
+ * Flow: review.lock -> limits + sources (hashes journaled) -> kill switch -> credentials ->
+ *   ACCOUNT LOCK: account (read-only) -> snapshot -> ledger reconcile -> previous plan; lock released ->
+ *   candidates -> news / EDGAR / FRED -> context -> engine.review ->
+ *   ACCOUNT LOCK: kill switch -> limits + sources reloaded -> fresh snapshot -> plan re-read -> validatePlanOutput
+ *   (against what is held now) -> savePlan (or plan_dry_run); lock released ->
+ *   report -> phone summary.
+ * The plan is saved over the plan as it is by then (entry marks made meanwhile are kept, symbols bought meanwhile keep
+ * their stops), and never over a plan that was saved after this review started.
  */
 
 const fs = require('fs');
@@ -12,7 +18,10 @@ const path = require('path');
 const crypto = require('crypto');
 const {loadLimits, SYMBOL_RE} = require('./limits');
 const {loadSources} = require('./sources');
-const {acquireLock} = require('./lock');
+const {accountPhase} = require('./account-phase');
+const {acquireReviewLock} = require('./review-lock');
+const {createAlertQueue} = require('./alert-queue');
+const {reviewedToday} = require('./schedule-window');
 const {Journal, redact, redactClip} = require('./journal');
 const {ownerGuidanceFrom} = require('./guidance');
 const {sendNotification, notifyOnce, alertDaily} = require('./notify');
@@ -383,65 +392,66 @@ function abortReview(ctx, reason, halted, err) {
 }
 
 /**
- * @description Everything after review_start; unexpected throws are caught by reviewUnlocked.
- * @param {Object} r Run state: {dryRun, offline, useLlm, stateDir, logDir, reportDir, deps, now, reviewId, journal,
- *   summary, limits, domains}. `summary` is mutated (mode, counts, cost).
- * @returns {Promise<Object>} summary
+ * @description Loads the limits and sources (or the injected ones).
+ * @param {Object} deps See runWeeklyReview.
+ * @returns {{limits: Object, limitsSha256: string, domains: string[], sourcesSha256: string}} loaded. Throws when invalid.
  */
-async function reviewBody(run) {
-  const {dryRun, offline, useLlm, stateDir, logDir, reportDir, deps, now} = run;
-  const {reviewId, journal, summary, limits, domains} = run;
-  let {mode} = summary;
-  const killSwitchPath = deps.killSwitchPath || getAgent('swing').killSwitchPaths;
-  const killSwitch = activeKillSwitch(killSwitchPath);
-  if(killSwitch) {
-    journal.write('halt', {reason: 'kill switch file present', path: killSwitch});
-    return {...summary, halted: 'kill switch'};
-  }
+function loadLimitsAndSources(deps) {
+  const lim = deps.limits || loadLimits(deps.limitsPath ? {filePath: deps.limitsPath} : undefined);
+  const src = deps.sources || loadSources(deps.sourcesPath ? {filePath: deps.sourcesPath} : undefined);
+  return {limits: lim.limits, limitsSha256: lim.sha256, domains: src.domains, sourcesSha256: src.sha256};
+}
 
-  const config = withDefaults(deps.config || loadAgentConfig());
-  const rawNotify = deps.notify || ((msg, o) => sendNotification(msg, {...o, paths: config.notify.paths}));
-  const notify = (msg, o) => rawNotify(redact(String(msg)), o);
-
-  const anthropicKey = 'anthropicKey' in deps ? deps.anthropicKey : loadAnthropicKeyFromKeychain();
-  if(!anthropicKey && !dryRun) {
-    journal.write('degrade_to_dry_run', {reason: 'Anthropic key not found in Keychain (service anthropic-api-key)'});
-    mode = 'dry-run';
-    summary.mode = mode;
-  }
-  const isDry = mode === 'dry-run';
-  const dataCfg = deps.dataSourceConfig || loadDataSourceConfig();
-  const alertCtx = {stateDir, journal, isDry, notify, now, summary};
-
-  let {broker} = deps;
-  if(!broker) {
-    const creds = offline ? null : loadAlpacaPaperCredentials();
-    if(creds) {
-      broker = new PaperBroker(creds);
-    } else if(offline || isDry) {
-      if(!offline) {
-        journal.write('offline_fallback', {reason: 'Alpaca paper credentials not found; using fixture broker'});
-      }
-      broker = new FixtureBroker();
-    } else {
-      return abortReview(alertCtx, 'Alpaca paper credentials not found', 'no alpaca credentials');
+/**
+ * @description Runs fn under the account lock; a lock that stays held is journaled and alerted as a skip.
+ * @param {Object} run Run state.
+ * @param {string} label Lock label.
+ * @param {Function} fn Called with {waitedMs}.
+ * @returns {Promise<{out: *}|{lockTimeout: Error}>} fn's result, or the timeout
+ */
+async function underLock(run, label, fn) {
+  const {stateDir, journal, alerts, alertCtx, deps} = run;
+  const {isDry} = alertCtx;
+  try {
+    return {out: await accountPhase({label, stateDir, journal, alerts, isDry, opts: deps.accountLock}, fn)};
+  } catch(err) {
+    if(err.code !== 'LOCK_TIMEOUT') {
+      throw err;
     }
+    journal.write('skip_locked', {reason: err.message, holder: err.holder});
+    alertDaily(
+      alertCtx,
+      'skip_locked:review',
+      'Trader: weekly review skipped: another run holds state/cycle.lock. Plan unchanged; rerun it when the lock is free.',
+    );
+    return {lockTimeout: err};
   }
+}
 
+/**
+ * @description First stage, under the account lock: account check, snapshot, reconcile, previous plan.
+ * @param {Object} run Run state.
+ * @returns {Promise<{done: Object}|{snapshot: Object, previousPlan: Object, planReadable: boolean}>} {done: summary} when
+ *   the run ends here. planReadable is false when plan.json exists but can't be read.
+ */
+async function accountStage(run) {
+  const {stateDir, logDir, journal, limits, alertCtx, broker, killSwitchPath, notify} = run;
+  const {isDry} = alertCtx;
   let accountGuard;
   try {
     const res = await enforceAccountConfig(broker, {readOnly: true});
     accountGuard = {reasons: res.reasons};
     journal.write('account_config', {ok: res.ok, reasons: res.reasons});
   } catch(err) {
-    return abortReview(alertCtx, 'account configuration check failed', 'account config check failed', err);
+    return {done: abortReview(alertCtx, 'account configuration check failed', 'account config check failed', err)};
   }
 
   let snapshot;
   try {
-    snapshot = await buildSnapshot(broker, limits, {symbols: [], accountGuard, journal, stateDir, logDir});
+    const opts = {symbols: [], accountGuard, journal, stateDir, logDir, killSwitchPath};
+    snapshot = await buildSnapshot(broker, limits, opts);
   } catch(err) {
-    return abortReview(alertCtx, 'snapshot failed', 'snapshot failed', err);
+    return {done: abortReview(alertCtx, 'snapshot failed', 'snapshot failed', err)};
   }
   journal.write('account_snapshot', {
     accountOk: snapshot.accountGuard.ok,
@@ -464,13 +474,190 @@ async function reviewBody(run) {
     snapshot.sleeve = snapshotSleeve(stateDir, snapshot.positions, snapshot.openOrders);
   }
 
-  let previousPlan = null;
   try {
-    previousPlan = loadPlan(stateDir);
+    return {snapshot, previousPlan: loadPlan(stateDir), planReadable: true};
   } catch(err) {
     journal.write('plan_unreadable', {error: err.message});
     notify('Trader: plan.json unreadable; weekly review is replacing it', {title: 'Trader', thread: 'review'});
+    return {snapshot, previousPlan: null, planReadable: false};
   }
+}
+
+/**
+ * @description The plan a review's result is saved over, re-read when saving, and whether it is newer than the review.
+ * @param {Object} run Run state (startedAt).
+ * @param {Object} first From accountStage.
+ * @returns {{plan: (Object|null), newer: boolean}} plan to carry entries forward from. Unreadable now: the plan as it was.
+ */
+function planToReplace({stateDir, journal, startedAt}, {previousPlan, planReadable}) {
+  let plan;
+  try {
+    plan = loadPlan(stateDir);
+  } catch(err) {
+    if(planReadable) {
+      journal.write('plan_unreadable', {error: err.message});
+    }
+    return {plan: previousPlan, newer: false};
+  }
+  const other = plan !== null && plan.reviewId !== (previousPlan && previousPlan.reviewId);
+  return {plan, newer: other && !(Date.parse(plan.createdAt) < startedAt)};
+}
+
+/**
+ * @description Last stage, under the account lock: everything the save depends on is read again, then Claude's output is
+ *   validated and saved.
+ * @param {Object} run Run state.
+ * @param {Object} p {first, context, decision, names} (names: symbol -> asset name).
+ * @param {{waitedMs: number}} lockInfo From the lock.
+ * @returns {Promise<Object>} {keep: {event, reason, halted?}} when the plan stays as it is, else
+ *   {result, planStatus, saveError, saved, heldSymbols}
+ */
+async function saveStage(run, {first, context, decision, names}, {waitedMs}) {
+  const {stateDir, logDir, deps, now, journal, summary, broker, alertCtx, killSwitchPath, notify, reviewId} = run;
+  const {isDry} = alertCtx;
+  const keep = (reason, halted) => ({keep: {event: 'review_not_saved', reason, ...halted ? {halted} : {}}});
+  const killSwitch = activeKillSwitch(killSwitchPath);
+  if(killSwitch) {
+    journal.write('halt', {reason: 'kill switch appeared during the model call', path: killSwitch});
+    return keep('kill switch on', 'kill switch');
+  }
+  let loaded;
+  try {
+    loaded = loadLimitsAndSources(deps);
+  } catch(err) {
+    const why = `risk limits or sources failed to load: ${redactClip(err.message, 100)}`;
+    return keep(why, 'limits or sources unreadable');
+  }
+  const {limits, domains, limitsSha256, sourcesSha256} = loaded;
+  journal.write('account_lock_reacquired', {waitedMs, limitsSha256, sourcesSha256});
+  let snapshot;
+  try {
+    const opts = {symbols: [], accountGuard: {reasons: []}, journal, stateDir, logDir, killSwitchPath};
+    // Only positions are used, and nothing is traded: a daily loss halt is left for the monitor to write and announce.
+    snapshot = await buildSnapshot(broker, limits, {...opts, persistHalt: false});
+  } catch(err) {
+    return keep(`snapshot after the model call failed: ${redactClip(err.message, 100)}`, 'snapshot failed');
+  }
+  const replaced = planToReplace(run, first);
+  if(replaced.newer) {
+    return keep('a newer plan was saved during the review');
+  }
+  const heldSymbols = snapshot.positions.map(p => p.symbol);
+  const held = new Set(heldSymbols);
+  const assetNames = new Map(names);
+  for(const [symbol, asset] of Object.entries(snapshot.assets)) {
+    if(!assetNames.has(symbol)) {
+      assetNames.set(symbol, asset.name);
+    }
+  }
+  const result = validatePlanOutput(decision.output, {
+    contextIds: new Set(context.sourceIds),
+    retrievedUrls: new Set(decision.retrievedUrls || []),
+    domains,
+    limits,
+    today: context.today,
+    heldSymbols: held,
+    assetNames,
+    reviewId,
+    origin: 'review',
+    now: now().toISOString(),
+  });
+  const malformed = result.rejected.find(r => r.action === null);
+  if(malformed) {
+    const reason = `malformed model output: ${malformed.reasons.join('; ')}`;
+    return {keep: {event: 'review_malformed_output', reason}};
+  }
+  summary.accepted = result.accepted.length;
+  summary.rejected = result.rejected.length;
+  for(const e of result.accepted) {
+    journal.write('plan_accepted', {entry: e});
+  }
+  for(const r of result.rejected) {
+    journal.write('plan_rejected', {action: r.action, reasons: r.reasons});
+  }
+  if(isDry) {
+    journal.write('plan_dry_run', {accepted: result.accepted.length});
+    return {result, planStatus: 'not saved (dry run)', saveError: null};
+  }
+  try {
+    const saved = savePlan({
+      reviewId,
+      createdAt: now().toISOString(),
+      entries: result.accepted,
+      marketView: result.marketView,
+      notes: result.notes,
+      researchNext: result.researchNext,
+    }, stateDir, {heldSymbols: held, previousPlan: replaced.plan});
+    journal.write('plan_saved', {entries: saved.entries.length});
+    alertUnprotected({stateDir, journal, isDry, notify}, saved, heldSymbols, etDate(now()));
+    return {result, planStatus: `saved (${saved.entries.length} entries)`, saveError: null};
+  } catch(err) {
+    const saveError = redactClip(err.message, 150);
+    journal.write('plan_save_failed', {error: saveError});
+    return {result, planStatus: `SAVE FAILED: ${saveError}`, saveError};
+  }
+}
+
+/**
+ * @description Everything after review_start; unexpected throws are caught by reviewUnlocked.
+ * @param {Object} run Run state: {dryRun, offline, useLlm, stateDir, logDir, reportDir, deps, now, reviewId, journal,
+ *   summary, limits, domains, startedAt}. `summary` is mutated (mode, counts, cost).
+ * @returns {Promise<Object>} summary
+ */
+async function reviewBody(run) {
+  const {dryRun, offline, useLlm, stateDir, reportDir, deps, now} = run;
+  const {reviewId, journal, summary, limits, domains} = run;
+  let {mode} = summary;
+  const killSwitchPath = deps.killSwitchPath || getAgent('swing').killSwitchPaths;
+  run.killSwitchPath = killSwitchPath;
+  const killSwitch = activeKillSwitch(killSwitchPath);
+  if(killSwitch) {
+    journal.write('halt', {reason: 'kill switch file present', path: killSwitch});
+    return {...summary, halted: 'kill switch'};
+  }
+
+  const config = withDefaults(deps.config || loadAgentConfig());
+  const rawNotify = deps.notify || ((msg, o) => sendNotification(msg, {...o, paths: config.notify.paths}));
+  run.alerts = createAlertQueue((msg, o) => rawNotify(redact(String(msg)), o), journal);
+  const {notify} = run.alerts;
+  run.notify = notify;
+
+  const anthropicKey = 'anthropicKey' in deps ? deps.anthropicKey : loadAnthropicKeyFromKeychain();
+  if(!anthropicKey && !dryRun) {
+    journal.write('degrade_to_dry_run', {reason: 'Anthropic key not found in Keychain (service anthropic-api-key)'});
+    mode = 'dry-run';
+    summary.mode = mode;
+  }
+  const isDry = mode === 'dry-run';
+  const dataCfg = deps.dataSourceConfig || loadDataSourceConfig();
+  const alertCtx = {stateDir, journal, isDry, notify, now, summary};
+  run.alertCtx = alertCtx;
+
+  let {broker} = deps;
+  if(!broker) {
+    const creds = offline ? null : loadAlpacaPaperCredentials();
+    if(creds) {
+      broker = new PaperBroker(creds);
+    } else if(offline || isDry) {
+      if(!offline) {
+        journal.write('offline_fallback', {reason: 'Alpaca paper credentials not found; using fixture broker'});
+      }
+      broker = new FixtureBroker();
+    } else {
+      return abortReview(alertCtx, 'Alpaca paper credentials not found', 'no alpaca credentials');
+    }
+  }
+  run.broker = broker;
+
+  const locked = await underLock(run, 'swing weekly review', () => accountStage(run));
+  if(locked.lockTimeout) {
+    return {reviewId: null, accepted: 0, rejected: 0, costUsd: 0, halted: 'locked'};
+  }
+  const first = locked.out;
+  if(first.done) {
+    return first.done;
+  }
+  const {snapshot, previousPlan} = first;
 
   const positions = positionRows(snapshot.positions);
   const heldSymbols = positions.map(p => p.symbol);
@@ -621,14 +808,15 @@ async function reviewBody(run) {
   fs.mkdirSync(reportDir, {recursive: true});
   const reportPath = path.join(reportDir, reportName);
 
-  const keepPlan = (event, reason) => {
+  const keepPlan = (event, reason, halted) => {
     journal.write(event, {error: reason, skipped: decision.skipped});
     const empty = {accepted: [], rejected: [], researchNext: [], notes: '', marketView: ''};
     fs.writeFileSync(reportPath, renderReport({...reportBase, error: reason, result: empty, planStatus: `unchanged (${reason})`}));
     notify(`Weekly review failed: ${redactClip(reason, 150)}. Plan unchanged.\n`
       + `$${summary.costUsd.toFixed(2)} spent.\nSee reports/${reportName}`, {title: 'Trader review', thread: 'review'});
-    journal.write('review_end', {...summary, error: reason});
-    return {...summary, error: reason, reportPath};
+    const out = {...summary, error: reason, ...halted ? {halted} : {}};
+    journal.write('review_end', out);
+    return {...out, reportPath};
   };
   if(!decision.output) {
     return keepPlan('review_no_output', String(decision.error || 'no model output'));
@@ -638,56 +826,18 @@ async function reviewBody(run) {
   const known = new Set(candidates.map(c => c.symbol));
   const toLookUp = proposedSymbols(decision.output).filter(s => !known.has(s) && !isDenied({symbol: s}, limits))
     .slice(0, MAX_NAME_LOOKUPS);
-  const assetNames = new Map([...candidateNames, ...await lookupNames(broker, toLookUp, limits)]);
-  const result = validatePlanOutput(decision.output, {
-    contextIds: new Set(context.sourceIds),
-    retrievedUrls: new Set(decision.retrievedUrls || []),
-    domains,
-    limits,
-    today,
-    heldSymbols: held,
-    assetNames,
-    reviewId,
-    origin: 'review',
-    now: now().toISOString(),
-  });
-  const malformed = result.rejected.find(r => r.action === null);
-  if(malformed) {
-    return keepPlan('review_malformed_output', `malformed model output: ${malformed.reasons.join('; ')}`);
+  const names = new Map([...candidateNames, ...await lookupNames(broker, toLookUp, limits)]);
+  const p = {first, context, decision, names};
+  const saving = await underLock(run, 'swing weekly review (save)', info => saveStage(run, p, info));
+  if(saving.lockTimeout) {
+    return keepPlan('review_not_saved', saving.lockTimeout.message, 'locked');
   }
-  summary.accepted = result.accepted.length;
-  summary.rejected = result.rejected.length;
-  for(const e of result.accepted) {
-    journal.write('plan_accepted', {entry: e});
+  if(saving.out.keep) {
+    const {event, reason, halted} = saving.out.keep;
+    return event === 'review_malformed_output' ? keepPlan('review_malformed_output', reason)
+      : keepPlan('review_not_saved', reason, halted);
   }
-  for(const r of result.rejected) {
-    journal.write('plan_rejected', {action: r.action, reasons: r.reasons});
-  }
-
-  let planStatus;
-  let saveError = null;
-  if(isDry) {
-    journal.write('plan_dry_run', {accepted: result.accepted.length});
-    planStatus = 'not saved (dry run)';
-  } else {
-    try {
-      const saved = savePlan({
-        reviewId,
-        createdAt: now().toISOString(),
-        entries: result.accepted,
-        marketView: result.marketView,
-        notes: result.notes,
-        researchNext: result.researchNext,
-      }, stateDir, {heldSymbols: held, previousPlan});
-      journal.write('plan_saved', {entries: saved.entries.length});
-      planStatus = `saved (${saved.entries.length} entries)`;
-      alertUnprotected({stateDir, journal, isDry, notify}, saved, heldSymbols, etDate(now()));
-    } catch(err) {
-      saveError = redactClip(err.message, 150);
-      journal.write('plan_save_failed', {error: saveError});
-      planStatus = `SAVE FAILED: ${saveError}`;
-    }
-  }
+  const {result, planStatus, saveError} = saving.out;
 
   fs.writeFileSync(reportPath, renderReport({...reportBase, result, planStatus}));
   const buys = result.accepted.filter(e => e.action === 'buy' || e.action === 'add').length;
@@ -707,7 +857,7 @@ async function reviewBody(run) {
 }
 
 /**
- * @description The review body; only called while holding the lock.
+ * @description The review itself; only called while holding review.lock.
  * @param {Object} opts {dryRun, offline, useLlm}
  * @param {Object} dirs {stateDir, logDir, reportDir}
  * @param {Object} deps See runWeeklyReview.
@@ -715,16 +865,15 @@ async function reviewBody(run) {
  */
 async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, reportDir}, deps) {
   const now = deps.now || (() => new Date());
+  const startedAt = now().getTime();
   const reviewId = newReviewId(now());
   const journal = new Journal({cycleId: reviewId, dir: logDir});
   const mode = dryRun ? 'dry-run' : 'paper';
   const summary = {reviewId, mode, accepted: 0, rejected: 0, costUsd: 0};
 
-  let lim;
-  let src;
+  let loaded;
   try {
-    lim = deps.limits || loadLimits(deps.limitsPath ? {filePath: deps.limitsPath} : undefined);
-    src = deps.sources || loadSources(deps.sourcesPath ? {filePath: deps.sourcesPath} : undefined);
+    loaded = loadLimitsAndSources(deps);
   } catch(err) {
     journal.write('review_start', {mode, offline, useLlm});
     const ctx = {stateDir, journal, isDry: dryRun, notify: fallbackNotify(deps), now, summary};
@@ -732,13 +881,12 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
     journal.write('review_end', out);
     return out;
   }
-  const {limits, sha256: limitsSha256} = lim;
-  const {domains, sha256: sourcesSha256} = src;
+  const {limits, limitsSha256, domains, sourcesSha256} = loaded;
   journal.write('review_start', {mode, limitsSha256, sourcesSha256, offline, useLlm});
 
   try {
     const run = {dryRun, offline, useLlm, stateDir, logDir, reportDir, deps, now, reviewId, journal, summary};
-    return await reviewBody({...run, limits, domains});
+    return await reviewBody({...run, limits, domains, startedAt});
   } catch(err) {
     const message = redactClip(err && err.message ? err.message : err, 150);
     journal.write('review_error', {error: message});
@@ -754,36 +902,45 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
 }
 
 /**
- * @description Runs the weekly review. Places no orders.
+ * @description Runs the weekly review. Places no orders. Skipped (journaled, alerted once a day) while another planning
+ *   call of this agent is running.
  * @param {Object} [opts] Options.
  * @param {boolean} [opts.dryRun] Do everything except write plan.json.
  * @param {boolean} [opts.offline] Fixture broker, no EDGAR/FRED network. Without dryRun it is refused against the
  *   real state directory (a fixture plan must never drive the real monitor).
  * @param {boolean} [opts.useLlm] In dry-run/offline, call Claude instead of the stub (when the key exists).
+ * @param {boolean} [opts.scheduled] A launchd run: does nothing if a plan has been saved today by the time it has
+ *   review.lock (the schedule gate in cli.js ran before that).
  * @param {Object} [opts.dirs] {stateDir, logDir, reportDir}; tests only.
  * @param {Object} [opts.deps] Injection for tests: broker, engine, edgar, fetchImpl, now, notify, anthropicKey,
- *   dataSourceConfig, limits ({limits, sha256}), sources ({domains, sha256}), config, killSwitchPath (one path or a list).
+ *   dataSourceConfig, limits ({limits, sha256}), sources ({domains, sha256}), config, killSwitchPath (one path or a list),
+ *   accountLock ({waitMs, now, sleep, watchdogMs, exit}).
  * @returns {Promise<{reviewId: string|null, accepted: number, rejected: number, costUsd: number, halted?: string}>}
  */
-async function runWeeklyReview({dryRun = false, offline = false, useLlm = false, dirs = {}, deps = {}} = {}) {
+async function runWeeklyReview(opts = {}) {
+  const {dryRun = false, offline = false, useLlm = false, scheduled = false, dirs = {}, deps = {}} = opts;
   const {stateDir = STATE_DIR, logDir = LOG_DIR, reportDir = REPORT_DIR} = dirs;
   if(offline && !dryRun && path.resolve(stateDir) === path.resolve(STATE_DIR)) {
     throw new Error('--offline review requires --dry-run (a fixture plan must not replace the real plan)');
   }
-  const lock = acquireLock(path.join(stateDir, 'cycle.lock'));
+  const skipped = {reviewId: null, accepted: 0, rejected: 0, costUsd: 0};
+  const lockJournal = new Journal({cycleId: 'review-locked', dir: logDir});
+  const lock = acquireReviewLock(stateDir, 'weekly review', lockJournal);
   if(!lock.acquired) {
-    const journal = new Journal({cycleId: 'review-locked', dir: logDir});
-    journal.write('skip_locked', {reason: 'another run holds the lock', holder: lock.holder});
+    const {pid, label, startedAt} = lock.holder || {};
+    lockJournal.write('review_skipped_busy', {reason: 'another planning call is running', holder: {pid, label, startedAt}});
     alertDaily(
-      {stateDir, journal, isDry: dryRun, notify: fallbackNotify(deps), now: deps.now},
-      'skip_locked:review',
-      'Trader: weekly review skipped: another run holds state/cycle.lock. Plan unchanged; rerun it when the lock is free.',
+      {stateDir, journal: lockJournal, isDry: dryRun, notify: fallbackNotify(deps), now: deps.now},
+      'review_busy',
+      'Trader: weekly review skipped: another planning call (review or check-in) holds state/review.lock. Plan '
+        + 'unchanged; rerun it when that has finished.',
     );
-    return {reviewId: null, accepted: 0, rejected: 0, costUsd: 0, halted: 'locked'};
+    return {...skipped, halted: 'locked'};
   }
   try {
-    if(lock.staleRemoved) {
-      new Journal({cycleId: 'lock', dir: logDir}).write('stale_lock_removed', {holder: lock.staleRemoved});
+    if(scheduled && reviewedToday(deps.now ? deps.now() : new Date(), stateDir)) {
+      lockJournal.write('review_skipped_schedule', {reason: 'already_done'});
+      return {...skipped, halted: 'already reviewed today'};
     }
     return await reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, reportDir}, deps);
   } finally {
@@ -791,4 +948,13 @@ async function runWeeklyReview({dryRun = false, offline = false, useLlm = false,
   }
 }
 
-module.exports = {runWeeklyReview, collectIds, gatherNews, lookupNames, positionRows, alertUnprotected, fallbackNotify};
+module.exports = {
+  runWeeklyReview,
+  collectIds,
+  gatherNews,
+  lookupNames,
+  positionRows,
+  alertUnprotected,
+  fallbackNotify,
+  loadLimitsAndSources,
+};
