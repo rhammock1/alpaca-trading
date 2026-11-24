@@ -502,6 +502,11 @@ const EVENT_TEXT = Object.freeze({
     title: `Late fill already adjusted · ${sym(r)}`,
     body: 'An adjustment stands for it; not counted again',
   }),
+  adjustment_mismatch: r => ({
+    kind: 'alert',
+    title: `Adjustment ignored for its order · ${sym(r)}`,
+    body: 'It names an order of another symbol or side',
+  }),
   fills_missing: r => ({
     kind: 'alert',
     title: r.symbol ? `Fills missing · ${sym(r)}` : 'Fills missing',

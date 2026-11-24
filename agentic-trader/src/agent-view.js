@@ -25,9 +25,10 @@
  * That lasts until the ledger covers it, however long: such orders are kept in the cache, and an adjustment that names the
  * order (orderId) covers it too.
  *
- * state/order-agent.json: {[order id]: 'swing'|'day'|'none'} plus reserved keys: lastSyncAt (last successful sync), ledger
- * (fingerprint of the ledger then), heldBack, laggingOrders and dropped (held-back fills the owner dropped). A ledger that lost or changed lines since, or is missing, and a
- * cache that cannot be read, make sync read every fill since the sleeve started.
+ * state/order-agent.json: {[order id]: 'swing'|'day'|'none'} plus reserved keys: lastSyncAt (last successful sync),
+ * ledger (fingerprint of the ledger then), heldBack, laggingOrders, dropped (held-back fills the owner dropped) and
+ * oldCursor (where reading old history goes on). A ledger that lost or changed lines since, or is missing, and a cache
+ * that cannot be read, make sync read every fill since the sleeve started.
  */
 
 const fs = require('fs');
@@ -44,7 +45,7 @@ const {
 
 const CACHE_FILE = 'order-agent.json';
 // Reserved keys in the cache file, beside the order ids (which are UUIDs).
-const RESERVED_KEYS = new Set(['lastSyncAt', 'ledger', 'heldBack', 'laggingOrders', 'dropped']);
+const RESERVED_KEYS = new Set(['lastSyncAt', 'ledger', 'heldBack', 'laggingOrders', 'dropped', 'oldCursor']);
 const OWNERS = new Set(['swing', 'day', 'none']);
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LOOKBACK_DAYS = 5;
@@ -70,6 +71,7 @@ const AVG_COST_TOLERANCE = 1e-6;
 // What is kept of an order whose fills have not all reached the ledger.
 const ORDER_FIELDS = ['id', 'client_order_id', 'side', 'symbol', 'qty', 'filled_qty', 'status', 'submitted_at'];
 const TERMINAL_ORDER_STATUSES = new Set(['filled', 'canceled', 'expired', 'rejected', 'replaced']);
+const NO_CURSOR = Object.freeze({fills: null, orders: null});
 const NO_JOURNAL = Object.freeze({write() {}});
 
 /**
@@ -264,21 +266,50 @@ async function readWindows(read, sinceMs, nowMs, untilMs = null) {
 }
 
 /**
- * @description Merges overlapping stretches of time.
+ * @description Splits a stretch of time into windows that overlap by WINDOW_OVERLAP_MS.
+ * @param {number} start Start in ms.
+ * @param {number} end End in ms.
+ * @returns {number[][]} [start, end] in ms, none longer than WINDOW_MS
+ */
+function splitRange(start, end) {
+  const out = [];
+  for(let from = start; from < end; from += WINDOW_MS - WINDOW_OVERLAP_MS) {
+    out.push([from, Math.min(from + WINDOW_MS, end)]);
+  }
+  return out;
+}
+
+/**
+ * @description Merges overlapping stretches of time, as long as the result is no longer than WINDOW_MS. Every stretch
+ *   given (if no longer than that) lies wholly within one of the results.
  * @param {number[][]} ranges [start, end] in ms.
- * @returns {number[][]} at most MAX_OLD_RANGES, oldest first
+ * @returns {number[][]} oldest first
  */
 function mergeRanges(ranges) {
   const out = [];
-  for(const [start, end] of [...ranges].sort((a, b) => a[0] - b[0])) {
+  for(const [start, end] of [...ranges].sort((x, y) => x[0] - y[0] || x[1] - y[1])) {
     const last = out[out.length - 1];
-    if(last && start <= last[1]) {
-      last[1] = Math.max(last[1], end);
+    const merged = last ? Math.max(last[1], end) : null;
+    if(last && start <= last[1] && merged - last[0] <= WINDOW_MS) {
+      last[1] = merged;
     } else {
       out.push([start, end]);
     }
   }
-  return out.slice(0, MAX_OLD_RANGES);
+  return out;
+}
+
+/**
+ * @description The stretches to read now: at most MAX_OLD_RANGES, starting after the one read last and going round.
+ * @param {number[][]} ranges [start, end] in ms.
+ * @param {number|null} cursor Start of the stretch read last.
+ * @returns {number[][]} stretches
+ */
+function takeTurns(ranges, cursor) {
+  const all = mergeRanges(ranges);
+  const later = cursor === null ? -1 : all.findIndex(r => r[0] > cursor);
+  const first = Math.max(later, 0);
+  return [...all.slice(first), ...all.slice(0, first)].slice(0, MAX_OLD_RANGES);
 }
 
 /**
@@ -473,10 +504,11 @@ const notBefore = floor => f => f.at === null || f.at >= BigInt(floor.getTime())
  * @param {Object} journal Journal.
  * @returns {Object} cache {answers (Map of order id -> owner), lastSyncMs (null when unknown), ledger (its fingerprint then,
  *   or null), heldBack ({row, isConflict, isNotOurs}), laggingOrders (Alpaca orders, the fields of ORDER_FIELDS),
- *   dropped ({key, reason, at})}
+ *   dropped ({key, reason, at}), oldCursor ({fills, orders}: start in ms of the old stretch read last, or null)}
  */
 function readCache(stateDir, journal) {
   const empty = {answers: new Map(), lastSyncMs: null, ledger: null, heldBack: [], laggingOrders: [], dropped: []};
+  empty.oldCursor = {...NO_CURSOR};
   let text;
   try {
     text = fs.readFileSync(path.join(stateDir, CACHE_FILE), 'utf8');
@@ -495,7 +527,7 @@ function readCache(stateDir, journal) {
     };
     const raw = JSON.parse(text);
     check(isObject(raw), 'not an object');
-    const {lastSyncAt, ledger = null, heldBack = [], laggingOrders = [], dropped = []} = raw;
+    const {lastSyncAt, ledger = null, heldBack = [], laggingOrders = [], dropped = [], oldCursor = NO_CURSOR} = raw;
     const answers = new Map(Object.entries(raw).filter(([k]) => !RESERVED_KEYS.has(k)));
     check([...answers.values()].every(v => OWNERS.has(v)), 'unknown agent');
     check(ledger === null || (isObject(ledger) && Number.isInteger(ledger.lines) && ledger.lines >= 0
@@ -508,8 +540,11 @@ function readCache(stateDir, journal) {
       'malformed lagging orders',
     );
     check(Array.isArray(dropped) && dropped.every(d => isObject(d) && isText(d.key)), 'malformed dropped fills');
+    const isCursor = v => v === null || Number.isFinite(v);
+    check(isObject(oldCursor) && isCursor(oldCursor.fills) && isCursor(oldCursor.orders), 'malformed cursor');
     const rows = heldBack.map(h => ({row: h.row, isConflict: h.isConflict === true, isNotOurs: h.isNotOurs === true}));
-    return {answers, lastSyncMs, ledger, heldBack: rows, laggingOrders, dropped};
+    const {fills, orders} = oldCursor;
+    return {answers, lastSyncMs, ledger, heldBack: rows, laggingOrders, dropped, oldCursor: {fills, orders}};
   } catch(err) {
     journal.write('order_agent_cache_unreadable', {error: clip(err.message)});
     return empty;
@@ -521,7 +556,7 @@ function readCache(stateDir, journal) {
  * @param {string} stateDir State directory.
  * @param {Object} cache As readCache returns it.
  */
-function writeCache(stateDir, {answers, lastSyncMs, ledger, heldBack, laggingOrders, dropped}) {
+function writeCache(stateDir, {answers, lastSyncMs, ledger, heldBack, laggingOrders, dropped, oldCursor}) {
   const out = Object.fromEntries(answers);
   if(lastSyncMs !== null) {
     out.lastSyncAt = new Date(lastSyncMs).toISOString();
@@ -529,7 +564,7 @@ function writeCache(stateDir, {answers, lastSyncMs, ledger, heldBack, laggingOrd
   if(ledger !== null) {
     out.ledger = ledger;
   }
-  Object.assign(out, {heldBack, laggingOrders, dropped});
+  Object.assign(out, {heldBack, laggingOrders, dropped, oldCursor});
   fs.mkdirSync(stateDir, {recursive: true});
   writeFileAtomic(path.join(stateDir, CACHE_FILE), `${JSON.stringify(out)}\n`);
 }
@@ -636,6 +671,7 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     }
     unanswered.delete(o.client_order_id);
     const isFinal = TERMINAL_ORDER_STATUSES.has(o.status);
+    const filled = unitsOrNull(o.filled_qty);
     const known = orders.get(o.id);
     if(known && known.isFinal && !isFinal) {
       return; // an older answer, read later
@@ -644,7 +680,8 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
       side: o.side === 'buy' ? 'buy' : 'sell',
       symbol: isSymbol(o.symbol) ? o.symbol : null,
       qty: unitsOrNull(o.qty),
-      filled: unitsOrNull(o.filled_qty),
+      // A rejected order never traded; an unreadable filled quantity there is none.
+      filled: filled === null && o.status === 'rejected' ? 0n : filled,
       isFinal,
       submittedAt: Date.parse(o.submitted_at),
       raw: Object.fromEntries(ORDER_FIELDS.map(k => [k, o[k]])),
@@ -698,20 +735,35 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
   const isOld = (o, floor) => o.isFinal && o.submittedAt < floor.getTime();
 
   /**
-   * @description Units per order id that a ledger has: its fills, and adjustments that name the order, by side.
+   * @description What a ledger has per order id: its fills, and the adjustments that name the order.
    * @param {Object[]} lines Ledger lines.
-   * @returns {Map<string, {fills: bigint, buy: bigint, sell: bigint, isAdjusted: boolean}>} units; buy and sell are the
-   *   adjustments'
+   * @returns {Map<string, {fills: bigint, adjustments: Object[]}>} units of fills, and adjustment lines
    */
   const unitsByOrder = (lines) => {
     const out = new Map();
     lines.filter(l => l.orderId).forEach((l) => {
-      const sum = out.get(l.orderId) || {fills: 0n, buy: 0n, sell: 0n, isAdjusted: false};
-      const key = l.type === 'fill' ? 'fills' : l.side;
-      out.set(l.orderId, {...sum, [key]: sum[key] + parseQty(l.qty), isAdjusted: sum.isAdjusted || l.type !== 'fill'});
+      const sum = out.get(l.orderId) || {fills: 0n, adjustments: []};
+      out.set(l.orderId, l.type === 'fill'
+        ? {...sum, fills: sum.fills + parseQty(l.qty)} : {...sum, adjustments: [...sum.adjustments, l]});
     });
     return out;
   };
+
+  /**
+   * @description True when an adjustment can be about an order: the same side, and the same symbol if the order's is known.
+   * @param {Object} o Tracked order, or a fill of one.
+   * @returns {Function} filter for adjustment lines
+   */
+  const isAbout = o => l => l.side === o.side && (o.symbol === null || l.symbol === o.symbol);
+
+  /**
+   * @description Adjustments in a ledger that name an order and are about it.
+   * @param {string} id Order id.
+   * @param {Object} o Tracked order, or a fill of one.
+   * @param {Map<string, Object>} applied From unitsByOrder.
+   * @returns {Object[]} adjustment lines
+   */
+  const adjustmentsOf = (id, o, applied) => (applied.has(id) ? applied.get(id).adjustments.filter(isAbout(o)) : []);
 
   /**
    * @description Units of one of this agent's orders that a ledger has.
@@ -720,14 +772,12 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
    * @param {Map<string, Object>} applied From unitsByOrder.
    * @returns {bigint} units
    */
-  const appliedUnits = (id, o, applied) => {
-    const sum = applied.get(id);
-    return sum ? sum.fills + sum[o.side] : 0n;
-  };
+  const appliedUnits = (id, o, applied) => adjustmentsOf(id, o, applied)
+    .reduce((sum, l) => sum + parseQty(l.qty), applied.has(id) ? applied.get(id).fills : 0n);
 
   /**
-   * @description Units one of this agent's orders has filled that a ledger does not have. An adjustment settles an order
-   *   whose filled quantity cannot be read.
+   * @description Units one of this agent's orders has filled that a ledger does not have. An adjustment about it settles a
+   *   finished order whose filled quantity cannot be read.
    * @param {string} id Order id.
    * @param {Object} o Tracked order.
    * @param {Map<string, Object>} applied From unitsByOrder.
@@ -735,7 +785,7 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
    */
   const lateUnits = (id, o, applied) => {
     if(o.filled === null) {
-      return o.isFinal && applied.has(id) && applied.get(id).isAdjusted ? 0n : null;
+      return o.isFinal && adjustmentsOf(id, o, applied).length ? 0n : null;
     }
     const left = o.filled - appliedUnits(id, o, applied);
     return left > 0n ? left : 0n;
@@ -749,20 +799,24 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
   const currentOrders = floor => [...orders].filter(([, o]) => !isOld(o, floor));
 
   /**
-   * @description Reads stretches of history that the routine lookback does not reach. One that cannot be read is left out.
+   * @description Reads stretches of history that the routine lookback does not reach, in turn when there are too many for
+   *   one sync. One that cannot be read is left out.
    * @param {Function} read Called with (after, until).
    * @param {number[][]} ranges [start, end] in ms.
    * @param {number} nowMs Clock reading.
+   * @param {Object} cursor Cursor to start from and to move: {[kind]: ms or null}.
+   * @param {string} kind 'fills' or 'orders'.
    * @returns {Promise<Object[]>} {start, end, rows} per stretch that was read whole
    */
-  const readOld = async (read, ranges, nowMs) => {
+  const readOld = async (read, ranges, nowMs, cursor, kind) => {
     const out = [];
-    for(const [start, end] of mergeRanges(ranges)) {
+    for(const [start, end] of takeTurns(ranges, cursor[kind])) {
+      cursor[kind] = start;
       try {
         // eslint-disable-next-line no-await-in-loop
         out.push({start, end, rows: await readWindows(read, start, nowMs, end)});
       } catch(err) {
-        // Nothing depends on it: what it would have settled stays reserved, and the next sync tries again.
+        // Nothing depends on it: what it would have settled stays reserved, and a later sync tries again.
         journal.write('history_unread', {from: new Date(start).toISOString(), error: clip(String(err && err.message))});
       }
     }
@@ -841,10 +895,14 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     const latest = await readWindows(readFills, sinceMs, startedMs);
     // A late activity carries the time of its fill, so orders that still lag are looked for where they were filled.
     const before = unitsByOrder(lines);
+    const {oldCursor} = cache;
+    // An order with no readable time counts as old: its fills could be anywhere.
     const lagged = currentOrders(floor)
-      .filter(([id, o]) => lateUnits(id, o, before) !== 0n && o.submittedAt < sinceMs)
-      .map(([, o]) => [o.submittedAt - 1, Math.min(o.submittedAt + ORDER_LIFE_MS, sinceMs + 1)]);
-    const earlier = (await readOld(readFills, lagged, startedMs)).flatMap(r => r.rows);
+      .filter(([id, o]) => lateUnits(id, o, before) !== 0n && !(o.submittedAt >= sinceMs))
+      .flatMap(([, o]) => (Number.isNaN(o.submittedAt) ? splitRange(floor.getTime() - 1, sinceMs + 1)
+        : [[o.submittedAt - 1, Math.min(o.submittedAt + ORDER_LIFE_MS, sinceMs + 1)]]));
+    const earlier = (await readOld(readFills, lagged, startedMs, oldCursor, 'fills')).flatMap(r => r.rows);
+    save();
     const isWanted = f => notBefore(floor)(f) && !dropped.has(activityKey(f));
     const recent = parseActivities(latest.concat(earlier)).filter(isWanted);
     // What Alpaca says now replaces what it said when the fill was held back.
@@ -877,22 +935,31 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     });
     const fills = [...recent, ...kept].sort(compareActivities);
 
-    // A fill whose order cannot be found is not ours once the orders around it have been read and ours are not among them.
+    // A fill whose order cannot be found is not ours once the orders around it have been read and ours are not among
+    // them. The list must prove itself: every order in it is usable, and the orders of the fills in the ledger are there.
     const cleared = new Set(cache.heldBack.filter(h => h.isNotOurs).map(h => fillText(parseActivity(h.row))));
     const isOpenQuestion = f => f.orderId !== null && !attribution.answers.has(f.orderId);
     const atMs = f => Number(f.at / NS_PER_MS);
     const isPastGrace = f => f.at !== null && startedMs - atMs(f) >= GRACE_MS;
     const isDue = f => isOpenQuestion(f) && isPastGrace(f) && !cleared.has(fillText(f));
-    const needed = f => [atMs(f) - ORDER_LIFE_MS, atMs(f) + 1];
-    const covers = (start, end) => f => start <= needed(f)[0] && end >= needed(f)[1];
-    const isUsable = list => list.every(o => attribution.learn(o) !== null);
-    const evidence = [{start: ordersSinceMs, end: startedMs, rows: listed}];
-    const isListed = f => evidence.some(r => covers(r.start, r.end)(f));
-    const history = await readOld(readOrders, fills.filter(f => isDue(f) && !isListed(f)).map(needed), startedMs);
+    // Twice the life of an order: the orders of every fill in the second half must be listed.
+    const needed = f => [atMs(f) - (2 * ORDER_LIFE_MS), atMs(f) + 1];
+    const covers = (r, f) => r.start <= needed(f)[0] && r.end >= needed(f)[1];
+    const ledgerFills = lines.filter(l => l.type === 'fill')
+      .map(l => ({orderId: l.orderId, ms: Number(parseTime(l.time) / NS_PER_MS)}));
+    const isProof = (r) => {
+      const ids = new Set(r.rows.map(o => attribution.learn(o) !== null && o.id));
+      const known = ledgerFills.filter(l => l.ms >= r.start + ORDER_LIFE_MS && l.ms < r.end);
+      return r.rows.length > 0 && !ids.has(false) && known.every(l => ids.has(l.orderId));
+    };
+    const routine = {start: ordersSinceMs, end: startedMs, rows: listed};
+    const due = fills.filter(f => isDue(f) && !covers(routine, f)).map(needed);
+    const history = await readOld(readOrders, due, startedMs, oldCursor, 'orders');
     history.forEach(r => ownOrders(r.rows));
-    evidence.push(...history);
+    save();
+    const proofs = [routine, ...history].filter(isProof);
     fills.forEach((f) => {
-      const isProven = isDue(f) && evidence.some(r => covers(r.start, r.end)(f) && isUsable(r.rows));
+      const isProven = isDue(f) && proofs.some(r => covers(r, f));
       // Never remembered as an answer about the order: only this fill stops blocking sells.
       f.isNotOurs = isOpenQuestion(f) && (cleared.has(fillText(f)) || isProven);
     });
@@ -910,9 +977,9 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     const covered = [];
     const fresh = attributed.own.filter(isNew).filter((f) => {
       const o = orders.get(f.orderId);
-      const sum = applied.get(f.orderId) || {fills: 0n, buy: 0n, sell: 0n, isAdjusted: false};
+      const sum = applied.get(f.orderId) || {fills: 0n, adjustments: []};
       const fits = !!o && o.filled !== null && appliedUnits(f.orderId, o, applied) + f.units <= o.filled;
-      if(sum.isAdjusted && !fits) {
+      if(adjustmentsOf(f.orderId, o || f, applied).length && !fits) {
         covered.push(f);
         return false;
       }
@@ -924,6 +991,13 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
       orderId: clip(f.orderId),
       symbol: f.symbol,
     }));
+    lines.filter(l => l.type === 'adjustment' && orders.has(l.orderId) && !isAbout(orders.get(l.orderId))(l))
+      .forEach(l => journal.write('adjustment_mismatch', {
+        id: clip(l.id),
+        orderId: clip(l.orderId),
+        symbol: l.symbol,
+        side: l.side,
+      }));
     const all = [...lines, ...fresh];
     // A malformed row of an order that is finished, and wholly in the ledger, is missing nothing.
     const isAccounted = (f) => {
@@ -934,7 +1008,7 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     journalHeldBack(heldBack);
     const current = currentOrders(floor);
     const missing = current.filter(([id, o]) => lateUnits(id, o, applied) !== 0n);
-    missing.filter(([, o]) => o.submittedAt < startedMs - GRACE_MS).forEach(([id, o]) => {
+    missing.filter(([, o]) => !(o.submittedAt >= startedMs - GRACE_MS)).forEach(([id, o]) => {
       const late = lateUnits(id, o, applied);
       journal.write('fills_missing', {
         orderId: clip(id),
@@ -967,6 +1041,7 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
         // Until the ledger covers it. An open order may still fill.
         laggingOrders: current.filter(e => !e[1].isFinal || missing.includes(e)).map(([, o]) => o.raw),
         dropped: cache.dropped,
+        oldCursor,
       });
     }
     summary.excess.forEach(e => journal.write('ledger_oversell', e));
@@ -1029,16 +1104,16 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
    */
   const reservedUnits = (symbol, state) => {
     const amounts = [];
-    const isAbout = s => s === null || s === symbol;
+    const matches = s => s === null || s === symbol;
     const current = currentOrders(state.floor).filter(([, o]) => o.side === 'sell');
-    current.filter(([, o]) => isAbout(o.symbol)).forEach(([id, o]) => {
+    current.filter(([, o]) => matches(o.symbol)).forEach(([id, o]) => {
       const total = o.qty === null ? null : o.qty - appliedUnits(id, o, state.applied);
       const left = o.isFinal ? lateUnits(id, o, state.applied) : total;
       const positive = left !== null && left < 0n ? 0n : left;
       // Unknown symbol: unknown, unless there is nothing left to take.
       amounts.push(o.symbol === null && positive !== 0n ? null : positive);
     });
-    [...unanswered.values()].filter(u => isAbout(u.symbol)).forEach(u => amounts.push(u.units));
+    [...unanswered.values()].filter(u => matches(u.symbol)).forEach(u => amounts.push(u.units));
     const counted = new Set(current.map(([id]) => id));
     [...state.heldBack.values()].filter(f => !counted.has(f.orderId))
       .forEach(f => amounts.push(heldBackUnits(f, symbol, state)));
@@ -1209,7 +1284,8 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     },
 
     /**
-     * @description Shares this agent's orders have filled that are not in its ledger yet, however old the orders. buy is less any part that a sell already in the ledger has used up.
+     * @description Shares this agent's orders have filled that are not in its ledger yet, however old the orders.
+     *   buy is less any part that a sell already in the ledger has used up.
      *   For checkAccount, which says what to do about it.
      * @returns {Object|null} {[symbol]: {buy, sell} quantity strings, or null when unknown}; null when some order's symbol
      *   cannot be read. A symbol not listed has none.
