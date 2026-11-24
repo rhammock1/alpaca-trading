@@ -86,7 +86,7 @@ disagree.
 | `sinceStart.spyPct` | Latest SPY price ÷ baseline `spyPrice` − 1. |
 | `series[]` | **Chart.** `{date, traderPct, spyPct}`, one point per trading day from the baseline date, oldest first. The first point is 0/0. Either value can be `null` on a day only one source has.<ul><li>Trader: Alpaca daily portfolio history. Sleeve equity_t = starting capital + (account equity_t − account equity on the baseline date), as % of starting capital.</li><li>SPY: daily closes (IEX feed) vs `spyPrice`, with today's point from the latest trade.</li></ul>`[]` when `pending`. |
 | `status.mode` | `paper` (from the risk limits). |
-| `status.killSwitch` | `true` when `agentic-trader/KILL_SWITCH` exists. |
+| `status.killSwitch` | `true` when `agentic-trader/KILL_SWITCH` (stops both agents) or `agentic-trader/KILL_SWITCH_swing` exists. |
 | `status.halts[]` | `{kind, since, reason}`, in this order:<ul><li>`kill_switch`</li><li>`daily_loss` (`state/halt-<today ET>.json`)</li><li>`drawdown` (`state/drawdown-halt.json`)</li></ul>`[]` means "No halts". |
 | `status.lastMonitorRun` | The latest `monitor_end` in the last 7 days: `{at, mode, ok, halted, error, submitted}`, or `null`. |
 | `invested` | `{valueUsd, positions, maxPositions}`. Example: "$905 · 5 positions · max 6". |

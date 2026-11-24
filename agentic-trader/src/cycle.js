@@ -14,7 +14,8 @@ const {computeFeatures} = require('./features');
 const {sendNotification} = require('./notify');
 const {readJournal, redactClip} = require('./journal');
 const {etDate, etMidnight} = require('./time');
-const {KILL_SWITCH_PATH, STATE_DIR, LOG_DIR, AGENT_CONFIG_PATH} = require('./paths');
+const {getAgent, activeKillSwitch} = require('./agents');
+const {STATE_DIR, LOG_DIR, AGENT_CONFIG_PATH} = require('./paths');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 // A run lasting longer than this submits nothing. Monitor runs are 30 minutes apart; a normal run (including a
@@ -170,12 +171,12 @@ async function avgDollarVolumes(broker, symbols, now, journal) {
  * @param {string} [opts.stateDir] State directory.
  * @param {string} [opts.logDir] Journal directory.
  * @param {boolean} [opts.persistHalt] Write the sticky daily-loss halt file (false in dry runs).
- * @param {string} [opts.killSwitchPath] Kill switch path (tests only).
+ * @param {string|string[]} [opts.killSwitchPath] Kill switch path(s); any that exists is on. Default swing's.
  * @returns {Promise<Object>} snapshot
  */
 async function buildSnapshot(broker, limits, {
   symbols, accountGuard, journal, stateDir = STATE_DIR, logDir = LOG_DIR, persistHalt = true,
-  killSwitchPath = KILL_SWITCH_PATH,
+  killSwitchPath = getAgent('swing').killSwitchPaths,
 }) {
   const now = new Date();
   const today = etDate(now);
@@ -241,7 +242,7 @@ async function buildSnapshot(broker, limits, {
 
   return {
     takenAt: new Date().toISOString(),
-    killSwitchActive: fs.existsSync(killSwitchPath),
+    killSwitchActive: activeKillSwitch(killSwitchPath) !== null,
     dailyHaltActive,
     dailyHaltNew,
     sleeve,
@@ -297,13 +298,13 @@ async function reconcileFills(broker, journal, stateDir = STATE_DIR, limits = lo
  * @param {string[]} [p.errors]
  * @param {number} [p.deadlineMs]
  * @param {Function} [p.now]
- * @param {string} [p.killSwitchPath]
+ * @param {string|string[]} [p.killSwitchPath] Kill switch path(s); any that exists is on. Default swing's.
  * @param {Function} [p.notify] - (message, {title}); called for every failed sell order
  * @returns {Promise<Object[]>} submitted orders
  */
 async function submitApproved({
   approved, broker, journal, cycleStartedAt, errors = [], deadlineMs = CYCLE_DEADLINE_MS, now = Date.now,
-  killSwitchPath = KILL_SWITCH_PATH, notify = null,
+  killSwitchPath = getAgent('swing').killSwitchPaths, notify = null,
 }) {
   const submitted = [];
   for(const a of approved) {
@@ -312,7 +313,7 @@ async function submitApproved({
       journal.write('deadline_exceeded', {elapsedMs: elapsed, deadlineMs, skipped: approved.length - submitted.length});
       break;
     }
-    if(fs.existsSync(killSwitchPath)) {
+    if(activeKillSwitch(killSwitchPath)) {
       journal.write('halt', {reason: 'kill switch appeared mid-cycle; remaining orders not submitted'});
       break;
     }

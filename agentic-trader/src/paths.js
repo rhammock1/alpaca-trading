@@ -11,6 +11,7 @@ const PROJECT_ROOT = path.resolve(AGENT_DIR, '..');
 module.exports = Object.freeze({
   AGENT_DIR,
   PROJECT_ROOT,
+  AGENTS_DIR: path.join(AGENT_DIR, 'agents'),
   RISK_LIMITS_PATH: path.join(AGENT_DIR, 'risk-limits.json'),
   SOURCES_PATH: path.join(AGENT_DIR, 'sources.json'),
   AGENT_CONFIG_PATH: path.join(AGENT_DIR, 'config.json'),

@@ -37,6 +37,7 @@
 const {SYMBOL_RE} = require('./limits');
 const {eligibilityReasons} = require('./eligibility');
 const {openBuyNotionalOf} = require('./sleeve');
+const {getAgent, assertKnownAgent, assertAgentMode} = require('./agents');
 
 const approvedRegistry = new WeakSet();
 const cancelRegistry = new WeakSet();
@@ -158,17 +159,22 @@ function maxPositionUsdFor(confidence, limits) {
 }
 
 /**
- * @description Builds the client order id: swg-<cycleId>-<kind>-<index>, at most 48 chars. Non-alphanumerics are
- *   stripped from cycleId so the kind is always the third dash-separated segment; cycleId is truncated (not the kind).
+ * @description Builds the client order id: <agent prefix><cycleId>-<kind>-<index>, at most 48 chars. Non-alphanumerics
+ *   are stripped from cycleId so the kind is always the third dash-separated segment; cycleId is truncated (not the
+ *   kind). The prefix comes only from a known profile object; anything else throws.
  * @param {string} cycleId Cycle id.
  * @param {string} kind Intent kind.
  * @param {number} index Intent index in the batch.
+ * @param {Object} [agent] Profile from getAgent. Default swing.
  * @returns {string} Client order id.
  */
-function buildClientOrderId(cycleId, kind, index) {
+function buildClientOrderId(cycleId, kind, index, agent = getAgent('swing')) {
+  assertKnownAgent(agent);
+  const {prefix} = agent;
   const suffix = `-${kind}-${index}`;
   const clean = String(cycleId).replace(/[^A-Za-z0-9]/g, '') || 'cycle';
-  return `swg-${clean.slice(0, CLIENT_ORDER_ID_MAX - 4 - suffix.length)}${suffix}`.slice(0, CLIENT_ORDER_ID_MAX);
+  const room = CLIENT_ORDER_ID_MAX - prefix.length - suffix.length;
+  return `${prefix}${clean.slice(0, room)}${suffix}`.slice(0, CLIENT_ORDER_ID_MAX);
 }
 
 /**
@@ -582,15 +588,18 @@ function sellReasons({symbol, qty, asset, limits, state}) {
  * @param {Object} [opts] Options.
  * @param {Date} [opts.now] Current time.
  * @param {string} [opts.cycleId] Cycle id (used in clientOrderId).
+ * @param {Object} [opts.agent] Profile from getAgent (its prefix starts clientOrderId). Default swing; anything that is
+ *   not a known profile object throws.
  * @returns {{approved: Object[], rejected: Object[], haltReasons: string[], buyHaltReasons: string[]}} result
  */
-function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle'} = {}) {
+function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle', agent = getAgent('swing')} = {}) {
   const approved = [];
   const rejected = [];
 
   if(!limits || !Object.isFrozen(limits)) {
     throw new Error('risk gate requires frozen, validated limits');
   }
+  assertAgentMode(agent, limits);
 
   if(!isPlainObject(input) || !Array.isArray(input.intents)) {
     return {
@@ -690,7 +699,7 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle'}
       timeInForce: 'day',
       extendedHours: false,
       referencePrice: ref,
-      clientOrderId: buildClientOrderId(cycleId, kind, index),
+      clientOrderId: buildClientOrderId(cycleId, kind, index, agent),
       kind,
       planEntryId: p.plan_entry_id,
       rationale: p.rationale.slice(0, 2000),

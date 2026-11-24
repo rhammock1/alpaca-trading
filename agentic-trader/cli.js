@@ -5,11 +5,13 @@
  *   node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js report [--scheduled] [--no-notify]
- *   node agentic-trader/cli.js check
- *   node agentic-trader/cli.js limits use <conservative|standard|aggressive>
- *   node agentic-trader/cli.js resume
+ *   node agentic-trader/cli.js check [--agent swing|day]
+ *   node agentic-trader/cli.js limits use <conservative|standard|aggressive> [--agent swing|day]
+ *   node agentic-trader/cli.js resume [--agent swing|day]
  *   node agentic-trader/cli.js serve [--allow-loopback-for-test]
  *
+ * --agent          which agent (default swing); for monitor, review, report, check, limits and resume. The day agent has
+ *                  no monitor, review or report yet, so those refuse it
  * monitor          one monitor pass: executes state/plan.json through the risk gate and submits gate-approved
  *                  limit orders to Alpaca PAPER; a trigger may fire one capped Claude check-in
  *   --in-window    scheduled runs: do nothing (journal monitor_skipped_outside_window, exit 0) unless Mon-Fri 09:40-15:40 ET
@@ -34,6 +36,11 @@
 const {
   inTradingWindow, etClock, reportDue, reviewDue, reportExistsToday, reviewedToday, scheduledReviewAttempts,
 } = require('./src/schedule-window');
+const {getAgent} = require('./src/agents');
+
+const AGENT_COMMANDS = new Set(['monitor', 'review', 'report', 'check', 'limits', 'resume']);
+// Commands that only the swing agent has. They run swing's code on swing's paths, so any other agent is refused.
+const SWING_ONLY_COMMANDS = new Set(['monitor', 'review', 'report']);
 
 /* eslint-disable global-require */
 /**
@@ -57,14 +64,43 @@ function trading() {
 /* eslint-enable global-require */
 
 /**
- * @description Read-only health check.
+ * @description Takes `--agent <id>` out of a command's arguments. Throws unless the agent exists and has the command.
+ * @param {string} cmd Command.
+ * @param {string[]} args The command's arguments.
+ * @returns {{agent: Object, rest: string[]}} profile (default swing), and the arguments without --agent
  */
-async function check() {
+function takeAgent(cmd, args) {
+  const at = args.indexOf('--agent');
+  if(at === -1) {
+    return {agent: getAgent('swing'), rest: args};
+  }
+  if(!AGENT_COMMANDS.has(cmd)) {
+    throw new Error(`--agent is only for ${[...AGENT_COMMANDS].join(', ')}`);
+  }
+  if(args.lastIndexOf('--agent') !== at) {
+    throw new Error('--agent given more than once');
+  }
+  const id = args[at + 1];
+  if(id === undefined || id.startsWith('--')) {
+    throw new Error('--agent needs swing or day');
+  }
+  const agent = getAgent(id);
+  if(agent !== getAgent('swing') && SWING_ONLY_COMMANDS.has(cmd)) {
+    throw new Error(`the ${agent.id} agent has no ${cmd} yet`);
+  }
+  return {agent, rest: [...args.slice(0, at), ...args.slice(at + 2)]};
+}
+
+/**
+ * @description Read-only health check.
+ * @param {Object} agent Profile from getAgent (whose limits to check; the account and keys are shared).
+ */
+async function check(agent) {
   const mods = trading();
   const {loadLimits, loadAnthropicKeyFromKeychain, loadAlpacaPaperCredentials} = mods;
   const {PaperBroker, enforceAccountConfig, checkAccount} = mods;
   const out = {};
-  const {limits, sha256} = loadLimits();
+  const {limits, sha256} = loadLimits({agent});
   out.limits = {ok: true, sha256, maxNotionalPerOrderUsd: limits.maxNotionalPerOrderUsd, maxDeployedCapitalUsd: limits.maxDeployedCapitalUsd};
   out.anthropicKeyInKeychain = !!loadAnthropicKeyFromKeychain();
   const creds = loadAlpacaPaperCredentials();
@@ -97,7 +133,9 @@ async function check() {
  * @param {string[]} argv
  */
 async function main(argv) {
-  const [cmd, ...rest] = argv;
+  const [cmd, ...args] = argv;
+  // First, so that nothing (not even a schedule gate's journal entry) runs for the wrong agent.
+  const {agent, rest} = takeAgent(cmd, args);
   const positional = rest.filter(a => !a.startsWith('--'));
   const flags = new Set(rest.filter(a => a.startsWith('--')));
   const known = new Set(['--in-window', '--scheduled', '--dry-run', '--llm', '--simulate-open', '--offline', '--no-notify',
@@ -156,18 +194,23 @@ async function main(argv) {
   }
   const mods = trading();
   const {applyPreset, readlineConfirm, Journal, resumeBuying, runMonitor, runWeeklyReview, runReport} = mods;
-  const {loadAlpacaPaperCredentials, enforceAccountConfig, PaperBroker} = mods;
+  const {loadAlpacaPaperCredentials, enforceAccountConfig, loadLimits, PaperBroker} = mods;
   if(cmd === 'limits') {
     if(positional[0] !== 'use' || positional.length !== 2) {
       throw new Error('usage: limits use <preset>');
     }
-    const res = await applyPreset({presetName: positional[1], isTTY: !!process.stdin.isTTY, confirm: readlineConfirm});
+    const isTTY = !!process.stdin.isTTY;
+    const res = await applyPreset({presetName: positional[1], isTTY, confirm: readlineConfirm, agent});
     const entry = {preset: positional[1], changed: res.changed, oldSha256: res.previousSha256, newSha256: res.sha256};
-    new Journal({cycleId: 'cli-limits'}).write('limits_changed', entry);
+    new Journal({cycleId: 'cli-limits', dir: agent.logDir}).write('limits_changed', entry);
     console.log(res.changed ? `limits updated: sha256 ${res.sha256}` : 'limits already match this preset; no change');
   } else if(cmd === 'resume') {
-    const res = resumeBuying();
-    new Journal({cycleId: 'cli-resume'}).write('buying_resumed', {haltCleared: res.cleared});
+    if(agent !== getAgent('swing')) {
+      // Not set up (or not safely) yet: fail here rather than create state for it.
+      loadLimits({agent});
+    }
+    const res = resumeBuying({stateDir: agent.stateDir});
+    new Journal({cycleId: 'cli-resume', dir: agent.logDir}).write('buying_resumed', {haltCleared: res.cleared});
     console.log(res.cleared ? 'drawdown halt cleared; equity high-water mark reset' : 'no drawdown halt was active; equity high-water mark reset');
   } else if(cmd === 'cycle') {
     console.log('cycle was replaced by monitor');
@@ -199,7 +242,7 @@ async function main(argv) {
     console.log(md);
     console.log(`notify: ${JSON.stringify(notified)}`);
   } else if(cmd === 'check') {
-    await check();
+    await check(agent);
   } else if(cmd === 'enforce-account') {
     const creds = loadAlpacaPaperCredentials();
     if(!creds) {
@@ -207,11 +250,11 @@ async function main(argv) {
     }
     const res = await enforceAccountConfig(new PaperBroker(creds), {readOnly: false});
     console.log(JSON.stringify({ok: res.ok, reasons: res.reasons, changed: res.changed}, null, 2));
-    await check();
+    await check(agent);
   } else {
     console.log('usage: node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify] '
-      + '| review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify] | report [--scheduled] [--no-notify] | check | limits use <preset> '
-      + '| resume | enforce-account | serve [--allow-loopback-for-test]');
+      + '| review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify] | report [--scheduled] [--no-notify] | check [--agent swing|day] '
+      + '| limits use <preset> [--agent swing|day] | resume [--agent swing|day] | enforce-account | serve [--allow-loopback-for-test]');
     process.exitCode = 2;
   }
 }

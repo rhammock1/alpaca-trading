@@ -236,6 +236,20 @@ test('order kind parses from the end, including hyphenated cycle ids', async () 
   assert.equal(result.losses[0].kind, 'unknown');
 });
 
+test('order kind parses for day orders too, and not for other prefixes', async () => {
+  const want = {
+    'day-20261119120000ab12-target-0': 'target',
+    'dayx-c1-stop-0': 'unknown',
+    'xday-c1-stop-0': 'unknown',
+    'day-stop-0': 'unknown',
+  };
+  for(const [id, kind] of Object.entries(want)) {
+    // eslint-disable-next-line no-await-in-loop
+    const {result} = await run([fill()], {orders: {o1: id}});
+    assert.equal(result.losses[0].kind, kind, id);
+  }
+});
+
 test('a throw mid-run (crash) does not double-apply on replay', async () => {
   const first = await run([fill()], {
     notify: () => {

@@ -4,7 +4,7 @@
  * (createMarketRoutes). Pass both as createApp({routes}).
  */
 
-const {KILL_SWITCH_PATH} = require('../../src/paths');
+const {getAgent} = require('../../src/agents');
 const {StateCache} = require('../state-cache');
 const {createUpstream} = require('../upstream');
 const {overview} = require('./overview');
@@ -20,10 +20,10 @@ const JOURNAL_CACHE_DAYS = 64;
 
 /**
  * @description Builds the state route handlers.
- * @param {{killSwitchPath?: string}} [opts] killSwitchPath for tests; defaults to agentic-trader/KILL_SWITCH.
+ * @param {{killSwitchPath?: string}} [opts] killSwitchPath for tests; defaults to swing's (shared and own).
  * @returns {Object<string, Function>} handlers keyed by route name
  */
-function createStateRoutes({killSwitchPath = KILL_SWITCH_PATH} = {}) {
+function createStateRoutes({killSwitchPath = getAgent('swing').killSwitchPaths} = {}) {
   const deps = Object.freeze({
     cache: new StateCache(),
     journals: new StateCache({maxEntries: JOURNAL_CACHE_DAYS}),

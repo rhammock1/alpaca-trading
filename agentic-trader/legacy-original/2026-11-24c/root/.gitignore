@@ -1,0 +1,15 @@
+.env
+node_modules/
+NOTES.txt
+config.json
+# agentic-trader runtime output
+agentic-trader/logs/
+agentic-trader/state/
+agentic-trader/reports/
+agentic-trader/KILL_SWITCH
+
+# Swing Trader iOS app: release credentials and build output (never commit .release.env or a .p8)
+ios/SwingTrader/scripts/.release.env
+*.p8
+ios/SwingTrader/build*/
+*.ipa

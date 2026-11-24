@@ -7,8 +7,9 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const readline = require('readline');
-const {RISK_LIMITS_PATH, AGENT_DIR, STATE_DIR} = require('./paths');
-const {validateLimits, LimitsError} = require('./limits');
+const {AGENT_DIR, STATE_DIR} = require('./paths');
+const {getAgent, assertAgentMode, assertKnownAgent} = require('./agents');
+const {validateLimits, missingLimitsError, LimitsError} = require('./limits');
 
 const PRESETS_DIR = path.join(AGENT_DIR, 'limit-presets');
 const PRESET_NAME_RE = /^[a-z]+$/;
@@ -51,16 +52,29 @@ function diffLimits(oldObj, newObj) {
 }
 
 /**
- * @description Replaces risk-limits.json with a named preset after an interactive typed confirmation.
+ * @description Replaces an agent's risk-limits.json with a named preset after an interactive typed confirmation. For any
+ *   agent but swing the file must already exist.
  * @param {Object} opts
  * @param {string} opts.presetName - conservative | standard | aggressive (any file in presetsDir)
  * @param {boolean} opts.isTTY - refused unless true
  * @param {function(string): Promise<string>} opts.confirm - receives the diff text, returns what the user typed
+ * @param {Object} [opts.agent] Profile from getAgent. Default swing.
  * @param {string} [opts.limitsPath]
  * @param {string} [opts.presetsDir]
  * @returns {Promise<{changed: boolean, sha256: string, previousSha256: string|null}>}
  */
-async function applyPreset({presetName, isTTY, confirm, limitsPath = RISK_LIMITS_PATH, presetsDir = PRESETS_DIR}) {
+async function applyPreset({
+  presetName,
+  isTTY,
+  confirm,
+  agent = getAgent('swing'),
+  limitsPath = agent.limitsPath,
+  presetsDir = PRESETS_DIR,
+}) {
+  assertKnownAgent(agent);
+  if(agent !== getAgent('swing') && !fs.existsSync(limitsPath)) {
+    throw missingLimitsError(agent, limitsPath);
+  }
   if(!isTTY) {
     throw new LimitsError('limits use requires an interactive terminal (no TTY detected)');
   }
@@ -73,7 +87,9 @@ async function applyPreset({presetName, isTTY, confirm, limitsPath = RISK_LIMITS
     throw new LimitsError(`unknown preset "${presetName}" (available: ${available.join(', ')})`);
   }
   const presetText = fs.readFileSync(presetPath, 'utf8');
-  validateLimits(JSON.parse(presetText));
+  const preset = JSON.parse(presetText);
+  assertAgentMode(agent, preset);
+  validateLimits(preset);
 
   let oldText = null;
   let oldObj = {};

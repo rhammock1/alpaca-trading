@@ -27,7 +27,8 @@ const {buildCandidates} = require('./universe');
 const {validatePlanOutput, savePlan, loadPlan, unprotectedHeldSymbols} = require('./plan');
 const {SpendTracker} = require('./spend');
 const {etDate} = require('./time');
-const {STATE_DIR, LOG_DIR, REPORT_DIR, KILL_SWITCH_PATH} = require('./paths');
+const {getAgent, activeKillSwitch} = require('./agents');
+const {STATE_DIR, LOG_DIR, REPORT_DIR} = require('./paths');
 const {DecisionEngine, StubDecisionEngine} = require('../decision-engine');
 const {EdgarClient} = require('../data-sources/edgar');
 const {fetchMacro} = require('../data-sources/fred');
@@ -335,9 +336,10 @@ async function reviewBody(run) {
   const {dryRun, offline, useLlm, stateDir, logDir, reportDir, deps, now} = run;
   const {reviewId, journal, summary, limits, domains} = run;
   let {mode} = summary;
-  const killSwitchPath = deps.killSwitchPath || KILL_SWITCH_PATH;
-  if(fs.existsSync(killSwitchPath)) {
-    journal.write('halt', {reason: 'kill switch file present', path: killSwitchPath});
+  const killSwitchPath = deps.killSwitchPath || getAgent('swing').killSwitchPaths;
+  const killSwitch = activeKillSwitch(killSwitchPath);
+  if(killSwitch) {
+    journal.write('halt', {reason: 'kill switch file present', path: killSwitch});
     return {...summary, halted: 'kill switch'};
   }
 
@@ -519,8 +521,9 @@ async function reviewBody(run) {
     sourceIds: context.sourceIds.length,
   });
 
-  if(fs.existsSync(killSwitchPath)) {
-    journal.write('halt', {reason: 'kill switch appeared before the model call', path: killSwitchPath});
+  const lateKillSwitch = activeKillSwitch(killSwitchPath);
+  if(lateKillSwitch) {
+    journal.write('halt', {reason: 'kill switch appeared before the model call', path: lateKillSwitch});
     return {...summary, halted: 'kill switch'};
   }
 
@@ -694,7 +697,7 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
  * @param {boolean} [opts.useLlm] In dry-run/offline, call Claude instead of the stub (when the key exists).
  * @param {Object} [opts.dirs] {stateDir, logDir, reportDir}; tests only.
  * @param {Object} [opts.deps] Injection for tests: broker, engine, edgar, fetchImpl, now, notify, anthropicKey,
- *   dataSourceConfig, limits ({limits, sha256}), sources ({domains, sha256}), config, killSwitchPath.
+ *   dataSourceConfig, limits ({limits, sha256}), sources ({domains, sha256}), config, killSwitchPath (one path or a list).
  * @returns {Promise<{reviewId: string|null, accepted: number, rejected: number, costUsd: number, halted?: string}>}
  */
 async function runWeeklyReview({dryRun = false, offline = false, useLlm = false, dirs = {}, deps = {}} = {}) {

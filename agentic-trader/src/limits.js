@@ -2,7 +2,7 @@
  * Loads and validates risk-limits.json.
  *
  * Invariants:
- *  - The file path is a constant (paths.js), never taken from any writable config.
+ *  - The file path is a constant (the agent's profile, agents.js), never taken from any writable config.
  *  - The file must have no write permission bits (chmod 444). This only protects against ACCIDENTAL
  *    writes: the agent runs as the file's owner, so any code in this process could chmod it back. It is
  *    not a security boundary. For any future live phase the file must be owned by root (see README
@@ -15,7 +15,7 @@
 
 const fs = require('fs');
 const crypto = require('crypto');
-const {RISK_LIMITS_PATH} = require('./paths');
+const {getAgent, assertAgentMode, assertKnownAgent} = require('./agents');
 
 const HARD_CAPS = Object.freeze({
   maxNotionalPerOrderUsd: 10000,
@@ -192,14 +192,28 @@ function validateLimits(raw) {
 }
 
 /**
- * @description Reads risk-limits.json from its fixed path, verifies it is not writable, validates it.
+ * @description Error for an agent whose limits file does not exist. There is never a fallback to another agent's file.
+ * @param {Object} agent Profile from getAgent.
+ * @param {string} filePath Missing file.
+ * @returns {LimitsError} error
+ */
+function missingLimitsError(agent, filePath) {
+  const who = agent === getAgent('swing') ? '' : ` for the ${agent.id} agent`;
+  return new LimitsError(`risk limits file${who} not found at ${filePath}`);
+}
+
+/**
+ * @description Reads an agent's risk-limits.json from its fixed path, verifies it is not writable, validates it, and
+ *   refuses limits the agent may not run with (assertAgentMode).
  * @param {Object} [opts]
+ * @param {Object} [opts.agent] Profile from getAgent. Default swing.
  * @param {string} [opts.filePath] - only overridable for tests
  * @returns {{limits: Object, sha256: string, path: string}}
  */
-function loadLimits({filePath = RISK_LIMITS_PATH} = {}) {
+function loadLimits({agent = getAgent('swing'), filePath = agent.limitsPath} = {}) {
+  assertKnownAgent(agent);
   if(!fs.existsSync(filePath)) {
-    throw new LimitsError(`risk limits file not found at ${filePath}`);
+    throw missingLimitsError(agent, filePath);
   }
   const stat = fs.statSync(filePath);
   // eslint-disable-next-line no-bitwise
@@ -222,6 +236,7 @@ function loadLimits({filePath = RISK_LIMITS_PATH} = {}) {
   } catch(err) {
     throw new LimitsError(`risk limits file is not valid JSON: ${err.message}`);
   }
+  assertAgentMode(agent, parsed);
   return {
     limits: validateLimits(parsed),
     sha256: crypto.createHash('sha256').update(text).digest('hex'),
@@ -230,4 +245,4 @@ function loadLimits({filePath = RISK_LIMITS_PATH} = {}) {
   };
 }
 
-module.exports = {loadLimits, validateLimits, LimitsError, HARD_CAPS, SYMBOL_RE};
+module.exports = {loadLimits, validateLimits, missingLimitsError, LimitsError, HARD_CAPS, SYMBOL_RE};

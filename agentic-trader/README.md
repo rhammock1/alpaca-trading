@@ -20,7 +20,7 @@ cli.js monitor
   1. lock               state/cycle.lock (O_EXCL); one review/monitor run at a time
   2. risk-limits.json   load; refuse if writable, unknown keys, above hard caps, or live flag set
      sources.json       load; refuse if writable
-  3. KILL_SWITCH        if the file exists: stop before any network call
+  3. KILL_SWITCH        if it or KILL_SWITCH_swing exists: stop before any network call
   4. credentials        Alpaca paper keys (.env); Anthropic key from the macOS Keychain
                         no Anthropic key => code-only entries and exits still run, check-ins are skipped
   5. account guard      PATCH /v2/account/configurations -> max_margin_multiplier=1, no_shorting=true
@@ -234,6 +234,9 @@ is computed from the cost-basis ledger and the broker's positions and open order
 
 - **Kill switch**: `touch agentic-trader/KILL_SWITCH` stops the monitor and the review before any network call.
   Remove the file to resume. Open orders are left alone; cancel them in the Alpaca dashboard if needed.
+  `KILL_SWITCH` stops both agents; `KILL_SWITCH_swing` and `KILL_SWITCH_day` each stop one.
+- **Agents**: `check`, `limits` and `resume` take `--agent swing|day` (default swing). The day agent
+  (`agents/day/`, a paper sandbox) has no monitor, review or report yet.
 - **Changing limits**: `npm run agent:limits -- <conservative|standard|aggressive>` (same as
   `node agentic-trader/cli.js limits use <preset>`). It works only at an interactive terminal, asks you to type
   the preset name, and replaces `risk-limits.json` with the preset (chmod 444). The change is journaled.

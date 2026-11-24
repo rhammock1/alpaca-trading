@@ -8,6 +8,7 @@
  */
 
 const {num} = require('../src/sleeve');
+const {agentOfClientOrderId} = require('../src/agents');
 
 const KINDS = Object.freeze(['order', 'alert', 'checkin', 'rejected', 'info']);
 const MINUS = '−';
@@ -113,12 +114,12 @@ function reasonsText(reasons) {
 }
 
 /**
- * @description Order kind from a client order id `swg-<cycle>-<kind>-<n>`.
+ * @description Order kind from a client order id (`swg-` or `day-`, then `<cycle>-<kind>-<n>`).
  * @param {*} clientOrderId
  * @returns {string} kind, or ''
  */
 function orderKind(clientOrderId) {
-  const m = typeof clientOrderId === 'string' ? /^swg-.*-([a-z_]+)-\d+$/.exec(clientOrderId) : null;
+  const m = agentOfClientOrderId(clientOrderId) ? /^[a-z]+-.*-([a-z_]+)-\d+$/.exec(clientOrderId) : null;
   return m ? m[1] : '';
 }
 

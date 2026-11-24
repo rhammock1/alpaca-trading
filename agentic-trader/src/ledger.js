@@ -8,6 +8,7 @@ const path = require('path');
 const crypto = require('crypto');
 const {etDate, etMidnight} = require('./time');
 const {alertDaily} = require('./notify');
+const {agentOfClientOrderId} = require('./agents');
 
 const QTY_EPSILON = 1e-6;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -233,7 +234,7 @@ function fillEtDate(fill) {
 }
 
 /**
- * @description Extracts the order kind from a client order id (`swg-<cycle>-<kind>-<n>`). Never throws.
+ * @description Extracts the order kind from a client order id (`swg-` or `day-`, then `<cycle>-<kind>-<n>`). Never throws.
  * @param {Object} broker
  * @param {string} orderId
  * @returns {Promise<string>}
@@ -242,7 +243,7 @@ async function orderKind(broker, orderId) {
   try {
     const o = await broker.getOrder(orderId);
     const id = String((o && o.client_order_id) || '');
-    const m = id.match(/^swg-.+-([a-z_]+)-\d+$/);
+    const m = agentOfClientOrderId(id) && id.match(/^[a-z]+-.+-([a-z_]+)-\d+$/);
     return m ? m[1] : 'unknown';
   } catch(err) {
     return 'unknown';

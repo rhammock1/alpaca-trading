@@ -13,6 +13,7 @@ const {computeSleeve, num} = require('../src/sleeve');
 const {SpendTracker} = require('../src/spend');
 const {SYMBOL_RE} = require('../src/limits');
 const {etDate, etMonth} = require('../src/time');
+const {activeKillSwitch} = require('../src/agents');
 const {shortDate} = require('./activity-text');
 
 const DAY_MS = 864e5;
@@ -193,24 +194,25 @@ function haltInfo(cache, file) {
 }
 
 /**
- * @description Active halts: kill switch file, today's daily-loss halt file, the drawdown halt file.
+ * @description Active halts: a kill switch file (shared or the agent's own; the first one found), today's daily-loss
+ *   halt file, the drawdown halt file.
  * @param {Object} cache
  * @param {string} stateDir
  * @param {string} today
- * @param {string} killSwitchPath
+ * @param {string|string[]} killSwitchPath One path or a list
  * @returns {{killSwitch: boolean, halts: Object[]}}
  */
 function readHalts(cache, stateDir, today, killSwitchPath) {
   const halts = [];
-  const killSwitch = fs.existsSync(killSwitchPath);
+  const killSwitch = activeKillSwitch(killSwitchPath);
   if(killSwitch) {
     let since = null;
     try {
-      since = fs.statSync(killSwitchPath).mtime.toISOString();
+      since = fs.statSync(killSwitch).mtime.toISOString();
     } catch(err) {
       since = null;
     }
-    halts.push({kind: 'kill_switch', since, reason: 'KILL_SWITCH file present; no orders are placed'});
+    halts.push({kind: 'kill_switch', since, reason: `${path.basename(killSwitch)} file present; no orders are placed`});
   }
   const daily = path.join(stateDir, `halt-${today}.json`);
   if(fs.existsSync(daily)) {
@@ -232,7 +234,7 @@ function readHalts(cache, stateDir, today, killSwitchPath) {
         : 'drawdown halt; buying stopped until resume',
     });
   }
-  return {killSwitch, halts};
+  return {killSwitch: killSwitch !== null, halts};
 }
 
 /**

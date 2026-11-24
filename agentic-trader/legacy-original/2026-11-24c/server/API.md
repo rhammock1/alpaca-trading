@@ -1,0 +1,429 @@
+# Swing Trader app server: API contract
+
+Read-only JSON API for the Swing Trader iOS app. Served by `node agentic-trader/cli.js serve` on the Mac's WireGuard
+address. This file covers the state endpoints (overview, holdings, symbol detail, plan, activity), the market-data
+endpoints (bars, quotes) and device registration.
+
+The recorded responses in [`fixtures/`](fixtures/) are the iOS decoding contract. They're generated from the real
+handlers over invented sample state (`test/server-state-fixture.js`). Never edit them by hand. To re-record them, run:
+
+```sh
+node agentic-trader/test/record-server-fixtures.js
+```
+
+The test `fixtures match handler output` (in `test/server-state.test.js`) fails when the fixtures and the handlers
+disagree.
+
+| Fixture | Request | Sample state |
+|---|---|---|
+| `overview.json` | `GET /v1/overview` | normal |
+| `overview-unknown.json` | `GET /v1/overview` | sleeve unknown (XLE has no cost basis) |
+| `overview-no-baseline.json` | `GET /v1/overview` | no `state/baseline.json` yet |
+| `holdings.json` | `GET /v1/holdings` | normal |
+| `symbol-MSFT.json` | `GET /v1/symbols/MSFT` | normal |
+| `plan.json` | `GET /v1/plan` | normal |
+| `activity.json` | `GET /v1/activity?days=7` | normal |
+| `bars-MSFT-1M.json` | `GET /v1/bars/MSFT?range=1M` | normal (Wednesday 10:47 ET, so IEX) |
+| `bars-MSFT-1D.json` | `GET /v1/bars/MSFT?range=1D` | normal |
+| `quotes.json` | `GET /v1/quotes?symbols=MSFT,NVDA,SPY,ZZZZ` | normal; `ZZZZ` has no snapshot, so its numbers are `null` |
+
+## Conventions
+
+- **Auth.** Every request needs `Authorization: Bearer <token>`. The only exception is `GET /v1/health`.
+- **Errors.** These are always `{"error": "<code>"}`:
+  - `400 bad_request`: a bad symbol, `days`, `kind`, `range` or `symbols`, or a bad device registration.
+  - `401 unauthorized`.
+  - `404 not_found`.
+  - `405 method_not_allowed`.
+  - `429 rate_limited`.
+  - `413 too_large`: a request body over the limit (1 KB for `POST /v1/devices`).
+  - `500 internal`.
+  - `502 upstream`: Alpaca failed and nothing is cached yet (state endpoints).
+  - `503 {"error": "market data unavailable"}`: bars or quotes, when Alpaca failed and nothing is cached yet.
+  - `503 {"error": "busy"}`: `POST /v1/devices` could not get the devices-file lock within 2 s. Retry later.
+- **Money** fields end in `Usd` (or are prices). They're plain numbers in dollars, rounded to cents.
+- **Percent** fields end in `Pct`. They're in percent units, rounded to 2 decimals: `0.64` means +0.64%.
+- **Dates** are ET calendar dates, `YYYY-MM-DD`. **Times** are ISO-8601 UTC strings.
+- **Nullable fields.** Any number can be `null` when it's unknown. The app shows a dash or the state message. It never
+  shows 0.
+- **`asOf`** is the server's clock when it built the response.
+- **`stale: true`** means Alpaca failed and the response uses the last good Alpaca data the server cached.
+- **Sleeve money only.** Every money figure is the trader's $1,000 sleeve. The one exception is
+  `overview.paperAccountEquity`, the raw paper-account equity, which appears only on the Settings "Paper account" line.
+- **Redaction.** Every body passes through the journal's `redact()`. Registered secret values become `[REDACTED]`,
+  and keys that look like secrets are replaced. No response key matches `token`, `key_id` or `secret`. Responses never
+  include `config.json` notify paths or raw journal lines.
+- **Read-only.** No endpoint writes, creates or locks anything under `state/`, `logs/` or `reports/`. The server's
+  only write is the APNs devices file (`POST /v1/devices`).
+  - State-file reads are cached by mtime. Journal days are kept in a 64-day least-recently-used cache.
+  - Alpaca reads are cached as follows:
+    - portfolio history: 5 min
+    - SPY daily bars: 1 h
+    - latest trades: 30 s
+    - asset names: 1 h
+    - news headlines: 1 h
+    - quotes: 30 s; intraday bars (1D, 1W): 2 min; daily bars (1M, 3M, 1Y): 1 h. These live in a separate cache
+      with the same stale rules.
+  - Account, positions and open orders are fetched on every request. Their cached copies are used only as the stale
+    fallback.
+  - Cached Alpaca entries older than 1 h (the largest TTL) are pruned whenever a new entry is stored, so the stale
+    fallback reaches back at most an hour.
+
+## `GET /v1/overview`
+
+| Field | Meaning |
+|---|---|
+| `sleeve.state` | `ok` or `unknown`. |
+| `sleeve.reasons[]`, `sleeve.message` | Why the sleeve is unknown. `message` is `"Sleeve unknown (<reasons>)"`, or `null` when the state is `ok`. |
+| `sleeve.equityUsd` | **Sleeve value (hero number).** Sleeve equity = sleeve cash + open buys + market value of held positions. `null` when unknown. |
+| `sleeve.startingCapitalUsd` | `sleeveStartingCapitalUsd` from the risk limits. |
+| `sleeve.cashUsd`, `sleeve.investedUsd`, `sleeve.openBuyUsd` | The sleeve's parts. `investedUsd` is the market value of the positions. |
+| `today.changeUsd`, `today.changePct` | **Day line.** The $ change is account equity − `last_equity`; only the trader trades the account. The % is of the sleeve's prior value (equity − day change). Both are `null` when the sleeve is unknown. |
+| `sinceStart.state` | One of: <ul><li>`ok`</li><li>`unknown`: sleeve unknown; `message` says why.</li><li>`pending`: there's no usable baseline yet; `message` is `"Starts after the first daily report"`.</li></ul>`state/baseline.json` is used only when it's the sleeve's: its `date` equals the sleeve's `startDate` and its `equity` equals the sleeve's `startingCapitalUsd` (the same test as `ensureSleeveBaseline` in `src/report.js`). An older, account-sized baseline, or any baseline before the sleeve has started, reads as `pending`. |
+| `sinceStart.startDate` | Baseline date (`state/baseline.json` `date`). `null` when `pending`. |
+| `sinceStart.spyPriceApprox` | `true` when the baseline SPY price is still the approximate latest price, not the start date's close (the daily report refines it). |
+| `sinceStart.traderPct` | Sleeve equity ÷ baseline equity − 1. |
+| `sinceStart.spyPct` | Latest SPY price ÷ baseline `spyPrice` − 1. |
+| `series[]` | **Chart.** `{date, traderPct, spyPct}`, one point per trading day from the baseline date, oldest first. The first point is 0/0. Either value can be `null` on a day only one source has.<ul><li>Trader: Alpaca daily portfolio history. Sleeve equity_t = starting capital + (account equity_t − account equity on the baseline date), as % of starting capital.</li><li>SPY: daily closes (IEX feed) vs `spyPrice`, with today's point from the latest trade.</li></ul>`[]` when `pending`. |
+| `status.mode` | `paper` (from the risk limits). |
+| `status.killSwitch` | `true` when `agentic-trader/KILL_SWITCH` exists. |
+| `status.halts[]` | `{kind, since, reason}`, in this order:<ul><li>`kill_switch`</li><li>`daily_loss` (`state/halt-<today ET>.json`)</li><li>`drawdown` (`state/drawdown-halt.json`)</li></ul>`[]` means "No halts". |
+| `status.lastMonitorRun` | The latest `monitor_end` in the last 7 days: `{at, mode, ok, halted, error, submitted}`, or `null`. |
+| `invested` | `{valueUsd, positions, maxPositions}`. Example: "$905 · 5 positions · max 6". |
+| `cash` | `{sleeveCashUsd, reserveUsd, availableUsd}`. `availableUsd` = max(sleeve cash − reserve, 0). Example: "$137 · after $10 reserve". |
+| `spend` | `{month, spentUsd, capUsd, unreadable}`. This ET month's Claude spend and the cap from `config.json` `llm.monthlySpendCapUsd`. `unreadable: true` means the usage file is corrupt; the trader treats that as cap reached. |
+| `buysThisWeek` | `{count, cap, symbols, weekStart}`. Distinct symbols with a buy order submitted since Monday 00:00 ET (journal `order_submitted`), against `maxNewBuysPerWeek`. |
+| `allocation[]` | `{label, kind: position\|cash, valueUsd, pct}`. Positions largest first, then `Cash` (sleeve equity − positions). `pct` is of sleeve equity. `[]` when the sleeve is unknown. The app colors the slots in order with the five series colors, and cash with `#4a4a46`. |
+| `paperAccountEquity` | Raw paper-account equity, for Settings only. |
+
+## `GET /v1/holdings`
+
+`{asOf, stale, sortedBy: "unrealizedPct", positions[], pending[]}`
+
+- **`positions[]`** are sorted by `unrealizedPct`, losers first. Each row has:
+  - `symbol`
+  - `name`: the Alpaca asset name, or `null`.
+  - `qty`
+  - `avgCost`
+  - `price`
+  - `valueUsd`
+  - `costUsd`
+  - `unrealizedUsd`
+  - `unrealizedPct`
+  - `dayChangeUsd`
+  - `dayChangePct`
+  - `plan`: `null` when no plan entry covers the symbol. Otherwise:
+    - `entryId`
+    - `action`
+    - `origin` (`review` or `checkin`)
+    - `stop`
+    - `target`
+    - `reviewBy`
+    - `thesis`
+    - `confidence`
+    - `sources[]` (see [Sources](#sources))
+  - `range`: `{stop, target, price, position}`. `position` is where the price sits between the stop (0) and the target
+    (1), clamped. It's `null` without a stop and target.
+- **`pending[]`** lists active buy or add entries that aren't held yet and whose `validUntil` is today or later. Each
+  has:
+  - `entryId`
+  - `symbol`
+  - `name`
+  - `action`
+  - `limitPrice`
+  - `validUntil`
+  - `targetUsd`
+  - `price`: the latest trade.
+  - `status`: one of
+    - `waiting`: the price is above the limit.
+    - `at_limit`: the price is at or below the limit.
+    - `no_price`
+  - `confidence`
+  - `thesis`
+
+A symbol's plan entry is its active or filled entry, preferring one with an exit plan, then the newest. Superseded
+entries are never used.
+
+## `GET /v1/symbols/:symbol`
+
+The symbol must match the trader's symbol rule (`^[A-Z]{1,5}(\.[A-Z])?$`); otherwise the server returns 400. A symbol
+that's neither held nor in the plan still returns 200, with `position: null`, `plan: null`, `fills: []` and
+`sources: []`.
+
+`{asOf, stale, symbol, name, position, plan, fills[], sources[]}`
+
+- **`position`** has the same fields as a holdings row, without `plan` and `range`.
+- **`plan`** is the full plan entry:
+  - `entryId`
+  - `symbol`
+  - `action`
+  - `status`
+  - `origin`
+  - `createdAt`
+  - `targetUsd`
+  - `confidence`
+  - `thesis`
+  - `entry`: `{limitPrice, validUntil}` or `null`.
+  - `exitPlan`: `{stop, target, reviewBy}` or `null`.
+  - `sources[]`
+- **`fills[]`** come from the journal's `fill` events, oldest first, for the chart markers. The scan covers the last 366
+  days, but never days before the sleeve's start date, because earlier fills aren't the sleeve's. Each fill has:
+  - `time`
+  - `side` (`buy` or `sell`)
+  - `qty`
+  - `price`
+  - `kind`: from the client order id, e.g. `entry` or `stop`. It can be `null`.
+  - `orderId`
+
+  A partially filled order keeps only its latest record.
+- **`sources[]`** is the same list as `plan.sources`.
+
+## `GET /v1/plan`
+
+`{asOf, state, message, review, marketView, notes, researchNext[], actions[], rejected[]}`
+
+- **`state`** is one of:
+  - `ok`
+  - `none`: there's no `state/plan.json` yet.
+  - `unreadable`: the file is corrupt.
+
+  For `none` and `unreadable`, `message` explains, `review` and `marketView` are `null`, and the lists are empty.
+- **`review`** is `{id, createdAt, date, costUsd}`. `costUsd` comes from that review's `review_end` journal event, or
+  its `llm_decision` cost. It's `null` when neither is found.
+- **`actions[]`** are the plan's active and filled entries, in the same shape as `symbols.plan`. Check-in entries
+  merged into the plan have `origin: "checkin"`.
+- **`rejected[]`** are the review's `plan_rejected` journal events, found by `cycleId` = review id on the review's ET
+  date and the next day. Each is `{symbol, action, confidence, targetUsd, reasons[]}`. The action came from Claude, so
+  every field except `reasons` can be `null`.
+
+## `GET /v1/activity?days=7&kind=`
+
+- **`days`** is 1–30. The default is 7, meaning the last 7 ET dates including today.
+- **`kind`** is one of `order`, `alert`, `checkin`, `rejected` or `info`. If it's empty or missing, all kinds are
+  returned.
+- Any other value for either parameter returns 400.
+
+The response is `{asOf, days, kind, items[]}`. Each item is `{id, time, kind, title, body}`.
+
+- Items are newest first.
+- `id` is `<ET date>-<line index>`. It's stable while the journal file only grows.
+- `plan_event` records repeat on every monitor run. Records with the same type and symbol collapse to the latest one
+  per day.
+- **One item per trade.**
+  - A `fill` that's journaled again as it grows collapses to its latest record for that order.
+  - The fill item carries the order's limit price, from its `order_submitted` record.
+  - An `order_submitted` with a `fill` for the same order on the same day is hidden. Only unfilled orders show as
+    "Order placed".
+  - A sell fill absorbs that order's `realized_loss` or `realized_pnl` from the same day. For example, the title
+    "Sold XLE · stop · −$9.84" and the body "1.4 sh at $86.10 · avg cost $93.13 · −7.0% · no buying back until Jan 2".
+    It's `alert` for a loss and `order` for a gain or break-even. The cooldown date comes from
+    `state/loss-sales.json`.
+  - A realized record whose fill isn't journaled that day stands alone, as shown below.
+
+| Kind | Meaning | App chip |
+|---|---|---|
+| `order` | Order placed, fill, or realized gain | Orders |
+| `alert` | Realized loss, halt, failed sell, run failure, and everything that also pushes an alert | Alerts |
+| `checkin` | Claude runs: a check-in (built from the run's `trigger`, `llm_decision` and `plan_accepted` records) or a weekly review | Check-ins |
+| `rejected` | Risk-gate rejections and plan actions the code rejected | Rejected |
+| `info` | Everything else that's shown | All only |
+
+### Shown events
+
+The titles below are for a sample record with symbol `SYM`. The text is built in `server/activity-text.js`.
+
+| Event | Kind | Title |
+|---|---|---|
+| `fill` | order, or alert for a losing sell | Bought SYM · entry / Sold SYM · stop · −$9.84 |
+| `order_submitted` | order | Order placed · buy SYM (only while unfilled) |
+| `realized_pnl` | order | Gain: SYM +$x (+y%) · kind. Only when there's no same-day sell fill. A loss returns nothing, because `realized_loss` shows it. |
+| `realized_loss` | alert | Loss: SYM −$x (−y%) · kind. Only when there's no same-day sell fill. The body names the rebuy cooldown date. |
+| `order_error` | alert | Order failed · sell SYM |
+| `dry_run_not_submitted` | info | Dry run · would buy SYM |
+| `gate_rejected` | rejected | Gate rejected · SYM buy |
+| `plan_rejected` | rejected | Plan rejected · SYM buy (Check-in rejected · … for check-ins) |
+| `llm_decision` | checkin | Check-in · SYM. Only for check-ins; a review's decision returns nothing, because `review_end` shows it. |
+| `review_end` | checkin, or alert on error | Weekly review / Weekly review failed / Weekly review stopped |
+| `checkin_deferred` | info | Check-in deferred · SYM |
+| `checkin_skipped_no_key` | info | Check-in skipped · SYM |
+| `checkin_no_output` | alert | Check-in returned nothing usable |
+| `checkin_error` | alert | Check-in failed |
+| `halt` | alert | Trading halted |
+| `daily_halt` | alert | Daily loss halt |
+| `drawdown_halt` | alert | Drawdown halt |
+| `buying_resumed` | info | Buying resumed |
+| `abort` | alert | Run stopped |
+| `monitor_error` | alert | Monitor failed |
+| `report_error` | alert | Daily report failed |
+| `deadline_exceeded` | alert | Run hit its deadline |
+| `degrade_to_dry_run` | alert | Review ran as a dry run |
+| `anthropic_key_missing` | alert | Check-ins disabled |
+| `no_plan` | alert | No plan |
+| `position_unprotected` | alert | SYM has no stop or target |
+| `plan_unreadable` | alert | Plan unreadable |
+| `plan_save_failed` | alert | Plan not saved |
+| `plan_merge_failed` | alert | Check-in plan merge failed |
+| `plan_mark_failed` | alert | Plan update failed |
+| `notify_failed` | alert | Notification failed |
+| `reconcile_error` | alert | Fill reconcile failed |
+| `cost_basis_unknown` | alert | Cost basis unknown · SYM |
+| `sell_exceeds_book` | alert | Sell larger than the book · SYM |
+| `fill_invalid` | alert | Unusable fill · SYM |
+| `hwm_unreadable` | alert | High-water mark unreadable |
+| `spend_file_unreadable` | alert | Claude spend file unreadable |
+| `loss_sales_unreadable` | alert | Loss cooldowns unreadable |
+| `limits_changed` | alert | Risk limits changed |
+| `report` | info | Daily report |
+| `baseline_replaced_for_sleeve` | info | Performance start reset |
+| `hwm_skipped_sleeve_unknown` | info | Drawdown check skipped |
+| `hwm_unknown_equity` | info | Drawdown check skipped |
+| `skip_locked` | info | Run skipped |
+| `reconcile_skipped_locked` | info | Fill reconcile skipped |
+| `stale_lock_removed` | info | Stale lock removed |
+| `offline_fallback` | info | Ran offline |
+| `alert_state_unreadable` | info | Alert state unreadable |
+| `alert_state_write_failed` | info | Alert state not saved |
+| `triggers_seen_unreadable` | info | Trigger state unreadable |
+| `edgar_seen_unreadable` | info | Filing state unreadable |
+| `edgar_error` | info | SEC data unavailable · SYM |
+| `fred_series_failed` | info | FRED data unavailable · SERIES |
+| `screener_failed` | info | Stock screener unavailable · source |
+| `screener_empty` | info | Stock screener returned nothing · source |
+| `pinned_ineligible` | info | Pinned symbol not eligible · SYM (body: reasons) |
+| `news_error` | info | News unavailable |
+| `context_error` | info | Data unavailable · source |
+| `owner_guidance_invalid` | info | Owner guidance ignored |
+| `asset_lookup_failed` | info | Asset lookup failed · SYM |
+| `unparseable_line` | info | Unreadable journal line |
+| `plan_event` | by type | See below |
+
+`plan_event` types (from `src/executor.js`):
+
+| Type | Kind | Title |
+|---|---|---|
+| `entry_not_reached` | info | SYM entry not reached |
+| `entry_expired` | info | SYM entry expired |
+| `below_min_order` | info | SYM order too small |
+| `buy_skipped_sell_pending` | info | SYM buy skipped |
+| `zero_qty_skipped` | info | SYM order skipped |
+| `no_quote` | info | SYM: no price |
+| `stop_hit` | info | SYM hit its stop |
+| `target_hit` | info | SYM reached its target |
+| `review_due` | info | SYM review due |
+| `stop_suppressed_open_order` | alert | SYM stop not acted on |
+| `suspected_split_or_bad_tick` | alert | SYM: price looks wrong |
+
+**Unknown events** are never dropped. An event name in neither table becomes an `info` item. Its title is the raw
+event name and its body is `Journal event <name>`. A test greps every producer (`src/`, `cli.js`,
+`decision-engine.js`, `data-sources/`) and fails if a new event name is in neither table.
+
+### Filtered events (never shown)
+
+| Event | Why |
+|---|---|
+| `account_config` | Account configuration check. A failing check surfaces as `abort`. |
+| `account_snapshot` | Per-run raw account snapshot. Raw account figures are never shown. |
+| `alert_dry_run` | A dry-run alert that wasn't sent. |
+| `candidates`, `candidate_skipped`, `candidate_cap_exceeded_by_held`, `context` | Weekly review research bookkeeping. |
+| `edgar_seeded`, `edgar_skipped`, `fred_skipped` | Data-source bookkeeping. |
+| `fill_pre_sleeve_ignored` | A fill from before the sleeve started. It isn't the trader's activity. |
+| `gate_approved` | Always followed by `order_submitted` (or `dry_run_not_submitted`). |
+| `monitor_start`, `review_start` | Run bookkeeping. |
+| `monitor_skipped_outside_window` | A scheduled monitor tick outside the 9:40-15:40 ET weekday window. Nothing ran. |
+| `report_skipped_schedule`, `review_skipped_schedule` | A scheduled report/review tick outside its window (report Mon-Fri 16:20-23:59 ET, review Sunday 18:00-23:59 ET) or already done today. Nothing ran. |
+| `review_scheduled_attempt` | Marker written before each scheduled review run (max 2 per ET day; later ticks journal `review_skipped_schedule` with reason `attempts_exhausted`). |
+| `monitor_end` | Run bookkeeping. The latest one feeds `overview.status.lastMonitorRun`. |
+| `review_error`, `review_no_output`, `review_malformed_output` | The `review_end` item carries the same error. |
+| `notify` | A push delivery record for an item that's already in the feed. |
+| `notify_flags_unsupported` | A notify CLI capability note. |
+| `plan_accepted` | Accepted entries are on the Plan tab and in the weekly review or check-in item. |
+| `plan_dry_run`, `plan_merge_dry_run` | Dry-run bookkeeping. |
+| `plan_merged` | Summarized by the check-in item. |
+| `plan_saved` | Summarized by the weekly review item. |
+| `plan_recomputed` | An internal re-run after a check-in. |
+| `reconcile_skipped` | Dry runs write no ledger state. |
+| `trigger` | Shown inside the check-in item for the same run. |
+| `trigger_suppressed` | The symbol was already checked in today. |
+
+The server's own events (`server_listening`, `server_bind_waiting` and `server_error`) go to `logs/app-server/`. The
+Activity endpoint never reads that folder.
+
+## `GET /v1/bars/:symbol?range=1D|1W|1M|3M|1Y`
+
+`range` defaults to `1D`; any other value is 400. The symbol must match `SYMBOL_RE` (`MSFT`, `BRK.B`).
+
+| Field | Meaning |
+|---|---|
+| `symbol`, `range` | As requested. |
+| `timeframe` | `5Min` for 1D, `30Min` for 1W, `1Day` for 1M, 3M and 1Y. |
+| `feed` | `sip` or `iex`: the feed the bars came from (see below). |
+| `feedFallback` | `true` when SIP was refused (HTTP 403) and the bars are IEX instead. |
+| `stale` | `true` when Alpaca failed and these are the last cached bars. |
+| `bars[]` | `{t, o, h, l, c, v}`, oldest first. `t` is the bar's start time (ISO UTC). Malformed bars are dropped. |
+
+Windows. The window ends at the latest time market data can exist: now on a weekday between 04:00 and 20:00 ET
+(Alpaca's extended hours), otherwise the last weekday 20:00 ET. Exchange holidays are not modelled.
+
+- **1D**: 5-minute bars of one session: the newest ET date that has bars in the last 6 calendar days. That's today
+  once trading has started, otherwise the last session. Extended-hours bars are included.
+- **1W**: 30-minute bars over the 7 calendar days before the window end.
+- **1M, 3M, 1Y**: daily bars from ET midnight 31, 92 or 366 calendar days before the window end. A daily bar's `t` is
+  ET midnight of its date. During the session the newest daily bar is today's partial bar.
+
+Feed. SIP when the window ended more than 15 minutes ago (nights, weekends), IEX otherwise. If Alpaca answers 403 to a
+SIP request, it's repeated once on IEX and `feedFallback` is `true`.
+
+## `GET /v1/quotes?symbols=A,B`
+
+`symbols` is a comma-separated list of 1 to 30 symbols, each matching `SYMBOL_RE`, with no spaces. Duplicates are
+dropped; the order is kept. Anything else is 400. The data is Alpaca snapshots; the feed follows the same rule as bars.
+
+| Field | Meaning |
+|---|---|
+| `feed`, `feedFallback`, `stale` | As for bars. |
+| `quotes[]` | One per requested symbol, in request order. |
+| `quotes[].price` | Latest trade price. |
+| `quotes[].prevClose` | The previous session's close: the snapshot's previous daily bar. Before the open, when the latest trade is from a newer ET day than the daily bar, it's the daily bar's own close. |
+| `quotes[].dayChangeUsd`, `quotes[].dayChangePct` | `price − prevClose`, and that as % of `prevClose`. |
+| `quotes[].t` | Time of the latest trade (ISO UTC). |
+
+A symbol Alpaca has no snapshot for gets `null` for every number and for `t`.
+
+## `POST /v1/devices`
+
+Registers the phone for push notifications. Body (at most 1 KB, else 413):
+
+```json
+{"token": "<APNs device token, 64-200 hex characters>", "environment": "sandbox"}
+```
+
+`environment` is `sandbox` (Debug builds) or `production` (Release). A bad body, token or environment is 400.
+
+The device is upserted into the APNs devices file that the `notify` CLI reads. Its path is `APNS_DEVICES_FILE` from the
+notify config (`~/.config/notify/config`, or `$NOTIFY_CONFIG`), else `~/.config/notify/apns-devices.json`. Only that
+one line of the notify config is read.
+
+- File shape: `{"devices": [{"token", "environment", "addedAt", "lastOkAt"}]}`. Unknown fields are kept.
+- The token is stored lower-case. A new token gets `addedAt` = now and `lastOkAt` = `null`. A known token keeps
+  `addedAt`; if its environment changed, the environment is updated and `lastOkAt` reset to `null`. A repeat of the
+  same registration writes nothing.
+- Locking: an exclusive `flock` on `<devices file>.lock` (mode 600), the same lock notify takes with Python's
+  `fcntl.flock`. The server holds it through `/usr/bin/lockf`, waiting up to 2 s; otherwise 503 `{"error": "busy"}`.
+- Writes are atomic: a temp file in the same directory, fsync, chmod 600, rename.
+- A devices file that isn't valid JSON with a `devices` list is never overwritten: the answer is 500.
+
+Response: `{"ok": true}`. The token is never echoed.
+
+## Sources
+
+Plan sources become `{id, type, label, title, url}`:
+
+| Plan source | `type` | `label` | `url` |
+|---|---|---|---|
+| `{type: "url"}` | `web` | Host without `www.` | The URL itself (http and https only) |
+| `edgar:<accession>` | `sec` | `SEC filing <accession>` | `https://www.sec.gov/Archives/edgar/data/<CIK>/<accession without dashes>/<accession>-index.htm`. The CIK comes from the EDGAR ticker cache `state/cache/company_tickers.json`. Without a cached CIK, the URL is the EDGAR company page for the ticker. |
+| `edgar:facts:SYM@date` | `sec` | `SEC company facts (Nov 29)` | EDGAR company page (`browse-edgar?action=getcompany&CIK=…`) |
+| `edgar:form4:SYM@date` | `sec` | `SEC insider trades, Form 4 (Nov 29)` | EDGAR company page with `&type=4` |
+| `fred:SERIES@date` | `fred` | `FRED SERIES (Nov 27)` | `https://fred.stlouisfed.org/series/SERIES` |
+| `news:<id>` | `news` | `News` | `null`. The source carries only a headline, in `title`. The headline is looked up in Alpaca news for the 8 days before the entry was created. `title` is `null` when the lookup finds nothing. |
+| anything else | `other` | The id | `null` |

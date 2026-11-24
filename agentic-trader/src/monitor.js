@@ -55,7 +55,8 @@ const {detectTriggers} = require('./triggers');
 const {computeFeatures} = require('./features');
 const {collectIds, gatherNews, positionRows, alertUnprotected, fallbackNotify} = require('./review');
 const {SpendTracker} = require('./spend');
-const {STATE_DIR, LOG_DIR, KILL_SWITCH_PATH} = require('./paths');
+const {getAgent, activeKillSwitch} = require('./agents');
+const {STATE_DIR, LOG_DIR} = require('./paths');
 const {DecisionEngine, StubDecisionEngine} = require('../decision-engine');
 const {EdgarClient} = require('../data-sources/edgar');
 
@@ -542,9 +543,10 @@ async function triggerPhase(run, {plan, intents, events, snapshot, anthropicKey,
  */
 async function monitorBody(run) {
   const {simulateOpen, offline, stateDir, logDir, deps, journal, summary, limits} = run;
-  const killSwitchPath = deps.killSwitchPath || KILL_SWITCH_PATH;
-  if(fs.existsSync(killSwitchPath)) {
-    journal.write('halt', {reason: 'kill switch file present', path: killSwitchPath});
+  const killSwitchPath = deps.killSwitchPath || getAgent('swing').killSwitchPaths;
+  const killSwitch = activeKillSwitch(killSwitchPath);
+  if(killSwitch) {
+    journal.write('halt', {reason: 'kill switch file present', path: killSwitch});
     return {...summary, halted: 'kill switch'};
   }
 
@@ -847,7 +849,7 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
  * @param {boolean} [opts.offline] Dry-run only: fixture broker, no EDGAR.
  * @param {Object} [opts.dirs] {stateDir, logDir}; tests only.
  * @param {Object} [opts.deps] Injection for tests: broker, engine, edgar, fetchImpl, now, notify, anthropicKey,
- *   dataSourceConfig, limits ({limits, sha256}), sources ({domains, sha256}), config, killSwitchPath.
+ *   dataSourceConfig, limits ({limits, sha256}), sources ({domains, sha256}), config, killSwitchPath (one path or a list).
  * @returns {Promise<{runId: string|null, submitted: number, approved: number, rejected: number, checkIns: number,
  *   halted?: string}>} summary
  */

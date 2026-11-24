@@ -7,6 +7,12 @@ agentic-trader/logs/
 agentic-trader/state/
 agentic-trader/reports/
 agentic-trader/KILL_SWITCH
+agentic-trader/KILL_SWITCH_swing
+agentic-trader/KILL_SWITCH_day
+agentic-trader/agents/day/config.json
+agentic-trader/agents/day/state/
+agentic-trader/agents/day/logs/
+agentic-trader/agents/day/reports/
 
 # Swing Trader iOS app: release credentials and build output (never commit .release.env or a .p8)
 ios/SwingTrader/scripts/.release.env
