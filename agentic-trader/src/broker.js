@@ -36,6 +36,8 @@ const POLL_READ = Symbol('poll-read');
 const transports = new WeakMap();
 const ACTIVITIES_PAGE_SIZE = 100;
 const ACTIVITIES_MAX_PAGES = 20;
+const ORDERS_PAGE_SIZE = 500;
+const ORDERS_MAX_PAGES = 20;
 const REQUEST_TIMEOUT_MS = 20000;
 // Waits before the 2nd and 3rd attempt of a GET (except cancel polls). Nothing else is ever attempted twice.
 const READ_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
@@ -370,15 +372,61 @@ class PaperBroker {
     return this.trading('GET', `/v2/assets/${encodeURIComponent(symbol)}`); 
   }
 
-  getOpenOrders() {
-    return this.trading('GET', '/v2/orders?status=open&limit=500&nested=false'); 
+  /**
+   * @description All open orders. Throws when the response is full, because it may be truncated.
+   * @returns {Promise<Object[]>} Alpaca orders.
+   */
+  async getOpenOrders() {
+    const rows = await this.trading('GET', `/v2/orders?status=open&limit=${ORDERS_PAGE_SIZE}&nested=false`);
+    if(!Array.isArray(rows)) {
+      throw new Error('unexpected open orders response');
+    }
+    if(rows.length >= ORDERS_PAGE_SIZE) {
+      throw new Error(`${rows.length} open orders returned: the list may be truncated; refusing to use it`);
+    }
+    return rows;
   }
 
   /**
+   * @description Every order submitted after `after`, oldest first, across pages, each id once. Alpaca's `after` is
+   *   exclusive, so each page restarts 1 ms before the last order seen: orders sharing a submitted_at across a page
+   *   boundary are read again and de-duplicated, never lost. Throws rather than return a possibly truncated list.
    * @param {Date} after
+   * @returns {Promise<Object[]>} Alpaca orders.
    */
-  getOrdersSince(after) {
-    return this.trading('GET', `/v2/orders?status=all&limit=500&direction=asc&after=${encodeURIComponent(after.toISOString())}`);
+  async getOrdersSince(after) {
+    const out = [];
+    const seen = new Set();
+    let cursor = after;
+    for(let page = 0; page < ORDERS_MAX_PAGES; page += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const rows = await this.trading('GET', `/v2/orders?status=all&limit=${ORDERS_PAGE_SIZE}&direction=asc`
+        + `&after=${encodeURIComponent(cursor.toISOString())}`);
+      if(!Array.isArray(rows)) {
+        throw new Error('unexpected orders response');
+      }
+      const fresh = rows.filter((o) => {
+        const id = o && o.id;
+        // A row without an id cannot be de-duplicated; it is passed on for the caller to reject.
+        const isNew = !id || !seen.has(id);
+        seen.add(id);
+        return isNew;
+      });
+      out.push(...fresh);
+      if(rows.length < ORDERS_PAGE_SIZE) {
+        return out;
+      }
+      const last = rows[rows.length - 1];
+      const lastMs = Date.parse(last && last.submitted_at);
+      if(Number.isNaN(lastMs)) {
+        throw new Error('orders page full but its last order has no submitted_at; refusing to use a truncated list');
+      }
+      if(!fresh.length) {
+        throw new Error('cannot page past a full page of orders with one submitted_at; refusing to use a truncated list');
+      }
+      cursor = new Date(Math.max(lastMs - 1, after.getTime()));
+    }
+    throw new Error(`more than ${ORDERS_MAX_PAGES} pages of orders; refusing to use a truncated list`);
   }
 
   getOrder(id) {
