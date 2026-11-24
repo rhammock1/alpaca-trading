@@ -10,8 +10,12 @@ const DEADLINES = Object.freeze({
   graceMs: 5000,
   // EDGAR and news reads before the first stage, each: exits wait for these, so not for long.
   triggerDataMs: 30e3,
-  // One attempt of the second look at prices before a stop or target is sold.
+  // One news request of those reads: short enough to try a failed one again.
+  newsRequestMs: 5000,
+  // The second look at prices before a stop or target is sold: one attempt, the wait before an extra read, and all of it.
   secondLookMs: 5000,
+  secondLookWaitMs: 2000,
+  secondLookTotalMs: 15000,
 });
 
 /**

@@ -593,6 +593,11 @@ const EVENT_TEXT = Object.freeze({
     title: 'Second price check unavailable',
     body: `Sold on the first price${Array.isArray(r.symbols) ? `: ${r.symbols.map(x => text(x)).join(', ')}` : ''}`,
   }),
+  second_look_same_trade: r => ({
+    kind: 'info',
+    title: `Second price check saw the same trade · ${sym(r)}`,
+    body: `Decided by: ${text(r.path, 'unknown').replace(/_/g, ' ')}`,
+  }),
   buy_held_no_news: r => ({kind: 'info', title: `Buy held back · ${sym(r)}`, body: 'Its news could not be read'}),
   hwm_update_failed: r => ({kind: 'alert', title: 'High-water mark not saved', body: detail(r, 'Buys halted for that run')}),
   watchdog_expired: r => ({

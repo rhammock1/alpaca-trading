@@ -96,7 +96,7 @@ test('minor 3: a send that timed out counts as sent: marked, not pending, not re
   const journal = journalStub();
   const q = createAlertQueue(timedOut, journal, {stateDir});
   q.hold();
-  notifyOnce({stateDir, journal, isDry: false, notify: q.notify}, `alerts-${TODAY}.json`, 'held', 'm', 'T', {}, true);
+  notifyOnce({stateDir, journal, isDry: false, notify: q.notify}, `alerts-${TODAY}.json`, 'held', 'm', 'T');
   q.release();
   notifyOnce({stateDir, journal, isDry: false, notify: timedOut}, `alerts-${TODAY}.json`, 'direct', 'm', 'T');
   assert.deepEqual(readPending(stateDir), []);
@@ -131,7 +131,7 @@ test('minor 3: a timed-out drain stops, so exits are not held up by the rest', (
     return {sent: false, timedOut: true, reason: 'x'};
   }, journalStub(), {stateDir}).drain();
   assert.equal(n, 1);
-  assert.deepEqual(readPending(stateDir).map(p => p.id), ['b']);
+  assert.deepEqual(readPending(stateDir).map(p => p.id), ['a', 'b'], 'one attempt of the first, none of the second');
 });
 
 test('the pending file is only cleared when it is old as well as empty (alerts may be added without the lock)', () => {

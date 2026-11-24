@@ -99,6 +99,7 @@ function computePerformance({equity, dayChangeUsd, spyLast, spyPrevClose, baseli
 
 const MAX_THESIS_CHARS = 200;
 const SPEND_CAP_DEFAULT_USD = 50;
+const MIN_NEWS_OUTAGE_RUNS = 3;
 // Journal events shown under "Halts and alerts". Every name here is emitted by a producer (grep the name in src/).
 const HALT_EVENTS = ['halt', 'daily_halt', 'drawdown_halt', 'plan_unreadable', 'abort', 'monitor_error', 'fill_invalid',
   'order_error', 'checkin_error', 'checkin_skipped_no_key', 'anthropic_key_missing', 'review_malformed_output',
@@ -177,6 +178,31 @@ function uniq(list) {
 }
 
 /**
+ * @description One alert for buys held because their news could not be read, when that went on for at least
+ *   MIN_NEWS_OUTAGE_RUNS finished (not dry) monitor runs in a row.
+ * @param {Object[]} records Journal records.
+ * @returns {Object[]} [] or one alert record (the longest stretch; every symbol held in a long enough one)
+ */
+function newsOutage(records) {
+  const heldBy = new Map();
+  for(const r of records.filter(x => x.event === 'buy_held_no_news')) {
+    heldBy.set(r.cycleId, [...heldBy.get(r.cycleId) || [], r.symbol]);
+  }
+  const symbols = new Set();
+  let longest = 0;
+  let streak = [];
+  for(const run of records.filter(x => x.event === 'monitor_end' && x.mode !== 'dry-run')) {
+    streak = heldBy.has(run.cycleId) ? [...streak, heldBy.get(run.cycleId)] : [];
+    if(streak.length >= MIN_NEWS_OUTAGE_RUNS) {
+      streak.flat().forEach(s => symbols.add(s));
+      longest = Math.max(longest, streak.length);
+    }
+  }
+  const reason = `news could not be read, ${longest} runs in a row (${[...symbols].sort().join(', ')})`;
+  return longest ? [{event: 'buy_held_no_news', reason}] : [];
+}
+
+/**
  * @description Summarises a day's journal records into the facts the report prints.
  * @param {Object[]} records
  * @returns {Object}
@@ -209,8 +235,8 @@ function summariseJournal(records) {
     checkInsDeferred: of('checkin_deferred').length,
     checkInsFailed: of('checkin_error').length + of('checkin_no_output').length,
     triggersSuppressed: of('trigger_suppressed').length,
-    alerts: records.filter(r => HALT_EVENTS.includes(r.event)
-      || (r.event === 'plan_event' && HALT_PLAN_EVENTS.includes(r.type))),
+    alerts: [...records.filter(r => HALT_EVENTS.includes(r.event)
+      || (r.event === 'plan_event' && HALT_PLAN_EVENTS.includes(r.type))), ...newsOutage(records)],
     unknownBasis: uniq(unknownBasis),
     lockedSkips: of('skip_locked').length,
     llmCostUsd: of('llm_decision').reduce((a, r) => a + ((r.meta && r.meta.costUsd) || 0), 0),

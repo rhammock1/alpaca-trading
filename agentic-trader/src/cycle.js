@@ -317,6 +317,17 @@ async function reconcileFills(broker, journal, stateDir = STATE_DIR, limits = lo
 }
 
 /**
+ * @description Whether a failed submit may have reached Alpaca all the same: a timeout, a network failure or a server error.
+ *   A refusal (here, or a 4xx) did not.
+ * @param {*} err Error.
+ * @returns {boolean} may be at Alpaca
+ */
+function mayHaveReached(err) {
+  return !!err && (err.name === 'TimeoutError' || err.name === 'AbortError' || err.status >= 500
+    || (err instanceof TypeError && /fetch failed/.test(err.message)));
+}
+
+/**
  * @description Submits gate-approved orders, one at a time. Stops (submitting nothing further) when the
  *   kill switch appears or the cycle has run longer than the deadline. The deadline stops a cycle that
  *   stalled (e.g. on a slow network call) from submitting stale decisions when it resumes. It does NOT free
@@ -332,11 +343,12 @@ async function reconcileFills(broker, journal, stateDir = STATE_DIR, limits = lo
  * @param {Function} [p.now]
  * @param {string|string[]} [p.killSwitchPath] Kill switch path(s); any that exists is on. Default swing's.
  * @param {Function} [p.notify] - (message, {title}); called for every failed sell order
+ * @param {Function} [p.onSent] - (approved); called for every order that was, or may have been, submitted
  * @returns {Promise<Object[]>} submitted orders
  */
 async function submitApproved({
   approved, broker, journal, cycleStartedAt, errors = [], deadlineMs = CYCLE_DEADLINE_MS, now = Date.now,
-  killSwitchPath = getAgent('swing').killSwitchPaths, notify = null,
+  killSwitchPath = getAgent('swing').killSwitchPaths, notify = null, onSent = () => {},
 }) {
   const submitted = [];
   for(const a of approved) {
@@ -353,6 +365,7 @@ async function submitApproved({
       // eslint-disable-next-line no-await-in-loop
       const order = await broker.submitOrder(a);
       submitted.push(order);
+      onSent(a);
       journal.write('order_submitted', {
         orderId: order.id,
         clientOrderId: order.client_order_id,
@@ -365,6 +378,9 @@ async function submitApproved({
       });
     } catch(err) {
       errors.push(err.message);
+      if(mayHaveReached(err)) {
+        onSent(a);
+      }
       journal.write('order_error', {clientOrderId: a.clientOrderId, symbol: a.symbol, side: a.side, kind: a.kind, error: err.message});
       if(a.side === 'sell' && notify) {
         // Every failed sell (stop, target, exit, trim) is surfaced, not once per day: the position is unprotected.

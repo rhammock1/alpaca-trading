@@ -12,9 +12,10 @@ const {markAlertSent, NO_NOTIFY} = require('./notify');
 const {pidAlive} = require('./lock');
 const {addPending, donePending, failPending, readPending, clearIfEmpty} = require('./pending-alerts');
 
-// The notify CLI is probed and run, each bounded by this: a drain comes before the exits, an urgent flush before the
-// watchdog's hard exit.
-const SHORT_TIMEOUT_MS = 4000;
+// The notify CLI is probed (5 s at most) and run, the run bounded by these: an urgent flush comes before the watchdog's
+// hard exit; a drain before the exits of a run, but outside the lock, and it stops at the first send that fails.
+const URGENT_TIMEOUT_MS = 4000;
+const DRAIN_TIMEOUT_MS = 15000;
 // After this long a live process that still has not sent its alert is not going to.
 const OWNER_GRACE_MS = 10 * 60e3;
 
@@ -51,8 +52,10 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
   };
 
   /**
-   * @description Sends one alert and records the outcome. Never throws. A send that timed out may have been delivered, so it
-   *   is recorded as sent. A muted sender (--no-notify) is no attempt: nothing is recorded, a durable alert stays pending.
+   * @description Sends one alert and records the outcome. Never throws. A send that timed out may have been delivered: it is
+   *   recorded as sent, except that a durable alert counts it as one of its attempts (a duplicate is better than a loss).
+   *   A durable alert that has used up its attempts is given up, and marked, so that a lasting condition does not raise it
+   *   every run. A muted sender (--no-notify) is no attempt: nothing is recorded, a durable alert stays pending.
    * @param {Object} item {message, opts, id, durable, mark}.
    * @param {Object} [extra] Extra send options.
    * @returns {string} 'sent', 'timedOut', 'failed' or 'muted'
@@ -73,18 +76,27 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
       return 'muted';
     }
     const timedOut = !!res && res.timedOut === true;
-    const isSent = error === null || timedOut;
+    const isSent = error === null || (timedOut && !item.durable);
     if(res && res.flagsUnsupported) {
       journal.write('notify_flags_unsupported', {title: item.opts && item.opts.title});
     }
     if(error !== null && (item.durable || !res || timedOut)) {
       journal.write('notify_failed', {title: item.opts && item.opts.title, error: redactClip(error, 200)});
     }
-    if(isSent && item.mark && stateDir !== null && !isDry) {
-      tryWrite(() => markAlertSent(stateDir, item.mark.file, item.mark.key, journal));
-    }
+    let isOver = isSent;
     if(item.durable) {
-      tryWrite(() => (isSent ? donePending : failPending)(stateDir, item.id));
+      tryWrite(() => {
+        if(!isSent) {
+          failPending(stateDir, item.id);
+          isOver = !readPending(stateDir).some(p => p.id === item.id);
+        }
+        if(isOver) {
+          donePending(stateDir, item.id);
+        }
+      });
+    }
+    if(isOver && item.mark && stateDir !== null && !isDry) {
+      tryWrite(() => markAlertSent(stateDir, item.mark.file, item.mark.key, journal));
     }
     if(error === null) {
       return 'sent';
@@ -122,8 +134,7 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
       if(!durable) {
         return send(message, opts);
       }
-      const outcome = deliver(item);
-      return {sent: outcome === 'sent' || outcome === 'timedOut'};
+      return {sent: deliver(item) === 'sent'};
     },
     release: () => {
       held = false;
@@ -139,7 +150,7 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
     flushUrgent: (first) => {
       const toSend = [first, ...queue];
       queue = [];
-      toSend.forEach(item => deliver(item, {timeoutMs: SHORT_TIMEOUT_MS}));
+      toSend.forEach(item => deliver(item, {timeoutMs: URGENT_TIMEOUT_MS}));
     },
     /**
      * @description Sends what an earlier run could not. Call it when a run starts: each send is bounded, and the first
@@ -153,7 +164,7 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
       const young = p => Date.now() - Date.parse(p.at) < OWNER_GRACE_MS;
       const owned = p => (mine(p) ? inFlight.has(p.id) : pidAlive(p.pid) && young(p));
       for(const p of readPending(stateDir).filter(x => !owned(x))) {
-        if(deliver({...p, durable: true}, {timeoutMs: SHORT_TIMEOUT_MS}) !== 'sent') {
+        if(deliver({...p, durable: true}, {timeoutMs: DRAIN_TIMEOUT_MS}) !== 'sent') {
           break;
         }
       }

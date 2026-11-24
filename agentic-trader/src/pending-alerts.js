@@ -8,8 +8,8 @@
  * when nothing in it is pending AND nothing has been written to it for an hour. Messages are redacted before they are
  * written.
  *
- * An alert leaves the file when it was sent (a send that timed out counts: it may have arrived), after MAX_FAILURES sends
- * that failed outright, or after three days. What it was about is in the journal either way.
+ * An alert leaves the file when it was sent, after MAX_FAILURES sends that failed or timed out (one that timed out may have
+ * arrived: a duplicate is accepted), or after three days. What it was about is in the journal either way.
  */
 
 const fs = require('fs');

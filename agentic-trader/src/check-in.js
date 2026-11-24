@@ -402,7 +402,7 @@ async function gatherPart({journal, deadlines}, source, fn) {
  *   save of seen ones (commit(which)), symbol -> news, and the symbols whose news was read
  */
 async function gatherTriggerData(run) {
-  const {journal, deps, offline, stateDir, broker, now, dataCfg} = run;
+  const {journal, deps, offline, stateDir, broker, now, dataCfg, deadlines} = run;
   const found = {filings: {}, toSave: {}};
   const news = {};
   const newsKnown = new Set();
@@ -426,14 +426,31 @@ async function gatherTriggerData(run) {
     const {plan} = readPlan(stateDir);
     const isBuy = e => e.status === 'active' && (e.action === 'buy' || e.action === 'add');
     const symbols = [...new Set((plan ? plan.entries : []).filter(isBuy).map(e => e.symbol))];
-    for(let i = 0; i < symbols.length && !signal.aborted; i += NEWS_CHUNK) {
-      const chunk = symbols.slice(i, i + NEWS_CHUNK);
-      const failed = new Set();
-      // eslint-disable-next-line no-await-in-loop
-      const got = await gatherNews(broker, chunk, now(), journal, failed);
-      if(!signal.aborted) {
-        Object.assign(news, got);
-        chunk.filter(s => !failed.has(s)).forEach(s => newsKnown.add(s));
+    const quickNews = {
+      getNews: async (list, limit) => {
+        const get = () => broker.getNews(list, limit, {quick: true});
+        const {expired, value} = await withDeadline(deadlines.newsRequestMs, 0, get);
+        if(expired) {
+          throw new Error('news request timed out');
+        }
+        return value;
+      },
+    };
+    const chunks = [];
+    for(let i = 0; i < symbols.length; i += NEWS_CHUNK) {
+      chunks.push(symbols.slice(i, i + NEWS_CHUNK));
+    }
+    // Each chunk is asked for at most twice.
+    for(const chunk of [...chunks, ...chunks]) {
+      const todo = chunk.filter(s => !newsKnown.has(s));
+      if(todo.length && !signal.aborted) {
+        const failed = new Set();
+        // eslint-disable-next-line no-await-in-loop
+        const got = await gatherNews(quickNews, todo, now(), journal, failed);
+        if(!signal.aborted) {
+          Object.assign(news, got);
+          todo.filter(s => !failed.has(s)).forEach(s => newsKnown.add(s));
+        }
       }
     }
   };
@@ -457,18 +474,19 @@ function qtyOf(positions, symbol) {
  * @param {Object} run Run state (soldQty).
  * @param {Object} snapshot Snapshot.
  * @param {string} symbol Symbol.
+ * @param {Function} [counts] (open order) => whether it counts. Default: all do.
  * @returns {number} quantity
  */
-function pendingSellQty(run, snapshot, symbol) {
-  const open = (snapshot.openOrders || []).filter(o => o.symbol === symbol && o.side === 'sell')
+function pendingSellQty(run, snapshot, symbol, counts = () => true) {
+  const open = (snapshot.openOrders || []).filter(o => o.symbol === symbol && o.side === 'sell' && counts(o))
     .reduce((a, o) => a + Math.max((Number(o.qty) || 0) - (Number(o.filled_qty) || 0), 0), 0);
   return open + (run.soldQty.get(symbol) || 0);
 }
 
 /**
  * @description Decides, from what was read, whether a check-in will be made. Called once this run's sells are out: a trigger
- *   about a position that is being sold completely is dropped (its filings stay new, in case the sell does not fill). No
- *   network. Takes review.lock when a check-in will be made (run.reviewLock), so the trigger and cap files have one writer
+ *   about a position that is being sold completely is dropped (its filings stay new, in case the sell does not fill), unless
+ *   its stop is held back by a resting sell far from the market. No network. Takes review.lock when a check-in will be made (run.reviewLock), so the trigger and cap files have one writer
  *   until the answer has been applied.
  * @param {Object} run Run state.
  * @param {Object} p {plan, snapshot, intents, events, data} (data from gatherTriggerData).
@@ -486,9 +504,14 @@ function planCheckIn(run, {plan, snapshot, intents, events, data}) {
   }
   const filingSymbols = list => new Set(list.filter(t => t.type === 'new_filing').flatMap(t => t.symbols));
   const unseen = filterSeenTriggers(triggers, run);
+  // A stop held back by a resting sell far above the market: that order is not selling the position any time soon.
+  const heldBack = new Set(events.filter(e => e.type === 'stop_suppressed_open_order').map(e => e.symbol));
   const isLeaving = (s) => {
     const qty = qtyOf(snapshot.positions, s);
-    return qty > 0 && pendingSellQty(run, snapshot, s) >= qty - QTY_EPSILON;
+    const {price} = (snapshot.quotes || {})[s] || {};
+    const isFar = o => Number(o.limit_price) > price * (1 + limits.maxLimitDeviationPct);
+    const counts = o => !(heldBack.has(s) && isFar(o));
+    return qty > 0 && pendingSellQty(run, snapshot, s, counts) >= qty - QTY_EPSILON;
   };
   let fresh = unseen.filter((t) => {
     const leaving = t.symbols.every(isLeaving);

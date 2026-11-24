@@ -76,7 +76,7 @@ function supportsFlags(bin, timeoutMs) {
  * @param {number} [opts.timeoutMs] Longest wait for the probe and, separately, for the send (default 5 s and 60 s).
  * @returns {{sent: boolean, path?: string, reason?: string, flagsUnsupported?: boolean, timedOut?: boolean}} flagsUnsupported is set only
  *   on the send that first discovered the binary lacks --priority/--thread (the flags are then left off). timedOut is
- *   set when the CLI did not finish in time: it may have delivered, so callers treat the alert as sent.
+ *   set when the CLI did not finish in time: it may have delivered, so callers treat the alert as sent unless it is durable.
  */
 function sendNotification(
   message,
@@ -194,7 +194,7 @@ function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, 
     journal.write('notify_failed', {key, error: redactClip(err.message, 200)});
     return false;
   }
-  if(res && res.sent === false && !res.timedOut) {
+  if(res && res.sent === false && (durable || !res.timedOut)) {
     return false;
   }
   if(res && res.timedOut) {

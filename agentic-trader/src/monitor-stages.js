@@ -28,6 +28,8 @@ const FILLED_FRACTION = 0.95;
 const EXIT_KINDS = new Set(['stop', 'target', 'exit', 'trim']);
 // Sells that one price triggers. The others (a plan's exit or trim) need no second look.
 const PRICE_KINDS = new Set(['stop', 'target']);
+// Widest live quote, as a share of its mid, that can stand in for a second trade.
+const MAX_QUOTE_SPREAD = 0.02;
 // Another run of this agent may have submitted an order moments ago that Alpaca's lists don't show yet.
 const RECENT_ORDER_MS = 60e3;
 
@@ -372,18 +374,21 @@ function refuse(run, intent, reasons) {
 }
 
 /**
- * @description Reads quotes again, quickly: two attempts, each bounded.
+ * @description Reads quotes again, quickly, each attempt bounded.
  * @param {Object} run Run state.
  * @param {string[]} symbols Symbols.
- * @returns {Promise<{quotes: Object, error: (string|null)}>} quotes as the broker returns them ({} when both attempts failed)
+ * @param {number} attempts Attempts.
+ * @param {number} until Time (ms) by which to be done; no attempt lasts longer.
+ * @returns {Promise<{quotes: Object, error: (string|null)}>} quotes as the broker returns them ({} when every attempt failed)
  */
-async function readQuotesAgain({broker, deadlines}, symbols) {
+async function readQuotesAgain({broker, deadlines}, symbols, attempts, until) {
   const read = () => broker.getSnapshots(symbols, {quick: true});
   let error = null;
-  for(let attempt = 0; attempt < 2; attempt += 1) {
+  for(let i = 0; i < attempts; i += 1) {
+    const ms = Math.max(1, Math.min(deadlines.secondLookMs, until - Date.now()));
     try {
       // eslint-disable-next-line no-await-in-loop
-      const {expired, value} = await withDeadline(deadlines.secondLookMs, 0, read);
+      const {expired, value} = await withDeadline(ms, 0, read);
       if(!expired) {
         return {quotes: value || {}, error: null};
       }
@@ -396,46 +401,120 @@ async function readQuotesAgain({broker, deadlines}, symbols) {
 }
 
 /**
- * @description A second look at the price before a stop or target is sold, so that one bad print cannot do it. A price that
- *   has moved back by more than the sell band (maxLimitDeviationPct) refuses the sell; otherwise the sell is priced, and
- *   gated, on the second price. When there is no usable second price, it goes out on the first.
+ * @description The middle of a live quote, when it can be trusted: both sides above 0, not crossed, and at most 2% apart.
+ * @param {*} quote latestQuote.
+ * @returns {number} mid, or NaN
+ */
+function quoteMid(quote) {
+  const {bp, ap} = quote || {};
+  const isTwoSided = Number.isFinite(bp) && Number.isFinite(ap) && bp > 0 && ap >= bp;
+  const mid = isTwoSided ? (bp + ap) / 2 : NaN;
+  return ap - bp <= MAX_QUOTE_SPREAD * mid ? mid : NaN;
+}
+
+/**
+ * @description What a later read says about a symbol's price.
+ * @param {Object} firstTrade The first read's latestTrade.
+ * @param {*} again The symbol's row of the later read.
+ * @returns {{kind: string, price?: number, timestamp?: string}} kind: 'new' (a later trade), 'quote' (the same trade, but a
+ *   usable live quote: its mid, with the trade's own time, so the gate still sees how old the trade is), 'same' (the same
+ *   trade and no usable quote) or 'none' (nothing usable)
+ */
+function readAgain(firstTrade, again) {
+  const trade = again && again.latestTrade;
+  if(!trade || !Number.isFinite(trade.p) || !(trade.p > 0) || !(Date.parse(trade.t) >= Date.parse(firstTrade.t))) {
+    return {kind: 'none'};
+  }
+  if(trade.t !== firstTrade.t) {
+    return {kind: 'new', price: trade.p, timestamp: trade.t};
+  }
+  const mid = quoteMid(again.latestQuote);
+  return Number.isFinite(mid) ? {kind: 'quote', price: mid, timestamp: trade.t} : {kind: 'same'};
+}
+
+/**
+ * @description Second prices for symbols. The same trade seen twice confirms nothing: the live quote decides then, or, with
+ *   no usable quote, one extra read after a short wait. Everything stays within deadlines.secondLookTotalMs.
+ * @param {Object} run Run state.
+ * @param {Object} snapshot Snapshot.
+ * @param {string[]} symbols Symbols.
+ * @returns {Promise<Map<string, {price: number, timestamp: string}|null>>} symbol -> second price, or null: none to be had
+ */
+async function secondPrices(run, snapshot, symbols) {
+  const {journal, deadlines} = run;
+  const until = Date.now() + deadlines.secondLookTotalMs;
+  const firstTrade = s => snapshot.snapshots[s].latestTrade;
+  const read = await readQuotesAgain(run, symbols, 2, until);
+  const found = new Map(symbols.map(s => [s, readAgain(firstTrade(s), read.quotes[s])]));
+  const unread = symbols.filter(s => found.get(s).kind === 'none');
+  if(unread.length) {
+    journal.write('second_quote_failed', {symbols: unread, error: read.error || 'no usable price'});
+  }
+  const note = (symbol, path, price) => journal.write('second_look_same_trade', {symbol, path, price});
+  for(const s of symbols.filter(x => found.get(x).kind === 'quote')) {
+    note(s, 'quote', found.get(s).price);
+  }
+  const same = symbols.filter(s => found.get(s).kind === 'same');
+  if(same.length && until - Date.now() <= deadlines.secondLookWaitMs) {
+    same.forEach(s => note(s, 'no_time_left'));
+  } else if(same.length) {
+    await new Promise((resolve) => {
+      setTimeout(resolve, deadlines.secondLookWaitMs);
+    });
+    const extra = await readQuotesAgain(run, same, 1, until);
+    const paths = {new: 'reread_new_trade', quote: 'reread_quote', same: 'still_same_trade', none: 'reread_failed'};
+    for(const s of same) {
+      const again = readAgain(firstTrade(s), extra.quotes[s]);
+      found.set(s, again);
+      note(s, paths[again.kind], again.price);
+    }
+  }
+  return new Map(symbols.map((s) => {
+    const {price, timestamp} = found.get(s);
+    return [s, price === undefined ? null : {price, timestamp}];
+  }));
+}
+
+/**
+ * @description A second look at the price before a stop or target is sold, so that one bad print cannot do it. A second
+ *   price that is back on the safe side of the trigger refuses the sell; one at or past it confirms it, however far it
+ *   moved. A stop is then priced, and gated, on the second price; a target on the lower of the two, so it does not rest
+ *   above the market. When there is no second price to be had, the sell goes out on the first.
  * @param {Object} run Run state.
  * @param {Object[]} intents Intents.
  * @param {Object} snapshot Snapshot.
- * @returns {Promise<{intents: Object[], snapshot: Object}>} what to gate, with the second prices in place
+ * @param {Object} plan Plan the intents came from (for the triggers).
+ * @returns {Promise<{intents: Object[], snapshot: Object}>} what to gate, with the prices the orders were set from in place
  */
-async function secondLook(run, intents, snapshot) {
-  const {journal, limits, simulateOpen} = run;
+async function secondLook(run, intents, snapshot, plan) {
+  const {limits, simulateOpen} = run;
   const isWatched = i => i.side === 'sell' && PRICE_KINDS.has(i.kind);
   const symbols = [...new Set(intents.filter(isWatched).map(i => i.symbol))];
   if(!symbols.length) {
     return {intents, snapshot};
   }
-  const read = await readQuotesAgain(run, symbols);
+  const seconds = await secondPrices(run, snapshot, symbols);
+  const exitPlans = new Map(plan.entries.map(e => [e.id, e.exitPlan]));
   const quotes = {...snapshot.quotes};
   const out = [];
-  const unread = [];
-  const band = limits.maxLimitDeviationPct;
   for(const i of intents) {
-    const first = snapshot.quotes[i.symbol];
-    const trade = isWatched(i) && read.quotes[i.symbol] ? read.quotes[i.symbol].latestTrade : null;
-    const price = trade ? trade.p : NaN;
-    const isUsable = Number.isFinite(price) && price > 0
-      && (simulateOpen || Date.parse(trade.t) >= Date.parse(first.timestamp));
-    if(!isWatched(i)) {
-      out.push(i);
-    } else if(!isUsable) {
-      unread.push(i.symbol);
-      out.push(i);
-    } else if(i.kind === 'stop' ? price > first.price * (1 + band) : price < first.price * (1 - band)) {
-      refuse(run, i, [`price moved from ${first.price} to ${price} between two reads (more than ${band * 100}%)`]);
+    const second = isWatched(i) ? seconds.get(i.symbol) : null;
+    if(second) {
+      const first = snapshot.quotes[i.symbol];
+      const isStop = i.kind === 'stop';
+      const {stopPrice, targetPrice} = exitPlans.get(i.plan_entry_id);
+      const isConfirmed = isStop ? second.price <= stopPrice : second.price >= targetPrice;
+      if(isConfirmed) {
+        const price = isStop ? second.price : Math.min(first.price, second.price);
+        quotes[i.symbol] = {price, timestamp: simulateOpen ? first.timestamp : second.timestamp};
+        out.push({...i, limit_price: ceilCents(price * (1 - limits.maxLimitDeviationPct))});
+      } else {
+        const back = isStop ? `above its stop (${stopPrice})` : `below its target (${targetPrice})`;
+        refuse(run, i, [`price is back ${back}: ${first.price}, then ${second.price}`]);
+      }
     } else {
-      quotes[i.symbol] = {price, timestamp: simulateOpen ? first.timestamp : trade.t};
-      out.push({...i, limit_price: ceilCents(price * (1 - band))});
+      out.push(i);
     }
-  }
-  if(unread.length) {
-    journal.write('second_quote_failed', {symbols: unread, error: read.error || 'no usable price'});
   }
   return {intents: out, snapshot: {...snapshot, quotes}};
 }
@@ -446,13 +525,13 @@ async function secondLook(run, intents, snapshot) {
  * @param {Object} run Run state.
  * @param {Object[]} wanted Intents.
  * @param {Object} taken Fresh snapshot.
- * @param {{startedAt: number, cycleId: string}} opts When this stage began (the submit deadline counts from here), and the
- *   id its client order ids carry (different per stage, so they never repeat).
+ * @param {{startedAt: number, cycleId: string, plan: Object}} opts When this stage began (the submit deadline counts from
+ *   here), the id its client order ids carry (different per stage, so they never repeat), and the plan of the intents.
  * @returns {Promise<Object>} gate result
  */
-async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId}) {
+async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
   const {journal, summary, limits, isDry, broker, killSwitchPath, notify} = run;
-  const {intents, snapshot} = await secondLook(run, wanted, taken);
+  const {intents, snapshot} = await secondLook(run, wanted, taken, plan);
   const result = evaluate({intents}, snapshot, limits, {now: new Date(), cycleId});
   for(const r of result.rejected) {
     refuse(run, r.intent, r.reasons);
@@ -464,9 +543,10 @@ async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId}) {
   run.gated += intents.length;
   // Counted as sent even if the submit fails: it may have reached Alpaca all the same.
   result.approved.forEach(a => run.ordered.add(a.symbol));
-  result.approved.filter(a => a.side === 'sell').forEach(a => run.soldQty.set(a.symbol, a.qty));
+  const onSent = a => a.side === 'sell' && run.soldQty.set(a.symbol, a.qty);
 
   if(isDry) {
+    result.approved.forEach(onSent);
     for(const a of result.approved) {
       journal.write('dry_run_not_submitted', {symbol: a.symbol, side: a.side, qty: a.qty, limitPrice: a.limitPrice, kind: a.kind});
     }
@@ -474,7 +554,16 @@ async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId}) {
     const {approved} = result;
     const {errors} = summary;
     const cycleStartedAt = startedAt;
-    const submitted = await submitApproved({approved, broker, journal, cycleStartedAt, errors, killSwitchPath, notify});
+    const submitted = await submitApproved({
+      approved,
+      broker,
+      journal,
+      cycleStartedAt,
+      errors,
+      killSwitchPath,
+      notify,
+      onSent,
+    });
     summary.submitted += submitted.length;
   }
   return result;
@@ -583,7 +672,7 @@ async function firstStage(run, data) {
   const {intents, events} = planIntents(plan, snapshot, run.limits, {today: run.today});
   journalPlanEvents(run, events);
   alertAboutExits(run, plan, snapshot, events);
-  const opts = {startedAt, cycleId: summary.runId};
+  const opts = {startedAt, cycleId: summary.runId, plan};
   const sells = intents.filter(i => i.side === 'sell');
   await gateAndSubmit(run, allowedIntents(run, sells, snapshot), snapshot, opts);
   let request = null;
@@ -674,7 +763,7 @@ async function lastStage(run, pending, {waitedMs}) {
   }
   alertAboutExits(run, plan, snapshot, events);
   const allowed = allowedIntents(run, intents, snapshot);
-  const result = await gateAndSubmit(run, allowed, snapshot, {startedAt, cycleId: `${summary.runId}s2`});
+  const result = await gateAndSubmit(run, allowed, snapshot, {startedAt, cycleId: `${summary.runId}s2`, plan});
   return endRun(run, result);
 }
 

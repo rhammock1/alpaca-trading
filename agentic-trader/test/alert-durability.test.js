@@ -156,7 +156,7 @@ test('drain sends what a dead process left, with its dedupe mark; leaves a live 
   const opts = [];
   createAlertQueue((m, o) => sent.push(m) && opts.push(o), journalStub(), {stateDir}).drain();
   assert.deepEqual(sent, ['left']);
-  assert.ok(opts[0].timeoutMs > 0 && opts[0].timeoutMs <= 5000, 'bounded: exits follow');
+  assert.ok(opts[0].timeoutMs > 0 && opts[0].timeoutMs <= 15000, 'bounded: exits follow');
   assert.ok('k' in marks(stateDir));
   createAlertQueue(m => sent.push(m), journalStub(), {stateDir}).drain();
   assert.equal(sent.length, 1);

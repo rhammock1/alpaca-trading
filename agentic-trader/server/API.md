@@ -295,6 +295,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `hwm_skipped_sleeve_unknown` | info | Drawdown check skipped |
 | `hwm_unknown_equity` | info | Drawdown check skipped |
 | `second_quote_failed` | info | Second price check unavailable |
+| `second_look_same_trade` | info | Second price check saw the same trade · SYM (body: what decided) |
 | `buy_held_no_news` | info | Buy held back · SYM |
 | `hwm_update_failed` | alert | High-water mark not saved |
 | `watchdog_expired` | alert | Hung run stopped |

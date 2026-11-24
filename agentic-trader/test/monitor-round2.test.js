@@ -68,9 +68,9 @@ test('E: one bad low print does not sell: refused, journaled, alerted once a day
   assert.equal(res.rejected, 1);
   const [r] = events(s.dirs, 'gate_rejected');
   assert.equal(r.intent.symbol, 'MSFT');
-  assert.match(r.reasons.join(), /price moved/);
+  assert.match(r.reasons.join(), /back above its stop/);
   await runMonitor(s);
-  const alerts = s.notes.filter(n => /^Couldn't sell MSFT: .*price moved/.test(n.message));
+  const alerts = s.notes.filter(n => /^Couldn't sell MSFT: .*back above its stop/.test(n.message));
   assert.equal(alerts.length, 1, JSON.stringify(s.notes));
 });
 
@@ -82,25 +82,15 @@ test('E: one bad high print does not sell at the target', async () => {
   assert.deepEqual(broker.sent, []);
 });
 
-test('E: a move within the sell band sells, priced and gated on the second price', async () => {
+test('E: a second price still past the stop sells, priced and gated on it', async () => {
   const broker = held(400);
-  onQuotes(broker, (n, q) => withPrice(q, 'MSFT', n === 1 ? 369 : 371));
+  onQuotes(broker, (n, q) => withPrice(q, 'MSFT', n === 1 ? 369 : 369.5));
   const s = quietRun(broker, [hold('MSFT', 370, 500)]);
   await runMonitor(s);
   assert.deepEqual(broker.sent, [['MSFT', 'stop']]);
   const [o] = broker.submitted;
-  assert.equal(o.referencePrice, 371);
-  assert.equal(o.limitPrice, ceilCents(371 * 0.99));
-});
-
-test('E: the band is the limits\' own (maxLimitDeviationPct)', async () => {
-  for(const [second, sells] of [[369 * 1.0099, true], [369 * 1.0101, false]]) {
-    const broker = held(400);
-    onQuotes(broker, (n, q) => withPrice(q, 'MSFT', n === 1 ? 369 : second));
-    // eslint-disable-next-line no-await-in-loop
-    await runMonitor(quietRun(broker, [hold('MSFT', 370, 500)]));
-    assert.equal(broker.sent.length === 1, sells, String(second));
-  }
+  assert.equal(o.referencePrice, 369.5);
+  assert.equal(o.limitPrice, ceilCents(369.5 * 0.99));
 });
 
 test('E: a price that has fallen further confirms the stop and is sold at the lower price', async () => {
@@ -189,7 +179,7 @@ test('E: the second stage looks twice too', async () => {
   assert.equal(s.calls.length, 1);
   assert.equal(after, 2);
   assert.deepEqual(broker.sent, []);
-  assert.ok(events(s.dirs, 'gate_rejected').some(r => r.intent.symbol === 'AAPL' && /price moved/.test(r.reasons.join())));
+  assert.ok(events(s.dirs, 'gate_rejected').some(r => r.intent.symbol === 'AAPL' && /back above its stop/.test(r.reasons.join())));
 });
 
 test('E: a dry run looks twice as well', async () => {

@@ -154,7 +154,9 @@ class FixtureBroker {
   }
 
   async getSnapshots(symbols) {
-    const t = new Date(Date.now() - 60e3).toISOString();
+    // A later read shows a later trade, even within one millisecond.
+    this.lastTradeMs = Math.max(Date.now() - 60e3, (this.lastTradeMs || 0) + 1);
+    const t = new Date(this.lastTradeMs).toISOString();
     const out = {};
     for(const s of symbols) {
       const p = this.state.prices[s];
