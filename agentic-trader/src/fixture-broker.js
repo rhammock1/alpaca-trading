@@ -1,10 +1,11 @@
 /*
  * Offline stand-in for PaperBroker, used by --dry-run --offline (or when no Alpaca keys exist) and by tests.
- * It cannot submit orders. submitOrder mirrors PaperBroker's checks (gate approval, qty invariant) and then refuses.
+ * It cannot submit or cancel orders. submitOrder and cancelOrder mirror PaperBroker's checks (gate approval, qty or
+ * cancel invariant) and then refuse.
  */
 
-const {isGateApproved} = require('./risk-gate');
-const {assertSubmittableQty, clampTop} = require('./broker');
+const {isGateApproved, isGateApprovedCancel} = require('./risk-gate');
+const {assertCancellable, assertSubmittableQty, clampTop} = require('./broker');
 
 const FIXTURE_BAR_COUNT = 280;
 
@@ -208,6 +209,20 @@ class FixtureBroker {
     }
     assertSubmittableQty(approved.qty, approved.side);
     throw new Error('fixture broker cannot submit orders');
+  }
+
+  /**
+   * @description Applies the same checks as PaperBroker.cancelOrder, then refuses: fixtures never cancel.
+   * @param {Object} cancel Gate-issued cancel.
+   * @returns {Promise<never>} Always rejects.
+   */
+  // eslint-disable-next-line class-methods-use-this
+  async cancelOrder(cancel) {
+    if(!isGateApprovedCancel(cancel)) {
+      throw new Error('refusing to cancel: the cancel did not come from the risk gate');
+    }
+    assertCancellable(cancel);
+    throw new Error('fixture broker cannot cancel orders');
   }
 }
 

@@ -8,23 +8,47 @@
  * - submitOrder() accepts only objects produced by the risk gate (isGateApproved) and builds the request
  *   body itself: always type=limit, time_in_force=day, extended_hours=false, and a qty that is positive, finite
  *   and has at most 4 (buy) or 9 (sell) decimal places (assertSubmittableQty), sent as a plain decimal string.
+ * - cancelOrder() is the only other order write. It accepts only objects issued by the risk gate's approveCancel
+ *   (isGateApprovedCancel), re-checks them here (assertCancellable: UUID order id, swg-/day- tag, reason allowed for
+ *   that side and tag), and can only send DELETE /v2/orders/<uuid>. It never cancels an untagged order, and there is
+ *   no cancel-all. It re-reads the order afterwards, because the order may have filled first.
+ * - Reads (GET) retry up to twice on a network failure, timeout, 429, 502, 503 or 504. Writes (POST, PATCH, DELETE)
+ *   make exactly one attempt.
  *
  * LIVE TRADING IS INTENTIONALLY NOT IMPLEMENTED. See README "Path to live" for what would be required
  * (explicit config flag + separate live key + interactive confirmation). Nothing here reads live keys or
  * knows a live endpoint.
  */
 
-const {isGateApproved} = require('./risk-gate');
+const {isGateApproved, isGateApprovedCancel} = require('./risk-gate');
 
 const PAPER_TRADING_BASE_URL = 'https://paper-api.alpaca.markets';
 const MARKET_DATA_BASE_URL = 'https://data.alpaca.markets';
-// Module-private capabilities: only code in this file can perform the two write calls.
+// Module-private capabilities: only code in this file can perform the three write calls.
 const ORDER_WRITE = Symbol('order-write');
 const CONFIG_WRITE = Symbol('config-write');
-// Module-private per-instance transport (fetch + auth headers). Not reachable as properties of the broker.
+const CANCEL_WRITE = Symbol('cancel-write');
+// Module-private per-instance transport (fetch + auth headers + sleep). Not reachable as properties of the broker.
 const transports = new WeakMap();
 const ACTIVITIES_PAGE_SIZE = 100;
 const ACTIVITIES_MAX_PAGES = 20;
+const REQUEST_TIMEOUT_MS = 20000;
+// Waits before the 2nd and 3rd attempt of a GET. Nothing else is ever attempted twice.
+const READ_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+const CANCEL_POLLS = 5;
+const CANCEL_POLL_DELAY_MS = 400;
+const TERMINAL_ORDER_STATUSES = new Set(['filled', 'canceled', 'expired', 'rejected', 'replaced']);
+
+const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+const ORDER_ID_RE = new RegExp(`^${UUID_PATTERN}$`, 'i');
+const CANCEL_PATH_RE = new RegExp(`^/v2/orders/${UUID_PATTERN}$`, 'i');
+// Broker-side copy of the gate's cancel rules (independent on purpose): "<reason> <side>" -> client_order_id pattern.
+const CANCEL_TAGS = new Map([
+  ['wash_conflict buy', /^(swg|day)-/],
+  ['entry_expired buy', /^day-/],
+  ['reprice_exit sell', /^day-/],
+]);
 
 // Broker-side copy of the per-side qty decimal limits (independent of the gate on purpose: defence in depth).
 const MAX_QTY_DECIMALS = Object.freeze({buy: 4, sell: 9});
@@ -68,6 +92,102 @@ function assertSubmittableQty(qty, side) {
 }
 
 /**
+ * @description Broker-side cancel invariant: UUID order id, and a reason allowed for this side and tag. Throws
+ *   otherwise. Independent of the risk gate on purpose (defence in depth).
+ * @param {Object} cancel Gate-issued cancel.
+ * @returns {string} The order id.
+ */
+function assertCancellable({orderId, clientOrderId, symbol, side, reason}) {
+  if(typeof orderId !== 'string' || !ORDER_ID_RE.test(orderId)) {
+    throw new Error('refusing to cancel: order id is not a UUID');
+  }
+  if(typeof symbol !== 'string' || symbol === '') {
+    throw new Error('refusing to cancel: order symbol unknown');
+  }
+  if(typeof reason !== 'string' || typeof side !== 'string') {
+    throw new Error('refusing to cancel: reason and side must be strings');
+  }
+  const tag = CANCEL_TAGS.get(`${reason} ${side}`);
+  if(!tag || typeof clientOrderId !== 'string' || !tag.test(clientOrderId)) {
+    throw new Error(`refusing to cancel: ${reason.slice(0, 20)} is not allowed for this order's side and tag`);
+  }
+  return orderId;
+}
+
+/**
+ * @description Waits. The default for PaperBroker's injectable sleep.
+ * @param {number} ms Milliseconds.
+ * @returns {Promise<void>} Resolves after ms.
+ */
+function defaultSleep(ms) {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * @description Sends one HTTP request. Every call gets its own timeout signal.
+ * @param {Object} transport Private transport {fetch, headers}.
+ * @param {string} url Checked URL.
+ * @param {string} method HTTP method.
+ * @param {string} [payload] Serialised JSON body.
+ * @returns {Promise<Object>} Response (body not read yet). Rejects on a network failure or timeout.
+ */
+function send(transport, url, method, payload) {
+  return transport.fetch(url, {
+    method,
+    headers: {...transport.headers, ...payload ? {'Content-Type': 'application/json'} : {}},
+    body: payload,
+    signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+}
+
+/**
+ * @description True for a status that is final for a GET: any 4xx except 429.
+ * @param {number} status HTTP status.
+ * @returns {boolean} Whether the request must not be repeated.
+ */
+const isFinalClientError = status => status >= 400 && status < 500 && status !== 429;
+
+/**
+ * @description Attempts a GET up to 3 times (see READ_RETRY_DELAYS_MS); any other method exactly once.
+ * @param {Object} transport Private transport {fetch, headers, sleep}.
+ * @param {string} url Checked URL.
+ * @param {string} method HTTP method.
+ * @param {string} [payload] Serialised JSON body.
+ * @returns {Promise<{res: Object, text: string}>} Last response, or rejects with the last network failure.
+ */
+async function attemptWithReadRetries(transport, url, method, payload) {
+  if(method !== 'GET') {
+    const res = await send(transport, url, method, payload);
+    return {res, text: await res.text()};
+  }
+  const {sleep} = transport;
+  for(const delay of READ_RETRY_DELAYS_MS) {
+    let res = null;
+    try {
+      // eslint-disable-next-line no-await-in-loop
+      res = await send(transport, url, method, payload);
+      // eslint-disable-next-line no-await-in-loop
+      const text = await res.text();
+      if(!RETRYABLE_STATUSES.has(res.status)) {
+        return {res, text};
+      }
+    } catch(err) {
+      // A thrown fetch, timeout or body-read failure: try again below, unless the status already settled it.
+      if(res && isFinalClientError(res.status)) {
+        throw err;
+      }
+    }
+    // Called bare so it never receives the transport as `this`.
+    // eslint-disable-next-line no-await-in-loop
+    await sleep(delay);
+  }
+  const res = await send(transport, url, method, payload);
+  return {res, text: await res.text()};
+}
+
+/**
  * @description Screener `top` parameter: an integer in 1..50, default 20 for anything non-numeric.
  * @param {*} top Requested count.
  * @returns {number} Clamped integer.
@@ -100,35 +220,39 @@ class PaperBroker {
    * @param {string} creds.keyId
    * @param {string} creds.secretKey
    * @param {Function} [fetchImpl]
+   * @param {Function} [sleepImpl] Waits ms between read retries and cancel polls (injected by tests).
    */
-  constructor({keyId, secretKey}, fetchImpl = globalThis.fetch) {
+  constructor({keyId, secretKey}, fetchImpl = globalThis.fetch, sleepImpl = defaultSleep) {
     if(!keyId || !secretKey) {
       throw new Error('Alpaca paper credentials missing');
     }
     if(/^AK/i.test(keyId)) {
       throw new Error('Refusing to start: this looks like an Alpaca LIVE key (starts with "AK"). Paper keys start with "PK".');
     }
-    // Secrets and the fetch function live in a module-private WeakMap, not on the instance.
+    // Secrets, the fetch function and the sleep function live in a module-private WeakMap, not on the instance.
     transports.set(this, Object.freeze({
       fetch: fetchImpl,
       headers: Object.freeze({'APCA-API-KEY-ID': keyId, 'APCA-API-SECRET-KEY': secretKey}),
+      sleep: sleepImpl,
     }));
     this.mode = 'paper';
   }
 
   /**
-   * @description Performs a request against an allowed base URL.
+   * @description Performs a request against an allowed base URL. GETs retry; writes make exactly one attempt.
    * @param {string} base
    * @param {string} method
    * @param {string} pathAndQuery
    * @param {Object} [body]
+   * @param {symbol} [capability] Module-private capability for a write.
    * @returns {Promise<*>}
    */
   async request(base, method, pathAndQuery, body, capability) {
     if(method !== 'GET') {
       const isOrder = method === 'POST' && pathAndQuery === '/v2/orders' && capability === ORDER_WRITE;
       const isConfig = method === 'PATCH' && pathAndQuery === '/v2/account/configurations' && capability === CONFIG_WRITE;
-      if(!isOrder && !isConfig) {
+      const isCancel = method === 'DELETE' && CANCEL_PATH_RE.test(pathAndQuery) && capability === CANCEL_WRITE;
+      if(!isOrder && !isConfig && !isCancel) {
         throw new Error(`refusing ${method} ${pathAndQuery.split('?')[0]}: not an allowed write`);
       }
     }
@@ -149,13 +273,8 @@ class PaperBroker {
     if(!transport) {
       throw new Error('broker transport missing');
     }
-    const res = await transport.fetch(url, {
-      method,
-      headers: {...transport.headers, ...body ? {'Content-Type': 'application/json'} : {}},
-      body: body ? JSON.stringify(body) : undefined,
-      signal: AbortSignal.timeout(20000),
-    });
-    const text = await res.text();
+    const payload = body ? JSON.stringify(body) : undefined;
+    const {res, text} = await attemptWithReadRetries(transport, url, method, payload);
     let parsed = null;
     try {
       parsed = text ? JSON.parse(text) : null;
@@ -345,6 +464,37 @@ class PaperBroker {
       client_order_id: clientOrderId,
     }, ORDER_WRITE);
   }
+
+  /**
+   * @description Cancels one order with a gate-issued cancel, then re-reads it. Anything not issued by approveCancel
+   *   is refused. The DELETE is sent once. A 404 or 422 (already filled or cancelled) is not an error; any other
+   *   failure throws, as does a re-read that fails.
+   * @param {Object} cancel Frozen cancel from the risk gate's approveCancel.
+   * @returns {Promise<Object>} The re-read Alpaca order. It may have filled first, or still not be terminal after the
+   *   polls: the caller must check its status and filled_qty.
+   */
+  async cancelOrder(cancel) {
+    if(!isGateApprovedCancel(cancel)) {
+      throw new Error('refusing to cancel: the cancel did not come from the risk gate');
+    }
+    const orderId = assertCancellable(cancel);
+    try {
+      await this.trading('DELETE', `/v2/orders/${orderId}`, undefined, CANCEL_WRITE);
+    } catch(err) {
+      if(!(err instanceof BrokerError) || (err.status !== 404 && err.status !== 422)) {
+        throw err;
+      }
+    }
+    const {sleep} = transports.get(this);
+    let order = await this.getOrder(orderId);
+    for(let poll = 1; poll < CANCEL_POLLS && !(order && TERMINAL_ORDER_STATUSES.has(order.status)); poll += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await sleep(CANCEL_POLL_DELAY_MS);
+      // eslint-disable-next-line no-await-in-loop
+      order = await this.getOrder(orderId);
+    }
+    return order;
+  }
 }
 
 module.exports = {
@@ -354,6 +504,7 @@ module.exports = {
   MARKET_DATA_BASE_URL,
   assertLiveTradingUnavailable,
   assertSubmittableQty,
+  assertCancellable,
   formatQty,
   clampTop,
 };

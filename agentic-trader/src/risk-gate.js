@@ -26,6 +26,12 @@
  *
  * Approved orders are frozen objects registered in a private WeakSet. The broker refuses any order
  * object that isGateApproved() does not recognise, so the only path to the order API goes through here.
+ *
+ * Cancels are the one other write. approveCancel() issues a frozen cancel object, registered in a second private
+ * WeakSet (a cancel is never a submittable order, nor the reverse), for one open order tagged swg- or day-. Orders
+ * with neither tag are never cancelled. The reason must fit the order:
+ *   - wash_conflict: a buy of either agent.   - entry_expired: a day- buy.   - reprice_exit: a day- sell.
+ * Halts don't apply: cancelling only withdraws an order this system placed.
  */
 
 const {SYMBOL_RE} = require('./limits');
@@ -33,6 +39,7 @@ const {eligibilityReasons} = require('./eligibility');
 const {openBuyNotionalOf} = require('./sleeve');
 
 const approvedRegistry = new WeakSet();
+const cancelRegistry = new WeakSet();
 
 const ALLOWED_INTENT_KEYS = new Set(['symbol', 'side', 'qty', 'limit_price', 'kind', 'plan_entry_id', 'confidence', 'rationale']);
 const REQUIRED_INTENT_KEYS = ['symbol', 'side', 'qty', 'limit_price', 'kind', 'plan_entry_id', 'rationale'];
@@ -45,6 +52,17 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_PRICE = 1000000;
 const MAX_PLAN_ENTRY_ID_LENGTH = 100;
 const CLIENT_ORDER_ID_MAX = 48;
+const ORDER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ORDER_PREFIX_RE = /^(swg|day)-/;
+const OPEN_ORDER_STATUSES = new Set([
+  'new', 'accepted', 'pending_new', 'accepted_for_bidding', 'partially_filled', 'held',
+]);
+// Cancel reason -> the side and agent prefixes it may be used for.
+const CANCEL_RULES = new Map([
+  ['wash_conflict', Object.freeze({side: 'buy', prefixes: Object.freeze(['swg', 'day'])})],
+  ['entry_expired', Object.freeze({side: 'buy', prefixes: Object.freeze(['day'])})],
+  ['reprice_exit', Object.freeze({side: 'sell', prefixes: Object.freeze(['day'])})],
+]);
 // Tolerance for float noise in dollar cap comparisons (far below a cent).
 const EPS = 1e-6;
 
@@ -55,6 +73,15 @@ const EPS = 1e-6;
  */
 function isGateApproved(obj) {
   return !!obj && typeof obj === 'object' && approvedRegistry.has(obj);
+}
+
+/**
+ * @description True if obj is a cancel issued by this gate's approveCancel() in this process.
+ * @param {Object} obj Candidate cancel object.
+ * @returns {boolean} Whether it is a registered gate-issued cancel.
+ */
+function isGateApprovedCancel(obj) {
+  return !!obj && typeof obj === 'object' && cancelRegistry.has(obj);
 }
 
 /**
@@ -688,9 +715,93 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle'}
   return {approved, rejected, haltReasons: [], buyHaltReasons};
 }
 
+/**
+ * @description Short text for a refusal message. Never throws, whatever the value.
+ * @param {*} v Untrusted value.
+ * @returns {string} The string (at most 20 chars) or, for a non-string, its type.
+ */
+const shown = v => (typeof v === 'string' ? `"${v.slice(0, 20)}"` : typeof v);
+
+/**
+ * @description Finds the one openOrders entry an order refers to: same order id AND same client_order_id.
+ * @param {*} order Caller's order. Only its id and client_order_id are read.
+ * @param {*} openOrders Open orders from the broker.
+ * @returns {{entry: (Object|null), reason: (string|null)}} the matching entry, or why there is none
+ */
+function findOpenOrder(order, openOrders) {
+  if(!Array.isArray(openOrders)) {
+    return {entry: null, reason: 'open orders unknown'};
+  }
+  const id = own(order, 'id');
+  const clientOrderId = own(order, 'client_order_id');
+  if(typeof id !== 'string' || !ORDER_ID_RE.test(id)) {
+    return {entry: null, reason: 'order id is not a UUID'};
+  }
+  const sameId = openOrders.filter(o => own(o, 'id') === id);
+  if(sameId.length > 1) {
+    return {entry: null, reason: 'more than one open order has this id'};
+  }
+  const [entry] = sameId;
+  if(!entry || typeof clientOrderId !== 'string' || own(entry, 'client_order_id') !== clientOrderId) {
+    return {entry: null, reason: 'order is not in the open orders (id and client_order_id must both match)'};
+  }
+  return {entry, reason: null};
+}
+
+/**
+ * @description Decides whether one open order may be cancelled. Never throws on bad input: it refuses. Every fact
+ *   (side, status, client_order_id, symbol) comes from the openOrders entry, never from the caller's order.
+ * @param {Object} input Untrusted input.
+ * @param {Object} input.order Order to cancel (its id and client_order_id select the openOrders entry).
+ * @param {string} input.reason wash_conflict | entry_expired | reprice_exit.
+ * @param {Object[]} input.openOrders Open orders from the broker.
+ * @returns {{cancel: (Object|null), reasons: string[]}} a frozen, registered
+ *   {orderId, clientOrderId, symbol, side, reason}, or null and why not
+ */
+function approveCancel(input) {
+  const reason = own(input, 'reason');
+  const {entry, reason: notFound} = findOpenOrder(own(input, 'order'), own(input, 'openOrders'));
+  if(!entry) {
+    return {cancel: null, reasons: [notFound]};
+  }
+  const orderId = own(entry, 'id');
+  const clientOrderId = own(entry, 'client_order_id');
+  const symbol = own(entry, 'symbol');
+  const side = own(entry, 'side');
+  const status = own(entry, 'status');
+  const reasons = [];
+
+  const tag = ORDER_PREFIX_RE.exec(clientOrderId);
+  if(!tag) {
+    reasons.push('order is not tagged swg- or day- (unattributed orders are never cancelled)');
+  }
+  if(status === 'pending_cancel') {
+    reasons.push('a cancel is already pending for this order');
+  } else if(!OPEN_ORDER_STATUSES.has(status)) {
+    reasons.push(`order status ${shown(status)} is not open`);
+  }
+  if(typeof symbol !== 'string' || symbol === '') {
+    reasons.push('order symbol unknown');
+  }
+  const rule = CANCEL_RULES.get(reason);
+  if(!rule) {
+    reasons.push(`unsupported cancel reason ${shown(reason)}`);
+  } else if(side !== rule.side || !tag || !rule.prefixes.includes(tag[1])) {
+    reasons.push(`${reason} may only cancel a ${rule.prefixes.map(p => `${p}-`).join(' or ')} ${rule.side}`);
+  }
+  if(reasons.length) {
+    return {cancel: null, reasons};
+  }
+  const cancel = Object.freeze({orderId, clientOrderId, symbol, side, reason});
+  cancelRegistry.add(cancel);
+  return {cancel, reasons};
+}
+
 module.exports = {
   evaluate,
   isGateApproved,
+  approveCancel,
+  isGateApprovedCancel,
   shapeReasons,
   maxPositionUsdFor,
   buildClientOrderId,
