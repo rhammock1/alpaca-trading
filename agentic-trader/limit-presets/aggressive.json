@@ -25,7 +25,20 @@
   "noNewOrdersMinutesBeforeClose": 15,
   "blockSameDaySells": true,
   "unsettledLookbackDays": 4,
-  "symbolDenylist": ["TSLA", "SPCX", "TSLP", "XSHP", "XAIW"],
+  "symbolDenylist": [
+    "TSLA", "SPCX", "TSLP", "XSHP", "XAIW", "DXYZ",
+    "META", "METAM", "MTAW", "FBY", "FBYY", "METW", "PLTR", "PLTY", "PLTW", "PLYY", "PLIB", "TSLY", "TSLW", "TSYY", "TSII", "TSL", "TEST", "TLA", "TSIB", "YSPC", "XVMT",
+    "XVPT", "XVSP", "XVTS", "MEA", "MEIB", "PLA",
+    "LMT", "NOC", "RTX", "GD", "LHX", "HII", "BA", "LDOS", "KTOS", "AVAV", "CACI", "SAIC", "BAH", "CW", "MRCY", "DRS", "AMTM", "VVX", "KRMN", "VOYG", "BWXT", "RCAT", "UMAC", "ONDS", "DCO",
+    "MOG.A", "ESLT", "NPK", "BBAI", "DFNS", "FITE", "ITA", "PPA", "XAR", "SHLD", "MISL", "EUAD", "IDEF", "GCAD", "WAR", "JEDI", "NATO", "KDEF", "WDEF", "ARMY", "SHLA", "FOWF",
+    "ARKX", "WEPN", "WDAF", "WDGF", "XDEF", "DUTY", "AMMO", "AIRO"
+  ],
+  "nameDenylist": [
+    "Tesla", "TSLA", "SpaceX", "Space X", "Space Exploration", "SPCX", "Meta Platforms", "META", "Palantir", "PLTR",
+    "defense", "defence", "military", "missile", "missiles", "munition", "munitions", "armament", "armaments",
+    "weapon", "weapons", "warfare", "drone", "drones"
+  ],
+  "newListingSymbols": ["ANT"],
   "liveTrading": {
     "enabled": false
   }

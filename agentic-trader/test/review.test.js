@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {runWeeklyReview, collectIds} = require('../src/review');
+const {runWeeklyReview, collectIds, lookupNames} = require('../src/review');
 const {FixtureBroker} = require('../src/fixture-broker');
 const {StubDecisionEngine} = require('../decision-engine');
 const {EdgarClient} = require('../data-sources/edgar');
@@ -392,7 +392,7 @@ test('a pinned symbol that is not eligible is journaled and listed in the report
   assert.ok(ev.find(e => e.symbol === 'ANT').reasons.includes('average dollar volume unknown'));
   const report = fs.readFileSync(path.join(dirs.reportDir, fs.readdirSync(dirs.reportDir)[0]), 'utf8');
   assert.match(report, /Pinned but not eligible: ANT \([^)]*average dollar volume unknown[^)]*\), /);
-  assert.match(report, /TSLA \(symbol is on the denylist\)/);
+  assert.match(report, /TSLA \(symbol is on the denylist; name matches denied term/);
 });
 
 test('report has no pinned line when nothing pinned is ineligible', async () => {
@@ -611,4 +611,167 @@ test('invalid owner guidance is journaled and omitted', async () => {
     assert.ok(!('ownerGuidance' in seen));
     assert.ok(events(dirs.logDir).some(e => e.event === 'owner_guidance_invalid'));
   }
+});
+
+test('the review context hides denied symbols and names everywhere unless held', async () => {
+  const run = async (positions) => {
+    const broker = new FixtureBroker({positions, prices: {TSLA: 250, NEWD: 40}});
+    const real = broker.getAsset.bind(broker);
+    broker.getAsset = async (s) => {
+      if(s === 'GONE') {
+        throw new Error('404');
+      }
+      return {...await real(s), name: s === 'NEWD' ? 'T3 Defense Inc. Common Stock' : `${s.toLowerCase()} co`};
+    };
+    broker.getOpenOrders = async () => ['TSLA', 'NEWD', 'AAPL'].map(symbol => (
+      {symbol, side: 'buy', qty: '1', filled_qty: '0', limit_price: '10', type: 'limit'}));
+    const {dirs, deps} = setup({broker});
+    let seen = null;
+    const inner = new StubDecisionEngine();
+    deps.engine = {
+      kind: inner.kind,
+      review: async (ctx) => {
+        seen = ctx;
+        return inner.review(ctx);
+      },
+    };
+    fs.writeFileSync(path.join(dirs.stateDir, 'loss-sales.json'), JSON.stringify({TSLA: '2027-01-01', NEWD: '2027-01-01', AAPL: '2027-01-01', GONE: '2027-01-01'}));
+    await runWeeklyReview({dryRun: true, dirs, deps});
+    return seen;
+  };
+  const ctx = await run([]);
+  assert.ok(!/TSLA|NEWD|Defense/.test(JSON.stringify(ctx)), JSON.stringify(ctx));
+  assert.deepEqual(Object.keys(ctx.lossCooldownUntil), ['AAPL', 'GONE']);
+  assert.deepEqual(ctx.openOrders.map(o => o.symbol), ['AAPL']);
+
+  const position = symbol => ({
+    symbol,
+    qty: '1',
+    qty_available: '1',
+    side: 'long',
+    asset_class: 'us_equity',
+    market_value: '40',
+    avg_entry_price: '40',
+    current_price: '40',
+    unrealized_plpc: '0',
+  });
+  const held = await run([position('TSLA'), position('NEWD')]);
+  assert.deepEqual(held.positions.map(p => p.symbol), ['TSLA', 'NEWD']);
+  assert.deepEqual(held.openOrders.map(o => o.symbol), ['TSLA', 'NEWD', 'AAPL']);
+  assert.equal(held.candidates.find(c => c.symbol === 'NEWD').eligible, false);
+});
+
+test('the review rejects excluded buys, looking up names of symbols that were not candidates', async () => {
+  const {dirs, deps} = setup();
+  const real = deps.broker.getAsset.bind(deps.broker);
+  const lookups = [];
+  deps.broker.getAsset = async (s) => {
+    lookups.push(s);
+    if(s === 'GONE') {
+      throw new Error('404');
+    }
+    return {...await real(s), name: s === 'NEWD' ? 'T3 Defense Inc. Common Stock' : `${s.toLowerCase()} co`};
+  };
+  const day = n => new Date(Date.parse(`${etDate()}T12:00:00Z`) + (n * 86400e3)).toISOString().slice(0, 10);
+  const buy = (symbol, source) => ({
+    symbol,
+    action: 'buy',
+    target_usd: 100,
+    entry: {limit_price_max: 50, valid_until: day(3)},
+    exit_plan: {stop_price: 40, target_price: 70, review_by: day(20)},
+    thesis: 't',
+    confidence: 0.8,
+    sources: [{type: 'id', value: source}],
+  });
+  deps.engine = {
+    kind: 'x',
+    review: async ctx => ({
+      output: {
+        market_view: 'm',
+        actions: ['TSLA', 'NEWD', 'GONE', 'FINE'].map(s => buy(s, ctx.sourceIds[0])),
+        research_next: ['NEWD', 'MOG.B', 'OKAY'].map(symbol => ({symbol, why: 'w'})),
+        notes_for_next_review: '',
+      },
+      retrievedUrls: [],
+      meta: {},
+    }),
+  };
+  await runWeeklyReview({dryRun: false, dirs, deps});
+  const ev = events(dirs.logDir);
+  assert.deepEqual(ev.filter(e => e.event === 'plan_accepted').map(e => e.entry.symbol), ['GONE', 'FINE']);
+  const rejected = Object.fromEntries(ev.filter(e => e.event === 'plan_rejected').map(e => [e.action.symbol, e.reasons.join('; ')]));
+  assert.deepEqual(Object.keys(rejected), ['TSLA', 'NEWD']);
+  assert.match(rejected.TSLA, /excluded by the owner: symbol is on the denylist/);
+  assert.match(rejected.NEWD, /excluded by the owner: name matches denied term "defense"/);
+  const plan = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'plan.json'), 'utf8'));
+  assert.deepEqual(plan.researchNext, ['OKAY']);
+  assert.ok(lookups.includes('OKAY') && !lookups.includes('MOG.B'), 'names are fetched only when the symbol is not already denied');
+});
+
+test('name lookups for model-chosen symbols are bounded and skip malformed output', async () => {
+  const {dirs, deps} = setup();
+  const real = deps.broker.getAsset.bind(deps.broker);
+  let lookups = 0;
+  deps.engine = {
+    kind: 'x',
+    review: async () => {
+      deps.broker.getAsset = async (s) => {
+        lookups += 1;
+        return real(s);
+      };
+      const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
+      const many = letters.flatMap(a => letters.map(b => `Z${a}${b}`));
+      const actions = [null, 5, {}, {symbol: 5, action: 'buy'}, ...many.map(symbol => ({symbol, action: 'buy'}))];
+      return {output: {market_view: 'm', actions, research_next: [null], notes_for_next_review: ''}, retrievedUrls: [], meta: {}};
+    },
+  };
+  const res = await runWeeklyReview({dryRun: true, dirs, deps});
+  assert.equal(res.accepted, 0);
+  assert.ok(lookups > 0 && lookups <= 30, String(lookups));
+});
+
+test('name lookups run 5 at a time and stop after 3 failures in total', async () => {
+  const symbols = Array.from({length: 30}, (_, i) => `Z${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`);
+  const limits = makeLimits();
+  let calls = 0;
+  const failing = {
+    getAsset: async () => {
+      calls += 1;
+      throw new Error('timeout');
+    },
+  };
+  assert.equal((await lookupNames(failing, symbols, limits)).size, 0);
+  assert.equal(calls, 5, 'one batch, then it stops');
+
+  // One failure per batch: the third failure is in batch 3, so 15 lookups.
+  calls = 0;
+  const flaky = {
+    getAsset: async (s) => {
+      calls += 1;
+      if(calls % 5 === 1) {
+        throw new Error('timeout');
+      }
+      return {name: `${s} co`};
+    },
+  };
+  assert.equal((await lookupNames(flaky, symbols, limits)).size, 12);
+  assert.equal(calls, 15);
+
+  let active = 0;
+  let peak = 0;
+  const slow = {
+    getAsset: async (s) => {
+      active += 1;
+      peak = Math.max(peak, active);
+      await new Promise((resolve) => {
+        setTimeout(resolve, 2);
+      });
+      active -= 1;
+      return {name: `${s} co`};
+    },
+  };
+  const names = await lookupNames(slow, [...symbols, 'TSLA', symbols[0]], limits);
+  assert.equal(names.size, 30);
+  assert.equal(names.get('ZAA'), 'ZAA co');
+  assert.equal(peak, 5);
 });

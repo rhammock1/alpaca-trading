@@ -478,3 +478,53 @@ test('no inheritance from expired/superseded entries, or for exits; unprotectedH
   assert.equal(exiting.entries[0].exitPlan, null);
   assert.deepEqual(unprotectedHeldSymbols(exiting, ['MSFT']), [], 'an active exit is not reported as unprotected');
 });
+
+test('buy and add of an excluded symbol or name are rejected with the reason; others are unaffected', () => {
+  const assetNames = new Map([['NEWD', 'T3 Defense Inc.'], ['NVDA', 'NVIDIA Corporation'], ['GDX', 'VanEck Gold Miners ETF']]);
+  const c = ctx({assetNames, heldSymbols: new Set(['PLTR', 'NEWD'])});
+  const cases = [
+    [buy({symbol: 'TSLA'}), /excluded by the owner: symbol is on the denylist/],
+    [buy({symbol: 'GD.A'}), /excluded by the owner: symbol is on the denylist \(share class of GD\)/],
+    [buy({symbol: 'PLTR', action: 'add'}), /excluded by the owner: symbol is on the denylist/],
+    [buy({symbol: 'NEWD', action: 'add'}), /excluded by the owner: name matches denied term "defense"/],
+  ];
+  for(const [action, re] of cases) {
+    const r = validatePlanOutput(out([action]), c);
+    assert.equal(r.accepted.length, 0, action.symbol);
+    assert.deepEqual(r.rejected.map(x => x.action), [action]);
+    assert.match(r.rejected[0].reasons.join('; '), re);
+  }
+  const ok = validatePlanOutput(out([buy(), buy({symbol: 'GDX'}), buy({symbol: 'NONAME'})]), c);
+  assert.deepEqual(ok.rejected.filter(x => x.action.symbol !== 'NONAME'), []);
+  // Without a name map only the symbol is checked.
+  assert.equal(validatePlanOutput(out([buy({symbol: 'NEWD'})]), ctx()).accepted.length, 1);
+  assert.equal(validatePlanOutput(out([buy({symbol: 'TSLA'})]), ctx()).accepted.length, 0);
+});
+
+test('hold, trim and exit of a held excluded symbol are untouched', () => {
+  const c = ctx({assetNames: new Map([['NEWD', 'T3 Defense Inc.']]), heldSymbols: new Set(['TSLA', 'NEWD'])});
+  const ep = {stop_price: 160, target_price: 220, review_by: '2026-12-20'};
+  for(const symbol of ['TSLA', 'NEWD']) {
+    for(const action of ['hold', 'trim', 'exit']) {
+      const r = validatePlanOutput(out([simple(action, {symbol, exit_plan: action === 'exit' ? null : ep})]), c);
+      assert.deepEqual(r.rejected, [], `${action} ${symbol}`);
+      assert.equal(r.accepted[0].action, action);
+    }
+  }
+});
+
+test('research_next drops excluded symbols and names before the cap', () => {
+  const rn = ['TSLA', 'A', 'MOG.B', 'B', 'NEWD', 'C', 'LMT', 'D', 'E', 'F'].map(symbol => ({symbol, why: 'w'}));
+  const r = validatePlanOutput(out([], {research_next: rn}), ctx({assetNames: new Map([['NEWD', 'T3 Defense Inc.']])}));
+  assert.deepEqual(r.researchNext, ['A', 'B', 'C', 'D', 'E']);
+});
+
+test('a plan saved earlier with an excluded symbol still loads', () => {
+  const dir = tmp();
+  const v = validatePlanOutput(out([buy({symbol: 'NVDA'})]), ctx());
+  const entries = [{...v.accepted[0], symbol: 'TSLA'}];
+  savePlan({reviewId: 'r1', createdAt: 'c', entries, marketView: 'm', notes: 'n', researchNext: ['TSLA']}, dir);
+  const plan = loadPlan(dir);
+  assert.equal(plan.entries[0].symbol, 'TSLA');
+  assert.equal(markEntry(plan, plan.entries[0].id, 'superseded', dir).entries[0].status, 'superseded');
+});

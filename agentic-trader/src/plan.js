@@ -9,6 +9,7 @@ const path = require('path');
 const crypto = require('crypto');
 const {checkGrounding} = require('./grounding');
 const {SYMBOL_RE} = require('./limits');
+const {deniedReasons, isDenied} = require('./eligibility');
 
 const ACTIONS = ['buy', 'add', 'trim', 'exit', 'hold'];
 const ACTION_KEYS = ['symbol', 'action', 'target_usd', 'entry', 'exit_plan', 'thesis', 'confidence', 'sources'];
@@ -180,6 +181,16 @@ function exitPlanReasons(ep) {
 }
 
 /**
+ * @description The symbol and, when the caller supplied it, the asset name, as the exclusion checks take them.
+ * @param {string} symbol Symbol.
+ * @param {Object} c validation context
+ * @returns {{symbol: string, name: (string|undefined)}}
+ */
+function security(symbol, c) {
+  return {symbol, name: c.assetNames ? c.assetNames.get(symbol) : undefined};
+}
+
+/**
  * @description Semantic checks for a shape-valid action.
  * @param {Object} a
  * @param {Object} c validation context
@@ -194,6 +205,7 @@ function semanticReasons(a, c, held) {
     if(action === 'add' && !held) {
       reasons.push('add requires a held symbol');
     }
+    reasons.push(...deniedReasons(security(a.symbol, c), c.limits).map(r => `excluded by the owner: ${r}`));
     const capped = a.sources.slice(0, MAX_SOURCES).map(src => (isObj(src) && typeof src.value === 'string'
       && src.value.length > MAX_SOURCE_VALUE ? {...src, value: null} : src));
     const g = checkGrounding(capped, {contextIds: c.contextIds, retrievedUrls: c.retrievedUrls, domains: c.domains});
@@ -284,10 +296,12 @@ function toEntry(a, sources, id, c) {
 }
 
 /**
- * @description Validates Claude's plan output. Untrusted: every action is checked independently.
+ * @description Validates Claude's plan output. Untrusted: every action is checked independently. A buy or add of an
+ *   excluded symbol or name is rejected and excluded symbols are dropped from researchNext; hold, trim and exit are not
+ *   affected. assetNames (symbol -> asset name) is optional: for a symbol missing from it only the symbol is checked.
  * @param {*} output
  * @param {{contextIds: Set<string>, retrievedUrls: Set<string>, domains: string[], limits: Object, today: string,
- *   heldSymbols: Set<string>, reviewId?: string, origin?: string, now?: string}} c
+ *   heldSymbols: Set<string>, assetNames?: Map<string, string>, reviewId?: string, origin?: string, now?: string}} c
  * @returns {{accepted: Object[], rejected: Array<{action: *, reasons: string[]}>, researchNext: string[],
  *   notes: string, marketView: string}}
  */
@@ -303,7 +317,8 @@ function validatePlanOutput(output, c) {
   result.notes = output.notes_for_next_review.slice(0, MAX_NOTES);
   result.researchNext = output.research_next
     .filter(r => isObj(r) && typeof r.symbol === 'string' && SYMBOL_RE.test(r.symbol))
-    .map(r => r.symbol).filter((sym, i, arr) => arr.indexOf(sym) === i).slice(0, MAX_RESEARCH);
+    .map(r => r.symbol).filter((sym, i, arr) => arr.indexOf(sym) === i && !isDenied(security(sym, c), c.limits))
+    .slice(0, MAX_RESEARCH);
   const seen = new Set();
   const reviewId = c.reviewId || 'review';
   output.actions.forEach((a) => {

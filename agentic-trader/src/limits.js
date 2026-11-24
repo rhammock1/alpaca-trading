@@ -32,6 +32,13 @@ const HARD_CAPS = Object.freeze({
   sleeveStartingCapitalUsd: 50000,
 });
 
+// Hard caps on list lengths (counted before deduping), same rule as HARD_CAPS: a longer list is refused.
+const LIST_CAPS = Object.freeze({nameDenylist: 60, newListingSymbols: 10});
+
+// nameDenylist entry: 2-40 ASCII letters, digits, spaces, & or -, starting and ending with a letter or digit (so an
+// entry can never be blank or pure punctuation).
+const NAME_TERM_RE = /^(?=.{2,40}$)[A-Za-z0-9][A-Za-z0-9 &-]*[A-Za-z0-9]$/;
+
 const SYMBOL_RE = /^[A-Z]{1,5}(\.[A-Z])?$/;
 
 const SCHEMA = Object.freeze({
@@ -61,6 +68,8 @@ const SCHEMA = Object.freeze({
   blockSameDaySells: 'boolean',
   unsettledLookbackDays: 'number',
   symbolDenylist: 'array',
+  nameDenylist: 'array',
+  newListingSymbols: 'array',
   liveTrading: 'object',
   _comment: 'string',
 });
@@ -178,9 +187,22 @@ function validateLimits(raw) {
   if(raw.unsettledLookbackDays < 2) {
     errors.push('unsettledLookbackDays must be >= 2 (T+1 settlement plus a buffer)');
   }
-  for(const s of raw.symbolDenylist) {
-    if(typeof s !== 'string' || !SYMBOL_RE.test(s)) {
-      errors.push(`symbolDenylist entry ${JSON.stringify(s)} is not a plain US equity symbol`);
+  for(const k of ['symbolDenylist', 'newListingSymbols']) {
+    for(const s of raw[k]) {
+      if(typeof s !== 'string' || !SYMBOL_RE.test(s)) {
+        errors.push(`${k} entry ${JSON.stringify(s)} is not a plain US equity symbol`);
+      }
+    }
+  }
+  for(const s of raw.nameDenylist) {
+    if(typeof s !== 'string' || !NAME_TERM_RE.test(s)) {
+      errors.push(`nameDenylist entry ${JSON.stringify(s)} must be 2-40 letters, digits, spaces, & or -, `
+        + 'starting and ending with a letter or digit');
+    }
+  }
+  for(const [k, cap] of Object.entries(LIST_CAPS)) {
+    if(raw[k].length > cap) {
+      errors.push(`"${k}" has ${raw[k].length} entries, more than the hard cap ${cap}`);
     }
   }
   if(errors.length) {
@@ -188,6 +210,13 @@ function validateLimits(raw) {
   }
   const copy = JSON.parse(JSON.stringify(raw));
   copy.symbolDenylist = [...new Set(copy.symbolDenylist)];
+  copy.newListingSymbols = [...new Set(copy.newListingSymbols)];
+  // Matching is case-insensitive, so entries that differ only by case are duplicates (the first spelling is kept).
+  const seen = new Set();
+  copy.nameDenylist = copy.nameDenylist.filter((s) => {
+    const key = s.toLowerCase();
+    return !seen.has(key) && seen.add(key);
+  });
   return deepFreeze(copy);
 }
 
@@ -245,4 +274,6 @@ function loadLimits({agent = getAgent('swing'), filePath = agent.limitsPath} = {
   };
 }
 
-module.exports = {loadLimits, validateLimits, missingLimitsError, LimitsError, HARD_CAPS, SYMBOL_RE};
+module.exports = {
+  loadLimits, validateLimits, missingLimitsError, LimitsError, HARD_CAPS, LIST_CAPS, SYMBOL_RE,
+};

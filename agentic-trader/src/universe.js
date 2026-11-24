@@ -2,7 +2,7 @@
  * Weekly candidate universe: held symbols, research picks, pinned symbols, core ETFs, most-actives and movers, filtered by
  * eligibility and annotated with computed features.
  */
-const {computeFeatures} = require('./features');
+const {featuresForSymbol} = require('./features');
 const {eligibilityReasons} = require('./eligibility');
 const {SYMBOL_RE} = require('./limits');
 const {redactClip} = require('./journal');
@@ -144,7 +144,7 @@ async function evaluate({broker, symbol, bars, isHeld, limits, journal, onDrop})
   if(skipReason) {
     journal.write('candidate_skipped', {symbol, reason: skipReason, held: isHeld});
   }
-  const features = computeFeatures(bars || []);
+  const features = featuresForSymbol(symbol, bars || [], limits);
   const reasons = eligibilityReasons(
     {symbol, asset, price: features.last, avgDollarVolume20d: features.avgDollarVolume20d},
     limits,

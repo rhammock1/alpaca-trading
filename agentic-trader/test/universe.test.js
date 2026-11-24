@@ -1,6 +1,6 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {computeFeatures} = require('../src/features');
+const {computeFeatures, featuresForSymbol} = require('../src/features');
 const {buildCandidates, CORE_ETFS} = require('../src/universe');
 const {makeLimits} = require('./helpers');
 
@@ -302,7 +302,7 @@ test('asset lookup failure skips non-held symbol', async () => {
   assert.ok(j.events.some(e => e.event === 'candidate_skipped' && e.data.symbol === 'RESA'));
 });
 
-const DENIED = ['TSLA', 'SPCX', 'TSLP', 'XSHP', 'XAIW'];
+const DENIED = [...makeLimits().symbolDenylist];
 const pinArgs = (broker, extra = {}) => ({...buildArgs(broker), ...extra});
 
 test('pinned symbols sit after held and research, before core ETFs, deduped', async () => {
@@ -330,7 +330,7 @@ test('pinnedSymbols that is not an array is ignored; entries failing SYMBOL_RE a
 });
 
 test('a pinned symbol gets no eligibility exemption: it is dropped, journaled and returned with reasons', async () => {
-  const broker = stubBroker({bars: {ANT: series(10)}});
+  const broker = stubBroker({bars: {ANT: series(2)}});
   const args = pinArgs(broker, {pinnedSymbols: ['ANT']});
   const r = await buildCandidates(args);
   assert.ok(!r.candidates.some(c => c.symbol === 'ANT'));
@@ -348,7 +348,7 @@ test('a pinned symbol gets no eligibility exemption: it is dropped, journaled an
 
 test('the denylist beats a pin; a denied pin is reported, not a candidate', async () => {
   const args = pinArgs(stubBroker(), {pinnedSymbols: ['TSLA', 'ANT']});
-  const r = await buildCandidates({...args, limits: makeLimits({symbolDenylist: ['TSLA']})});
+  const r = await buildCandidates({...args, limits: makeLimits({symbolDenylist: ['TSLA'], nameDenylist: ['Tesla']})});
   const syms = r.candidates.map(c => c.symbol);
   assert.ok(syms.includes('ANT') && !syms.includes('TSLA'));
   assert.deepEqual(r.pinnedIneligible, [{symbol: 'TSLA', reasons: ['symbol is on the denylist']}]);
@@ -363,9 +363,10 @@ test('a held pinned symbol is a normal held candidate, never reported as pinned-
 
 test('shipped denylist symbols never reach Claude from research, actives or movers unless held', async () => {
   const limits = makeLimits();
-  assert.deepEqual([...limits.symbolDenylist], DENIED);
-  const broker = stubBroker({actives: ['TSLA', 'GOOD'], gainers: ['SPCX', 'TSLP'], losers: ['XSHP', 'XAIW']});
-  const r = await buildCandidates({broker, heldSymbols: [], researchNext: ['TSLA', 'XAIW'], limits, journal: journal()});
+  assert.ok(DENIED.length === 88 && ['TSLA', 'XAIW', 'META', 'PLTR', 'LMT', 'MOG.A', 'AMMO'].every(s => DENIED.includes(s)));
+  const names = Object.fromEntries(DENIED.map(s => [s, `${s.toLowerCase()} plain name`]));
+  const broker = stubBroker({names, actives: [...DENIED, 'GOOD'], gainers: DENIED, losers: DENIED});
+  const r = await buildCandidates({broker, heldSymbols: [], researchNext: DENIED, limits, journal: journal()});
   const syms = r.candidates.map(c => c.symbol);
   assert.ok(syms.includes('GOOD'));
   for(const s of DENIED) {
@@ -376,4 +377,92 @@ test('shipped denylist symbols never reach Claude from research, actives or move
   assert.equal(held.candidates[0].symbol, 'TSLA');
   assert.equal(tsla.eligible, false);
   assert.ok(tsla.ineligibleReasons.some(x => /denylist/.test(x)));
+});
+
+test('names matching a denied term never reach Claude unless held', async () => {
+  const names = {
+    NAMEA: 'YieldMax TSLA Option Income Strategy ETF',
+    NAMEB: 'T3 Defense Inc. Common Stock',
+    NAMEC: 'Meta Platforms, Inc. Class A Common Stock',
+    NAMED: 'Vanguard Consumer Defensive ETF',
+    NAMEE: 'State Street SPDR S&P Metals and Mining ETF',
+  };
+  const broker = stubBroker({names, actives: ['NAMEA', 'NAMED'], gainers: ['NAMEB'], losers: ['NAMEC', 'NAMEE']});
+  const args = {broker, researchNext: ['NAMEB'], pinnedSymbols: ['NAMEC'], limits: makeLimits(), journal: journal()};
+  const r = await buildCandidates({...args, heldSymbols: []});
+  assert.deepEqual(r.candidates.map(c => c.symbol).filter(s => s.startsWith('NAME')), ['NAMED', 'NAMEE']);
+  assert.deepEqual(r.pinnedIneligible.map(p => p.symbol), ['NAMEC']);
+  const held = await buildCandidates({...args, heldSymbols: ['NAMEB']});
+  assert.equal(held.candidates[0].symbol, 'NAMEB');
+  assert.equal(held.candidates[0].eligible, false);
+  assert.deepEqual(held.candidates[0].ineligibleReasons, ['name matches denied term "defense"']);
+});
+
+// 1e6 shares x ~$100: every series here is far above the $20M minimum when the volume is known.
+const ADV_CASES = [[2, false], [3, true], [4, true], [19, true], [20, true]];
+
+test('new-listing volume exception: mean of the bars available, at least 3, listed symbols only', async () => {
+  const limits = makeLimits();
+  for(const [n, known] of ADV_CASES) {
+    const bars = series(n, 100, 1e6);
+    const expected = known ? bars.reduce((a, b) => a + (b.c * b.v), 0) / n : null;
+    assert.equal(featuresForSymbol('ANT', bars, limits).avgDollarVolume20d, expected, `ANT ${n} bars`);
+    assert.equal(featuresForSymbol('NEWCO', bars, limits).avgDollarVolume20d, n >= 20 ? expected : null, `NEWCO ${n} bars`);
+    const broker = stubBroker({bars: {ANT: bars, NEWCO: bars}, actives: ['NEWCO']});
+    // eslint-disable-next-line no-await-in-loop
+    const r = await buildCandidates({broker, heldSymbols: [], researchNext: [], pinnedSymbols: ['ANT'], limits, journal: journal()});
+    const syms = r.candidates.map(c => c.symbol);
+    assert.equal(syms.includes('ANT'), known, `ANT ${n}`);
+    assert.equal(syms.includes('NEWCO'), n >= 20, `NEWCO ${n}`);
+    assert.equal(r.avgDollarVolume20d.ANT, known ? expected : undefined);
+    if(!known) {
+      assert.deepEqual(r.pinnedIneligible, [{symbol: 'ANT', reasons: ['average dollar volume unknown']}]);
+    }
+  }
+});
+
+test('new-listing exception still needs enough dollar volume and 20+ bars use only the last 20', async () => {
+  const limits = makeLimits();
+  const thin = series(4, 100, 1000);
+  const broker = stubBroker({bars: {ANT: thin}});
+  const r = await buildCandidates({broker, heldSymbols: [], researchNext: [], pinnedSymbols: ['ANT'], limits, journal: journal()});
+  assert.match(r.pinnedIneligible[0].reasons.join(), /below minimum/);
+  const long = series(30, 100, 1e6);
+  assert.equal(featuresForSymbol('ANT', long, limits).avgDollarVolume20d, computeFeatures(long).avgDollarVolume20d);
+});
+
+test('new-listing exception: duplicate, non-finite or malformed bars leave the volume unknown', () => {
+  const limits = makeLimits();
+  const dup = [...series(2), series(2)[1], series(2)[1]];
+  assert.equal(featuresForSymbol('ANT', dup, limits).avgDollarVolume20d, null, '4 rows but 2 distinct days');
+  for(const bad of [NaN, Infinity, null, undefined, '', 'x', -1, true]) {
+    for(const field of ['c', 'v']) {
+      const bars = series(4).map((b, i) => (i === 1 ? {...b, [field]: bad} : b));
+      assert.equal(featuresForSymbol('ANT', bars, limits).avgDollarVolume20d, null, `${field}=${bad}`);
+    }
+  }
+  assert.equal(featuresForSymbol('ANT', [], limits).avgDollarVolume20d, null);
+  const zero = (bars, n, field) => bars.map((b, i) => (i < n ? {...b, [field]: 0} : b));
+  for(const field of ['c', 'v']) {
+    assert.equal(featuresForSymbol('ANT', zero(series(3), 1, field), limits).avgDollarVolume20d, null, `3 bars, one zero ${field}`);
+    assert.equal(featuresForSymbol('ANT', zero(series(19), 17, field), limits).avgDollarVolume20d, null, `2 left, zero ${field}`);
+    const four = zero(series(4, 100, 1e6), 1, field);
+    const left = four.slice(1).reduce((a, b) => a + (b.c * b.v), 0) / 3;
+    assert.equal(featuresForSymbol('ANT', four, limits).avgDollarVolume20d, left, `zero ${field} bar is not averaged in`);
+  }
+  assert.equal(featuresForSymbol('ANT', undefined, limits).avgDollarVolume20d, null);
+});
+
+test('new-listing mean counts zero-volume days from the first traded bar on', () => {
+  const limits = makeLimits();
+  const adv = vols => featuresForSymbol('ANT', vols.map((v, i) => ({...series(19)[i], c: 100, v})), limits).avgDollarVolume20d;
+  const zeros = n => Array(n).fill(0);
+  const thin = adv([250000, 250000, 250000, ...zeros(16)]);
+  assert.equal(thin, 75e6 / 19);
+  assert.ok(thin < limits.minAvgDollarVolumeUsd);
+  assert.equal(adv([...zeros(16), 250000, 250000, 250000]), 25e6, 'days before the first trade are not counted');
+  assert.equal(adv([250000, 0, 250000, 250000]), 75e6 / 4);
+  assert.equal(adv([250000, 250000, ...zeros(17)]), null, 'only 2 traded bars');
+  assert.equal(adv([-1, 250000, 250000, 250000]), null);
+  assert.equal(adv([NaN, 250000, 250000, 250000]), null);
 });
