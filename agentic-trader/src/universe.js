@@ -36,27 +36,47 @@ async function fetchBars(broker, symbols, journal) {
 }
 
 /**
- * @description Calls one screener. A rejection is journaled as screener_failed and degrades to {}; a response with
- *   no symbols is journaled as screener_empty.
+ * @description Calls one screener and normalizes the payload to {key: valid symbols}. A rejection or a malformed
+ *   payload (not an object, or a present key that is not an array) is journaled as screener_failed; a payload with no
+ *   valid symbols is journaled as screener_empty. Rows that are not objects with a SYMBOL_RE symbol are dropped.
+ *   Never throws.
  * @param {string} source 'most_actives' or 'movers'.
  * @param {Function} call Zero-arg function returning the screener promise.
  * @param {string[]} keys Response keys that hold symbol rows.
  * @param {Object} journal Journal with write(event, data).
- * @returns {Promise<{res: Object, issue: ?Object}>} response (or {}) and {source, kind: 'failed'|'empty'} or null
+ * @returns {Promise<{lists: Object, issue: ?Object}>} symbol lists per key and {source, kind} or null
  */
 async function screen(source, call, keys, journal) {
+  const lists = Object.fromEntries(keys.map(k => [k, []]));
+  const fail = (error) => {
+    journal.write('screener_failed', {source, error: redactClip(error, 300)});
+    return {lists: Object.fromEntries(keys.map(k => [k, []])), issue: {source, kind: 'failed'}};
+  };
   let res;
   try {
-    res = await call() || {};
+    res = await call();
   } catch(err) {
-    journal.write('screener_failed', {source, error: redactClip(err && err.message ? err.message : err, 300)});
-    return {res: {}, issue: {source, kind: 'failed'}};
+    return fail(err && err.message ? err.message : String(err));
   }
-  if(!keys.some(k => Array.isArray(res[k]) && res[k].length)) {
+  if(res === null || res === undefined) {
+    res = {};
+  }
+  if(typeof res !== 'object' || Array.isArray(res) || keys.some(k => res[k] !== undefined && !Array.isArray(res[k]))) {
+    return fail('malformed payload');
+  }
+  for(const k of keys) {
+    for(const row of res[k] || []) {
+      const sym = row && typeof row === 'object' ? row.symbol : null;
+      if(typeof sym === 'string' && SYMBOL_RE.test(sym)) {
+        lists[k].push(sym);
+      }
+    }
+  }
+  if(!keys.some(k => lists[k].length)) {
     journal.write('screener_empty', {source});
-    return {res, issue: {source, kind: 'empty'}};
+    return {lists, issue: {source, kind: 'empty'}};
   }
-  return {res, issue: null};
+  return {lists, issue: null};
 }
 
 /**
@@ -73,16 +93,14 @@ async function poolSymbols({broker, heldSymbols, researchNext, journal}) {
     screen('most_actives', () => broker.getMostActives(SCREENER_TOP), ['most_actives'], journal),
     screen('movers', () => broker.getMovers(SCREENER_TOP), ['gainers', 'losers'], journal),
   ]);
-  const actives = a.res;
-  const movers = m.res;
   const screenerIssues = [a.issue, m.issue].filter(Boolean);
   const raw = [
     ...heldSymbols,
     ...Array.isArray(researchNext) ? researchNext : [],
     ...CORE_ETFS,
-    ...(actives.most_actives || []).map(r => r.symbol),
-    ...(movers.gainers || []).map(r => r.symbol),
-    ...(movers.losers || []).map(r => r.symbol),
+    ...a.lists.most_actives,
+    ...m.lists.gainers,
+    ...m.lists.losers,
   ];
   const held = new Set(heldSymbols);
   const symbols = [...new Set(raw)].filter(s => held.has(s) || (typeof s === 'string' && SYMBOL_RE.test(s)));

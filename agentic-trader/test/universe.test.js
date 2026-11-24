@@ -46,6 +46,9 @@ function stubBroker(opts = {}) {
     },
     async getMostActives(top) {
       calls.tops.push(['actives', top]);
+      if(opts.rawActives !== undefined) {
+        return opts.rawActives;
+      }
       if(opts.activesFail) {
         throw new Error(opts.activesFail);
       }
@@ -53,6 +56,9 @@ function stubBroker(opts = {}) {
     },
     async getMovers(top) {
       calls.tops.push(['movers', top]);
+      if(opts.rawMovers !== undefined) {
+        return opts.rawMovers;
+      }
       if(opts.moversFail) {
         throw new Error(opts.moversFail);
       }
@@ -206,6 +212,62 @@ test('a screener that succeeds with zero symbols is journaled as empty', async (
   const r2 = await buildCandidates({broker: stubBroker({actives: ['A'], gainers: ['B']}), heldSymbols: [], researchNext: [], limits: makeLimits(), journal: ok});
   assert.ok(!ok.events.some(e => e.event.startsWith('screener_')));
   assert.deepEqual(r2.screenerIssues, []);
+});
+
+const buildArgs = broker => ({broker, heldSymbols: [], researchNext: [], limits: makeLimits(), journal: journal()});
+
+test('most_actives returning zero rows is journaled as empty', async () => {
+  const args = buildArgs(stubBroker({rawActives: {most_actives: []}, gainers: ['GAINA']}));
+  const r = await buildCandidates(args);
+  assert.deepEqual(
+    args.journal.events.filter(e => e.event === 'screener_empty').map(e => e.data.source),
+    ['most_actives'],
+  );
+  assert.deepEqual(r.screenerIssues, [{source: 'most_actives', kind: 'empty'}]);
+});
+
+test('a non-array screener key is a malformed payload, journaled as failed, and nothing throws', async () => {
+  const cases = [
+    ['most_actives', {rawActives: {most_actives: 'NVDA'}}],
+    ['most_actives', {rawActives: {most_actives: {symbol: 'NVDA'}}}],
+    ['movers', {rawMovers: {gainers: 5, losers: []}}],
+    ['movers', {rawMovers: {gainers: [], losers: 'x'}}],
+    ['movers', {rawMovers: 'garbage'}],
+  ];
+  for(const [source, opts] of cases) {
+    const args = buildArgs(stubBroker(opts));
+    // eslint-disable-next-line no-await-in-loop
+    const r = await buildCandidates(args);
+    const failed = args.journal.events.filter(e => e.event === 'screener_failed');
+    assert.deepEqual(failed.map(e => e.data), [{source, error: 'malformed payload'}]);
+    assert.ok(r.candidates.some(c => c.symbol === 'SPY'));
+  }
+});
+
+test('null rows, rows without a string symbol and [null]/[{}] count as empty', async () => {
+  const bad = [null, {}, {symbol: 5}, {symbol: null}, 'NVDA', {symbol: 'bad!'}];
+  for(const rows of [[null], [{}], bad]) {
+    const args = buildArgs(stubBroker({rawActives: {most_actives: rows}, rawMovers: {gainers: rows, losers: rows}}));
+    // eslint-disable-next-line no-await-in-loop
+    const r = await buildCandidates(args);
+    assert.deepEqual(
+      args.journal.events.map(e => [e.event, e.data.source]),
+      [['screener_empty', 'most_actives'], ['screener_empty', 'movers']],
+    );
+    assert.equal(r.candidates.length, CORE_ETFS.length);
+  }
+});
+
+test('good rows survive next to bad ones', async () => {
+  const args = buildArgs(stubBroker({
+    rawActives: {most_actives: [null, {symbol: 'NVDA'}, {}, {symbol: 'MU'}]},
+    rawMovers: {gainers: [{symbol: 7}, {symbol: 'AMD'}], losers: [null]},
+  }));
+  const r = await buildCandidates(args);
+  const syms = r.candidates.map(c => c.symbol);
+  assert.deepEqual(syms.slice(CORE_ETFS.length), ['NVDA', 'MU', 'AMD']);
+  assert.deepEqual(args.journal.events, []);
+  assert.deepEqual(r.screenerIssues, []);
 });
 
 test('held symbols are exempt from the cap', async () => {
