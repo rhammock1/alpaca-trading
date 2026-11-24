@@ -244,6 +244,13 @@ class CancelUnknownError extends Error {
 }
 
 /**
+ * @description The error for a read with more rows than this client pages through. A caller may retry a shorter range.
+ * @param {string} message Message.
+ * @returns {Error} error with code TOO_MANY_ROWS
+ */
+const tooManyRows = message => Object.assign(new Error(message), {code: 'TOO_MANY_ROWS'});
+
+/**
  * @description Throws: documents (and enforces) that live trading cannot be reached in this build.
  */
 function assertLiveTradingUnavailable() {
@@ -392,16 +399,17 @@ class PaperBroker {
    *   exclusive, so each page restarts 1 ms before the last order seen: orders sharing a submitted_at across a page
    *   boundary are read again and de-duplicated, never lost. Throws rather than return a possibly truncated list.
    * @param {Date} after
-   * @returns {Promise<Object[]>} Alpaca orders.
+   * @param {Date} [until] Only orders submitted before this instant.
+   * @returns {Promise<Object[]>} Alpaca orders. Rejects with code TOO_MANY_ROWS when there are too many to page through.
    */
-  async getOrdersSince(after) {
+  async getOrdersSince(after, until) {
     const out = [];
     const seen = new Set();
     let cursor = after;
     for(let page = 0; page < ORDERS_MAX_PAGES; page += 1) {
       // eslint-disable-next-line no-await-in-loop
       const rows = await this.trading('GET', `/v2/orders?status=all&limit=${ORDERS_PAGE_SIZE}&direction=asc`
-        + `&after=${encodeURIComponent(cursor.toISOString())}`);
+        + `&after=${encodeURIComponent(cursor.toISOString())}${until ? `&until=${encodeURIComponent(until.toISOString())}` : ''}`);
       if(!Array.isArray(rows)) {
         throw new Error('unexpected orders response');
       }
@@ -426,7 +434,7 @@ class PaperBroker {
       }
       cursor = new Date(Math.max(lastMs - 1, after.getTime()));
     }
-    throw new Error(`more than ${ORDERS_MAX_PAGES} pages of orders; refusing to use a truncated list`);
+    throw tooManyRows(`more than ${ORDERS_MAX_PAGES} pages of orders; refusing to use a truncated list`);
   }
 
   getOrder(id) {
@@ -440,14 +448,16 @@ class PaperBroker {
    * @description All FILL activities since `after`, paginated. Throws (which halts the cycle) rather than
    *   return a possibly truncated list.
    * @param {Date} after
-   * @returns {Promise<Object[]>}
+   * @param {Date} [until] Only activities before this instant.
+   * @returns {Promise<Object[]>} Rejects with code TOO_MANY_ROWS when there are too many to page through.
    */
-  async getFillActivitiesSince(after) {
+  async getFillActivitiesSince(after, until) {
     const out = [];
     let pageToken = null;
     for(let page = 0; page < ACTIVITIES_MAX_PAGES; page += 1) {
       const q = `/v2/account/activities/FILL?direction=desc&page_size=${ACTIVITIES_PAGE_SIZE}`
-        + `&after=${encodeURIComponent(after.toISOString())}${pageToken ? `&page_token=${encodeURIComponent(pageToken)}` : ''}`;
+        + `&after=${encodeURIComponent(after.toISOString())}${until ? `&until=${encodeURIComponent(until.toISOString())}` : ''}`
+        + `${pageToken ? `&page_token=${encodeURIComponent(pageToken)}` : ''}`;
       // eslint-disable-next-line no-await-in-loop
       const rows = await this.trading('GET', q);
       if(!Array.isArray(rows)) {
@@ -462,7 +472,7 @@ class PaperBroker {
         throw new Error('activities page full but no id to paginate from; refusing to use a truncated list');
       }
     }
-    throw new Error(`more than ${ACTIVITIES_PAGE_SIZE * ACTIVITIES_MAX_PAGES} fill activities in the lookback window; refusing to estimate settled cash`);
+    throw tooManyRows(`more than ${ACTIVITIES_PAGE_SIZE * ACTIVITIES_MAX_PAGES} fill activities in the lookback window; refusing to estimate settled cash`);
   }
 
   /**

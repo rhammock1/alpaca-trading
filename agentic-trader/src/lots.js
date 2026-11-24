@@ -12,6 +12,7 @@
  *   ignore it and the next append removes it. Any other bad line throws.
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const {applyFill} = require('./ledger');
@@ -351,15 +352,16 @@ function fsyncDir(dir) {
  *   malformed line throws. Duplicate ids are read once (the first line wins).
  * @param {string} stateDir State directory.
  * @param {{journal?: Object}} [opts] Journal.
- * @returns {Object[]} lines in file order ([] when there is no file)
+ * @returns {{exists: boolean, rows: string[], lines: Object[]}} whether there is a file, its whole lines as text (for
+ *   fingerprint), and its unique entries, both in file order
  */
-function readLedger(stateDir, {journal = null} = {}) {
+function loadLedger(stateDir, {journal = null} = {}) {
   let content;
   try {
     content = fs.readFileSync(path.join(stateDir, LEDGER_FILE), 'utf8');
   } catch(err) {
     if(err.code === 'ENOENT') {
-      return [];
+      return {exists: false, rows: [], lines: []};
     }
     throw err;
   }
@@ -368,13 +370,35 @@ function readLedger(stateDir, {journal = null} = {}) {
   if(torn && journal) {
     journal.write('ledger_truncated_line', {line: rows.length + 1, length: torn.length});
   }
-  return uniqueLines(rows.map((row, i) => {
+  const lines = uniqueLines(rows.map((row, i) => {
     try {
       return validateLine(JSON.parse(row));
     } catch(err) {
       throw new Error(`${LEDGER_FILE} line ${i + 1} is malformed: ${err.message}`);
     }
   }));
+  return {exists: true, rows, lines};
+}
+
+/**
+ * @description The entries of an agent's ledger. See loadLedger.
+ * @param {string} stateDir State directory.
+ * @param {{journal?: Object}} [opts] Journal.
+ * @returns {Object[]} lines in file order ([] when there is no file)
+ */
+const readLedger = (stateDir, opts = {}) => loadLedger(stateDir, opts).lines;
+
+/**
+ * @description Identifies the first `count` lines of a ledger. A file that has only grown keeps the print of its start; a
+ *   line lost, changed or moved among those breaks it.
+ * @param {string[]} rows Whole lines as text.
+ * @param {number} [count] How many.
+ * @returns {{lines: number, sha256: string}} fingerprint; fewer lines than count when there are fewer rows
+ */
+function fingerprint(rows, count = rows.length) {
+  const some = rows.slice(0, count);
+  const sha256 = crypto.createHash('sha256').update(some.map(row => `${row}\n`).join('')).digest('hex');
+  return {lines: some.length, sha256};
 }
 
 /**
@@ -485,7 +509,9 @@ module.exports = {
   orderedLines,
   matchLots,
   summarize,
+  loadLedger,
   readLedger,
+  fingerprint,
   appendFill,
   appendLines,
   createLedger,

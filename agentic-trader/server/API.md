@@ -273,6 +273,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `fill_conflict` | alert | Fill changed after it was counted |
 | `ledger_oversell` | alert | Sell larger than the lots · SYM |
 | `ledger_truncated_line` | info | Ledger has an unfinished line |
+| `ledger_incomplete` | alert | Ledger lost lines |
 | `ledger_line_repaired` | info | Ledger repaired |
 | `ledger_migrated` | info | Ledger created |
 | `order_agent_cache_unreadable` | info | Order owner list unreadable |

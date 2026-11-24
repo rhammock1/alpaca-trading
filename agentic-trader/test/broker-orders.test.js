@@ -38,7 +38,8 @@ function server(orders, intercept = () => null) {
     }
     const q = new URL(url).searchParams;
     const after = q.get('after') ? Date.parse(q.get('after')) : -Infinity;
-    const rows = orders.filter(o => ms(o) > after).sort((a, b) => ms(a) - ms(b)).slice(0, Number(q.get('limit')));
+    const until = q.get('until') ? Date.parse(q.get('until')) : Infinity;
+    const rows = orders.filter(o => ms(o) > after && ms(o) < until).sort((a, b) => ms(a) - ms(b)).slice(0, Number(q.get('limit')));
     return {ok: true, status: 200, text: async () => JSON.stringify(rows)};
   };
   const broker = new PaperBroker(CREDS, fake, async (d) => {
@@ -125,6 +126,23 @@ test('getOrdersSince: a page boundary never reaches back before the requested da
   for(const url of urls) {
     assert.equal(new URL(url).searchParams.get('after'), new Date(T0 - 1).toISOString());
   }
+});
+
+test('reads take an end date, and say when there is too much to page through', async () => {
+  const orders = Array.from({length: 1200}, (_, i) => order(i, i * 10));
+  const {broker, urls} = server(orders);
+  const some = await broker.getOrdersSince(SINCE, new Date(T0 + 7000));
+  assert.deepEqual(some.map(o => o.id), ids(700));
+  assert.ok(urls.every(u => new URL(u).searchParams.get('until') === new Date(T0 + 7000).toISOString()));
+  const many = server(Array.from({length: 12000}, (_, i) => order(i, i * 10)));
+  await assert.rejects(many.broker.getOrdersSince(SINCE), {code: 'TOO_MANY_ROWS'});
+  const asked = [];
+  const fills = new PaperBroker(CREDS, async (url) => {
+    asked.push(new URL(url).searchParams.get('until'));
+    return json(Array.from({length: 100}, (_, i) => ({id: `f${asked.length}-${i}`})));
+  });
+  await assert.rejects(fills.getFillActivitiesSince(SINCE, new Date(T0)), {code: 'TOO_MANY_ROWS'});
+  assert.ok(asked.every(u => u === new Date(T0).toISOString()));
 });
 
 test('getOpenOrders: 500 orders may be truncated, so it throws', async () => {

@@ -22,10 +22,13 @@ const copyRow = row => (row && typeof row === 'object' ? {...row} : row);
  * @param {Array} rows Rows.
  * @param {string} key Timestamp field.
  * @param {Date} [after] Instant.
+ * @param {Date} [until] Only rows before this instant.
  * @returns {Array} copies
  */
-const rowsAfter = (rows, key, after) =>
-  rows.filter(r => !(after && Date.parse(r && r[key]) <= after.getTime())).map(copyRow);
+const rowsAfter = (rows, key, after, until) => rows.filter((r) => {
+  const at = Date.parse(r && r[key]);
+  return !(after && at <= after.getTime()) && !(until && at >= until.getTime());
+}).map(copyRow);
 
 class FixtureBroker {
   /**
@@ -118,10 +121,11 @@ class FixtureBroker {
 
   /**
    * @param {Date} [after] Orders submitted after this instant.
+   * @param {Date} [until] And before this one.
    * @returns {Promise<Object[]>} orders
    */
-  async getOrdersSince(after) {
-    return rowsAfter(this.state.orders, 'submitted_at', after);
+  async getOrdersSince(after, until) {
+    return rowsAfter(this.state.orders, 'submitted_at', after, until);
   }
 
   /**
@@ -142,10 +146,11 @@ class FixtureBroker {
 
   /**
    * @param {Date} [after] Fills after this instant.
+   * @param {Date} [until] And before this one.
    * @returns {Promise<Object[]>} FILL activities
    */
-  async getFillActivitiesSince(after) {
-    return rowsAfter(this.state.fills, 'transaction_time', after);
+  async getFillActivitiesSince(after, until) {
+    return rowsAfter(this.state.fills, 'transaction_time', after, until);
   }
 
   async getSnapshots(symbols) {

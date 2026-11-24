@@ -507,6 +507,11 @@ const EVENT_TEXT = Object.freeze({
     title: 'Ledger has an unfinished line',
     body: 'Ignored; its fill is read again',
   }),
+  ledger_incomplete: r => ({
+    kind: 'alert',
+    title: 'Ledger lost lines',
+    body: `${text(r.lines, '?')} lines, expected ${text(r.expectedLines, '?')}; every fill is read again`,
+  }),
   ledger_line_repaired: () => ({kind: 'info', title: 'Ledger repaired', body: 'An unfinished last line was removed'}),
   ledger_migrated: r => ({kind: 'info', title: 'Ledger created', body: `${text(r.fills, '?')} fills matched the cost basis`}),
   order_agent_cache_unreadable: () => ({

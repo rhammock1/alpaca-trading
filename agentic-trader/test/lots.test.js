@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {parseQty, parseSignedQty, formatQty, parseTime, appendFill, appendLines, readLedger, matchLots, summarize} = require('../src/lots');
+const {appendFill, appendLines, fingerprint, loadLedger, matchLots, readLedger, summarize} = require('../src/lots');
+const {formatQty, parseQty, parseSignedQty, parseTime} = require('../src/lots');
 
 /**
  * @description A fresh temp directory.
@@ -315,4 +316,25 @@ test('appending refuses a malformed line and writes nothing', () => {
   assert.equal(fs.existsSync(path.join(dir, 'ledger.jsonl')), false);
   appendLines(dir, []);
   assert.equal(fs.existsSync(path.join(dir, 'ledger.jsonl')), false);
+});
+
+test('fingerprint: a longer file keeps the print of its start, and any other change breaks it', () => {
+  const dir = tmp();
+  assert.deepEqual([loadLedger(dir).exists, loadLedger(dir).rows], [false, []]);
+  const lines = [fill('buy', '1', '100', '14:30'), fill('buy', '2', '100', '14:31'), fill('sell', '1', '100', '14:32')];
+  appendLines(dir, lines.slice(0, 2));
+  const {rows, exists} = loadLedger(dir);
+  assert.equal(exists, true);
+  const print = fingerprint(rows);
+  assert.equal(print.lines, 2);
+  appendFill(dir, lines[2]);
+  const longer = loadLedger(dir).rows;
+  assert.deepEqual(fingerprint(longer, 2), print);
+  assert.notDeepEqual(fingerprint(longer), print);
+  assert.notDeepEqual(fingerprint([rows[0], longer[2]]), print);
+  assert.notDeepEqual(fingerprint([rows[1], rows[0]]), print);
+  assert.notDeepEqual(fingerprint(rows.slice(0, 1)), print);
+  // A torn last line is not a row.
+  fs.appendFileSync(path.join(dir, 'ledger.jsonl'), JSON.stringify(lines[0]));
+  assert.deepEqual(fingerprint(loadLedger(dir).rows), fingerprint(longer));
 });

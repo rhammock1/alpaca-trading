@@ -8,8 +8,8 @@ const {getAgent} = require('../src/agents');
 const {checkAccount} = require('../src/account-check');
 const {computeSleeve} = require('../src/sleeve');
 const {reconcileFillsAndLedger} = require('../src/ledger');
-const {readLedger, parseQty, formatQty} = require('../src/lots');
-const {PaperBroker} = require('../src/broker');
+const {appendFill, fingerprint, loadLedger, readLedger, parseQty, formatQty} = require('../src/lots');
+const {BrokerError, PaperBroker} = require('../src/broker');
 const {FixtureBroker} = require('../src/fixture-broker');
 const {makeLimits} = require('./helpers');
 
@@ -144,6 +144,34 @@ const shared = (over = {}) => new FixtureBroker({
   ...over,
 });
 
+/**
+ * @description Makes a broker list no past orders, so attribution has to look each one up.
+ * @param {FixtureBroker} broker Broker.
+ * @returns {FixtureBroker} the same broker
+ */
+function unlisted(broker) {
+  broker.getOrdersSince = async () => [];
+  return broker;
+}
+
+/**
+ * @description The attribution cache file.
+ * @param {string} dir State directory.
+ * @returns {Object} parsed contents
+ */
+const readCacheFile = dir => JSON.parse(fs.readFileSync(path.join(dir, 'order-agent.json'), 'utf8'));
+
+/**
+ * @description What a view says about one symbol: [qty, qty_available], or null without a position.
+ * @param {Object} view View.
+ * @param {string} [symbol] Symbol.
+ * @returns {Promise<Array|null>} quantities
+ */
+async function held(view, symbol = 'SPY') {
+  const p = (await view.getPositions()).find(x => x.symbol === symbol);
+  return p ? [p.qty, p.qty_available] : null;
+}
+
 // ---------------------------------------------------------------- views
 
 test('both agents hold SPY with separate quantity, cost and P&L', async () => {
@@ -162,8 +190,8 @@ test('both agents hold SPY with separate quantity, cost and P&L', async () => {
     side: 'long',
     asset_class: 'us_equity',
   }]);
-  const [held] = await day.view.getPositions();
-  assert.deepEqual([held.qty, held.avg_entry_price, held.market_value, held.qty_available], ['3', '605', '1830', '3']);
+  const [mine] = await day.view.getPositions();
+  assert.deepEqual([mine.qty, mine.avg_entry_price, mine.market_value, mine.qty_available], ['3', '605', '1830', '3']);
   assert.deepEqual(swing.view.lots().closed, []);
   assert.deepEqual(day.view.lots().closed.map(l => [l.qty, l.pnlUsd, l.kind]), [['1', 15, 'target']]);
   assert.deepEqual(day.view.book(), {SPY: {qty: '3', avgCost: 605}});
@@ -174,7 +202,8 @@ test('both agents hold SPY with separate quantity, cost and P&L', async () => {
   });
   assert.deepEqual(check, {
     ok: true,
-    symbols: [{symbol: 'SPY', swing: '3', day: '3', unattributed: '0', alpaca: '6', status: 'ok'}],
+    unreadable: false,
+    symbols: [{symbol: 'SPY', swing: '3', day: '3', lagging: '0', unattributed: '0', alpaca: '6', status: 'ok'}],
   });
 });
 
@@ -198,7 +227,15 @@ test('ledger lines carry the order, and positions survive a new view without loo
     kind: 'entry',
   });
   const cache = JSON.parse(fs.readFileSync(path.join(dir, 'order-agent.json'), 'utf8'));
-  assert.deepEqual(cache, {s1: 'swing', s2: 'swing', d1: 'day', d2: 'day', lastSyncAt: NOW.toISOString()});
+  assert.deepEqual(cache, {
+    s1: 'swing',
+    s2: 'swing',
+    d1: 'day',
+    d2: 'day',
+    lastSyncAt: NOW.toISOString(),
+    ledger: fingerprint(loadLedger(dir).rows),
+    heldBack: [],
+  });
   broker.getOrder = async () => {
     throw new Error('must not be looked up again');
   };
@@ -324,7 +361,7 @@ test('sync looks back to min(now - 5 days, last sync - 1 day), floored at the sl
   const since = async (cache, startDate, withLedger = true) => {
     const dir = stateDir({startDate});
     if(cache) {
-      fs.writeFileSync(path.join(dir, 'order-agent.json'), JSON.stringify(cache));
+      fs.writeFileSync(path.join(dir, 'order-agent.json'), JSON.stringify({ledger: fingerprint([]), ...cache}));
     }
     if(withLedger) {
       fs.writeFileSync(path.join(dir, 'ledger.jsonl'), '');
@@ -332,7 +369,7 @@ test('sync looks back to min(now - 5 days, last sync - 1 day), floored at the sl
     const broker = shared({fills: []});
     let asked = null;
     broker.getFillActivitiesSince = async (after) => {
-      asked = after.toISOString();
+      asked = asked || after.toISOString();
       return [];
     };
     await viewOf(broker, 'swing', {stateDir: dir}).view.sync({persist: true});
@@ -348,6 +385,7 @@ test('sync looks back to min(now - 5 days, last sync - 1 day), floored at the sl
   // No known last sync, or no ledger to add to: everything since the sleeve started.
   assert.equal(await since(null, JAN), '2026-01-05T05:00:00.000Z');
   assert.equal(await since({lastSyncAt: at(3600e3)}, JAN, false), '2026-01-05T05:00:00.000Z');
+  assert.equal(await since({lastSyncAt: at(3600e3), ledger: undefined}, JAN), '2026-01-05T05:00:00.000Z');
   // No sleeve yet: it would start today.
   const dir = tmp();
   const broker = shared({fills: []});
@@ -456,7 +494,7 @@ test('a fill that changes after it was applied marks the symbol', async () => {
 // ---------------------------------------------------------------- attribution
 
 test('a failed lookup holds the fill back, is not cached, does not stop others, and is applied later', async () => {
-  const broker = shared();
+  const broker = unlisted(shared());
   const real = broker.getOrder.bind(broker);
   const asked = [];
   for(const failure of [
@@ -495,10 +533,10 @@ test('a failed lookup holds the fill back, is not cached, does not stop others, 
 });
 
 test('an order is looked up once, even when it fails or has several fills', async () => {
-  const broker = shared({
+  const broker = unlisted(shared({
     orders: [order('s1', 'swg-c1-entry-0')],
     fills: [1, 2, 3].map(n => activity(`a${n}`, 's1', 'buy', '1', '600')).concat([4, 5].map(n => activity(`b${n}`, 'gone', 'buy', '1', '600'))),
-  });
+  }));
   const real = broker.getOrder.bind(broker);
   const asked = [];
   broker.getOrder = async (id) => {
@@ -512,13 +550,12 @@ test('an order is looked up once, even when it fails or has several fills', asyn
   assert.deepEqual(asked, ['s1', 'gone', 'gone']);
 });
 
-test('orders the view already fetched attribute without a lookup', async () => {
+test('the order list attributes fills without a lookup', async () => {
   const broker = shared();
   broker.getOrder = async () => {
     throw new Error('down');
   };
   const {view} = viewOf(broker);
-  await view.getOrdersSince(new Date(0));
   await view.sync({persist: true});
   assert.equal(view.book().SPY.qty, '3');
   assert.deepEqual(view.heldBackFills(), []);
@@ -534,9 +571,11 @@ test('a persisted sync with no fills leaves an empty ledger, so the next one loo
   };
   const {view} = viewOf(broker, 'swing', {stateDir: dir});
   await view.sync({persist: true});
+  assert.equal(asked[0], '2026-01-05T05:00:00.000Z');
+  asked.length = 0;
   await view.sync({persist: true});
   assert.equal(contents(dir)['ledger.jsonl'], '');
-  assert.deepEqual(asked, ['2026-01-05T05:00:00.000Z', '2026-11-19T16:00:00.000Z']);
+  assert.deepEqual(asked, ['2026-11-19T16:00:00.000Z']);
 });
 
 test('a held-back fill stays inside the lookback until it is applied', async () => {
@@ -561,7 +600,7 @@ test('a held-back fill stays inside the lookback until it is applied', async () 
 
 test('malformed orders and activities are journaled and held back, and the rest is applied', async () => {
   const bad = [
-    null, 'x', 5, {}, [],
+    null, 'x', 5, {},
     activity('b1', 's1', 'buy', '1e3', '600'),
     activity('b2', 's1', 'buy', '-1', '600'),
     activity('b3', 's1', 'buy', '0', '600'),
@@ -596,8 +635,8 @@ test('malformed orders and activities are journaled and held back, and the rest 
   assert.ok(journal.of('order_malformed').length > 0);
   assert.equal((await view.getFillActivitiesSince(new Date(0))).length, 2);
   await assert.doesNotReject(view.sync({persist: true}));
-  const cache = JSON.parse(fs.readFileSync(path.join(dir, 'order-agent.json'), 'utf8'));
-  assert.deepEqual(Object.keys(cache).sort(), ['d1', 'd2', 's1', 's2']);
+  const owners = Object.entries(readCacheFile(dir)).filter(([k]) => !['lastSyncAt', 'ledger', 'heldBack'].includes(k));
+  assert.deepEqual(Object.fromEntries(owners), {s1: 'swing', s2: 'swing', d1: 'day', d2: 'day'});
 });
 
 test('two different activities with one id are both held back, in either order', async () => {
@@ -612,7 +651,8 @@ test('two different activities with one id are both held back, in either order',
 });
 
 test('a corrupt attribution cache is rebuilt from the sleeve start, never trusted', async () => {
-  for(const text of ['{', '[]', 'null', '{"s1":"night"}', '{"s1":7}', '{"lastSyncAt":"x"}', '{"lastSyncAt":5}']) {
+  for(const text of ['{', '[]', 'null', '{"s1":"night"}', '{"s1":7}', '{"lastSyncAt":"x"}', '{"lastSyncAt":5}',
+    '{"ledger":5}', '{"ledger":{"lines":-1,"sha256":"x"}}', '{"heldBack":{}}', '{"heldBack":[5]}']) {
     const dir = stateDir();
     fs.writeFileSync(path.join(dir, 'order-agent.json'), text);
     fs.writeFileSync(path.join(dir, 'ledger.jsonl'), '');
@@ -727,7 +767,7 @@ test('an own sell submitted through the view is reserved at once, and a cancel f
   await view.sync({persist: true});
   const sell = order('s8', 'swg-c8-exit-0', {side: 'sell', status: 'new', qty: '2'});
   broker.submitOrder = async () => sell;
-  await view.submitOrder({});
+  await view.submitOrder({symbol: 'SPY', side: 'sell', qty: 2, limitPrice: 600, clientOrderId: 'swg-c8-exit-0'});
   assert.equal((await view.getPositions())[0].qty_available, '1');
   broker.cancelOrder = async () => ({...sell, status: 'canceled', filled_qty: '0.5'});
   await view.cancelOrder({});
@@ -772,7 +812,6 @@ test('a sell that filled before the sleeve started reserves nothing, one that fi
     const {view} = viewOf(broker);
     /* eslint-disable no-await-in-loop */
     await view.sync({persist: true});
-    await view.getOrdersSince(new Date(0));
     assert.equal((await view.getPositions())[0].qty_available, available);
     /* eslint-enable no-await-in-loop */
   }
@@ -833,6 +872,739 @@ test('the fixture broker keeps its defaults and takes orders, open orders and fi
   assert.equal((await set.getFillActivitiesSince(new Date('2026-11-20T15:01:00Z'))).length, 2);
   (await set.getOpenOrders())[0].id = 'changed';
   assert.equal((await set.getOpenOrders())[0].id, 'p1');
+});
+
+// ---------------------------------------------------------------- lagging fills
+
+/**
+ * @description attack3: swing sold 3 and day bought 3 more; neither activity has appeared yet.
+ * @returns {FixtureBroker} broker
+ */
+const lagging = () => new FixtureBroker({
+  orders: [
+    order('s1', 'swg-a-entry-0', {qty: '3', filled_qty: '3'}),
+    order('d1', 'day-a-entry-0', {qty: '3', filled_qty: '3'}),
+    order('s2', 'swg-b-exit-0', {side: 'sell', qty: '3', filled_qty: '3', submitted_at: '2026-11-24T15:59:00Z'}),
+    order('d2', 'day-b-entry-0', {qty: '3', filled_qty: '3', submitted_at: '2026-11-24T15:59:00Z'}),
+  ],
+  fills: [activity('a1', 's1', 'buy', '3', '600'), activity('a2', 'd1', 'buy', '3', '600')],
+  positions: [position('SPY', '6')],
+});
+
+test('a filled sell whose activity has not appeared is not sellable again, even to a new process', async () => {
+  const broker = lagging();
+  const {view} = viewOf(broker);
+  await view.sync({persist: true});
+  assert.deepEqual(await held(view), ['3', '0']);
+  // As buildSnapshot reads: in parallel, with a slow order list.
+  const list = broker.getOrdersSince.bind(broker);
+  broker.getOrdersSince = async (...args) => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+    return list(...args);
+  };
+  const other = viewOf(broker).view;
+  await other.sync({persist: false});
+  const reads = [other.getPositions(), other.getOpenOrders(), other.getOrdersSince(new Date(0))];
+  const [positions] = await Promise.all(reads);
+  assert.equal(positions[0].qty_available, '0');
+  // The owner holding shares too changes nothing.
+  broker.state.positions = [position('SPY', '9')];
+  assert.deepEqual(await held(other), ['3', '0']);
+  // Once the activity appears the position itself shrinks.
+  broker.state.fills.push(activity('a3', 's2', 'sell', '3', '610', {transaction_time: '2026-11-24T15:59:30Z'}));
+  await view.sync({persist: true});
+  assert.equal(await held(view), null);
+});
+
+test('a partly filled own sell reserves what filled unseen and what may still fill, once', async () => {
+  const sell = over => order('s8', 'swg-c8-exit-0', {side: 'sell', qty: '2', submitted_at: '2026-11-24T15:00:00Z', status: 'partially_filled', filled_qty: '0.5', ...over});
+  for(const [over, fills, available] of [
+    [{}, [], '1'],
+    [{}, ['0.25'], '1'],
+    [{}, ['0.5'], '1'],
+    [{status: 'canceled'}, [], '2.5'],
+    [{status: 'canceled'}, ['0.5'], '2.5'],
+    [{status: 'canceled', filled_qty: 'x'}, [], '0'],
+    [{status: 'expired', filled_qty: '0'}, [], '3'],
+  ]) {
+    const broker = shared();
+    const open = sell(over);
+    broker.state.orders.push(open);
+    if(open.status === 'partially_filled') {
+      broker.state.openOrders.push(open);
+    }
+    fills.forEach((q, i) => broker.state.fills.push(activity(`p${i}`, 's8', 'sell', q, '610', {transaction_time: '2026-11-24T15:01:00Z'})));
+    const {view} = viewOf(broker);
+    // eslint-disable-next-line no-await-in-loop
+    await view.sync({persist: true});
+    // eslint-disable-next-line no-await-in-loop
+    const [p] = await view.getPositions();
+    assert.equal(p.qty_available, available, JSON.stringify([over, fills]));
+  }
+});
+
+test('sync reads the orders, from a day before its lookback, before it reads the fills; and needs them', async () => {
+  const broker = shared();
+  const calls = [];
+  for(const name of ['getOpenOrders', 'getOrdersSince', 'getFillActivitiesSince']) {
+    const real = broker[name].bind(broker);
+    broker[name] = async (...args) => {
+      calls.push([name, args[0] && args[0].toISOString()]);
+      const rows = await real(...args);
+      calls.push([`${name} done`]);
+      return rows;
+    };
+  }
+  const {view} = viewOf(broker);
+  await view.sync({persist: true});
+  assert.deepEqual(calls.map(c => c[0]), ['getOpenOrders', 'getOpenOrders done', 'getOrdersSince', 'getOrdersSince done',
+    'getFillActivitiesSince', 'getFillActivitiesSince done']);
+  assert.equal(calls[2][1], '2026-11-18T05:00:00.000Z');
+  broker.getOrdersSince = async () => {
+    throw new Error('orders down');
+  };
+  await assert.rejects(view.sync({persist: true}), /orders down/);
+  await assert.rejects(view.getPositions(), /sync/);
+});
+
+test('lagging fills are listed, so a lagging buy is not extra and a lagging sell is not short', async () => {
+  const broker = lagging();
+  const views = {swing: viewOf(broker, 'swing').view, day: viewOf(broker, 'day').view};
+  await views.swing.sync({persist: true});
+  await views.day.sync({persist: true});
+  assert.deepEqual(views.swing.lagging(), {SPY: {buy: '0', sell: '3'}});
+  assert.deepEqual(views.day.lagging(), {SPY: {buy: '3', sell: '0'}});
+  const check = (alpaca, withLag = true) => checkAccount({
+    alpacaPositions: [position('SPY', alpaca)],
+    books: {swing: views.swing.book(), day: views.day.book()},
+    lagging: withLag ? {swing: views.swing.lagging(), day: views.day.lagging()} : undefined,
+    unattributed: null,
+  }).symbols[0].status;
+  assert.equal(check('6'), 'ok');
+  broker.state.orders.pop(); // day's buy never happened
+  views.day = viewOf(broker, 'day').view;
+  await views.day.sync({persist: true});
+  assert.equal(check('3'), 'ok');
+  assert.equal(check('3', false), 'short');
+  assert.equal(check('6'), 'extra');
+  // A sell that is in the ledger before its buy is: the lagging buy is what is left of it.
+  const early = new FixtureBroker({
+    orders: [
+      order('s1', 'swg-a-entry-0', {qty: '5', filled_qty: '5'}),
+      order('s2', 'swg-b-exit-0', {side: 'sell', qty: '3', filled_qty: '3'}),
+    ],
+    fills: [activity('a2', 's2', 'sell', '3', '600')],
+  });
+  const ahead = viewOf(early).view;
+  await ahead.sync({persist: true});
+  assert.deepEqual(ahead.lagging(), {SPY: {buy: '2', sell: '0'}});
+  // A first buy of a symbol: no position yet, but not extra.
+  const first = new FixtureBroker({orders: [order('s1', 'swg-a-entry-0', {qty: '2', filled_qty: '2', symbol: 'QQQ'})], positions: [position('QQQ', '2')]});
+  const {view} = viewOf(first);
+  await view.sync({persist: true});
+  assert.deepEqual(view.book(), {});
+  assert.deepEqual(view.lagging(), {QQQ: {buy: '2', sell: '0'}});
+  // Orders from before the sleeve, and fully applied ones, do not lag; an unreadable one is unknown.
+  for(const [over, want] of [
+    [{submitted_at: '2026-11-18T15:00:00Z'}, {}],
+    [{filled_qty: '0'}, {}],
+    [{filled_qty: 'x'}, {QQQ: null}],
+    [{symbol: null}, null],
+  ]) {
+    const orders = [{...first.state.orders[0], ...over}];
+    const one = viewOf(new FixtureBroker({orders, positions: []})).view;
+    // eslint-disable-next-line no-await-in-loop
+    await one.sync({persist: true});
+    assert.deepEqual(one.lagging(), want);
+  }
+});
+
+// ---------------------------------------------------------------- sells that cannot be read
+
+test('own or unknown sells that cannot be read leave nothing sellable', async () => {
+  const own = order('s8', 'swg-c8-exit-0', {side: 'sell', qty: '3', filled_qty: '3', submitted_at: '2026-11-01T15:00:00Z'});
+  const at = {transaction_time: '2026-11-20T16:00:00Z'};
+  const cases = {
+    'own, sell_short': [[own], activity('a8', 's8', 'sell_short', '3', '610', at)],
+    'own, no side': [[own], activity('a8', 's8', null, '3', '610', at)],
+    'own, no symbol': [[own], activity('a8', 's8', 'sell', '3', '610', {...at, symbol: null})],
+    'own, no quantity': [[own], activity('a8', 's8', 'sell', 'x', '610', at)],
+    'own, no time': [[own], activity('a8', 's8', 'sell', '3', '610', {transaction_time: 'x'})],
+    'unknown, no quantity': [[], activity('a8', 's8', 'sell', 'x', '610', at)],
+    'unknown, no side': [[], activity('a8', 's8', '?', '3', '610', at)],
+    'unknown, no symbol': [[], activity('a8', 's8', 'sell', '3', '610', {...at, symbol: 7})],
+    'no order id': [[], activity('a8', null, 'sell', '3', '610', at)],
+    'nothing at all': [[], null],
+  };
+  for(const [name, [orders, bad]] of Object.entries(cases)) {
+    for(const isListed of [true, false]) {
+      const base = shared();
+      const broker = shared({orders: [...base.state.orders, ...orders], fills: [...base.state.fills, bad], positions: [position('SPY', '6')]});
+      const {view} = viewOf(isListed ? broker : unlisted(broker));
+      // eslint-disable-next-line no-await-in-loop
+      await view.sync({persist: true});
+      // eslint-disable-next-line no-await-in-loop
+      assert.deepEqual(await held(view), ['3', '0'], `${name}, ${isListed ? '' : 'not '}listed`);
+    }
+  }
+  // A buy, or the other agent's or the owner's fill, reserves nothing.
+  for(const [orderId, side] of [['s8', 'buy'], ['d1', 'sell'], ['d1', null], ['m1', 'sell']]) {
+    const base = shared();
+    const broker = shared({
+      orders: [...base.state.orders, order('m1', 'mine')],
+      fills: [...base.state.fills, activity('a8', orderId, side, 'x', '610', at)],
+    });
+    const {view} = viewOf(broker);
+    // eslint-disable-next-line no-await-in-loop
+    await view.sync({persist: true});
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await held(view), ['3', '3'], `${orderId} ${side}`);
+  }
+});
+
+test('nothing is sellable while a symbol is inconsistent, whatever was bought since', async () => {
+  const broker = shared({
+    orders: [order('s1', 'swg-a-entry-0'), order('s2', 'swg-b-exit-0', {side: 'sell'}), order('s3', 'swg-c-entry-0')],
+    fills: [
+      activity('a1', 's1', 'buy', '1', '600'),
+      activity('a2', 's2', 'sell', '2', '600', {transaction_time: '2026-11-20T15:01:00Z'}),
+      activity('a3', 's3', 'buy', '5', '600', {transaction_time: '2026-11-20T15:02:00Z'}),
+    ],
+    positions: [position('SPY', '10')],
+  });
+  const {view, dir} = viewOf(broker);
+  await view.sync({persist: true});
+  assert.deepEqual(view.inconsistentSymbols(), ['SPY']);
+  assert.deepEqual(await held(view), ['5', '0']);
+  // The owner settles it: the missing share is booked before the sale.
+  appendFill(dir, {
+    v: 1,
+    type: 'adjustment',
+    id: 'adj-1',
+    agent: 'swing',
+    symbol: 'SPY',
+    side: 'buy',
+    qty: '1',
+    price: '600',
+    time: '2026-11-20T15:00:30Z',
+    reason: 'missed buy',
+  });
+  await view.sync({persist: true});
+  assert.deepEqual(await held(view), ['5', '5']);
+});
+
+// ---------------------------------------------------------------- submits with no usable answer
+
+const approvedSell = (over = {}) => ({symbol: 'SPY', side: 'sell', qty: 2, limitPrice: 600, clientOrderId: 'swg-c8-exit-0', ...over});
+
+test('a sell whose submit has no usable answer is reserved until its order is seen', async () => {
+  const reply = order('s8', 'swg-c8-exit-0', {side: 'sell', status: 'new', qty: '2', submitted_at: '2026-11-24T15:59:00Z'});
+  const failures = [new Error('timeout'), new BrokerError('busy', 503), new BrokerError('slow', 408), new BrokerError('rate', 429)];
+  const answers = [null, undefined, {}, 'ok', {id: 's8'}, {...reply, id: 's77', client_order_id: 'web-1'}, {...reply, id: 7},
+    {...reply, side: 'buy'}];
+  for(const answer of [...failures, ...answers]) {
+    const broker = shared();
+    const {view} = viewOf(broker);
+    const submit = async () => {
+      if(answer instanceof Error) {
+        throw answer;
+      }
+      return answer;
+    };
+    broker.submitOrder = submit;
+    /* eslint-disable no-await-in-loop */
+    await view.sync({persist: true});
+    if(answer instanceof Error) {
+      await assert.rejects(view.submitOrder(approvedSell()), answer);
+    } else {
+      assert.deepEqual(await view.submitOrder(approvedSell()), answer);
+    }
+    assert.deepEqual(await held(view), ['3', '1'], String(answer));
+    // A sync that still does not see it changes nothing.
+    await view.sync({persist: true});
+    assert.deepEqual(await held(view), ['3', '1'], String(answer));
+    // Then it does, and it had been rejected: free again.
+    broker.state.orders.push({...reply, status: 'rejected'});
+    await view.sync({persist: true});
+    assert.deepEqual(await held(view), ['3', '3'], String(answer));
+    /* eslint-enable no-await-in-loop */
+  }
+});
+
+test('a definitive rejection reserves nothing, and an unknown quantity reserves everything', async () => {
+  for(const status of [400, 401, 403, 404, 422]) {
+    const broker = shared();
+    const {view} = viewOf(broker);
+    broker.submitOrder = async () => {
+      throw new BrokerError('no', status);
+    };
+    /* eslint-disable no-await-in-loop */
+    await view.sync({persist: true});
+    await assert.rejects(view.submitOrder(approvedSell()));
+    assert.deepEqual(await held(view), ['3', '3'], String(status));
+    /* eslint-enable no-await-in-loop */
+  }
+  for(const approved of [approvedSell({qty: NaN}), approvedSell({qty: '2'}), approvedSell({symbol: null}), approvedSell({side: undefined, qty: 0}), undefined]) {
+    const broker = shared();
+    const {view} = viewOf(broker);
+    broker.submitOrder = async () => {
+      throw new Error('timeout');
+    };
+    /* eslint-disable no-await-in-loop */
+    await view.sync({persist: true});
+    await assert.rejects(view.submitOrder(approved));
+    assert.deepEqual(await held(view), ['3', '0'], JSON.stringify(approved));
+    /* eslint-enable no-await-in-loop */
+  }
+  const broker = shared();
+  const {view} = viewOf(broker);
+  broker.submitOrder = async () => {
+    throw new Error('timeout');
+  };
+  await view.sync({persist: true});
+  await assert.rejects(view.submitOrder(approvedSell({side: 'buy', clientOrderId: 'swg-c8-entry-0'})));
+  await assert.rejects(view.submitOrder(approvedSell({symbol: 'QQQ', clientOrderId: 'swg-c9-exit-0'})));
+  assert.deepEqual(await held(view), ['3', '3']);
+});
+
+// ---------------------------------------------------------------- bounded work
+
+/**
+ * @description A broker whose fills and orders are capped per read, like PaperBroker's 20 pages.
+ * @param {Object[]} orders Orders.
+ * @param {Object[]} fills Fills.
+ * @param {number} cap Most rows one read returns.
+ * @returns {FixtureBroker} broker, with `reads` counting the capped reads
+ */
+function capped(orders, fills, cap) {
+  const broker = new FixtureBroker({orders, fills, positions: []});
+  broker.reads = 0;
+  for(const name of ['getOrdersSince', 'getFillActivitiesSince']) {
+    const real = broker[name].bind(broker);
+    broker[name] = async (...args) => {
+      broker.reads += 1;
+      const rows = await real(...args);
+      if(rows.length > cap) {
+        throw Object.assign(new Error('more than the cap'), {code: 'TOO_MANY_ROWS'});
+      }
+      return rows;
+    };
+  }
+  return broker;
+}
+
+test('no sleeve length or fill count makes sync throw', async () => {
+  const [orders, fills] = [[], []];
+  const start = Date.parse('2026-01-06T15:00:00.000Z');
+  for(let i = 0; i < 3000; i += 1) {
+    // Bursts: 300 at a time, a second apart, several days between bursts, some on one instant.
+    const at = new Date(start + (Math.floor(i / 300) * 30 * DAY_MS) + (Math.floor((i % 300) / 3) * 1000)).toISOString();
+    orders.push(order(`o${i}`, i % 2 ? 'swg-c-entry-0' : 'day-c-entry-0', {filled_qty: '1', submitted_at: at}));
+    fills.push(activity(`f${String(i).padStart(5, '0')}`, `o${i}`, 'buy', '1', '600', {transaction_time: at}));
+  }
+  const broker = capped(orders, fills, 100);
+  broker.getOrder = async () => {
+    throw new Error('no lookups needed');
+  };
+  const dir = stateDir({startDate: '2026-01-05'});
+  const {view} = viewOf(broker, 'swing', {stateDir: dir});
+  await view.sync({persist: true});
+  assert.equal(view.book().SPY.qty, '1500');
+  assert.equal(readLedger(dir).length, 1500);
+  assert.deepEqual(view.heldBackFills(), []);
+  // The routine run afterwards reads only its lookback.
+  broker.reads = 0;
+  await view.sync({persist: true});
+  assert.ok(broker.reads <= 2, `${broker.reads} reads`);
+});
+
+test('a fill exactly where two windows meet is read', async () => {
+  const start = Date.parse('2026-01-05T05:00:00.000Z');
+  const [orders, fills] = [[], []];
+  for(let i = 1; i <= 10; i += 1) {
+    for(const ms of [-2, -1, 0, 1]) {
+      // The first window ends 30 days in; each later one starts and ends 1 ms earlier than the last would.
+      const at = new Date(start + (i * 30 * DAY_MS) + ms - (i - 1)).toISOString();
+      orders.push(order(`o${i}${ms}`, 'swg-c-entry-0', {submitted_at: at}));
+      fills.push(activity(`f${i}${ms}`, `o${i}${ms}`, 'buy', '1', '600', {transaction_time: at}));
+    }
+  }
+  for(const cap of [1000, 3]) {
+    const broker = capped(orders, fills, cap);
+    const {view} = viewOf(broker, 'swing', {stateDir: stateDir({startDate: '2026-01-05'})});
+    // eslint-disable-next-line no-await-in-loop
+    await view.sync({persist: true});
+    assert.equal(view.book().SPY.qty, '40');
+  }
+});
+
+test('more rows on one instant than can be read is an error, not a loop', async () => {
+  const at = '2026-11-20T15:00:00.000Z';
+  const fills = Array.from({length: 50}, (_, i) => activity(`f${i}`, 's1', 'buy', '1', '600', {transaction_time: at}));
+  const broker = capped([order('s1', 'swg-c-entry-0')], fills, 10);
+  await assert.rejects(viewOf(broker).view.sync({persist: true}), /more than the cap/);
+  assert.ok(broker.reads < 200);
+});
+
+test('a year with an order that can never be read stays cheap, and its fill applies once when it can', async () => {
+  const dir = stateDir({startDate: '2026-01-05'});
+  const start = Date.parse('2026-01-06T15:00:00Z');
+  const orders = [];
+  const fills = [];
+  const broker = capped(orders, fills, 60);
+  const isLost = o => o.id === 'o3';
+  const list = broker.getOrdersSince;
+  broker.getOrdersSince = async (...args) => (await list(...args)).filter(o => !isLost(o));
+  let lost = true;
+  const get = broker.getOrder.bind(broker);
+  let lookups = 0;
+  broker.getOrder = async (id) => {
+    lookups += 1;
+    if(lost && id === 'o3') {
+      throw new BrokerError('order not found', 404);
+    }
+    return get(id);
+  };
+  let t;
+  const now = () => new Date(t);
+  const run = async () => {
+    const {view} = viewOf(broker, 'swing', {stateDir: dir, now});
+    await view.sync({persist: true});
+    return view;
+  };
+  for(let d = 0; d < 300; d += 1) {
+    for(let i = 0; i < 2; i += 1) {
+      const n = (d * 2) + i;
+      const at = new Date(start + (d * DAY_MS) + (i * 1000)).toISOString();
+      orders.push(order(`o${n}`, 'swg-c-entry-0', {filled_qty: '1', submitted_at: at}));
+      fills.push(activity(`f${String(n).padStart(5, '0')}`, `o${n}`, 'buy', '1', '600', {transaction_time: at}));
+    }
+    broker.state.orders = orders;
+    broker.state.fills = fills;
+    t = start + (d * DAY_MS) + 3600e3;
+    broker.reads = 0;
+    lookups = 0;
+    // eslint-disable-next-line no-await-in-loop
+    const view = await run();
+    if(d > 3) {
+      assert.ok(broker.reads <= 4 && lookups <= 1, `day ${d}: ${broker.reads} reads, ${lookups} lookups`);
+      assert.deepEqual(view.heldBackFills().map(h => [h.fillId, h.symbol, h.qty]), [['f00003', 'SPY', '1']], `day ${d}`);
+      assert.equal(readCacheFile(dir).lastSyncAt, now().toISOString());
+    }
+  }
+  assert.equal((await run()).book().SPY.qty, '599');
+  lost = false;
+  for(let i = 0; i < 3; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    const view = await run();
+    assert.equal(view.book().SPY.qty, '600');
+    assert.deepEqual(view.heldBackFills(), []);
+    assert.deepEqual(readCacheFile(dir).heldBack, []);
+  }
+  assert.equal(readLedger(dir).filter(l => l.fillId === 'f00003').length, 1);
+});
+
+test('a held-back fill that is in the ledger already (a crash before the cache was written) applies once', async () => {
+  const dir = stateDir();
+  const broker = unlisted(shared());
+  const get = broker.getOrder.bind(broker);
+  broker.getOrder = async () => {
+    throw new Error('down');
+  };
+  const first = viewOf(broker, 'swing', {stateDir: dir});
+  await first.view.sync({persist: true});
+  const stale = fs.readFileSync(path.join(dir, 'order-agent.json'), 'utf8');
+  assert.ok(readCacheFile(dir).heldBack.length >= 2);
+  broker.getOrder = get;
+  await viewOf(broker, 'swing', {stateDir: dir}).view.sync({persist: true});
+  const ledger = contents(dir)['ledger.jsonl'];
+  fs.writeFileSync(path.join(dir, 'order-agent.json'), stale);
+  const {view} = viewOf(broker, 'swing', {stateDir: dir});
+  await view.sync({persist: true});
+  assert.equal(contents(dir)['ledger.jsonl'], ledger);
+  assert.equal(view.book().SPY.qty, '3');
+  assert.deepEqual(readCacheFile(dir).heldBack, []);
+});
+
+test('a fill held back because its copies differ stays held back when Alpaca stops returning it', async () => {
+  const dir = stateDir();
+  const pair = ['1', '2'].map(q => activity('x1', 's1', 'buy', q, '600'));
+  const broker = shared({fills: pair});
+  await viewOf(broker, 'swing', {stateDir: dir}).view.sync({persist: true});
+  broker.state.fills = [];
+  const gone = viewOf(broker, 'swing', {stateDir: dir}).view;
+  await gone.sync({persist: true});
+  assert.deepEqual(gone.book(), {});
+  assert.deepEqual(gone.heldBackFills().map(h => h.fillId), ['x1']);
+  // Alpaca settles on one: that one is applied.
+  broker.state.fills = [pair[1]];
+  const settled = viewOf(broker, 'swing', {stateDir: dir}).view;
+  await settled.sync({persist: true});
+  assert.equal(settled.book().SPY.qty, '2');
+  assert.deepEqual(settled.heldBackFills(), []);
+});
+
+test('a malformed own row is kept as held back past the lookback, and goes once its order is fully in the ledger', async () => {
+  const dir = stateDir({startDate: '2026-10-01'});
+  const at = {submitted_at: '2026-10-05T14:59:00Z'};
+  const row = over => activity('a8', 's8', 'sell', '1', '610', {transaction_time: '2026-10-06T15:00:00Z', ...over});
+  const broker = shared({
+    orders: [order('s1', 'swg-a-entry-0', {...at, qty: '3', filled_qty: '3'}), order('s8', 'swg-b-exit-0', {...at, side: 'sell', filled_qty: '1'})],
+    fills: [activity('a1', 's1', 'buy', '3', '600', {transaction_time: '2026-10-05T15:00:00Z'}), row({side: 'sell_short'})],
+    positions: [position('SPY', '6')],
+  });
+  const run = async (date) => {
+    const {view} = viewOf(broker, 'swing', {stateDir: dir, now: () => new Date(`${date}T16:00:00Z`)});
+    await view.sync({persist: true});
+    return view;
+  };
+  await run('2026-10-07');
+  for(const date of ['2026-10-20', '2026-11-03', '2026-11-20']) {
+    // eslint-disable-next-line no-await-in-loop
+    const view = await run(date);
+    assert.deepEqual(view.heldBackFills().map(h => [h.fillId, h.symbol, h.owner]), [['a8', 'SPY', 'swing']]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal((await held(view))[1], '2');
+  }
+  // The owner books it by hand under the order's own id: nothing is missing any more.
+  appendFill(dir, {
+    v: 1,
+    type: 'fill',
+    fillId: 'by-hand',
+    orderId: 's8',
+    clientOrderId: 'swg-b-exit-0',
+    agent: 'swing',
+    symbol: 'SPY',
+    side: 'sell',
+    qty: '1',
+    price: '610',
+    time: '2026-10-06T15:00:00Z',
+    planEntryId: null,
+    kind: 'exit',
+  });
+  const view = await run('2026-11-21');
+  assert.deepEqual(view.heldBackFills(), []);
+  assert.deepEqual(await held(view), ['2', '2']);
+});
+
+test('lookups stop after 3 failures in a row or 20 in all, the rest is held back, and reads do not try again', async () => {
+  const many = (n, missing) => {
+    const ids = Array.from({length: n}, (_, i) => `o${String(i).padStart(3, '0')}`);
+    const broker = unlisted(new FixtureBroker({
+      orders: ids.filter((_, i) => !missing(i)).map(id => order(id, 'swg-c-entry-0')).concat(order('zz', 'x')),
+      fills: ids.map(id => activity(`f-${id}`, id, 'buy', '1', '600')),
+      positions: [],
+    }));
+    const get = broker.getOrder.bind(broker);
+    broker.asked = [];
+    broker.getOrder = async (id) => {
+      broker.asked.push(id);
+      return get(id);
+    };
+    return broker;
+  };
+  const down = many(50, () => true);
+  const a = viewOf(down);
+  await a.view.sync({persist: true});
+  assert.equal(down.asked.length, 3);
+  assert.equal(a.view.heldBackFills().length, 50);
+  await a.view.getFillActivitiesSince(new Date(0));
+  await a.view.getFillActivitiesSince(new Date(0));
+  assert.equal(down.asked.length, 3);
+  const up = many(50, () => false);
+  const b = viewOf(up);
+  await b.view.sync({persist: true});
+  assert.equal(up.asked.length, 20);
+  assert.equal(b.view.book().SPY.qty, '20');
+  assert.equal(b.view.heldBackFills().length, 30);
+  await b.view.getFillActivitiesSince(new Date(0));
+  assert.equal(up.asked.length, 20);
+  // Later syncs get through the rest.
+  await viewOf(up, 'swing', {stateDir: b.dir}).view.sync({persist: true});
+  await b.view.sync({persist: true});
+  assert.equal(b.view.book().SPY.qty, '50');
+});
+
+test('orders that can never be read do not starve the others', async () => {
+  const ids = Array.from({length: 30}, (_, i) => `o${String(i).padStart(3, '0')}`);
+  // The first 25 are gone for good; the last 5 can be read.
+  const broker = unlisted(new FixtureBroker({
+    orders: ids.slice(25).map(id => order(id, 'swg-c-entry-0')),
+    fills: ids.map(id => activity(`f-${id}`, id, 'buy', '1', '600')),
+    positions: [],
+  }));
+  const dir = stateDir();
+  for(let i = 0; i < 12; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    await viewOf(broker, 'swing', {stateDir: dir}).view.sync({persist: true});
+  }
+  const {view} = viewOf(broker, 'swing', {stateDir: dir});
+  await view.sync({persist: true});
+  assert.equal(view.book().SPY.qty, '5');
+  assert.equal(view.heldBackFills().length, 25);
+});
+
+test('answers are saved as they come, only by a persisted sync', async () => {
+  const ids = Array.from({length: 10}, (_, i) => `o${i}`);
+  const make = () => {
+    const broker = unlisted(new FixtureBroker({
+      orders: ids.map(id => order(id, 'day-c-entry-0')),
+      fills: ids.map(id => activity(`f-${id}`, id, 'buy', '1', '600')),
+    }));
+    const get = broker.getOrder.bind(broker);
+    broker.asked = 0;
+    broker.getOrder = (id) => {
+      broker.asked += 1;
+      return broker.asked === 8 ? new Promise(() => {}) : get(id);
+    };
+    return broker;
+  };
+  const hang = (view, persist) => Promise.race([
+    view.sync({persist}),
+    new Promise((resolve) => {
+      setTimeout(() => resolve('hung'), 100);
+    }),
+  ]);
+  const broker = make();
+  const {view, dir} = viewOf(broker);
+  assert.equal(await hang(view, true), 'hung');
+  assert.equal(Object.values(readCacheFile(dir)).filter(v => v === 'day').length, 7);
+  assert.equal('lastSyncAt' in readCacheFile(dir), false);
+  broker.asked = 100;
+  await viewOf(broker, 'swing', {stateDir: dir}).view.sync({persist: true});
+  assert.equal(broker.asked, 103);
+  const dry = viewOf(make());
+  assert.equal(await hang(dry.view, false), 'hung');
+  assert.deepEqual(Object.keys(contents(dry.dir)), ['cost-basis.json']);
+});
+
+// ---------------------------------------------------------------- a ledger that lost lines
+
+/**
+ * @description Swing bought 3 and sold 3 in October; day owns the 3 SPY Alpaca holds.
+ * @returns {Object} {broker, dir, file, run}
+ */
+function october() {
+  const dir = stateDir({startDate: '2026-10-01'});
+  const at = {submitted_at: '2026-10-05T14:59:00Z', qty: '3', filled_qty: '3'};
+  const broker = new FixtureBroker({
+    orders: [order('s1', 'swg-a-entry-0', at), order('s2', 'swg-b-exit-0', {...at, side: 'sell'})],
+    fills: [
+      activity('a1', 's1', 'buy', '3', '600', {transaction_time: '2026-10-05T15:00:00Z'}),
+      activity('a2', 's2', 'sell', '3', '600', {transaction_time: '2026-10-06T15:00:00Z'}),
+    ],
+    positions: [position('SPY', '3')],
+  });
+  const run = async (opts = {persist: true}) => {
+    const {view, journal} = viewOf(broker, 'swing', {stateDir: dir});
+    await view.sync(opts);
+    return {now: await held(view), journal, view};
+  };
+  return {broker, dir, file: path.join(dir, 'ledger.jsonl'), run};
+}
+
+test('a ledger that lost whole lines is rebuilt from the sleeve start', async () => {
+  const damage = {
+    'last line lost': t => `${t.split('\n')[0]}\n`,
+    'first line lost': t => `${t.split('\n')[1]}\n`,
+    'emptied': () => '',
+    'last newline lost': t => t.slice(0, -1),
+    'deleted': () => null,
+  };
+  for(const [name, change] of Object.entries(damage)) {
+    for(const persist of [true, false]) {
+      const {file, run} = october();
+      /* eslint-disable no-await-in-loop */
+      assert.equal((await run()).now, null);
+      const next = change(fs.readFileSync(file, 'utf8'));
+      if(next === null) {
+        fs.rmSync(file);
+      } else {
+        fs.writeFileSync(file, next);
+      }
+      const res = await run({persist});
+      assert.equal(res.now, null, name);
+      assert.deepEqual(res.view.inconsistentSymbols(), []);
+      assert.equal(res.journal.of('ledger_incomplete').length, 1, name);
+      if(persist) {
+        assert.equal(readLedger(path.dirname(file)).length, 2);
+        assert.equal((await run()).journal.of('ledger_incomplete').length, 0, name);
+      }
+      /* eslint-enable no-await-in-loop */
+    }
+  }
+});
+
+test('a ledger line that says something else than Alpaca stays a conflict, however old it is', async () => {
+  const {dir, file, run} = october();
+  await run();
+  const text = fs.readFileSync(file, 'utf8').replace('"qty":"3"', '"qty":"30"');
+  fs.writeFileSync(file, text);
+  for(let i = 0; i < 3; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    const res = await run();
+    assert.deepEqual(res.view.inconsistentSymbols(), ['SPY']);
+    assert.deepEqual(res.now, ['27', '0']);
+    assert.equal('lastSyncAt' in readCacheFile(dir), false);
+  }
+});
+
+test('lines added by someone else (an adjustment), and a crash between append and cache, need no rebuild', async () => {
+  const {dir, broker, run} = october();
+  await run();
+  const cache = fs.readFileSync(path.join(dir, 'order-agent.json'), 'utf8');
+  broker.state.orders.push(order('s3', 'swg-c-entry-0', {qty: '1', filled_qty: '1', submitted_at: '2026-11-23T14:59:00Z'}));
+  broker.state.fills.push(activity('a3', 's3', 'buy', '1', '600', {transaction_time: '2026-11-23T15:00:00Z'}));
+  await run();
+  fs.writeFileSync(path.join(dir, 'order-agent.json'), cache); // the crash: appended, cache not written
+  const res = await run();
+  assert.equal(res.journal.of('ledger_incomplete').length, 0);
+  assert.equal(res.now[0], '1');
+  assert.equal(readLedger(dir).length, 3);
+});
+
+test('a rebuild that fails part-way is rebuilt again, never trusted', async (t) => {
+  for(const start of ['deleted', 'emptied']) {
+    const {dir, file, run} = october();
+    /* eslint-disable no-await-in-loop */
+    await run();
+    if(start === 'deleted') {
+      fs.rmSync(file);
+    } else {
+      fs.writeFileSync(file, '');
+    }
+    const real = fs.writeFileSync;
+    const mock = t.mock.method(fs, 'writeFileSync', (target, text, ...rest) => {
+      if(typeof target !== 'number') {
+        return real(target, text, ...rest);
+      }
+      real(target, text.slice(0, text.indexOf('\n') + 20)); // one whole line and a torn one
+      throw new Error('ENOSPC');
+    });
+    await assert.rejects(run(), /ENOSPC/);
+    mock.mock.restore();
+    assert.equal('lastSyncAt' in readCacheFile(dir), false, start);
+    assert.equal((await run()).now, null, start);
+    assert.equal(readLedger(dir).length, 2);
+    /* eslint-enable no-await-in-loop */
+  }
+});
+
+test('the previous sync time is cleared before a rebuild reads anything', async () => {
+  for(const name of ['getOpenOrders', 'getOrdersSince', 'getFillActivitiesSince']) {
+    const {dir, broker, file, run} = october();
+    /* eslint-disable no-await-in-loop */
+    await run();
+    fs.writeFileSync(file, '');
+    broker[name] = async () => {
+      throw new Error('down');
+    };
+    await assert.rejects(run(), /down/);
+    /* eslint-enable no-await-in-loop */
+    assert.equal('lastSyncAt' in readCacheFile(dir), false, name);
+  }
 });
 
 // ---------------------------------------------------------------- migration
@@ -960,7 +1732,8 @@ function exchange(rnd) {
   const tags = {swing: 'swg-', day: 'day-', owner: 'web-'};
   const books = new Map();
   const live = [];
-  const flaky = {lookups: false, hide: 0};
+  const visibleFrom = new Map();
+  const flaky = {lookups: false, round: 0, isLagging: true};
   let n = 0;
   let clock = Date.parse('2026-11-20T15:00:00Z');
   const broker = new FixtureBroker({positions: []});
@@ -974,8 +1747,8 @@ function exchange(rnd) {
   const publish = () => {
     broker.state.openOrders = live.map(o => o.row);
     broker.state.positions = symbols.filter(s => alpaca(s) > 0n).map((s) => {
-      const held = Object.keys(tags).reduce((sum, who) => sum + reserved(who, s), 0n);
-      return position(s, formatQty(alpaca(s)), {qty_available: formatQty(alpaca(s) - held), current_price: '100'});
+      const inOrders = Object.keys(tags).reduce((sum, who) => sum + reserved(who, s), 0n);
+      return position(s, formatQty(alpaca(s)), {qty_available: formatQty(alpaca(s) - inOrders), current_price: '100'});
     });
   };
   const place = () => {
@@ -1001,7 +1774,10 @@ function exchange(rnd) {
     if(o.left === 0n) {
       live.splice(live.indexOf(o), 1);
     }
-    broker.state.fills.push(activity(`act-${n}`, o.row.id, o.side, formatQty(qty), (90 + (20 * rnd())).toFixed(2), {symbol: o.symbol, transaction_time: new Date(clock).toISOString()}));
+    const fill = activity(`act-${n}`, o.row.id, o.side, formatQty(qty), (90 + (20 * rnd())).toFixed(2), {symbol: o.symbol, transaction_time: new Date(clock).toISOString()});
+    // Alpaca shows it 0 to 3 syncs late.
+    visibleFrom.set(fill.id, flaky.round + Math.floor(rnd() * 4));
+    broker.state.fills.push(fill);
   };
   const step = ({placing = true} = {}) => {
     // Sometimes the clock does not move, so fills share timestamps.
@@ -1025,16 +1801,25 @@ function exchange(rnd) {
     return getOrder.call(broker, id);
   };
   // Shuffled, with repeats.
+  const isVisible = f => !flaky.isLagging || visibleFrom.get(f.id) <= flaky.round;
+  const allVisible = id => broker.state.fills.filter(f => f.order_id === id).every(isVisible);
+  // While lookups fail, some finished orders whose fills are all visible are missing from the list too.
+  broker.getOrdersSince = async () => broker.state.orders
+    .filter(o => !(flaky.lookups && rnd() < 0.8 && allVisible(o.id) && !live.some(l => l.row === o)))
+    .map(o => ({...o}));
   broker.getFillActivitiesSince = async () => {
-    const rows = broker.state.fills.filter(() => rnd() < 0.1).concat(broker.state.fills);
+    const shown = broker.state.fills.filter(isVisible);
+    const rows = shown.filter(() => rnd() < 0.1).concat(shown);
     return rows.map(r => [rnd(), r]).sort((a, b) => a[0] - b[0]).map(([, r]) => ({...r}));
   };
-  return {broker, step, book, reserved, alpaca, symbols, flaky};
+  return {broker, step, book, reserved, alpaca, symbols, flaky, isVisible};
 }
 
 test('property: two agents and the owner, at random, never share a share', async () => {
   let compared = 0;
   let heldBack = 0;
+  let lagged = 0;
+  let checked = 0;
   for(let seed = 1; seed <= 25; seed += 1) {
     const rnd = generator(seed);
     const ex = exchange(rnd);
@@ -1048,6 +1833,7 @@ test('property: two agents and the owner, at random, never share a share', async
       for(let i = 0; i < 6; i += 1) {
         ex.step();
       }
+      ex.flaky.round = round;
       ex.flaky.lookups = rnd() < 0.4;
       for(const id of ['swing', 'day']) {
         if(rnd() < 0.3) {
@@ -1077,14 +1863,31 @@ test('property: two agents and the owner, at random, never share a share', async
           compared += 1;
         }
         heldBack += view.heldBackFills().length;
-        if(!races && !view.heldBackFills().length) {
+        const isComplete = ex.broker.state.fills.every(ex.isVisible);
+        lagged += isComplete ? 0 : 1;
+        if(!races && isComplete && !view.heldBackFills().length) {
           for(const s of ex.symbols) {
             assert.equal(net(view.book(), s), truth(id, s), `seed ${seed} round ${round}: ${id} ${s}`);
           }
         }
       }
+      const pair = [views.swing, views.day];
+      if(!races && pair.every(v => !v.heldBackFills().length)) {
+        // However late the fills are, the filled orders say who owns what.
+        const now = checkAccount({
+          alpacaPositions: ex.broker.state.positions,
+          books: {swing: views.swing.book(), day: views.day.book()},
+          lagging: {swing: views.swing.lagging(), day: views.day.lagging()},
+        });
+        now.symbols.forEach((row) => {
+          const want = ex.book('owner', row.symbol) > 1000n ? 'extra' : 'ok';
+          assert.equal(row.status, want, `seed ${seed} round ${round} ${row.symbol}`);
+          checked += 1;
+        });
+      }
     }
     ex.flaky.lookups = false;
+    ex.flaky.isLagging = false;
     const check = {};
     for(const id of ['swing', 'day']) {
       await views[id].sync({persist: true});
@@ -1109,5 +1912,6 @@ test('property: two agents and the owner, at random, never share a share', async
       assert.equal(row.status === 'extra', ex.book('owner', row.symbol) > 1000n, `seed ${seed} ${row.symbol}`);
     }
   }
-  assert.ok(compared > 500 && heldBack > 20, `${compared} positions compared, ${heldBack} fills held back`);
+  const counts = JSON.stringify({compared, heldBack, lagged, checked});
+  assert.ok(compared > 500 && heldBack > 20 && lagged > 100 && checked > 100, counts);
 });
