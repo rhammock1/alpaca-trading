@@ -9,10 +9,11 @@
  *   body itself: always type=limit, time_in_force=day, extended_hours=false, and a qty that is positive, finite
  *   and has at most 4 (buy) or 9 (sell) decimal places (assertSubmittableQty), sent as a plain decimal string.
  * - cancelOrder() is the only other order write. It accepts only objects issued by the risk gate's approveCancel
- *   (isGateApprovedCancel), re-checks them here (assertCancellable: UUID order id, swg-/day- tag, reason allowed for
- *   that side and tag), and can only send DELETE /v2/orders/<uuid>. It never cancels an untagged order, and there is
- *   no cancel-all. It re-reads the order afterwards, because the order may have filled first. Those reads are bounded
- *   (5 polls, one attempt and 5 s each): if none succeeds it throws CancelUnknownError (code CANCEL_UNKNOWN).
+ *   (isGateApprovedCancel), re-checks them here (assertCancellable: lowercase UUID order id, swg-/day- tag, reason
+ *   allowed for that side and tag), and can only send DELETE /v2/orders/<uuid>. It never cancels an untagged order, and
+ *   there is no cancel-all. It re-reads the order afterwards, because the order may have filled first, and because a
+ *   failed DELETE (except 401/403, which throw) may still have reached Alpaca. Those reads are bounded (5 polls, one
+ *   attempt and 5 s each): if none returns this order it throws CancelUnknownError (code CANCEL_UNKNOWN).
  * - Other reads (GET) retry up to twice on a network failure, timeout, 429, 502, 503 or 504. Writes (POST, PATCH,
  *   DELETE) make exactly one attempt.
  *
@@ -45,8 +46,10 @@ const CANCEL_POLL_TIMEOUT_MS = 5000;
 const TERMINAL_ORDER_STATUSES = new Set(['filled', 'canceled', 'expired', 'rejected', 'replaced']);
 
 const UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
-const ORDER_ID_RE = new RegExp(`^${UUID_PATTERN}$`, 'i');
-const CANCEL_PATH_RE = new RegExp(`^/v2/orders/${UUID_PATTERN}$`, 'i');
+const ORDER_ID_RE = new RegExp(`^${UUID_PATTERN}$`);
+const CANCEL_PATH_RE = new RegExp(`^/v2/orders/${UUID_PATTERN}$`);
+// Printable ASCII without the space: the only characters an API key can hold and an HTTP header carries unchanged.
+const CREDENTIAL_RE = /^[\x21-\x7e]+$/;
 // Broker-side copy of the gate's cancel rules (independent on purpose): "<reason> <side>" -> client_order_id pattern.
 const CANCEL_TAGS = new Map([
   ['wash_conflict buy', /^(swg|day)-/],
@@ -96,14 +99,14 @@ function assertSubmittableQty(qty, side) {
 }
 
 /**
- * @description Broker-side cancel invariant: UUID order id, and a reason allowed for this side and tag. Throws
+ * @description Broker-side cancel invariant: lowercase UUID order id, and a reason allowed for this side and tag. Throws
  *   otherwise. Independent of the risk gate on purpose (defence in depth).
  * @param {Object} cancel Gate-issued cancel.
  * @returns {string} The order id.
  */
 function assertCancellable({orderId, clientOrderId, symbol, side, reason}) {
   if(typeof orderId !== 'string' || !ORDER_ID_RE.test(orderId)) {
-    throw new Error('refusing to cancel: order id is not a UUID');
+    throw new Error('refusing to cancel: order id is not a lowercase UUID');
   }
   if(typeof symbol !== 'string' || symbol === '') {
     throw new Error('refusing to cancel: order symbol unknown');
@@ -165,6 +168,11 @@ const isFinalClientError = status => status >= 400 && status < 500 && status !==
  * @returns {Promise<{res: Object, text: string}>} Last response, or rejects with the last network failure.
  */
 async function attemptWithReadRetries(transport, url, method, payload, isPoll = false) {
+  if(method === 'DELETE') {
+    // Only the status matters, so a body that cannot be read must not hide it (a 401 is still a 401).
+    const res = await send(transport, url, method, payload);
+    return {res, text: await res.text().catch(() => '')};
+  }
   if(method !== 'GET') {
     const res = await send(transport, url, method, payload);
     return {res, text: await res.text()};
@@ -253,6 +261,10 @@ class PaperBroker {
   constructor({keyId, secretKey}, fetchImpl = globalThis.fetch, sleepImpl = defaultSleep) {
     if(!keyId || !secretKey) {
       throw new Error('Alpaca paper credentials missing');
+    }
+    if([keyId, secretKey].some(v => typeof v !== 'string' || !CREDENTIAL_RE.test(v))) {
+      // Checked here so a bad value never reaches fetch, whose error text would quote it.
+      throw new Error('Alpaca paper credentials must be printable ASCII without spaces or line breaks');
     }
     if(/^AK/i.test(keyId)) {
       throw new Error('Refusing to start: this looks like an Alpaca LIVE key (starts with "AK"). Paper keys start with "PK".');
@@ -495,12 +507,13 @@ class PaperBroker {
 
   /**
    * @description Cancels one order with a gate-issued cancel, then re-reads it. Anything not issued by approveCancel
-   *   is refused. The DELETE is sent once. A 404 or 422 (already filled or cancelled) is not an error; any other
-   *   failure throws. Bounded: at most 1 DELETE and 5 GETs. A failed or unusable read uses up its poll; if all 5
-   *   fail it throws CancelUnknownError (code CANCEL_UNKNOWN).
+   *   is refused. The DELETE is sent once. A 401 or 403 throws; after any other failure (404 and 422 for an order
+   *   already filled or cancelled, 429, 5xx, a timeout, a network error) the re-read decides, because Alpaca may have
+   *   acted on it. Bounded: at most 1 DELETE and 5 GETs. A failed or unusable read, or a read of another order, uses
+   *   up its poll; if all 5 fail it throws CancelUnknownError (code CANCEL_UNKNOWN).
    * @param {Object} cancel Frozen cancel from the risk gate's approveCancel.
    * @returns {Promise<Object>} The last good re-read of the Alpaca order. It may have filled first, or still not be
-   *   terminal after the polls: the caller must check its status and filled_qty.
+   *   terminal (even untouched, if the DELETE failed) after the polls: the caller must check its status and filled_qty.
    */
   async cancelOrder(cancel) {
     if(!isGateApprovedCancel(cancel)) {
@@ -508,14 +521,18 @@ class PaperBroker {
     }
     const orderId = assertCancellable(cancel);
     const path = `/v2/orders/${orderId}`;
+    const transport = transports.get(this);
+    if(!transport) {
+      throw new Error('broker transport missing');
+    }
+    const {sleep} = transport;
     try {
       await this.trading('DELETE', path, undefined, CANCEL_WRITE);
     } catch(err) {
-      if(!(err instanceof BrokerError) || (err.status !== 404 && err.status !== 422)) {
+      if(err instanceof BrokerError && (err.status === 401 || err.status === 403)) {
         throw err;
       }
     }
-    const {sleep} = transports.get(this);
     let order = null;
     for(let poll = 0; poll < CANCEL_POLLS; poll += 1) {
       if(poll > 0) {
@@ -525,8 +542,8 @@ class PaperBroker {
       try {
         // eslint-disable-next-line no-await-in-loop
         const read = await this.trading('GET', path, undefined, POLL_READ);
-        // An empty or unparseable body says nothing about the order: a failed poll.
-        if(read && typeof read.status === 'string') {
+        // An empty or unparseable body, or another order's, says nothing about this order: a failed poll.
+        if(read && read.id === orderId && typeof read.status === 'string') {
           order = read;
         }
       } catch(err) {

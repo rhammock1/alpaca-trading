@@ -190,11 +190,10 @@ const retryableFailures = () => [
   },
 ];
 
-test('post never retries, and neither does patch or delete', async () => {
+test('post never retries, and neither does patch', async () => {
   const writes = {
     POST: b => b.submitOrder(approvedOrder()),
     PATCH: b => b.patchAccountConfigurations({no_shorting: true}),
-    DELETE: b => b.cancelOrder(approve().cancel),
   };
   for(const [method, write] of Object.entries(writes)) {
     for(const step of retryableFailures()) {
@@ -329,10 +328,86 @@ test('missing or malformed inputs are refused, not thrown', () => {
   assert.equal(approve({symbol: ''}).cancel, null);
 });
 
+test('every field of the matched open order is read exactly once', () => {
+  const reads = {};
+  const entry = {};
+  for(const [key, value] of Object.entries(openOrder())) {
+    Object.defineProperty(entry, key, {
+      enumerable: true,
+      get() {
+        reads[key] = (reads[key] || 0) + 1;
+        return value;
+      },
+    });
+  }
+  const order = {id: ID, client_order_id: 'swg-c1-entry-0'};
+  assert.ok(approveCancel({order, reason: 'wash_conflict', openOrders: [openOrder({id: 'x'}), entry]}).cancel);
+  assert.deepEqual(reads, {id: 1, client_order_id: 1, symbol: 1, side: 1, status: 1});
+});
+
+test('a field that changes between reads cannot change the decision', () => {
+  // Second and later reads would turn an untagged sell into a cancellable buy (or the reverse).
+  const flips = [
+    ['client_order_id', 'manual-1', 'swg-c1-entry-0'],
+    ['client_order_id', 'swg-c1-entry-0', 'manual-1'],
+    ['side', 'sell', 'buy'],
+    ['status', 'filled', 'new'],
+    ['symbol', 'SPY', 'QQQ'],
+    ['id', ID, 'not-a-uuid'],
+  ];
+  for(const [key, first, later] of flips) {
+    const entry = openOrder();
+    let n = 0;
+    Object.defineProperty(entry, key, {
+      enumerable: true,
+      get() {
+        n += 1;
+        return n === 1 ? first : later;
+      },
+    });
+    const order = {id: ID, client_order_id: 'swg-c1-entry-0'};
+    const {cancel} = approveCancel({order, reason: 'wash_conflict', openOrders: [entry]});
+    if(cancel) {
+      const want = {orderId: ID, clientOrderId: 'swg-c1-entry-0', symbol: 'SPY', side: 'buy', reason: 'wash_conflict'};
+      assert.deepEqual(cancel, want, key);
+    }
+    assert.equal(cancel !== null, first === openOrder()[key], `${key} ${first}`);
+  }
+});
+
+test('an exception while reading any input is a refusal, not a throw', () => {
+  const boom = new Error('secret detail');
+  const throwing = (target, key) => Object.defineProperty({...target}, key, {
+    enumerable: true,
+    get() {
+      throw boom;
+    },
+  });
+  const {proxy: revoked, revoke} = Proxy.revocable({}, {});
+  revoke();
+  const good = openOrder();
+  const inputs = [
+    ...['id', 'client_order_id', 'symbol', 'side', 'status']
+      .map(k => ({order: good, reason: 'wash_conflict', openOrders: [throwing(good, k)]})),
+    ...['id', 'client_order_id'].map(k => ({order: throwing(good, k), reason: 'wash_conflict', openOrders: [good]})),
+    ...['order', 'reason', 'openOrders']
+      .map(k => throwing({order: good, reason: 'wash_conflict', openOrders: [good]}, k)),
+    {order: good, reason: 'wash_conflict', openOrders: [good, revoked]},
+    {order: revoked, reason: 'wash_conflict', openOrders: [good]},
+    {order: good, reason: 'wash_conflict', openOrders: revoked},
+    revoked,
+  ];
+  for(const input of inputs) {
+    const r = approveCancel(input);
+    assert.equal(r.cancel, null);
+    assert.equal(r.reasons.length, 1);
+    assert.equal(r.reasons[0].includes('secret detail'), false);
+  }
+});
+
 test('cancel path is a uuid only', async () => {
-  assert.ok(approve({id: ID.toUpperCase()}).cancel);
   const bad = [
-    `${ID}/x`, `${ID}?x=1`, `${ID}\n`, ` ${ID}`, `${ID}#`, `${ID}0`, `g${ID.slice(1)}`, ID.replace(/-/g, ''),
+    ID.toUpperCase(), ID.replace('e', 'E'), `${ID}/x`, `${ID}?x=1`, `${ID}\n`, ` ${ID}`, `${ID}#`, `${ID}0`, `g${ID.slice(1)}`, ID.replace(/-/g, ''),
     '..', '', '*', 'abc', 5, null, [ID],
   ];
   for(const id of bad) {
@@ -418,13 +493,60 @@ test('cancel returns the last read when the order is still not terminal after 5 
   assert.deepEqual(sleeps, [400, 400, 400, 400]);
 });
 
-test('other DELETE failures throw without a re-read', async () => {
-  for(const status of [400, 401, 403, 429, 500, 503]) {
-    const {broker, calls} = scripted([res(status, {message: 'no'}), res(200, openOrder({status: 'canceled'}))]);
-    const sameStatus = err => err instanceof BrokerError && err.status === status;
+test('a DELETE refused with 401 or 403 throws without a re-read, even if its body cannot be read', async () => {
+  for(const status of [401, 403]) {
+    const unreadable = {
+      ok: false,
+      status,
+      text: async () => {
+        throw new TypeError('terminated');
+      },
+    };
+    for(const reply of [res(status, {message: 'no'}), unreadable]) {
+      const {broker, calls} = scripted([reply, res(200, openOrder({status: 'canceled'}))]);
+      const sameStatus = err => err instanceof BrokerError && err.status === status;
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(broker.cancelOrder(approve().cancel), sameStatus);
+      assert.equal(calls.length, 1);
+    }
+  }
+});
+
+test('any other DELETE failure goes to the poll loop, and DELETE is never retried', async () => {
+  const canceled = openOrder({status: 'canceled'});
+  const failures = [...retryableFailures(), ...[400, 404, 408, 422, 500].map(s => res(s, {message: 'no'}))];
+  for(const failure of failures) {
+    const a = scripted([failure, res(200, canceled)]);
     // eslint-disable-next-line no-await-in-loop
-    await assert.rejects(broker.cancelOrder(approve().cancel), sameStatus);
-    assert.equal(calls.length, 1);
+    assert.deepEqual(await a.broker.cancelOrder(approve().cancel), canceled);
+    assert.deepEqual(a.calls.map(c => c.method), ['DELETE', 'GET']);
+    assert.deepEqual(a.sleeps, []);
+
+    const b = scripted([failure, res(200, openOrder())]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal((await b.broker.cancelOrder(approve().cancel)).status, 'new');
+    assert.deepEqual(b.calls.map(c => c.method), ['DELETE', 'GET', 'GET', 'GET', 'GET', 'GET']);
+
+    const c = scripted([failure]);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(c.broker.cancelOrder(approve().cancel), {code: 'CANCEL_UNKNOWN'});
+    assert.deepEqual(c.calls.map(x => x.method), ['DELETE', 'GET', 'GET', 'GET', 'GET', 'GET']);
+  }
+});
+
+test('a poll read of another order is a failed poll', async () => {
+  const other = '61e69015-8549-4bfd-b9c3-01e75843f47e';
+  const canceled = openOrder({status: 'canceled'});
+  for(const id of [other, ID.toUpperCase(), undefined, null, [ID]]) {
+    const wrong = res(200, openOrder({id, status: 'canceled'}));
+    const a = scripted([res(204), wrong, res(200, canceled)]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await a.broker.cancelOrder(approve().cancel), canceled);
+    assert.equal(a.calls.length, 3);
+    const b = scripted([res(204), wrong]);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(b.broker.cancelOrder(approve().cancel), {code: 'CANCEL_UNKNOWN'});
+    assert.equal(b.calls.length, 6);
   }
 });
 
@@ -522,6 +644,7 @@ test('broker-side cancel checks hold on their own, without the gate', () => {
   const bads = [
     {orderId: `${ID}/../x`},
     {orderId: 'abc'},
+    {orderId: ID.toUpperCase()},
     {orderId: [ID]},
     {clientOrderId: 'manual'},
     {clientOrderId: 'swg-c1-entry-0'},
@@ -580,7 +703,7 @@ test('even holding the cancel capability, only DELETE of one order uuid is allow
   assert.equal(typeof capability, 'symbol');
   const tries = [
     ['DELETE', '/v2/orders'], ['DELETE', '/v2/orders/'], ['DELETE', '/v2/positions'], ['DELETE', '/v2/positions/SPY'],
-    ['DELETE', `/v2/orders/${ID}/x`], ['DELETE', `/v2/orders/${ID}?x=1`], ['DELETE', `/v2/orders/${ID}\n`],
+    ['DELETE', `/v2/orders/${ID.toUpperCase()}`], ['DELETE', `/v2/orders/${ID}/x`], ['DELETE', `/v2/orders/${ID}?x=1`], ['DELETE', `/v2/orders/${ID}\n`],
     ['DELETE', `/v1/v2/orders/${ID}`], ['POST', '/v2/orders'], ['PATCH', `/v2/orders/${ID}`],
     ['PATCH', '/v2/account/configurations'],
   ];
@@ -596,4 +719,26 @@ test('even holding the cancel capability, only DELETE of one order uuid is allow
 
 test('fixture broker applies the same cancel checks, then refuses', async () => {
   await assert.rejects(new FixtureBroker().cancelOrder(approve().cancel), /fixture broker cannot cancel orders/);
+});
+
+// ---------------------------------------------------------------- credentials
+
+test('credentials must be printable non-space ASCII, and the refusal never quotes them', () => {
+  const none = async () => {
+    throw new Error('unexpected fetch');
+  };
+  const bads = ['PKabc def', 'PKabc\n', '\nPKabc', 'PKabc\r', '\tPKabc', 'PKabc\u0000', 'PKabc\u007f', 'PKabc\u00e9', 'PKabc\u2028'];
+  for(const bad of [...bads, ['PKabc'], {toString: () => 'PKabc'}]) {
+    for(const creds of [{...CREDS, keyId: bad}, {...CREDS, secretKey: bad}]) {
+      assert.throws(() => new PaperBroker(creds, none), (err) => {
+        const text = `${err.message} ${inspect({...err})}`;
+        assert.match(err.message, /printable/);
+        assert.equal(text.includes('PKabc') || text.includes(CREDS.secretKey) || text.includes(CREDS.keyId), false);
+        return true;
+      });
+    }
+  }
+  assert.ok(new PaperBroker({keyId: 'PK!~09azAZ', secretKey: 'a+/=~!'}, none));
+  assert.throws(() => new PaperBroker({...CREDS, keyId: 'AKLIVE'}, none), /LIVE key/);
+  assert.throws(() => new PaperBroker({...CREDS, secretKey: ''}, none), /missing/);
 });

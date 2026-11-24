@@ -52,7 +52,7 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MAX_PRICE = 1000000;
 const MAX_PLAN_ENTRY_ID_LENGTH = 100;
 const CLIENT_ORDER_ID_MAX = 48;
-const ORDER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const ORDER_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const ORDER_PREFIX_RE = /^(swg|day)-/;
 const OPEN_ORDER_STATUSES = new Set([
   'new', 'accepted', 'pending_new', 'accepted_for_bidding', 'partially_filled', 'held',
@@ -722,11 +722,22 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle'}
  */
 const shown = v => (typeof v === 'string' ? `"${v.slice(0, 20)}"` : typeof v);
 
+// The only open-order fields a cancel decision uses.
+const CANCEL_FACTS = Object.freeze(['id', 'client_order_id', 'symbol', 'side', 'status']);
+
+/**
+ * @description Copies the fields a cancel decision uses, reading each exactly once, so a getter or proxy cannot show
+ *   the checks one value and the issued cancel another.
+ * @param {*} entry Open order from the broker (untrusted).
+ * @returns {Object} Plain copy. Absent fields are undefined.
+ */
+const copyCancelFacts = entry => Object.fromEntries(CANCEL_FACTS.map(key => [key, own(entry, key)]));
+
 /**
  * @description Finds the one openOrders entry an order refers to: same order id AND same client_order_id.
- * @param {*} order Caller's order. Only its id and client_order_id are read.
+ * @param {*} order Caller's order. Only its id and client_order_id are read, once each.
  * @param {*} openOrders Open orders from the broker.
- * @returns {{entry: (Object|null), reason: (string|null)}} the matching entry, or why there is none
+ * @returns {{entry: (Object|null), reason: (string|null)}} a copy of the matching entry, or why there is none
  */
 function findOpenOrder(order, openOrders) {
   if(!Array.isArray(openOrders)) {
@@ -735,40 +746,31 @@ function findOpenOrder(order, openOrders) {
   const id = own(order, 'id');
   const clientOrderId = own(order, 'client_order_id');
   if(typeof id !== 'string' || !ORDER_ID_RE.test(id)) {
-    return {entry: null, reason: 'order id is not a UUID'};
+    return {entry: null, reason: 'order id is not a lowercase UUID'};
   }
-  const sameId = openOrders.filter(o => own(o, 'id') === id);
+  const sameId = Array.from(openOrders, copyCancelFacts).filter(o => o.id === id);
   if(sameId.length > 1) {
     return {entry: null, reason: 'more than one open order has this id'};
   }
   const [entry] = sameId;
-  if(!entry || typeof clientOrderId !== 'string' || own(entry, 'client_order_id') !== clientOrderId) {
+  if(!entry || typeof clientOrderId !== 'string' || entry.client_order_id !== clientOrderId) {
     return {entry: null, reason: 'order is not in the open orders (id and client_order_id must both match)'};
   }
   return {entry, reason: null};
 }
 
 /**
- * @description Decides whether one open order may be cancelled. Never throws on bad input: it refuses. Every fact
- *   (side, status, client_order_id, symbol) comes from the openOrders entry, never from the caller's order.
- * @param {Object} input Untrusted input.
- * @param {Object} input.order Order to cancel (its id and client_order_id select the openOrders entry).
- * @param {string} input.reason wash_conflict | entry_expired | reprice_exit.
- * @param {Object[]} input.openOrders Open orders from the broker.
- * @returns {{cancel: (Object|null), reasons: string[]}} a frozen, registered
- *   {orderId, clientOrderId, symbol, side, reason}, or null and why not
+ * @description The decision behind approveCancel. May throw on hostile input (a throwing getter, a revoked proxy).
+ * @param {Object} input Untrusted input {order, reason, openOrders}.
+ * @returns {{cancel: (Object|null), reasons: string[]}} see approveCancel
  */
-function approveCancel(input) {
+function decideCancel(input) {
   const reason = own(input, 'reason');
   const {entry, reason: notFound} = findOpenOrder(own(input, 'order'), own(input, 'openOrders'));
   if(!entry) {
     return {cancel: null, reasons: [notFound]};
   }
-  const orderId = own(entry, 'id');
-  const clientOrderId = own(entry, 'client_order_id');
-  const symbol = own(entry, 'symbol');
-  const side = own(entry, 'side');
-  const status = own(entry, 'status');
+  const {id: orderId, client_order_id: clientOrderId, symbol, side, status} = entry;
   const reasons = [];
 
   const tag = ORDER_PREFIX_RE.exec(clientOrderId);
@@ -795,6 +797,26 @@ function approveCancel(input) {
   const cancel = Object.freeze({orderId, clientOrderId, symbol, side, reason});
   cancelRegistry.add(cancel);
   return {cancel, reasons};
+}
+
+/**
+ * @description Decides whether one open order may be cancelled. Never throws on bad input: it refuses. Every fact
+ *   (side, status, client_order_id, symbol) comes from the openOrders entry, read exactly once, never from the
+ *   caller's order.
+ * @param {Object} input Untrusted input.
+ * @param {Object} input.order Order to cancel (its id and client_order_id select the openOrders entry).
+ * @param {string} input.reason wash_conflict | entry_expired | reprice_exit.
+ * @param {Object[]} input.openOrders Open orders from the broker.
+ * @returns {{cancel: (Object|null), reasons: string[]}} a frozen, registered
+ *   {orderId, clientOrderId, symbol, side, reason}, or null and why not
+ */
+function approveCancel(input) {
+  try {
+    return decideCancel(input);
+  } catch(err) {
+    // The error text is untrusted, so it is not repeated.
+    return {cancel: null, reasons: ['the order or open orders could not be read']};
+  }
 }
 
 module.exports = {

@@ -1,0 +1,599 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const {inspect} = require('node:util');
+const {PaperBroker, BrokerError, CancelUnknownError, assertCancellable} = require('../src/broker');
+const {PAPER_TRADING_BASE_URL, MARKET_DATA_BASE_URL} = require('../src/broker');
+const {FixtureBroker} = require('../src/fixture-broker');
+const {approveCancel, evaluate, isGateApproved, isGateApprovedCancel} = require('../src/risk-gate');
+const {NOW, makeLimits, makeSnapshot} = require('./helpers');
+
+const CREDS = {keyId: 'PKTEST000000', secretKey: 'secretsecret'};
+const ID = '61e69015-8549-4bfd-b9c3-01e75843f47d';
+const ORDER_URL = `${PAPER_TRADING_BASE_URL}/v2/orders/${ID}`;
+
+/**
+ * @description A minimal fetch Response.
+ * @param {number} status HTTP status.
+ * @param {*} [body] JSON body (undefined = empty body, as Alpaca's 204).
+ * @returns {Object} response
+ */
+const res = (status, body) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  text: async () => (body === undefined ? '' : JSON.stringify(body)),
+});
+
+/**
+ * @description A PaperBroker over scripted responses. The last step repeats once the script runs out.
+ * @param {Array} steps Each a response, an Error (thrown by fetch) or a function (called with url, init).
+ * @returns {{broker: PaperBroker, calls: Object[], sleeps: number[]}} broker and recorders
+ */
+function scripted(steps) {
+  const calls = [];
+  const sleeps = [];
+  const fake = async (url, init) => {
+    const step = steps[Math.min(calls.length, steps.length - 1)];
+    calls.push({url, method: init.method, body: init.body, signal: init.signal});
+    if(step instanceof Error) {
+      throw step;
+    }
+    return typeof step === 'function' ? step(url, init) : step;
+  };
+  const broker = new PaperBroker(CREDS, fake, async (ms) => {
+    sleeps.push(ms);
+  });
+  return {broker, calls, sleeps};
+}
+
+/**
+ * @description An open order as Alpaca returns it.
+ * @param {Object} [over] Fields to replace.
+ * @returns {Object} order
+ */
+const openOrder = (over = {}) => ({
+  id: ID,
+  client_order_id: 'swg-c1-entry-0',
+  symbol: 'SPY',
+  side: 'buy',
+  status: 'new',
+  qty: '1',
+  limit_price: '600',
+  ...over,
+});
+
+/**
+ * @description approveCancel for one open order.
+ * @param {Object} [over] Order fields to replace.
+ * @param {string} [reason] Cancel reason.
+ * @returns {{cancel: (Object|null), reasons: string[]}} gate result
+ */
+const approve = (over = {}, reason = 'wash_conflict') => {
+  const order = openOrder(over);
+  return approveCancel({order, reason, openOrders: [order]});
+};
+
+/**
+ * @description A gate-approved submit order (a buy of SPY).
+ * @returns {Object} approved order
+ */
+function approvedOrder() {
+  const intent = {symbol: 'SPY', side: 'buy', qty: 0.5, limit_price: 600, kind: 'entry', plan_entry_id: 'p1', confidence: 0.9, rationale: 'r'};
+  return evaluate({intents: [intent]}, makeSnapshot(), makeLimits(), {now: NOW, cycleId: 'c1'}).approved[0];
+}
+
+// ---------------------------------------------------------------- read retries
+
+test('get retries then succeeds', async () => {
+  const {broker, calls, sleeps} = scripted([new TypeError('fetch failed'), res(503, {message: 'busy'}), res(200, {cash: '1'})]);
+  assert.deepEqual(await broker.getAccount(), {cash: '1'});
+  assert.equal(calls.length, 3);
+  assert.deepEqual(sleeps, [500, 1500]);
+});
+
+test('get retries on 429, 502, 503 and 504', async () => {
+  for(const status of [429, 502, 503, 504]) {
+    const {broker, calls, sleeps} = scripted([res(status, {message: 'x'}), res(200, {ok: 1})]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await broker.getClock(), {ok: 1}, String(status));
+    assert.equal(calls.length, 2);
+    assert.deepEqual(sleeps, [500]);
+  }
+});
+
+test('get gives up after 3', async () => {
+  const failed = new TypeError('fetch failed');
+  const a = scripted([failed]);
+  await assert.rejects(a.broker.getAccount(), err => err === failed);
+  assert.equal(a.calls.length, 3);
+  assert.deepEqual(a.sleeps, [500, 1500]);
+
+  const b = scripted([res(502, {message: 'bad gateway'})]);
+  await assert.rejects(b.broker.getAccount(), err => err instanceof BrokerError && err.status === 502);
+  assert.equal(b.calls.length, 3);
+});
+
+test('get never retries other statuses', async () => {
+  for(const status of [400, 401, 403, 404, 408, 422, 500, 501]) {
+    const {broker, calls, sleeps} = scripted([res(status, {message: 'no'})]);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(broker.getAccount(), err => err instanceof BrokerError && err.status === status);
+    assert.equal(calls.length, 1, String(status));
+    assert.deepEqual(sleeps, []);
+  }
+});
+
+test('get retries a timeout and a failed body read, with a fresh signal per attempt', async () => {
+  const timeout = new DOMException('The operation was aborted due to timeout', 'TimeoutError');
+  const badBody = {
+    ok: true,
+    status: 200,
+    text: async () => {
+      throw new TypeError('terminated');
+    },
+  };
+  const {broker, calls} = scripted([timeout, badBody, res(200, [])]);
+  assert.deepEqual(await broker.getPositions(), []);
+  assert.equal(calls.length, 3);
+  assert.ok(calls.every(c => c.signal instanceof AbortSignal));
+  assert.equal(new Set(calls.map(c => c.signal)).size, 3);
+});
+
+test('a 4xx whose body cannot be read is still not retried', async () => {
+  const terminated = new TypeError('terminated');
+  const text = async () => {
+    throw terminated;
+  };
+  const {broker, calls, sleeps} = scripted([{ok: false, status: 404, text}, res(200, {})]);
+  await assert.rejects(broker.getAccount(), err => err === terminated);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(sleeps, []);
+  // 429 and 5xx bodies that fail are retried like any other failed read.
+  for(const status of [429, 500, 503]) {
+    const again = scripted([{ok: false, status, text}, res(200, {ok: 1})]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await again.broker.getAccount(), {ok: 1});
+  }
+});
+
+test('market data gets retry', async () => {
+  const {broker, calls} = scripted([new TypeError('fetch failed'), res(200, {SPY: {}})]);
+  assert.deepEqual(await broker.getSnapshots(['SPY']), {SPY: {}});
+  assert.equal(calls.length, 2);
+  assert.ok(calls.every(c => c.url.startsWith(`${MARKET_DATA_BASE_URL}/`)));
+});
+
+test('a refused get is never fetched or retried', async () => {
+  const {broker, calls, sleeps} = scripted([res(200, {})]);
+  await assert.rejects(broker.request('https://api.alpaca.markets', 'GET', '/v2/account'), /non-paper/);
+  await assert.rejects(broker.trading('GET', '/v2/../x'), /path must start/);
+  assert.equal(calls.length, 0);
+  assert.deepEqual(sleeps, []);
+});
+
+/**
+ * @description Every failure that would be retried on a GET.
+ * @returns {Array} scripted steps
+ */
+const retryableFailures = () => [
+  new TypeError('fetch failed'),
+  new DOMException('timeout', 'TimeoutError'),
+  res(429, {message: 'x'}),
+  res(502, {message: 'x'}),
+  res(503, {message: 'x'}),
+  res(504, {message: 'x'}),
+  {
+    ok: true,
+    status: 200,
+    text: async () => {
+      throw new TypeError('terminated');
+    },
+  },
+];
+
+test('post never retries, and neither does patch or delete', async () => {
+  const writes = {
+    POST: b => b.submitOrder(approvedOrder()),
+    PATCH: b => b.patchAccountConfigurations({no_shorting: true}),
+    DELETE: b => b.cancelOrder(approve().cancel),
+  };
+  for(const [method, write] of Object.entries(writes)) {
+    for(const step of retryableFailures()) {
+      // Anything after the first attempt would succeed, so a hidden retry could not go unnoticed.
+      const {broker, calls, sleeps} = scripted([step, res(200, {id: ID, status: 'canceled'})]);
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(write(broker), undefined, method);
+      assert.deepEqual(calls.map(c => c.method), [method]);
+      assert.deepEqual(sleeps, []);
+    }
+  }
+});
+
+test('sleep is off the instance and never receives the transport', async () => {
+  const seen = [];
+  const sleep = function sleep(...args) {
+    seen.push({self: this, args});
+    return Promise.resolve();
+  };
+  const replies = [res(503, {}), res(200, {})];
+  const broker = new PaperBroker(CREDS, async () => replies.shift(), sleep);
+  await broker.getAccount();
+  assert.equal(seen[0].self === undefined || seen[0].self === globalThis, true);
+  assert.deepEqual(seen[0].args, [500]);
+  assert.deepEqual(Object.keys(broker), ['mode']);
+  assert.equal(Reflect.ownKeys(broker).length, 1);
+  assert.equal(broker.sleep, undefined);
+});
+
+// ---------------------------------------------------------------- approveCancel
+
+test('approveCancel issues a frozen object with only the facts from openOrders', () => {
+  const entry = openOrder();
+  // The caller's order lies about everything except the two ids.
+  const order = {id: ID, client_order_id: entry.client_order_id, symbol: 'QQQ', side: 'sell', status: 'filled'};
+  const {cancel, reasons} = approveCancel({order, reason: 'wash_conflict', openOrders: [null, openOrder({id: 'x'}), entry]});
+  assert.deepEqual(reasons, []);
+  assert.deepEqual(cancel, {orderId: ID, clientOrderId: 'swg-c1-entry-0', symbol: 'SPY', side: 'buy', reason: 'wash_conflict'});
+  assert.ok(Object.isFrozen(cancel));
+  assert.equal(isGateApprovedCancel(cancel), true);
+  assert.equal(isGateApprovedCancel({...cancel}), false);
+  assert.equal(isGateApprovedCancel(null), false);
+});
+
+test('a lying caller cannot cancel a sell as a buy', () => {
+  const entry = openOrder({side: 'sell'});
+  const r = approveCancel({order: {...entry, side: 'buy'}, reason: 'wash_conflict', openOrders: [entry]});
+  assert.equal(r.cancel, null);
+  assert.match(r.reasons.join(), /wash_conflict/);
+});
+
+test('cancel refuses untagged order', () => {
+  for(const id of ['manual-1', 'xswg-1', 'SWG-c1-entry-0', 'swgx-1', 'day_1', ' day-1', '', null, undefined, 7, ['swg-1']]) {
+    const r = approve({client_order_id: id});
+    assert.equal(r.cancel, null, String(id));
+    assert.ok(r.reasons.length);
+  }
+});
+
+test('wash_conflict refuses a sell', () => {
+  for(const prefix of ['swg', 'day']) {
+    const r = approve({side: 'sell', client_order_id: `${prefix}-c1-exit-0`});
+    assert.equal(r.cancel, null);
+    assert.match(r.reasons.join(), /wash_conflict/);
+  }
+});
+
+test('reason is bound to side and prefix', () => {
+  const allowed = new Set(['wash_conflict swg buy', 'wash_conflict day buy', 'entry_expired day buy', 'reprice_exit day sell']);
+  const reasons = ['wash_conflict', 'entry_expired', 'reprice_exit', 'constructor', '__proto__', 'toString', '', undefined, null, {}];
+  for(const reason of reasons) {
+    for(const prefix of ['swg', 'day']) {
+      for(const side of ['buy', 'sell', 'sell_short', undefined]) {
+        // Not approve(): its default parameter would turn an undefined reason into wash_conflict.
+        const order = openOrder({side, client_order_id: `${prefix}-c1-x-0`});
+        const r = approveCancel({order, reason, openOrders: [order]});
+        const key = `${String(reason)} ${prefix} ${side}`;
+        assert.equal(r.cancel !== null, allowed.has(key), key);
+        assert.equal(r.reasons.length === 0, allowed.has(key), key);
+      }
+    }
+  }
+});
+
+test('only open statuses are cancellable, and pending_cancel says so', () => {
+  for(const status of ['new', 'accepted', 'pending_new', 'accepted_for_bidding', 'partially_filled', 'held']) {
+    assert.ok(approve({status}).cancel, status);
+  }
+  for(const status of ['filled', 'canceled', 'expired', 'rejected', 'replaced', 'pending_replace', 'done_for_day', 'stopped', 'NEW', '', null, undefined]) {
+    const r = approve({status});
+    assert.equal(r.cancel, null, String(status));
+    assert.match(r.reasons.join(), /not open/);
+  }
+  const pending = approve({status: 'pending_cancel'});
+  assert.equal(pending.cancel, null);
+  assert.match(pending.reasons.join(), /already pending/);
+});
+
+test('the order must match one openOrders entry by id and client_order_id', () => {
+  const entry = openOrder();
+  const go = (order, openOrders) => approveCancel({order, reason: 'wash_conflict', openOrders});
+  assert.ok(go({id: ID, client_order_id: entry.client_order_id}, [entry]).cancel);
+  assert.equal(go(entry, []).cancel, null);
+  assert.equal(go({...entry, client_order_id: 'swg-c1-entry-1'}, [entry]).cancel, null);
+  assert.equal(go({...entry, id: '61e69015-8549-4bfd-b9c3-01e75843f47e'}, [entry]).cancel, null);
+  assert.equal(go({id: ID}, [entry]).cancel, null);
+  assert.equal(go({id: undefined, client_order_id: undefined}, [{}]).cancel, null);
+  const twice = go(entry, [entry, openOrder({client_order_id: 'manual'})]);
+  assert.equal(twice.cancel, null);
+  assert.match(twice.reasons.join(), /more than one/);
+});
+
+test('missing or malformed inputs are refused, not thrown', () => {
+  const order = openOrder();
+  for(const openOrders of [undefined, null, {}, 'orders', 5, {length: 1, 0: order}, new Map(), [null, undefined, 3, 'x', [], {}]]) {
+    const r = approveCancel({order, reason: 'wash_conflict', openOrders});
+    assert.equal(r.cancel, null);
+    assert.ok(r.reasons.length);
+  }
+  for(const bad of [undefined, null, 'x', 5, []]) {
+    assert.equal(approveCancel({order: bad, reason: 'wash_conflict', openOrders: [order]}).cancel, null);
+    assert.equal(approveCancel(bad).cancel, null);
+  }
+  assert.equal(approveCancel().cancel, null);
+  // Values that cannot even be turned into a string.
+  for(const bad of [Object.create(null), Symbol('x')]) {
+    assert.equal(approve({}, bad).cancel, null);
+    assert.equal(approve({status: bad}).cancel, null);
+    assert.equal(approve({side: bad, symbol: bad}).cancel, null);
+  }
+  assert.equal(approve({symbol: undefined}).cancel, null);
+  assert.equal(approve({symbol: ''}).cancel, null);
+});
+
+test('cancel path is a uuid only', async () => {
+  assert.ok(approve({id: ID.toUpperCase()}).cancel);
+  const bad = [
+    `${ID}/x`, `${ID}?x=1`, `${ID}\n`, ` ${ID}`, `${ID}#`, `${ID}0`, `g${ID.slice(1)}`, ID.replace(/-/g, ''),
+    '..', '', '*', 'abc', 5, null, [ID],
+  ];
+  for(const id of bad) {
+    const r = approve({id});
+    assert.equal(r.cancel, null, String(id));
+    assert.ok(r.reasons.length);
+  }
+  // The transport refuses DELETE without the module-private capability, whatever the path.
+  const {broker, calls} = scripted([res(200, {})]);
+  for(const cap of [undefined, Symbol('cancel-write'), 'cancel-write', true]) {
+    for(const p of [`/v2/orders/${ID}`, '/v2/orders', '/v2/positions', '/v2/positions/SPY']) {
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(broker.trading('DELETE', p, undefined, cap), /not an allowed write/);
+    }
+  }
+  assert.equal(calls.length, 0);
+});
+
+// ---------------------------------------------------------------- cancelOrder
+
+test('cancel refuses non-gate object and clones', async () => {
+  const {broker, calls} = scripted([res(200, {})]);
+  const fixture = new FixtureBroker();
+  const {cancel} = approve();
+  const proxy = new Proxy(cancel, {});
+  const clones = [{...cancel}, Object.freeze({...cancel}), Object.create(cancel), proxy];
+  for(const bad of [null, undefined, {}, ID, ...clones, openOrder(), approvedOrder()]) {
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(broker.cancelOrder(bad), /did not come from the risk gate/);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(fixture.cancelOrder(bad), /did not come from the risk gate/);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('a cancel is never a submittable order, and an approved order is never a cancel', () => {
+  const {broker, calls} = scripted([res(200, {})]);
+  const {cancel} = approve();
+  assert.equal(isGateApproved(cancel), false);
+  assert.equal(isGateApprovedCancel(approvedOrder()), false);
+  assert.throws(() => broker.submitOrder(cancel), /did not come from the risk gate/);
+  assert.equal(calls.length, 0);
+});
+
+test('cancel sends one DELETE for the order uuid and returns the re-read order', async () => {
+  const canceled = openOrder({status: 'canceled'});
+  const {broker, calls, sleeps} = scripted([res(204), res(200, openOrder({status: 'pending_cancel'})), res(200, canceled)]);
+  assert.deepEqual(await broker.cancelOrder(approve().cancel), canceled);
+  assert.deepEqual(calls.map(c => `${c.method} ${c.url}`), [`DELETE ${ORDER_URL}`, `GET ${ORDER_URL}`, `GET ${ORDER_URL}`]);
+  assert.equal(calls[0].body, undefined);
+  assert.deepEqual(sleeps, [400]);
+});
+
+test('cancel returns re-read order, including one that filled first', async () => {
+  const filled = openOrder({status: 'filled', filled_qty: '1'});
+  for(const reply of [res(204), res(422, {message: 'order is already filled'}), res(404, {message: 'not found'})]) {
+    const {broker, calls, sleeps} = scripted([reply, res(200, filled)]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await broker.cancelOrder(approve().cancel), filled);
+    assert.deepEqual(calls.map(c => c.method), ['DELETE', 'GET']);
+    assert.deepEqual(sleeps, []);
+  }
+});
+
+test('cancel stops polling on every terminal status', async () => {
+  for(const status of ['filled', 'canceled', 'expired', 'rejected', 'replaced']) {
+    const {broker, calls} = scripted([res(204), res(200, openOrder({status}))]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal((await broker.cancelOrder(approve().cancel)).status, status);
+    assert.equal(calls.length, 2);
+  }
+});
+
+test('cancel returns the last read when the order is still not terminal after 5 polls', async () => {
+  let n = 0;
+  const pending = () => {
+    n += 1;
+    return res(200, openOrder({status: 'pending_cancel', n}));
+  };
+  const {broker, calls, sleeps} = scripted([res(204), pending]);
+  assert.deepEqual(await broker.cancelOrder(approve().cancel), openOrder({status: 'pending_cancel', n: 5}));
+  assert.deepEqual(calls.map(c => c.method), ['DELETE', 'GET', 'GET', 'GET', 'GET', 'GET']);
+  assert.deepEqual(sleeps, [400, 400, 400, 400]);
+});
+
+test('other DELETE failures throw without a re-read', async () => {
+  for(const status of [400, 401, 403, 429, 500, 503]) {
+    const {broker, calls} = scripted([res(status, {message: 'no'}), res(200, openOrder({status: 'canceled'}))]);
+    const sameStatus = err => err instanceof BrokerError && err.status === status;
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(broker.cancelOrder(approve().cancel), sameStatus);
+    assert.equal(calls.length, 1);
+  }
+});
+
+test('a failed poll read counts as one poll, is not retried, and the loop goes on', async () => {
+  const canceled = openOrder({status: 'canceled'});
+  const failures = [...retryableFailures(), res(404, {message: 'x'}), res(500, {message: 'x'}), res(200), res(200, {})];
+  for(const failure of failures) {
+    const {broker, calls, sleeps} = scripted([res(204), failure, res(200, canceled)]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await broker.cancelOrder(approve().cancel), canceled);
+    assert.deepEqual(calls.map(c => c.method), ['DELETE', 'GET', 'GET']);
+    assert.deepEqual(sleeps, [400]);
+  }
+});
+
+test('when later polls fail, cancel returns the last good read', async () => {
+  const pending = openOrder({status: 'pending_cancel'});
+  const {broker, calls, sleeps} = scripted([res(204), res(200, pending), new TypeError('fetch failed')]);
+  assert.deepEqual(await broker.cancelOrder(approve().cancel), pending);
+  assert.equal(calls.length, 6);
+  assert.deepEqual(sleeps, [400, 400, 400, 400]);
+});
+
+test('all polls failing throws CANCEL_UNKNOWN after exactly 1 DELETE and 5 GETs', async () => {
+  // An error that (like an invalid-header error) quotes a credential must not reach the caller.
+  const leaky = new TypeError(`invalid header ${CREDS.secretKey} ${CREDS.keyId}`);
+  for(const deleted of [res(204), res(404, {message: 'x'}), res(422, {message: 'x'})]) {
+    for(const failure of [leaky, res(503, {message: CREDS.secretKey}), res(404, {message: 'x'}), res(200)]) {
+      const {broker, calls, sleeps} = scripted([deleted, failure]);
+      // eslint-disable-next-line no-await-in-loop
+      const err = await broker.cancelOrder(approve().cancel).then(() => null, e => e);
+      assert.ok(err instanceof CancelUnknownError);
+      assert.equal(err.code, 'CANCEL_UNKNOWN');
+      assert.equal(err.orderId, ID);
+      assert.equal(err.clientOrderId, 'swg-c1-entry-0');
+      assert.match(err.message, /cancel was requested but the order state is unknown/);
+      const text = inspect(err, {showHidden: true, depth: 10});
+      assert.equal(text.includes(CREDS.secretKey) || text.includes(CREDS.keyId), false);
+      assert.deepEqual(calls.map(c => c.method), ['DELETE', 'GET', 'GET', 'GET', 'GET', 'GET']);
+      assert.deepEqual(sleeps, [400, 400, 400, 400]);
+    }
+  }
+});
+
+test('poll reads time out after 5 s; the DELETE and ordinary reads keep 20 s', async (t) => {
+  const real = AbortSignal.timeout.bind(AbortSignal);
+  const timeouts = [];
+  t.mock.method(AbortSignal, 'timeout', (ms) => {
+    timeouts.push(ms);
+    return real(ms);
+  });
+  const timedOut = new DOMException('timeout', 'TimeoutError');
+  const a = scripted([res(204), timedOut, res(200, openOrder({status: 'canceled'}))]);
+  await a.broker.cancelOrder(approve().cancel);
+  assert.deepEqual(timeouts, [20000, 5000, 5000]);
+  timeouts.length = 0;
+  const b = scripted([res(503, {}), res(200, openOrder())]);
+  await b.broker.getOrder(ID);
+  assert.deepEqual(timeouts, [20000, 20000]);
+});
+
+test('the public getOrder keeps its retries, and callers cannot select single-attempt reads', async () => {
+  for(const extra of [[], [Symbol('poll-read')], [{single: true}]]) {
+    const {broker, calls, sleeps} = scripted([new TypeError('fetch failed'), res(503, {}), res(200, openOrder())]);
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await broker.getOrder(ID, ...extra), openOrder());
+    assert.equal(calls.length, 3);
+    assert.deepEqual(sleeps, [500, 1500]);
+  }
+});
+
+test('the poll-read capability unlocks no write', async () => {
+  const {broker, calls} = scripted([res(200, {})]);
+  const caps = [];
+  broker.trading = (method, p, body, cap) => {
+    caps.push({method, cap});
+    return Promise.resolve(openOrder({status: 'canceled'}));
+  };
+  await broker.cancelOrder(approve().cancel);
+  const poll = caps.find(c => c.method === 'GET').cap;
+  assert.equal(typeof poll, 'symbol');
+  assert.notEqual(poll, caps.find(c => c.method === 'DELETE').cap);
+  const writes = [['DELETE', `/v2/orders/${ID}`], ['POST', '/v2/orders'], ['PATCH', '/v2/account/configurations']];
+  for(const [method, p] of writes) {
+    const attempt = broker.request(PAPER_TRADING_BASE_URL, method, p, undefined, poll);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(attempt, /not an allowed write/);
+  }
+  assert.equal(calls.length, 0);
+});
+
+test('broker-side cancel checks hold on their own, without the gate', () => {
+  const good = {orderId: ID, clientOrderId: 'day-c1-entry-0', symbol: 'SPY', side: 'buy', reason: 'entry_expired'};
+  assert.equal(assertCancellable(good), ID);
+  const bads = [
+    {orderId: `${ID}/../x`},
+    {orderId: 'abc'},
+    {orderId: [ID]},
+    {clientOrderId: 'manual'},
+    {clientOrderId: 'swg-c1-entry-0'},
+    {clientOrderId: undefined},
+    {side: 'sell'},
+    {side: undefined},
+    {reason: 'reprice_exit'},
+    {reason: 'constructor'},
+    {reason: ['entry_expired']},
+    {side: ['buy']},
+    {reason: 'wash_conflict', side: 'sell'},
+    {reason: 'reprice_exit', side: 'sell', clientOrderId: 'swg-c1-exit-0'},
+    {symbol: ''},
+  ];
+  for(const bad of bads) {
+    assert.throws(() => assertCancellable({...good, ...bad}), /refusing to cancel/, JSON.stringify(bad));
+  }
+});
+
+test('cancelOrder re-checks the cancel even if the gate registry were fooled', async () => {
+  const gatePath = require.resolve('../src/risk-gate');
+  const brokerPath = require.resolve('../src/broker');
+  const saved = {gate: require.cache[gatePath], broker: require.cache[brokerPath]};
+  try {
+    delete require.cache[brokerPath];
+    require.cache[gatePath] = {...saved.gate, exports: {...saved.gate.exports, isGateApprovedCancel: () => true}};
+    // eslint-disable-next-line global-require
+    const fooled = require('../src/broker');
+    const calls = [];
+    const broker = new fooled.PaperBroker(CREDS, async (url) => {
+      calls.push(url);
+      return res(200, openOrder({status: 'canceled'}));
+    });
+    const good = {...approve().cancel};
+    for(const bad of [{orderId: `${ID}/x`}, {clientOrderId: 'manual'}, {side: 'sell'}, {reason: 'entry_expired'}]) {
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(broker.cancelOrder({...good, ...bad}), /refusing to cancel/);
+    }
+    assert.equal(calls.length, 0);
+    await broker.cancelOrder(good);
+    assert.deepEqual(calls, [ORDER_URL, ORDER_URL]);
+  } finally {
+    require.cache[gatePath] = saved.gate;
+    require.cache[brokerPath] = saved.broker;
+  }
+});
+
+test('even holding the cancel capability, only DELETE of one order uuid is allowed', async () => {
+  const {broker, calls} = scripted([res(200, openOrder({status: 'canceled'}))]);
+  let capability = null;
+  broker.trading = (method, p, body, cap) => {
+    capability = capability || cap;
+    return Promise.resolve(openOrder({status: 'canceled'}));
+  };
+  await broker.cancelOrder(approve().cancel);
+  assert.equal(typeof capability, 'symbol');
+  const tries = [
+    ['DELETE', '/v2/orders'], ['DELETE', '/v2/orders/'], ['DELETE', '/v2/positions'], ['DELETE', '/v2/positions/SPY'],
+    ['DELETE', `/v2/orders/${ID}/x`], ['DELETE', `/v2/orders/${ID}?x=1`], ['DELETE', `/v2/orders/${ID}\n`],
+    ['DELETE', `/v1/v2/orders/${ID}`], ['POST', '/v2/orders'], ['PATCH', `/v2/orders/${ID}`],
+    ['PATCH', '/v2/account/configurations'],
+  ];
+  for(const [method, p] of tries) {
+    const attempt = broker.request(PAPER_TRADING_BASE_URL, method, p, undefined, capability);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(attempt, /not an allowed write/);
+  }
+  const onData = broker.request(MARKET_DATA_BASE_URL, 'DELETE', `/v2/orders/${ID}`, undefined, capability);
+  await assert.rejects(onData, /read-only/);
+  assert.equal(calls.length, 0);
+});
+
+test('fixture broker applies the same cancel checks, then refuses', async () => {
+  await assert.rejects(new FixtureBroker().cancelOrder(approve().cancel), /fixture broker cannot cancel orders/);
+});
