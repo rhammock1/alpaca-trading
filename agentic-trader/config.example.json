@@ -18,7 +18,9 @@
   },
   "universe": {
     "maxCandidates": 40,
-    "edgarTopCandidates": 15
+    "edgarTopCandidates": 15,
+    "_pinnedSymbolsComment": "Symbols always offered to Claude each review; still subject to eligibility and the denylist.",
+    "pinnedSymbols": ["ANT"]
   },
   "checkIns": {
     "maxPerDay": 2,

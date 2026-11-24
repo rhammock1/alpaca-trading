@@ -289,6 +289,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `fred_series_failed` | info | FRED data unavailable · SERIES |
 | `screener_failed` | info | Stock screener unavailable · source |
 | `screener_empty` | info | Stock screener returned nothing · source |
+| `pinned_ineligible` | info | Pinned symbol not eligible · SYM (body: reasons) |
 | `news_error` | info | News unavailable |
 | `context_error` | info | Data unavailable · source |
 | `owner_guidance_invalid` | info | Owner guidance ignored |

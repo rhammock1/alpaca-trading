@@ -25,6 +25,6 @@
   "noNewOrdersMinutesBeforeClose": 15,
   "blockSameDaySells": true,
   "unsettledLookbackDays": 4,
-  "symbolDenylist": [],
+  "symbolDenylist": ["TSLA", "SPCX", "TSLP", "XSHP", "XAIW"],
   "liveTrading": {"enabled": false}
 }

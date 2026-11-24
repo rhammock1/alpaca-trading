@@ -238,6 +238,16 @@ test('eligibility blocks buys but not exits of held symbols', () => {
   approvedAll(run([sell()], {}, lim));
 });
 
+test('the shipped denylist rejects a TSLA buy but still allows selling a held TSLA', () => {
+  const positions = [{symbol: 'TSLA', qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '250'}];
+  const snap = makeSnapshot({positions});
+  snap.assets.TSLA = {...snap.assets.MSFT, name: 'Tesla'};
+  snap.avgDollarVolume20d.TSLA = 5e8;
+  snap.quotes.TSLA = {...snap.quotes.MSFT, price: 250};
+  rejectedWith(runSnap([buy({symbol: 'TSLA', qty: 0.1, limit_price: 250})], snap), /denylist/);
+  approvedAll(runSnap([sell({symbol: 'TSLA', qty: 1, limit_price: 250})], snap));
+});
+
 test('leveraged product name rejected for buy', () => {
   const s = makeSnapshot();
   s.assets.QQQ.name = 'ProShares UltraPro QQQ';

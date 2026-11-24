@@ -550,6 +550,11 @@ const EVENT_TEXT = Object.freeze({
     title: `Stock screener returned nothing${r.source ? ` · ${text(r.source).replace(/_/g, ' ')}` : ''}`,
     body: 'Candidates may be incomplete',
   }),
+  pinned_ineligible: r => ({
+    kind: 'info',
+    title: `Pinned symbol not eligible${r.symbol ? ` · ${text(r.symbol)}` : ''}`,
+    body: Array.isArray(r.reasons) && r.reasons.length ? r.reasons.map(x => text(x)).join('; ') : 'Not offered to Claude',
+  }),
   news_error: r => ({kind: 'info', title: 'News unavailable', body: detail(r, 'Unknown error')}),
   context_error: r => ({
     kind: 'info',

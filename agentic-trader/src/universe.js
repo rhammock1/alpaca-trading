@@ -1,5 +1,5 @@
 /*
- * Weekly candidate universe: held symbols, research picks, core ETFs, most-actives and movers, filtered by
+ * Weekly candidate universe: held symbols, research picks, pinned symbols, core ETFs, most-actives and movers, filtered by
  * eligibility and annotated with computed features.
  */
 const {computeFeatures} = require('./features');
@@ -80,15 +80,16 @@ async function screen(source, call, keys, journal) {
 }
 
 /**
- * @description Builds the ordered, deduped, valid-symbol pool: held, research, core ETFs, actives, movers.
+ * @description Builds the ordered, deduped, valid-symbol pool: held, research, pinned, core ETFs, actives, movers.
  * @param {Object} args Inputs.
  * @param {Object} args.broker Broker.
  * @param {string[]} args.heldSymbols Held symbols.
  * @param {string[]} args.researchNext Research picks.
+ * @param {string[]} args.pinned Valid pinned symbols.
  * @param {Object} args.journal Journal with write(event, data).
  * @returns {Promise<{symbols: string[], screenerIssues: Object[]}>} symbols and failed/empty screeners
  */
-async function poolSymbols({broker, heldSymbols, researchNext, journal}) {
+async function poolSymbols({broker, heldSymbols, researchNext, pinned, journal}) {
   const [a, m] = await Promise.all([
     screen('most_actives', () => broker.getMostActives(SCREENER_TOP), ['most_actives'], journal),
     screen('movers', () => broker.getMovers(SCREENER_TOP), ['gainers', 'losers'], journal),
@@ -97,6 +98,7 @@ async function poolSymbols({broker, heldSymbols, researchNext, journal}) {
   const raw = [
     ...heldSymbols,
     ...Array.isArray(researchNext) ? researchNext : [],
+    ...pinned,
     ...CORE_ETFS,
     ...a.lists.most_actives,
     ...m.lists.gainers,
@@ -108,6 +110,18 @@ async function poolSymbols({broker, heldSymbols, researchNext, journal}) {
 }
 
 /**
+ * @description Pinned symbols from config: a non-array is ignored; entries that are not SYMBOL_RE strings are dropped.
+ * @param {*} pinnedSymbols Raw config value.
+ * @returns {string[]} valid, deduped symbols
+ */
+function validPinned(pinnedSymbols) {
+  if(!Array.isArray(pinnedSymbols)) {
+    return [];
+  }
+  return [...new Set(pinnedSymbols.filter(s => typeof s === 'string' && SYMBOL_RE.test(s)))];
+}
+
+/**
  * @description Evaluates one symbol; returns null when a non-held symbol should be dropped.
  * @param {Object} args Inputs.
  * @param {Object} args.broker Broker.
@@ -116,9 +130,10 @@ async function poolSymbols({broker, heldSymbols, researchNext, journal}) {
  * @param {boolean} args.isHeld Whether currently held.
  * @param {Object} args.limits Limits.
  * @param {Object} args.journal Journal.
+ * @param {Function} [args.onDrop] Called with the reasons when a non-held symbol is dropped.
  * @returns {Promise<Object|null>} candidate
  */
-async function evaluate({broker, symbol, bars, isHeld, limits, journal}) {
+async function evaluate({broker, symbol, bars, isHeld, limits, journal, onDrop}) {
   let asset = null;
   let skipReason = bars && bars.length ? null : 'no bars';
   try {
@@ -129,9 +144,6 @@ async function evaluate({broker, symbol, bars, isHeld, limits, journal}) {
   if(skipReason) {
     journal.write('candidate_skipped', {symbol, reason: skipReason, held: isHeld});
   }
-  if(skipReason && !isHeld) {
-    return null;
-  }
   const features = computeFeatures(bars || []);
   const reasons = eligibilityReasons(
     {symbol, asset, price: features.last, avgDollarVolume20d: features.avgDollarVolume20d},
@@ -141,6 +153,9 @@ async function evaluate({broker, symbol, bars, isHeld, limits, journal}) {
     reasons.unshift(skipReason);
   }
   if(reasons.length && !isHeld) {
+    if(onDrop) {
+      onDrop(reasons);
+    }
     return null;
   }
   const name = (asset && asset.name) || symbol;
@@ -150,23 +165,30 @@ async function evaluate({broker, symbol, bars, isHeld, limits, journal}) {
 /**
  * @description Builds the weekly candidate list. Held symbols come first and are always included (flagged
  *   ineligible with reasons when data is missing or rules fail); other symbols must be eligible. Order after held:
- *   research picks, core ETFs, actives, gainers, losers. Total is capped at maxCandidates, except held symbols are
+ *   research picks, pinned symbols, core ETFs, actives, gainers, losers. Pinned symbols get no exemption from
+ *   eligibility or the denylist; a dropped one is journaled as pinned_ineligible and returned in pinnedIneligible. Total is capped at maxCandidates, except held symbols are
  *   exempt (they may exceed it). screenerIssues lists screeners that failed or returned nothing.
  * @param {Object} args Inputs.
  * @param {Object} args.broker Broker with getAsset, getDailyBars, getMostActives, getMovers.
  * @param {string[]} args.heldSymbols Currently held symbols.
  * @param {string[]} args.researchNext Symbols the model asked to research.
+ * @param {*} [args.pinnedSymbols] Owner-pinned symbols (config universe.pinnedSymbols); non-arrays are ignored.
  * @param {Object} args.limits Frozen limits.
  * @param {Object} args.journal Journal with write(event, data).
  * @param {number} [args.maxCandidates] Cap.
- * @returns {Promise<{candidates: Object[], avgDollarVolume20d: Object, screenerIssues: Object[]}>} result
+ * @returns {Promise<{candidates: Object[], avgDollarVolume20d: Object, screenerIssues: Object[],
+ *   pinnedIneligible: Object[]}>} result
  */
-async function buildCandidates({broker, heldSymbols, researchNext, limits, journal, maxCandidates = 40}) {
+async function buildCandidates(args) {
+  const {broker, heldSymbols, researchNext, pinnedSymbols, limits, journal, maxCandidates = 40} = args;
   const held = new Set(heldSymbols);
-  const {symbols, screenerIssues} = await poolSymbols({broker, heldSymbols, researchNext, journal});
+  const pinned = validPinned(pinnedSymbols);
+  const pinnedSet = new Set(pinned);
+  const {symbols, screenerIssues} = await poolSymbols({broker, heldSymbols, researchNext, pinned, journal});
   const barsBySymbol = await fetchBars(broker, symbols, journal);
   const candidates = [];
   const avgDollarVolume20d = {};
+  const pinnedIneligible = [];
 
   if(held.size >= maxCandidates) {
     journal.write('candidate_cap_exceeded_by_held', {held: held.size, maxCandidates});
@@ -175,8 +197,14 @@ async function buildCandidates({broker, heldSymbols, researchNext, limits, journ
     if(!held.has(symbol) && candidates.length >= Math.max(maxCandidates, held.size)) {
       break;
     }
+    const onDrop = pinnedSet.has(symbol) ? (reasons) => {
+      pinnedIneligible.push({symbol, reasons});
+      journal.write('pinned_ineligible', {symbol, reasons});
+    } : undefined;
     // eslint-disable-next-line no-await-in-loop
-    const c = await evaluate({broker, symbol, bars: barsBySymbol[symbol], isHeld: held.has(symbol), limits, journal});
+    const isHeld = held.has(symbol);
+    // eslint-disable-next-line no-await-in-loop
+    const c = await evaluate({broker, symbol, bars: barsBySymbol[symbol], isHeld, limits, journal, onDrop});
     if(c) {
       candidates.push(c);
       if(Number.isFinite(c.features.avgDollarVolume20d)) {
@@ -184,7 +212,7 @@ async function buildCandidates({broker, heldSymbols, researchNext, limits, journ
       }
     }
   }
-  return {candidates, avgDollarVolume20d, screenerIssues};
+  return {candidates, avgDollarVolume20d, screenerIssues, pinnedIneligible};
 }
 
 module.exports = {buildCandidates, CORE_ETFS};

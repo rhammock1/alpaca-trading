@@ -379,6 +379,29 @@ test('report has no screener warning when the screeners work', async () => {
   assert.ok(!/Warning: stock screener/.test(report));
 });
 
+test('a pinned symbol that is not eligible is journaled and listed in the report, not dropped silently', async () => {
+  const {dirs, deps} = setup({config: {...TEST_CONFIG, universe: {...TEST_CONFIG.universe, pinnedSymbols: ['ANT', 'TSLA']}}});
+  const real = deps.broker.getAsset.bind(deps.broker);
+  deps.broker.getAsset = async s => ({...await real('SPY'), symbol: s, name: s});
+  deps.broker.getDailyBars = async syms => Object.fromEntries(syms.filter(s => s !== 'ANT').map(s => [s, [
+    ...Array.from({length: 30}, (_, i) => ({t: `2026-10-${String(i).padStart(2, '0')}`, o: 100, h: 101, l: 99, c: 100, v: 1e6})),
+  ]]));
+  await runWeeklyReview({dryRun: true, offline: true, dirs, deps});
+  const ev = events(dirs.logDir).filter(e => e.event === 'pinned_ineligible');
+  assert.deepEqual(ev.map(e => e.symbol).sort(), ['ANT', 'TSLA']);
+  assert.ok(ev.find(e => e.symbol === 'ANT').reasons.includes('average dollar volume unknown'));
+  const report = fs.readFileSync(path.join(dirs.reportDir, fs.readdirSync(dirs.reportDir)[0]), 'utf8');
+  assert.match(report, /Pinned but not eligible: ANT \([^)]*average dollar volume unknown[^)]*\), /);
+  assert.match(report, /TSLA \(symbol is on the denylist\)/);
+});
+
+test('report has no pinned line when nothing pinned is ineligible', async () => {
+  const {dirs, deps} = setup();
+  await runWeeklyReview({dryRun: true, offline: true, dirs, deps});
+  const report = fs.readFileSync(path.join(dirs.reportDir, fs.readdirSync(dirs.reportDir)[0]), 'utf8');
+  assert.ok(!/Pinned but not eligible/.test(report));
+});
+
 test('offline non-dry review is refused against the real state directory', async () => {
   const {deps} = setup();
   await assert.rejects(runWeeklyReview({dryRun: false, offline: true, deps}), /offline/);

@@ -301,3 +301,79 @@ test('asset lookup failure skips non-held symbol', async () => {
   assert.ok(!r.candidates.some(c => c.symbol === 'RESA'));
   assert.ok(j.events.some(e => e.event === 'candidate_skipped' && e.data.symbol === 'RESA'));
 });
+
+const DENIED = ['TSLA', 'SPCX', 'TSLP', 'XSHP', 'XAIW'];
+const pinArgs = (broker, extra = {}) => ({...buildArgs(broker), ...extra});
+
+test('pinned symbols sit after held and research, before core ETFs, deduped', async () => {
+  const broker = stubBroker({actives: ['ACTA'], gainers: ['GAINA']});
+  const args = pinArgs(broker, {heldSymbols: ['HELDA'], researchNext: ['RESA', 'ANT'], pinnedSymbols: ['ANT', 'PINB', 'SPY', 'HELDA']});
+  const r = await buildCandidates(args);
+  assert.deepEqual(
+    r.candidates.map(c => c.symbol),
+    ['HELDA', 'RESA', 'ANT', 'PINB', ...CORE_ETFS, 'ACTA', 'GAINA'],
+  );
+});
+
+test('pinnedSymbols that is not an array is ignored; entries failing SYMBOL_RE are dropped', async () => {
+  for(const bad of ['ANT', {0: 'ANT'}, 5, null, undefined]) {
+    // eslint-disable-next-line no-await-in-loop
+    const r = await buildCandidates(pinArgs(stubBroker(), {pinnedSymbols: bad}));
+    assert.deepEqual(r.candidates.map(c => c.symbol), [...CORE_ETFS]);
+  }
+  const args = pinArgs(stubBroker(), {pinnedSymbols: ['ant', 'bad!', 5, null, '', 'ANT', 'BRK.B']});
+  const r = await buildCandidates(args);
+  assert.deepEqual(r.candidates.map(c => c.symbol).slice(0, 2), ['ANT', 'BRK.B']);
+  assert.equal(r.candidates.length, CORE_ETFS.length + 2);
+  assert.deepEqual(r.pinnedIneligible, []);
+  assert.ok(!args.journal.events.some(e => e.event === 'pinned_ineligible'));
+});
+
+test('a pinned symbol gets no eligibility exemption: it is dropped, journaled and returned with reasons', async () => {
+  const broker = stubBroker({bars: {ANT: series(10)}});
+  const args = pinArgs(broker, {pinnedSymbols: ['ANT']});
+  const r = await buildCandidates(args);
+  assert.ok(!r.candidates.some(c => c.symbol === 'ANT'));
+  assert.deepEqual(r.pinnedIneligible, [{symbol: 'ANT', reasons: ['average dollar volume unknown']}]);
+  const ev = args.journal.events.filter(e => e.event === 'pinned_ineligible');
+  assert.deepEqual(ev.map(e => e.data), r.pinnedIneligible);
+
+  const noData = pinArgs(stubBroker({missing: ['ANT']}), {pinnedSymbols: ['ANT']});
+  const r2 = await buildCandidates(noData);
+  assert.equal(r2.pinnedIneligible.length, 1);
+  assert.equal(r2.pinnedIneligible[0].symbol, 'ANT');
+  assert.ok(r2.pinnedIneligible[0].reasons.includes('no bars'));
+  assert.ok(noData.journal.events.some(e => e.event === 'pinned_ineligible'));
+});
+
+test('the denylist beats a pin; a denied pin is reported, not a candidate', async () => {
+  const args = pinArgs(stubBroker(), {pinnedSymbols: ['TSLA', 'ANT']});
+  const r = await buildCandidates({...args, limits: makeLimits({symbolDenylist: ['TSLA']})});
+  const syms = r.candidates.map(c => c.symbol);
+  assert.ok(syms.includes('ANT') && !syms.includes('TSLA'));
+  assert.deepEqual(r.pinnedIneligible, [{symbol: 'TSLA', reasons: ['symbol is on the denylist']}]);
+});
+
+test('a held pinned symbol is a normal held candidate, never reported as pinned-ineligible', async () => {
+  const args = pinArgs(stubBroker({missing: ['ANT']}), {heldSymbols: ['ANT'], pinnedSymbols: ['ANT']});
+  const r = await buildCandidates(args);
+  assert.equal(r.candidates[0].symbol, 'ANT');
+  assert.deepEqual(r.pinnedIneligible, []);
+});
+
+test('shipped denylist symbols never reach Claude from research, actives or movers unless held', async () => {
+  const limits = makeLimits();
+  assert.deepEqual([...limits.symbolDenylist], DENIED);
+  const broker = stubBroker({actives: ['TSLA', 'GOOD'], gainers: ['SPCX', 'TSLP'], losers: ['XSHP', 'XAIW']});
+  const r = await buildCandidates({broker, heldSymbols: [], researchNext: ['TSLA', 'XAIW'], limits, journal: journal()});
+  const syms = r.candidates.map(c => c.symbol);
+  assert.ok(syms.includes('GOOD'));
+  for(const s of DENIED) {
+    assert.ok(!syms.includes(s), s);
+  }
+  const held = await buildCandidates({broker, heldSymbols: ['TSLA'], researchNext: [], limits, journal: journal()});
+  const tsla = held.candidates.find(c => c.symbol === 'TSLA');
+  assert.equal(held.candidates[0].symbol, 'TSLA');
+  assert.equal(tsla.eligible, false);
+  assert.ok(tsla.ineligibleReasons.some(x => /denylist/.test(x)));
+});

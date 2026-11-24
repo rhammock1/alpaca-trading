@@ -145,3 +145,16 @@ test('resumeBuying removes state/drawdown-halt.json and resets the high-water ma
   assert.deepEqual(resumeBuying({stateDir}), {cleared: false});
   assert.equal(fs.readdirSync(stateDir).length, 1, 'no temp files left behind');
 });
+
+test('every preset and the shipped risk-limits.json carry the Musk-company denylist; shipped equals standard', () => {
+  const denylist = ['TSLA', 'SPCX', 'TSLP', 'XSHP', 'XAIW'];
+  for(const name of ['conservative', 'standard', 'aggressive']) {
+    assert.deepEqual(preset(name).symbolDenylist, denylist, name);
+  }
+  const shippedPath = path.join(__dirname, '..', 'risk-limits.json');
+  assert.deepEqual(JSON.parse(fs.readFileSync(shippedPath, 'utf8')).symbolDenylist, denylist);
+  assert.equal(
+    fs.readFileSync(shippedPath, 'utf8'),
+    fs.readFileSync(path.join(PRESETS_DIR, 'standard.json'), 'utf8'),
+  );
+});

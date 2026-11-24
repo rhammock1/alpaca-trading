@@ -43,7 +43,7 @@ const DATA_NOTE = 'Headlines, summaries and filing descriptions are third-party 
 const CONFIG_DEFAULTS = Object.freeze({
   llm: {model: 'claude-opus-5-5', monthlySpendCapUsd: 50},
   web: {},
-  universe: {maxCandidates: 40, edgarTopCandidates: 15},
+  universe: {maxCandidates: 40, edgarTopCandidates: 15, pinnedSymbols: []},
   notify: {},
 });
 
@@ -233,6 +233,10 @@ function renderReport(r) {
     const what = issue.kind === 'failed' ? 'unavailable' : 'returned nothing';
     lines.push(`Warning: stock screener ${what} (${issue.source}); candidates are incomplete.`, '');
   }
+  if((r.pinnedIneligible || []).length) {
+    const items = r.pinnedIneligible.map(p => `${p.symbol} (${p.reasons.join('; ')})`);
+    lines.push(`Pinned but not eligible: ${items.join(', ')}`, '');
+  }
   if(r.error) {
     lines.push(`**Engine error:** ${r.error}`, '');
   }
@@ -413,10 +417,11 @@ async function reviewBody(run) {
   const positions = positionRows(snapshot.positions);
   const heldSymbols = positions.map(p => p.symbol);
   const held = new Set(heldSymbols);
-  const {candidates, screenerIssues} = await buildCandidates({
+  const {candidates, screenerIssues, pinnedIneligible} = await buildCandidates({
     broker,
     heldSymbols,
     researchNext: previousPlan ? previousPlan.researchNext : [],
+    pinnedSymbols: config.universe.pinnedSymbols,
     limits,
     journal,
     maxCandidates: config.universe.maxCandidates,
@@ -547,6 +552,7 @@ async function reviewBody(run) {
     costUsd: summary.costUsd,
     candidateCount: candidates.length,
     screenerIssues,
+    pinnedIneligible,
     sourceIdCount: context.sourceIds.length,
     error: decision.error,
   };

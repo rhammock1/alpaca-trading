@@ -1,0 +1,32 @@
+{
+  "_comment": "Swing-trader limits (conservative preset). Apply with: node agentic-trader/cli.js limits use <preset>. Must stay chmod 444 or the agent refuses to run.",
+  "version": 2,
+  "mode": "paper",
+  "maxDeployedCapitalUsd": 1000,
+  "sleeveStartingCapitalUsd": 1000,
+  "maxPositionPctOfBudget": 0.25,
+  "maxNotionalPerOrderUsd": 250,
+  "minOrderNotionalUsd": 25,
+  "maxOpenPositions": 5,
+  "maxNewBuysPerWeek": 6,
+  "maxOrdersPerDay": 6,
+  "maxProposalsPerCycle": 10,
+  "dailyLossLimitUsd": 50,
+  "drawdownHaltPct": 0.1,
+  "lossRebuyCooldownDays": 31,
+  "minConfidenceForBuy": 0.7,
+  "minAvgDollarVolumeUsd": 20000000,
+  "minSharePriceUsd": 5,
+  "allowFractional": true,
+  "cashReserveUsd": 10,
+  "maxLimitDeviationPct": 0.01,
+  "maxQuoteAgeSeconds": 900,
+  "maxSnapshotAgeSeconds": 180,
+  "noNewOrdersMinutesBeforeClose": 15,
+  "blockSameDaySells": true,
+  "unsettledLookbackDays": 4,
+  "symbolDenylist": [],
+  "liveTrading": {
+    "enabled": false
+  }
+}
