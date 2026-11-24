@@ -240,12 +240,15 @@ is computed from the cost-basis ledger and the broker's positions and open order
   Editing by hand still works: `chmod 644`, edit, `chmod 444`.
 - **Exclusions and new listings** (in every preset, so `limits use` keeps them; buys only, a held symbol can always be
   sold):
-  - `symbolDenylist`: tickers never bought (Musk companies, Meta, Palantir, defense, and funds built on them).
+  - `symbolDenylist`: tickers never bought (Musk companies, Meta, Palantir, companies that mainly serve defense contracts
+    or make weapons, and funds built on them). Every share class of a listed company is denied (`MOG.A` covers `MOG.B`).
   - `nameDenylist`: up to 60 terms (2-40 letters, digits, spaces, `&` or `-`). An asset whose name contains a term as a
     whole word or phrase, in any case, is rejected: "T3 Defense Inc." matches `defense`, "Consumer Defensive" doesn't.
+    Spaces and hyphens in a term are interchangeable. A buy also needs a known, non-blank asset name.
+    Plan validation rejects buys and adds of excluded symbols and names and drops them from `researchNext`.
     Excluded symbols and names are kept out of Claude's candidates, open orders, cooldowns and check-ins unless held.
   - `newListingSymbols`: up to 10 tickers (`ANT`) whose dollar volume may be averaged over the bars available (at least
-    3) until they have 20. They still need `minAvgDollarVolumeUsd` and every other rule, and the denylists win.
+    3 with trades) until they have 20. They still need `minAvgDollarVolumeUsd` and every other rule, and the denylists win.
 - **Resume after a halt**: the drawdown halt keeps buying off until `npm run agent:resume`
   (`cli.js resume`), which clears the halt and resets the equity high-water mark (to the sleeve's equity). Review what happened first.
   The daily-loss halt clears itself the next ET day.

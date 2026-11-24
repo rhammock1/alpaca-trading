@@ -509,3 +509,11 @@ test('system prompt tells Claude how to treat ownerGuidance', () => {
   assert.match(PLAN_SYSTEM_PROMPT, /ownerGuidance/);
   assert.match(PLAN_SYSTEM_PROMPT, /risk gate still decides/);
 });
+
+test('system prompt states the owner exclusions without listing symbols', () => {
+  const line = PLAN_SYSTEM_PROMPT.split('\n- ').find(l => /^The owner excludes/.test(l));
+  assert.ok(line, 'exclusion line present');
+  assert.match(line.replace(/\s+/g, ' '), /Musk companies, Meta, Palantir and primarily-defense companies or weapons makers/);
+  assert.match(line.replace(/\s+/g, ' '), /will be rejected/);
+  assert.ok(!/TSLA|PLTR|LMT|SPCX/.test(PLAN_SYSTEM_PROMPT));
+});

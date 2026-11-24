@@ -363,7 +363,7 @@ test('a held pinned symbol is a normal held candidate, never reported as pinned-
 
 test('shipped denylist symbols never reach Claude from research, actives or movers unless held', async () => {
   const limits = makeLimits();
-  assert.ok(DENIED.length > 90 && ['TSLA', 'XAIW', 'META', 'PLTR', 'LMT', 'MOG.A', 'AMMO'].every(s => DENIED.includes(s)));
+  assert.ok(DENIED.length === 88 && ['TSLA', 'XAIW', 'META', 'PLTR', 'LMT', 'MOG.A', 'AMMO'].every(s => DENIED.includes(s)));
   const names = Object.fromEntries(DENIED.map(s => [s, `${s.toLowerCase()} plain name`]));
   const broker = stubBroker({names, actives: [...DENIED, 'GOOD'], gainers: DENIED, losers: DENIED});
   const r = await buildCandidates({broker, heldSymbols: [], researchNext: DENIED, limits, journal: journal()});
@@ -442,5 +442,13 @@ test('new-listing exception: duplicate, non-finite or malformed bars leave the v
     }
   }
   assert.equal(featuresForSymbol('ANT', [], limits).avgDollarVolume20d, null);
+  const zero = (bars, n, field) => bars.map((b, i) => (i < n ? {...b, [field]: 0} : b));
+  for(const field of ['c', 'v']) {
+    assert.equal(featuresForSymbol('ANT', zero(series(3), 1, field), limits).avgDollarVolume20d, null, `3 bars, one zero ${field}`);
+    assert.equal(featuresForSymbol('ANT', zero(series(19), 17, field), limits).avgDollarVolume20d, null, `2 left, zero ${field}`);
+    const four = zero(series(4, 100, 1e6), 1, field);
+    const left = four.slice(1).reduce((a, b) => a + (b.c * b.v), 0) / 3;
+    assert.equal(featuresForSymbol('ANT', four, limits).avgDollarVolume20d, left, `zero ${field} bar is not averaged in`);
+  }
   assert.equal(featuresForSymbol('ANT', undefined, limits).avgDollarVolume20d, null);
 });

@@ -660,3 +660,72 @@ test('the review context hides denied symbols and names everywhere unless held',
   assert.deepEqual(held.openOrders.map(o => o.symbol), ['TSLA', 'NEWD', 'AAPL']);
   assert.equal(held.candidates.find(c => c.symbol === 'NEWD').eligible, false);
 });
+
+test('the review rejects excluded buys, looking up names of symbols that were not candidates', async () => {
+  const {dirs, deps} = setup();
+  const real = deps.broker.getAsset.bind(deps.broker);
+  const lookups = [];
+  deps.broker.getAsset = async (s) => {
+    lookups.push(s);
+    if(s === 'GONE') {
+      throw new Error('404');
+    }
+    return {...await real(s), name: s === 'NEWD' ? 'T3 Defense Inc. Common Stock' : `${s.toLowerCase()} co`};
+  };
+  const day = n => new Date(Date.parse(`${etDate()}T12:00:00Z`) + (n * 86400e3)).toISOString().slice(0, 10);
+  const buy = (symbol, source) => ({
+    symbol,
+    action: 'buy',
+    target_usd: 100,
+    entry: {limit_price_max: 50, valid_until: day(3)},
+    exit_plan: {stop_price: 40, target_price: 70, review_by: day(20)},
+    thesis: 't',
+    confidence: 0.8,
+    sources: [{type: 'id', value: source}],
+  });
+  deps.engine = {
+    kind: 'x',
+    review: async ctx => ({
+      output: {
+        market_view: 'm',
+        actions: ['TSLA', 'NEWD', 'GONE', 'FINE'].map(s => buy(s, ctx.sourceIds[0])),
+        research_next: ['NEWD', 'MOG.B', 'OKAY'].map(symbol => ({symbol, why: 'w'})),
+        notes_for_next_review: '',
+      },
+      retrievedUrls: [],
+      meta: {},
+    }),
+  };
+  await runWeeklyReview({dryRun: false, dirs, deps});
+  const ev = events(dirs.logDir);
+  assert.deepEqual(ev.filter(e => e.event === 'plan_accepted').map(e => e.entry.symbol), ['GONE', 'FINE']);
+  const rejected = Object.fromEntries(ev.filter(e => e.event === 'plan_rejected').map(e => [e.action.symbol, e.reasons.join('; ')]));
+  assert.deepEqual(Object.keys(rejected), ['TSLA', 'NEWD']);
+  assert.match(rejected.TSLA, /excluded by the owner: symbol is on the denylist/);
+  assert.match(rejected.NEWD, /excluded by the owner: name matches denied term "defense"/);
+  const plan = JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'plan.json'), 'utf8'));
+  assert.deepEqual(plan.researchNext, ['OKAY']);
+  assert.ok(lookups.includes('OKAY') && !lookups.includes('MOG.B'), 'names are fetched only when the symbol is not already denied');
+});
+
+test('name lookups for model-chosen symbols are bounded and skip malformed output', async () => {
+  const {dirs, deps} = setup();
+  const real = deps.broker.getAsset.bind(deps.broker);
+  let lookups = 0;
+  deps.engine = {
+    kind: 'x',
+    review: async () => {
+      deps.broker.getAsset = async (s) => {
+        lookups += 1;
+        return real(s);
+      };
+      const letters = [...'ABCDEFGHIJKLMNOPQRSTUVWXYZ'];
+      const many = letters.flatMap(a => letters.map(b => `Z${a}${b}`));
+      const actions = [null, 5, {}, {symbol: 5, action: 'buy'}, ...many.map(symbol => ({symbol, action: 'buy'}))];
+      return {output: {market_view: 'm', actions, research_next: [null], notes_for_next_review: ''}, retrievedUrls: [], meta: {}};
+    },
+  };
+  const res = await runWeeklyReview({dryRun: true, dirs, deps});
+  assert.equal(res.accepted, 0);
+  assert.ok(lookups > 0 && lookups <= 30, String(lookups));
+});

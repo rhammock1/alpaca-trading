@@ -29,7 +29,7 @@
  */
 
 const {SYMBOL_RE} = require('./limits');
-const {eligibilityReasons} = require('./eligibility');
+const {eligibilityReasons, hasAssetName} = require('./eligibility');
 const {openBuyNotionalOf} = require('./sleeve');
 
 const approvedRegistry = new WeakSet();
@@ -451,8 +451,8 @@ function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state}) {
   const reasons = [];
   const {symbol, confidence} = p;
   if(asset) {
-    if(typeof asset.name !== 'string') {
-      reasons.push('asset name unknown (needed for the leveraged/inverse check)');
+    if(!hasAssetName(asset.name)) {
+      reasons.push('asset name unknown (needed for the leveraged/inverse and exclusion checks)');
     }
     if(typeof asset.fractionable !== 'boolean') {
       reasons.push('asset fractionable flag unknown');

@@ -146,14 +146,15 @@ test('resumeBuying removes state/drawdown-halt.json and resets the high-water ma
   assert.equal(fs.readdirSync(stateDir).length, 1, 'no temp files left behind');
 });
 
-const MUSK = ['TSLA', 'SPCX', 'TSLP', 'XSHP', 'XAIW'];
+const MUSK = ['TSLA', 'SPCX', 'TSLP', 'XSHP', 'XAIW', 'DXYZ'];
 const FUNDS = ('META METAM MTAW FBY FBYY METW PLTR PLTY PLTW PLYY PLIB TSLY TSLW TSYY TSII TSL TEST TLA TSIB YSPC XVMT '
   + 'XVPT XVSP XVTS MEA MEIB PLA').split(' ');
-const DEFENSE = ('LMT NOC RTX GD LHX HII BA LDOS KTOS AVAV CACI SAIC BAH TXT CW MRCY DRS PSN AMTM VVX KRMN VOYG BWXT OSK '
-  + 'RCAT UMAC ONDS DCO MOG.A ESLT NPK BBAI DFNS TDG HEI GE HON HWM RKLB AIR ATRO FITE ITA PPA XAR SHLD MISL EUAD IDEF '
-  + 'GCAD WAR JEDI NATO KDEF WDEF ARMY SHLA FOWF ARKX WEPN WDAF WDGF XDEF DUTY AMMO').split(' ');
-const NAMES = ['Tesla', 'TSLA', 'SpaceX', 'Space Exploration', 'SPCX', 'Meta Platforms', 'META', 'Palantir', 'PLTR',
-  'defense', 'defence', 'military', 'missile', 'missiles', 'munitions', 'armament', 'warfare', 'drone', 'drones'];
+const DEFENSE = ('LMT NOC RTX GD LHX HII BA LDOS KTOS AVAV CACI SAIC BAH CW MRCY DRS AMTM VVX KRMN VOYG BWXT RCAT UMAC '
+  + 'ONDS DCO MOG.A ESLT NPK BBAI DFNS FITE ITA PPA XAR SHLD MISL EUAD IDEF GCAD WAR JEDI NATO KDEF WDEF ARMY SHLA FOWF '
+  + 'ARKX WEPN WDAF WDGF XDEF DUTY AMMO AIRO').split(' ');
+const NAMES = ['Tesla', 'TSLA', 'SpaceX', 'Space X', 'Space Exploration', 'SPCX', 'Meta Platforms', 'META', 'Palantir',
+  'PLTR', 'defense', 'defence', 'military', 'missile', 'missiles', 'munition', 'munitions', 'armament', 'armaments',
+  'weapon', 'weapons', 'warfare', 'drone', 'drones'];
 
 test('every preset and the shipped risk-limits.json carry the three exclusion lists; shipped equals standard', () => {
   const shippedPath = path.join(__dirname, '..', 'risk-limits.json');

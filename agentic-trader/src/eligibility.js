@@ -35,19 +35,38 @@ function isLeveragedOrInverse(symbol, assetName) {
 const matcherCache = new WeakMap();
 
 /**
- * @description Case-insensitive whole-word/phrase matcher for one denied term. Regex metacharacters are literal, any
- *   run of whitespace matches a space, and the neighbours must not be letters or digits ("Defensive" is not "defense").
+ * @description Case-insensitive whole-word/phrase matcher for one denied term. Regex metacharacters are literal, a
+ *   space or hyphen in the term matches any run of whitespace and dashes, and the neighbours must not be letters or
+ *   digits ("Defensive" is not "defense").
  * @param {string} term Denied term.
  * @returns {RegExp} matcher (stateless: no g or y flag)
  */
 function termMatcher(term) {
-  const body = term.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&').replace(/\s+/g, '\\s+');
+  const body = term.replace(/[\\^$.*+?()[\]{}|/]/g, '\\$&').replace(/[\s-]+/g, '[\\s\\p{Pd}]+');
   return new RegExp(`(?<![\\p{L}\\p{N}])${body}(?![\\p{L}\\p{N}])`, 'iu');
 }
 
 /**
- * @description Denied terms that appear in an asset name. A missing or non-string name matches nothing (the risk gate
- *   separately rejects buys with an unknown name).
+ * @description An asset name in matching form: NFKC-normalized, invisible format characters (soft hyphen, zero-width
+ *   space...) removed. Empty for a non-string.
+ * @param {*} assetName Asset name.
+ * @returns {string} normalized name
+ */
+function normalizeName(assetName) {
+  return typeof assetName === 'string' ? assetName.normalize('NFKC').replace(/\p{Cf}/gu, '') : '';
+}
+
+/**
+ * @description True when the asset name is known: a string with at least one letter or digit. Without one the
+ *   name-based exclusions can't be checked, so buys need it.
+ * @param {*} assetName Asset name.
+ * @returns {boolean} whether the name is known
+ */
+const hasAssetName = assetName => /[\p{L}\p{N}]/u.test(normalizeName(assetName));
+
+/**
+ * @description Denied terms that appear in an asset name. A missing or non-string name matches nothing
+ *   (eligibilityReasons and the risk gate reject an unknown name).
  * @param {*} assetName Asset name.
  * @param {string[]} terms limits.nameDenylist.
  * @returns {string[]} matching terms
@@ -60,18 +79,42 @@ function deniedNameTerms(assetName, terms) {
       matcherCache.set(terms, matchers);
     }
   }
-  return typeof assetName === 'string' ? matchers.filter(m => m.re.test(assetName)).map(m => m.term) : [];
+  const name = normalizeName(assetName);
+  return matchers.filter(m => m.re.test(name)).map(m => m.term);
 }
 
 /**
- * @description The owner's exclusions only: why a symbol or asset name is denied (empty means not denied).
+ * @description The symbol without its share-class suffix ("MOG.A" -> "MOG").
+ * @param {string} symbol Symbol.
+ * @returns {string} base symbol
+ */
+const baseSymbol = symbol => String(symbol).split('.')[0];
+
+/**
+ * @description Why a symbol is denied by symbolDenylist: listed itself, or a share class of a listed company (same base
+ *   before the dot; plain symbols are never prefix-matched).
+ * @param {string} symbol Symbol.
+ * @param {string[]} denylist limits.symbolDenylist.
+ * @returns {string[]} reasons (at most one)
+ */
+function deniedSymbolReasons(symbol, denylist) {
+  if(denylist.includes(symbol)) {
+    return ['symbol is on the denylist'];
+  }
+  const sibling = denylist.find(d => baseSymbol(d) === baseSymbol(symbol));
+  return sibling ? [`symbol is on the denylist (share class of ${sibling})`] : [];
+}
+
+/**
+ * @description The owner's exclusions only: why a symbol or asset name is denied (empty means not denied). The one
+ *   place these lists are checked.
  * @param {{symbol: string, name: *}} security Symbol and asset name (name may be unknown).
  * @param {Object} limits Frozen limits.
  * @returns {string[]} reasons
  */
 function deniedReasons({symbol, name}, limits) {
-  const reasons = limits.symbolDenylist.includes(symbol) ? ['symbol is on the denylist'] : [];
-  return reasons.concat(deniedNameTerms(name, limits.nameDenylist).map(t => `name matches denied term "${t}"`));
+  return deniedSymbolReasons(symbol, limits.symbolDenylist)
+    .concat(deniedNameTerms(name, limits.nameDenylist).map(t => `name matches denied term "${t}"`));
 }
 
 /**
@@ -113,6 +156,9 @@ function eligibilityReasons({symbol, asset, price, avgDollarVolume20d}, limits) 
   } else if(avgDollarVolume20d < limits.minAvgDollarVolumeUsd) {
     reasons.push(`average dollar volume ${avgDollarVolume20d} below minimum ${limits.minAvgDollarVolumeUsd}`);
   }
+  if(!hasAssetName(a.name)) {
+    reasons.push('asset name unknown');
+  }
   reasons.push(...deniedReasons({symbol, name: a.name}, limits));
   if(isLeveragedOrInverse(symbol, a.name)) {
     reasons.push('leveraged or inverse product');
@@ -120,4 +166,12 @@ function eligibilityReasons({symbol, asset, price, avgDollarVolume20d}, limits) 
   return reasons;
 }
 
-module.exports = {eligibilityReasons, isDenied, isLeveragedOrInverse, ALLOWED_EXCHANGES, LEVERAGED_DENYLIST};
+module.exports = {
+  eligibilityReasons,
+  deniedReasons,
+  isDenied,
+  hasAssetName,
+  isLeveragedOrInverse,
+  ALLOWED_EXCHANGES,
+  LEVERAGED_DENYLIST,
+};

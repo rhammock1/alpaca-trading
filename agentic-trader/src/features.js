@@ -44,17 +44,22 @@ function cleanBars(bars) {
 const NEW_LISTING_MIN_BARS = 3;
 
 /**
- * @description Average dollar volume of a new listing with fewer than 20 bars: the mean close x volume of all its bars,
- *   or null (unknown) with fewer than 3 bars or any value that is not a finite, non-negative number.
+ * @description Average dollar volume of a new listing with fewer than 20 bars: the mean close x volume of its bars with a
+ *   positive close and volume (others are not counted), or null (unknown) with fewer than 3 such bars or any value that
+ *   is not a finite, non-negative number.
  * @param {Object[]} bars Clean bars, fewer than 20.
  * @returns {number|null} average dollar volume
  */
 function newListingDollarVolume(bars) {
   const ok = x => typeof x === 'number' && Number.isFinite(x) && x >= 0;
-  if(bars.length < NEW_LISTING_MIN_BARS || !bars.every(b => ok(b.c) && ok(b.v))) {
+  if(!bars.every(b => ok(b.c) && ok(b.v))) {
     return null;
   }
-  const avg = mean(bars.map(b => b.c * b.v));
+  const traded = bars.filter(b => b.c > 0 && b.v > 0);
+  if(traded.length < NEW_LISTING_MIN_BARS) {
+    return null;
+  }
+  const avg = mean(traded.map(b => b.c * b.v));
   return Number.isFinite(avg) ? avg : null;
 }
 

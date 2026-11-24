@@ -462,6 +462,7 @@ async function maybeCheckIn(run, plan, triggers, snapshot, news, edgarNew) {
     limits,
     today,
     heldSymbols: held,
+    assetNames: new Map(Object.entries(snapshot.assets || {}).map(([s, a]) => [s, a && a.name])),
     reviewId,
     origin: 'checkin',
     now: now().toISOString(),

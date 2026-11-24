@@ -1006,3 +1006,44 @@ test('check-ins never show Claude a denied symbol or name unless it is held', as
   assert.equal(engine2.calls.length, 1);
   assert.deepEqual([...engine2.calls[0].symbols].sort(), ['NEWD', 'TSLA']);
 });
+
+test('a check-in cannot add to a held excluded symbol or name, but can still exit it', async () => {
+  const positions = [position('TSLA', 0.1, 300, 250), position('NEWD', 1, 50, 40)];
+  const assets = {NEWD: {name: 'T3 Defense Inc. Common Stock'}, TSLA: {name: 'Plain Name Inc'}};
+  const run = async (action) => {
+    const engine = {
+      kind: 'x',
+      checkIn: async ctx => ({
+        output: {
+          market_view: 'm',
+          actions: ['TSLA', 'NEWD'].map(symbol => ({
+            symbol,
+            action,
+            target_usd: action === 'add' ? 100 : null,
+            entry: action === 'add' ? {limit_price_max: 260, valid_until: addDays(TODAY, 3)} : null,
+            exit_plan: action === 'add' ? {stop_price: 200, target_price: 400, review_by: addDays(TODAY, 10)} : null,
+            thesis: 't',
+            confidence: 0.9,
+            sources: [{type: 'id', value: ctx.sourceIds[0]}],
+          })),
+          research_next: [],
+          notes_for_next_review: '',
+        },
+        retrievedUrls: [],
+        meta: {},
+      }),
+    };
+    const {dirs, deps} = setup({broker: new TestBroker({positions, prices: {TSLA: 250, NEWD: 40}, assets}), engine});
+    writePlan(dirs.stateDir, []);
+    await runMonitor({dirs, deps});
+    return events(dirs.logDir);
+  };
+  const add = await run('add');
+  assert.equal(add.filter(e => e.event === 'plan_accepted').length, 0);
+  const reasons = add.filter(e => e.event === 'plan_rejected').map(e => e.reasons.join('; '));
+  assert.equal(reasons.length, 2);
+  assert.match(reasons[0], /excluded by the owner: symbol is on the denylist/);
+  assert.match(reasons[1], /excluded by the owner: name matches denied term "defense"/);
+  const exit = await run('exit');
+  assert.deepEqual(exit.filter(e => e.event === 'plan_accepted').map(e => e.entry.symbol), ['TSLA', 'NEWD']);
+});

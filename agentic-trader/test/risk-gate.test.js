@@ -811,3 +811,21 @@ test('buildSnapshot + gate: ANT is bought with 3+ bars, a non-listed new symbol 
     }
   }
 });
+
+test('a blank asset name fails closed for buys; a held symbol with one can still be sold', () => {
+  const positions = [{symbol: 'NEWD', qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '100'}];
+  for(const name of ['', '   ', ' ', '​']) {
+    const s = snapWith('NEWD', name, {positions});
+    rejectedWith(runSnap([buy({symbol: 'NEWD', qty: 1, limit_price: 100})], s), /asset name unknown \(needed/);
+    approvedAll(runSnap([sell({symbol: 'NEWD', limit_price: 100})], s));
+  }
+});
+
+test('share classes of denied symbols: buys rejected, held sells approved', () => {
+  for(const symbol of ['MOG.B', 'GD.A']) {
+    const positions = [{symbol, qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '100'}];
+    const s = snapWith(symbol, 'Plain Name Inc', {positions});
+    rejectedWith(runSnap([buy({symbol, qty: 1, limit_price: 100})], s), /denylist/);
+    approvedAll(runSnap([sell({symbol, limit_price: 100})], s));
+  }
+});
