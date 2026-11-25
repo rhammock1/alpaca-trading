@@ -155,7 +155,7 @@ test('the JSON says the same', async (t) => {
   assert.equal(j.claude.todayUsd, 0.4);
   assert.deepEqual([j.sessions.calls, j.sessions.buysAccepted, j.sessions.buysRejected], [2, 4, 1]);
   assert.equal(j.accountCheck, 'ok');
-  assert.equal(j.closeRecorded, true);
+  assert.equal(j.sessionEnded, true);
   const all = JSON.stringify(j);
   assert.doesNotMatch(all, /NaN|undefined/);
 });
@@ -306,6 +306,7 @@ test('a ledger that cannot be read: the report says so, gives no figures, record
     assert.doesNotMatch(md, /win rate|Everything adds up|NaN|undefined/);
     assert.match(section(md, 'Both sleeves'), /Day: unknown/);
     assert.match(section(md, 'Account check'), /not made/);
+    assert.equal(d.json(MON).accountCheck, 'incomplete');
     assert.match(section(md, 'Claude cost'), /realized unknown/);
     assert.match(section(md, 'Planning sessions'), /Claude calls: 2 of 5/, 'what is known is there');
     assert.equal(d.close(), null);
@@ -316,6 +317,202 @@ test('a ledger that cannot be read: the report says so, gives no figures, record
     assert.ok(messages(d).some(m => /no close was recorded/.test(m)));
     /* eslint-enable no-await-in-loop */
   }
+});
+
+/**
+ * @description A Monday whose sells at 15:31 have filled at Alpaca, their fills not published yet.
+ * @param {Object} t Test context.
+ * @returns {Promise<Object>} see dayAt
+ */
+async function lagging(t) {
+  const d = dayAt(t);
+  await d.runAt(MON, '09:40');
+  const stays = buyOf(d.ex, 'XOM', {horizon: 'two_day'});
+  await d.sessionAt(MON, '09:46', [...['NVDA', 'MSFT', 'JPM'].map(s => buyOf(d.ex, s)), stays]);
+  await d.runAt(MON, '09:50');
+  d.ex.frozen = new Set(['NVDA', 'MSFT', 'JPM']);
+  await d.runAt(MON, '15:31');
+  assert.equal(d.open().length, 3);
+  d.open().forEach(o => d.ex.fill(o, {price: Number(o.limit_price), hidden: true}));
+  d.notes.length = 0;
+  return d;
+}
+
+test('fills that are not in the ledger yet: no figure is stated as a fact, and no sold holding as held and overdue', async (t) => {
+  const d = await lagging(t);
+  const {md} = await d.reportAt(MON, '16:30');
+  const positions = section(md, 'Positions');
+  for(const s of ['NVDA', 'MSFT', 'JPM']) {
+    assert.match(positions, new RegExp(`- ${s}: [\\d.]+ sh in the books, its latest fills are not in the ledger yet`));
+  }
+  assert.doesNotMatch(md, /OVERDUE|Everything adds up|win rate|NaN|undefined/);
+  assert.match(positions, /XOM: .*two_day, sell from Nov 25/, 'the others are as ever');
+  const caveat = /As of the last sync; fills of JPM, MSFT, NVDA are missing/;
+  assert.match(section(md, 'Trades today'), caveat);
+  assert.match(section(md, 'P&L by exit reason'), caveat);
+  const cost = section(md, 'Claude cost');
+  assert.match(cost, /Today: Claude \$0\.20, realized unknown\n/);
+  assert.match(cost, /November: .*realized unknown\n/);
+  assert.match(cost, /All trades so far: unknown/);
+  assert.match(section(md, 'Account check'), /fills of JPM, MSFT, NVDA are missing/);
+  const [{message}] = d.phone();
+  assert.match(message, /^Day trader: sleeve unknown \(.*\), day unknown, trades unknown, positions unknown, Claude/);
+  const j = d.json(MON);
+  const {complete, accountCheck, trades, realizedUsd, pnlByExitReason, openPositions, bought} = j;
+  assert.deepEqual([complete, accountCheck], [false, 'incomplete']);
+  assert.deepEqual([trades, realizedUsd, pnlByExitReason, openPositions, bought], [null, null, null, null, null]);
+  assert.match(j.incomplete, /fills of JPM, MSFT, NVDA are missing/);
+  assert.equal(d.close(), null);
+  // Once they are published it is whole, and the close is recorded.
+  d.ex.hidden.clear();
+  const whole = await d.reportAt(MON, '16:50');
+  assert.match(section(whole.md, 'Trades today'), /Sold out: 3/);
+  const after = d.json(MON);
+  assert.deepEqual([after.complete, after.incomplete, after.accountCheck, d.close().date], [true, null, 'ok', MON]);
+});
+
+test('a bought symbol whose fills are not in the ledger is named, though the books do not hold it', async (t) => {
+  const d = dayAt(t);
+  await d.runAt(MON, '09:40');
+  d.ex.frozen = new Set(['NVDA']);
+  await d.sessionAt(MON, '09:46', [buyOf(d.ex, 'NVDA')]);
+  d.open().forEach(o => d.ex.fill(o, {hidden: true}));
+  const {md} = await d.reportAt(MON, '12:00');
+  assert.match(section(md, 'Positions'), /- NVDA: its latest fills are not in the ledger yet/);
+  assert.equal(d.json(MON).complete, false);
+});
+
+test('fills of unknown symbols are missing: everything is flagged', async (t) => {
+  const d = await lagging(t);
+  d.ex.state.orders.filter(o => o.symbol === 'NVDA' && o.side === 'sell').forEach(o => Object.assign(o, {symbol: null}));
+  fs.rmSync(path.join(d.dirs.stateDir, 'order-agent.json'));
+  const {md} = await d.reportAt(MON, '16:30');
+  assert.doesNotMatch(md, /OVERDUE|Everything adds up|win rate/);
+  assert.match(section(md, 'Trades today'), /As of the last sync; fills of an unknown symbol are missing/);
+  assert.match(section(md, 'Positions'), /XOM: [\d.]+ sh in the books, its latest fills are not in the ledger yet/);
+  assert.equal(d.json(MON).complete, false);
+});
+
+test('the sync failed: what the old ledger says is said to be that', async (t) => {
+  const d = await monday(t);
+  d.ex.fault = (name) => {
+    if(name === 'getFillActivitiesSince') {
+      throw new BrokerError('down', 503, null);
+    }
+  };
+  const {md} = await d.reportAt(MON, '16:30');
+  const caveat = /As of the last sync; newer fills are missing \(fills could not be attributed/;
+  assert.match(section(md, 'Trades today'), caveat);
+  assert.match(section(md, 'P&L by exit reason'), caveat);
+  assert.doesNotMatch(md, /win rate|Everything adds up/);
+  assert.match(section(md, 'Claude cost'), /Today: Claude \$0\.40, realized unknown\n/);
+  assert.match(d.phone()[0].message, /trades unknown, positions unknown/);
+  const j = d.json(MON);
+  assert.deepEqual([j.complete, j.trades, j.realizedUsd, j.accountCheck, j.bought], [false, null, null, 'incomplete', null]);
+  assert.equal(d.close(), null);
+});
+
+test('M-3: the close is on record only once the report is; a report that cannot be written records none', async (t) => {
+  const d = await monday(t);
+  const blocker = path.join(d.dirs.reportDir, `${MON}.json`);
+  fs.mkdirSync(blocker, {recursive: true});
+  await assert.rejects(d.reportAt(MON, '16:20', {scheduled: true, attempt: 1}));
+  assert.equal(d.close(), null, 'the schedule tries again');
+  fs.rmdirSync(blocker);
+  d.notes.length = 0;
+  // What fails after the close does not make it one that was not recorded.
+  d.deps.notify = (message, o) => {
+    if(o.thread === 'report') {
+      throw new Error('no phone');
+    }
+    d.notes.push({message, ...o});
+  };
+  await assert.rejects(d.reportAt(MON, '17:50', {scheduled: true, attempt: 4}));
+  assert.equal(d.close().date, MON);
+  assert.deepEqual(messages(d).filter(m => /no close was recorded/.test(m)), []);
+  assert.equal(fs.existsSync(path.join(d.dirs.reportDir, `${MON}.md`)), true);
+});
+
+test('M-6: a cost that is only partly known is "at least" that, everywhere', async (t) => {
+  for(const [name, text] of [['day-sessions.json', '{'], ['day-rehearsals.json', '{']]) {
+    /* eslint-disable no-await-in-loop */
+    const d = await monday(t);
+    fs.writeFileSync(path.join(d.dirs.stateDir, name), text);
+    const {md} = await d.reportAt(MON, '16:30');
+    assert.match(section(md, 'Claude cost'), /Today: Claude at least \$0\.40, realized \+\$\d\.\d\d, after Claude at most /, name);
+    assert.match(d.phone()[0].message, /Claude at least \$0\.40 today/);
+    assert.deepEqual([d.json(MON).claude.todayUsd, d.json(MON).claude.todayIsLeast], [0.4, true]);
+    /* eslint-enable no-await-in-loop */
+  }
+  const open = await monday(t);
+  const marks = open.state('day-sessions.json');
+  marks.sessions['12:15'] = {startedAt: new Date(et(MON, '12:15')).toISOString()};
+  fs.writeFileSync(path.join(open.dirs.stateDir, 'day-sessions.json'), JSON.stringify(marks));
+  assert.match((await open.reportAt(MON, '16:30')).md, /Today: Claude at least \$0\.40/, 'a call without an answer cost something');
+});
+
+test('M-7: dust is labelled, has no deadline and is not counted as open', async (t) => {
+  const d = await monday(t);
+  const held = readLedger(d.dirs.stateDir).find(l => l.symbol === 'XOM').qty;
+  const line = {v: 1, type: 'adjustment', id: 'adj-1', agent: 'day', symbol: 'XOM', side: 'sell', price: '98'};
+  const time = new Date(et(MON, '15:40')).toISOString();
+  const qty = (Number(held) - 0.005).toFixed(4);
+  appendFill(d.dirs.stateDir, {...line, qty, time, reason: 'sold by hand'});
+  d.ex.extra.XOM = -Number(qty);
+  const {md} = await d.reportAt(MON, '16:30');
+  assert.match(section(md, 'Positions'), /- XOM: [\d.]+ sh, worth \$0\.\d\d: dust, less than Alpaca's smallest order\. It stays/);
+  assert.doesNotMatch(section(md, 'Positions'), /sell from/);
+  assert.match(d.phone()[0].message, /, 0 open, /);
+  assert.deepEqual([d.json(MON).openPositions, d.json(MON).dust], [0, 1]);
+});
+
+test('M-7: a holding whose price has collapsed is not called dust: that may be a split', async (t) => {
+  const d = await monday(t);
+  d.ex.state.prices.XOM = 1;
+  const {md} = await d.reportAt(MON, '16:30');
+  assert.match(section(md, 'Positions'), /XOM: .*price \$1\.00.*sell from Nov 25/);
+  assert.equal(d.json(MON).openPositions, 1);
+});
+
+test('M-8: what a report that is muted finds is journaled, and not left for the phone', async (t) => {
+  const d = await monday(t);
+  d.ex.extra.XOM = -0.1;
+  await d.reportAt(MON, '16:30', {notify: false});
+  assert.deepEqual(readPending(d.dirs.stateDir), []);
+  assert.ok(d.events('alert_dry_run').length > 0);
+});
+
+test('M-8: --no-notify on a report that fails leaves nothing pending', async (t) => {
+  const fails = [
+    (d) => {
+      d.ex.fault = (name) => {
+        if(name === 'getSnapshots') {
+          throw new BrokerError('down', 503, null);
+        }
+      };
+    },
+    (d) => {
+      d.deps.limits = {limits: {}, sha256: 'x'};
+    },
+    (d) => {
+      d.deps.broker = undefined;
+      d.deps.alpacaCredentials = null;
+    },
+  ];
+  for(const fail of fails) {
+    // eslint-disable-next-line no-await-in-loop
+    const d = await monday(t);
+    fail(d);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(d.reportAt(MON, '17:50', {notify: false, scheduled: true, attempt: 4}));
+    assert.deepEqual(readPending(d.dirs.stateDir), []);
+    assert.equal(d.events('report_error').length, 1);
+  }
+  const loud = await monday(t);
+  loud.notes.length = 0;
+  fails[2](loud);
+  await assert.rejects(loud.reportAt(MON, '16:30'), /credentials not found/);
+  assert.equal(messages(loud).length, 1, messages(loud).join());
 });
 
 test('an order-plan that is damaged or cannot be read: the holdings are there, their exits as the executor takes them', async (t) => {
@@ -381,7 +578,7 @@ test('spend, marks, config, plan or journal that cannot be read: said, not guess
   assert.match(section(md, 'Claude cost'), /November: Claude unknown \(usage file unreadable\)/);
   assert.match(section(md, 'Planning sessions'), /session marks unreadable/);
   assert.match(section(md, 'Planning sessions'), /Buys: 4 accepted, 1 rejected/);
-  assert.match(d.phone()[0].message, /Claude \$0\.40 today \(month unknown\)$/);
+  assert.match(d.phone()[0].message, /Claude at least \$0\.40 today \(month unknown\)$/);
 });
 
 test('what became of each planning session is said as it was', async (t) => {

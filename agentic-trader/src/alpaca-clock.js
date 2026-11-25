@@ -6,9 +6,10 @@
  * A snapshot says when Alpaca's clock was asked, when its answer arrived, and what it said. The difference is known only
  * within the time the answer took, so the smallest that fits is taken: a slow answer is not a clock that is off.
  *
- * There are these two clocks and no third: no trade ever moves the time. Trades only say when Alpaca's answer is old: one that is
- * more than 5 s in the future of that answer and not of the Mac's clock. Then the Mac's is used for the run, and that is said. A
- * trade in the future of both says nothing, and the gate refuses its price, and only that.
+ * There are these two clocks and no third: no trade ever moves the time. Trades only say when Alpaca's answer is old: those of two
+ * symbols (or of the only one there is) that are more than 5 s in the future of that answer and not of the Mac's clock. Then the
+ * Mac's is used for the run, and that is said. A trade in the future of both says nothing, and the gate refuses its price, and
+ * only that.
  *
  * A run has one offset (run.time), taken from its snapshot (adoptTime); the prices of its second look may still show that Alpaca's
  * answer is old (inTimeOf).
@@ -55,30 +56,33 @@ function atAlpacaTime(snapshot, offsetMs) {
 }
 
 /**
- * @description The newest trade that is in the future of a clock of Alpaca's but not of the Mac's.
+ * @description The trades that are in the future of a clock of Alpaca's but not of the Mac's, if they show that clock to be old: one
+ *   of several symbols may be a bad stamp.
  * @param {*} quotes Snapshot's quotes.
  * @param {number} saidMs How far that clock is ahead of the Mac's.
  * @param {number} nowMs The Mac's clock.
- * @returns {string|null} its time; null: none contradicts Alpaca's clock
+ * @returns {{symbols: number, newestTrade: string}|null} how many, and the newest's time; null: they do not show that
  */
 function contradiction(quotes, saidMs, nowMs) {
-  const times = Object.values(quotes || {}).map(q => Date.parse(q && q.timestamp));
+  const all = Object.values(quotes || {});
+  const times = all.map(q => Date.parse(q && q.timestamp));
   const found = times.filter(ms => ms > nowMs + saidMs + TOLERANCE_MS && ms <= nowMs + TOLERANCE_MS);
-  return found.length ? new Date(Math.max(...found)).toISOString() : null;
+  const isEnough = found.length >= 2 || (all.length === 1 && found.length === 1);
+  return isEnough ? {symbols: found.length, newestTrade: new Date(Math.max(...found)).toISOString()} : null;
 }
 
 /**
  * @description What time it is.
  * @param {Object} snapshot Snapshot.
  * @param {number} nowMs The Mac's clock, once the snapshot is there.
- * @returns {{offsetMs: number, saidMs: number, newestTrade: (string|null), isContradicted: boolean}} offsetMs: to be added to the
- *   Mac's clock; saidMs: what Alpaca's clock said it is; isContradicted: newestTrade shows that answer to be old
+ * @returns {{offsetMs: number, saidMs: number, trades: (Object|null), isContradicted: boolean}} offsetMs: to be added to the
+ *   Mac's clock; saidMs: what Alpaca's clock said it is; isContradicted: trades (see contradiction) show that answer to be old
  */
 function timeOf(snapshot, nowMs) {
   const saidMs = saidOffsetMs(snapshot);
-  const newestTrade = contradiction(snapshot.quotes, saidMs, nowMs);
-  const isContradicted = newestTrade !== null;
-  return {offsetMs: isContradicted ? 0 : saidMs, saidMs, newestTrade, isContradicted};
+  const trades = contradiction(snapshot.quotes, saidMs, nowMs);
+  const isContradicted = trades !== null;
+  return {offsetMs: isContradicted ? 0 : saidMs, saidMs, trades, isContradicted};
 }
 
 /**
@@ -86,7 +90,7 @@ function timeOf(snapshot, nowMs) {
  * @param {Object} run Run state {journal, stateDir, isDry, notify, today}.
  * @param {Object} time From timeOf.
  */
-function noteTime(run, {offsetMs, saidMs, newestTrade, isContradicted}) {
+function noteTime(run, {offsetMs, saidMs, trades, isContradicted}) {
   const {journal} = run;
   const seconds = ms => Math.round(Math.abs(ms) / 1000);
   const high = {thread: 'ops', priority: 'high'};
@@ -94,13 +98,15 @@ function noteTime(run, {offsetMs, saidMs, newestTrade, isContradicted}) {
     journal.write('clock_offset', {offsetMs, saidMs});
   }
   if(isContradicted) {
-    journal.write('alpaca_clock_contradicted', {saidMs, newestTrade});
-    const message = `Trader: Alpaca's clock answer looked old: ${seconds(saidMs)} s behind the Mac's, and trades are newer. `
-      + 'Exits go by the Mac\'s clock in such a run. There is nothing to set.';
+    journal.write('alpaca_clock_contradicted', {saidMs, ...trades});
+    const of = `${trades.symbols} symbol${trades.symbols === 1 ? '' : 's'}`;
+    const message = `Trader: Alpaca's clock answer looked old: it is ${seconds(saidMs)} s behind the Mac's, and trades of ${of} are newer `
+      + 'than it says. Exits go by the Mac\'s clock in such a run. If this repeats, check the Mac\'s time.';
     alertDaily(run, 'alpaca_clock_contradicted', message, high);
   } else if(Math.abs(offsetMs) > TOLERANCE_MS) {
     const than = `${seconds(offsetMs)} s ${offsetMs > 0 ? 'behind' : 'ahead of'} Alpaca's`;
-    alertDaily(run, 'mac_clock_off', `Trader: the Mac's clock is ${than}. Exits go by Alpaca's. Set the Mac's time.`, high);
+    alertDaily(run, 'mac_clock_off', `Trader: the Mac's clock is ${than}. Exits go by Alpaca's, but none is sent `
+      + 'once the Mac\'s says that the session is over. Set the Mac\'s time.', high);
   }
 }
 
@@ -129,9 +135,9 @@ function adoptTime(run, snapshot) {
  */
 function inTimeOf(run, snapshot) {
   const {time} = run;
-  const newestTrade = time.isMac ? null : contradiction(snapshot.quotes, time.offsetMs, Date.now());
-  if(newestTrade !== null) {
-    noteTime(run, {offsetMs: 0, saidMs: time.offsetMs, newestTrade, isContradicted: true});
+  const trades = time.isMac ? null : contradiction(snapshot.quotes, time.offsetMs, Date.now());
+  if(trades !== null) {
+    noteTime(run, {offsetMs: 0, saidMs: time.offsetMs, trades, isContradicted: true});
     Object.assign(time, {offsetMs: 0, isMac: true});
   }
   return atAlpacaTime(snapshot, time.offsetMs);

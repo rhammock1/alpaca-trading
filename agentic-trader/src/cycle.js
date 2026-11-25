@@ -551,21 +551,23 @@ function isOrderRefusal(err) {
  * @description Why an order may not be sent any more: too little of the session is left (limits.noSellsMinutesBeforeClose,
  *   noNewBuysMinutesBeforeClose). The gate has checked that, but the orders and cancels before this one took their time. The
  *   time is Alpaca's clock as the snapshot read it plus what has passed here since its answer arrived (since the
- *   snapshot began, when that is not known), or this Mac's own when that is later. Unknown is too late.
+ *   snapshot began, when that is not known), or this Mac's own when that is later. The snapshot's own times may be Alpaca's
+ *   (clockOffsetMs, alpaca-clock.js). Unknown is too late.
  * @param {string} side Order side; anything but 'sell' is a buy.
- * @param {*} closing {snapshot (clock, clockReadAt, takenAt), limits}.
- * @param {number} nowMs Clock reading.
+ * @param {*} closing {snapshot (clock, clockReadAt, takenAt, clockOffsetMs), limits}.
+ * @param {number} nowMs This Mac's clock.
  * @returns {string|null} reason; null when it may be sent
  */
 function nearCloseReason(side, closing, nowMs) {
   const {snapshot, limits} = closing || {};
-  const {clock, clockReadAt, takenAt} = snapshot || {};
+  const {clock, clockReadAt, takenAt, clockOffsetMs = 0} = snapshot || {};
   const closeMs = Date.parse(clock && clock.next_close);
   if(!limits || !clock || clock.is_open !== true || Number.isNaN(closeMs)) {
     return 'market closed, or its close unknown';
   }
   const readMs = Date.parse(clockReadAt);
-  const alpacaMs = Date.parse(clock.timestamp) + (nowMs - (Number.isNaN(readMs) ? Date.parse(takenAt) : readMs));
+  const sinceMs = (Number.isNaN(readMs) ? Date.parse(takenAt) : readMs) - clockOffsetMs;
+  const alpacaMs = Date.parse(clock.timestamp) + (nowMs - sinceMs);
   const left = (closeMs - (alpacaMs > nowMs ? alpacaMs : nowMs)) / 60000;
   const least = side === 'sell' ? limits.noSellsMinutesBeforeClose : limits.noNewBuysMinutesBeforeClose;
   if(!(left > 0)) {

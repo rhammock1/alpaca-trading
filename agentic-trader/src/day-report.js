@@ -15,7 +15,7 @@ const path = require('path');
 const {activeKillSwitch, getAgent} = require('./agents');
 const {otherStateDirFor} = require('./account-session');
 const {createDayRun} = require('./day-run');
-const {defaultFacts} = require('./day-executor');
+const {MIN_HOLDING_USD, defaultFacts} = require('./day-executor');
 const {buildDayReport, reportJson} = require('./day-report-text');
 const {callsOf, dayConfig, readMarks, sellByOf, sessionsFor} = require('./day-session');
 const {loadDayCalendar} = require('./day-state');
@@ -44,6 +44,8 @@ const ALERT_EVENTS = new Set([...HALT_EVENTS, 'alert_given_up', 'alert_state_wri
   'day_session_spawn_failed', 'exit_facts_unusable', 'exit_not_replaced', 'exits_at_risk', 'exits_blocked_by_lock',
   'exits_failed', 'loss_alert_failed', 'order_plan_unreadable', 'order_plan_write_failed', 'resell_failed',
   'sells_left_for_next_run', 'skip_locked', 'tighten_failed']);
+// A price under this share of the cost may be a split or a bad tick, and says nothing about dust.
+const MIN_PRICE_OF_COST = 0.6;
 const DAY_EVENT_TYPES = new Set(['calendar_unreadable', 'dust', 'exit_blocked', 'exit_records_unread', 'exit_resting',
   'holding_overdue', 'no_exit_record', 'suspected_split_or_bad_tick']);
 
@@ -58,13 +60,25 @@ function numOrNull(v) {
 }
 
 /**
+ * @description Whether a position is worth less than Alpaca's smallest order, at a price that is no suspected split.
+ * @param {number|null} qty Quantity.
+ * @param {{price: (number|null), avg: (number|null)}} o Price now, and average cost.
+ * @returns {boolean} whether it is
+ */
+const isDust = (qty, {price, avg}) => qty !== null && price !== null && avg !== null && price > avg * MIN_PRICE_OF_COST
+  && qty * price < MIN_HOLDING_USD - 1e-9;
+
+/**
  * @description What is held, and when and where it is to be sold, as the executor has it.
  * @param {Object} o {own (readAccount's), calendar, limits, now (Date), today}.
- * @returns {Object[]} rows for the report
+ * @returns {Object[]} rows for the report; isLagging: its latest fills are not in the books (qty null: nor is it)
  */
 function positionRows({own, calendar, limits, now, today}) {
   const holdings = new Map(own.session.view.holdings().map(h => [h.symbol, h]));
-  return own.positions.map((pos) => {
+  const {lagging} = own;
+  const missing = (lagging || []).filter(s => !own.positions.some(p => p.symbol === s));
+  const unheld = missing.map(symbol => ({symbol, qty: null, price: null, plUsd: null, isLagging: true}));
+  const rows = own.positions.map((pos) => {
     const unknown = {symbol: pos.symbol, firstFillTime: null, stop: null, target: null, horizon: null};
     const h = holdings.get(pos.symbol) || unknown;
     const isRecorded = isHorizon(h.horizon);
@@ -89,8 +103,26 @@ function positionRows({own, calendar, limits, now, today}) {
       isAssumed: !coversDay(etDate(new Date(h.firstFillTime)), calendar),
       stop: facts.stop,
       target: facts.target,
+      isLagging: lagging === null || lagging.includes(pos.symbol),
+      isDust: isDust(qty, {price: numOrNull(pos.current_price), avg}),
     };
   });
+  return [...rows, ...unheld];
+}
+
+/**
+ * @description Why the books do not have all there is, if they do not.
+ * @param {{own: (Object|null), problem: (string|null)}} books From readBooks.
+ * @returns {string|null} reason
+ */
+function gapOf({own, problem}) {
+  if(problem !== null) {
+    return `newer fills are missing (${problem})`;
+  }
+  if(own.lagging === null) {
+    return 'fills of an unknown symbol are missing';
+  }
+  return own.lagging.length ? `fills of ${[...own.lagging].sort().join(', ')} are missing` : null;
 }
 
 /**
@@ -261,7 +293,9 @@ async function readBooks(run) {
   const {broker, journal, stateDir, logDir, limits, deps, deadlines, alerts, notify, agent} = run;
   const where = {broker, journal, stateDir, logDir, otherStateDir: deps.otherStateDir, limits, deadlines, agent};
   try {
-    const own = await readAccount({...where, alertCtx: run, alerts, notify, lockOpts: deps.accountLock});
+    // --no-notify: what is said once a day is only journaled, as by swing's.
+    const alertCtx = {...run, isDry: run.isSilent};
+    const own = await readAccount({...where, alertCtx, alerts, notify, lockOpts: deps.accountLock});
     return {own, problem: null, lines: own.session.view.ledgerLines()};
   } catch(err) {
     if(err.code !== 'SYNC_FAILED') {
@@ -280,17 +314,16 @@ async function readBooks(run) {
 /**
  * @description Everything the report says.
  * @param {Object} run Run state.
- * @param {Object} o {day, calendar, market}.
+ * @param {Object} o {day, calendar}.
  * @returns {Promise<Object>} facts
  */
-async function gatherFacts(run, {day, calendar, market}) {
+async function gatherFacts(run, {day, calendar}) {
   const {stateDir, logDir, journal, limits, deps, agent} = run;
   const config = dayConfig(run.config);
   const {own, problem, lines} = await readBooks(run);
   const {sleeve, sleeveState} = own ? sleeveFigures({stateDir, account: own})
     : {sleeve: {known: false, reasons: [problem], cashUsd: null, equityUsd: null}, sleeveState: null};
   const {pnlUsd: dayPnlUsd, reason: dayPnlReason} = sleeveDayPnl(stateDir, sleeve, day);
-  const closeRecorded = recordClose({market, sleeve, stateDir, day, journal});
   const now = new Date();
   const records = readJournal(day, logDir);
   const j = summariseJournal(records);
@@ -300,12 +333,15 @@ async function gatherFacts(run, {day, calendar, market}) {
   return {
     day,
     problem,
+    gap: gapOf({own, problem}),
     isToday: time => etDate(new Date(time)) === day,
     positions: own ? positionRows({own, calendar, limits, now, today: day}) : null,
     trades: tradeFacts(lines, day),
     sessions,
     claude: {
       todayUsd: j.llmCostUsd + sessions.rehearsals.costUsd,
+      // A call whose answer, or a count that cannot be read, may have cost more.
+      todayIsLeast: sessions.isUnread || sessions.unanswered > 0,
       monthUsd: spend.unreadable ? null : spend.totalUsd,
       capUsd: config.llm.monthlySpendCapUsd,
       unanswered: sessions.unanswered,
@@ -323,7 +359,6 @@ async function gatherFacts(run, {day, calendar, market}) {
     halts: haltLines(run, day),
     alerts: alertFacts(records),
     unsent: {alerts: readPending(stateDir).length, losses: readLosses(stateDir).pending.length},
-    closeRecorded,
     records,
     orders: {
       submitted: j.submitted.length,
@@ -352,13 +387,17 @@ async function reportBody(run, {day, reportDir, notify, scheduled, outcome}) {
     return {skipped: 'no_session', notified: null};
   }
   const calendar = await loadDayCalendar(run);
-  const facts = await gatherFacts(run, {day, calendar, market});
-  const {sleeve, closeRecorded, records, orders} = facts;
-  Object.assign(outcome, {isDone: true, closeRecorded, why: sleeve.known ? null : `the sleeve is unknown: ${sleeve.reasons[0]}`});
+  const facts = await gatherFacts(run, {day, calendar});
+  const {sleeve, records, orders} = facts;
   const {md, phone} = buildDayReport(facts);
   fs.mkdirSync(reportDir, {recursive: true});
   writeFileAtomic(path.join(reportDir, `${day}.md`), md);
-  writeFileAtomic(path.join(reportDir, `${day}.json`), `${JSON.stringify(reportJson(facts), null, 2)}\n`);
+  const json = reportJson(facts, {sessionEnded: outcome.isOver});
+  writeFileAtomic(path.join(reportDir, `${day}.json`), `${JSON.stringify(json, null, 2)}\n`);
+  // Only now: a close on record is what keeps the schedule from making the report again.
+  const closeRecorded = recordClose({market, sleeve, stateDir: run.stateDir, day, journal});
+  const why = sleeve.known ? null : `the sleeve is unknown: ${sleeve.reasons[0]}`;
+  Object.assign(outcome, {isDone: true, closeRecorded, why});
   let notified = null;
   if(notify && isPhoneDue(records, closeRecorded)) {
     notified = run.send(phone, {thread: 'report'});
@@ -389,24 +428,25 @@ async function runDayReport({notify = true, scheduled = false, attempt = 1, dirs
   const p = {job: 'daily report', idPrefix: 'dt', dryRun: false, offline: false, isQuiet: true, evenIfKilled: true};
   const {run, ended} = createDayRun({...p, dirs: {...dirs, stateDir, logDir, reportDir}, deps: {...deps, ...muted}});
   const {journal} = run;
+  run.isSilent = !notify;
   run.budget.begin(ALERTS_MS);
   const outcome = {isHoliday: false, isDone: false, closeRecorded: false, why: null, isOver: false};
   run.alerts.drain();
   try {
     if(ended) {
-      throw Object.assign(new Error('Alpaca paper credentials not found; cannot build report'), {isSaid: true});
+      throw new Error('Alpaca paper credentials not found; cannot build report');
     }
     return await reportBody(run, {day, reportDir, notify, scheduled, outcome});
   } catch(err) {
     const message = redactClip(err && err.message ? err.message : err, 150);
     journal.write('report_error', {error: message});
-    if(!err || !err.isSaid) {
+    if(notify) {
       notifyOnce(run, `alerts-${day}.json`, 'report_failed', `Trader: daily report failed: ${message}`, 'Trader', {thread: 'ops'});
     }
     throw err;
   } finally {
     if(scheduled) {
-      alertNoClose({ctx: run, outcome, attempt, now: deps.now ? deps.now() : new Date()});
+      alertNoClose({ctx: {...run, isDry: !notify}, outcome, attempt, now: deps.now ? deps.now() : new Date()});
     }
     run.losses.flush({isLast: outcome.isOver});
   }

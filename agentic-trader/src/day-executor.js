@@ -715,4 +715,4 @@ function dayIntents(args) {
   };
 }
 
-module.exports = {DUST, dayIntents, defaultFacts, exitFactsOf, exitLimit, isTooSmall, minutesToClose};
+module.exports = {DUST, MIN_HOLDING_USD, dayIntents, defaultFacts, exitFactsOf, exitLimit, isTooSmall, minutesToClose};

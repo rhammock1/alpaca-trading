@@ -352,13 +352,19 @@ test('prices, stops, buys and the last minutes go by Alpaca\'s time too', async 
   assert.deepEqual(e.sent()[1], ['NVDA', 'sell', 'stop'], '14 minutes old, 24 by the Mac');
 });
 
-test('a Mac clock that says the session is over does not end it', async (t) => {
-  const d = await holding(t, ['NVDA', 'MSFT']);
-  d.ex.skewMs = -20 * 60e3;
-  t.mock.timers.setTime(et(MON, '15:45') - d.ex.skewMs);
-  d.ex.step();
-  await d.run();
-  assert.equal(d.sent().length, 4, JSON.stringify(d.events('order_not_sent_near_close')));
+test('M-2: nothing is sent once the Mac\'s clock says the session is over, and that is said; until then exits go by Alpaca\'s', async (t) => {
+  for(const [time, isSent] of [['15:35', true], ['15:38', true], ['15:45', false]]) { // 15:55, 15:58 and 16:05 by the Mac
+    // eslint-disable-next-line no-await-in-loop
+    const d = await holding(t, ['NVDA', 'MSFT']);
+    d.ex.skewMs = -20 * 60e3;
+    t.mock.timers.setTime(et(MON, time) - d.ex.skewMs);
+    d.ex.step();
+    // eslint-disable-next-line no-await-in-loop
+    await d.run();
+    assert.equal(d.sent().length, isSent ? 4 : 2, time);
+    const failed = d.notes.filter(n => /exits failing: .*NVDA.*the market has closed/.test(n.message)).length;
+    assert.equal(failed, isSent ? 0 : 1, messages(d).join());
+  }
 });
 
 test('a slow answer about the time is not a clock that is off; a time that cannot be read changes nothing', async (t) => {

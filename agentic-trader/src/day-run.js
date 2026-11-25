@@ -297,6 +297,9 @@ function createDayRun({job, idPrefix, dryRun, offline, dirs, deps, isQuiet = fal
     return {run, ended: killed};
   }
   const broker = brokerFor(run);
+  if(!broker && evenIfKilled) {
+    return {run, ended: {...summary, halted: 'no alpaca credentials'}}; // its caller says so
+  }
   if(!broker) {
     return {run, ended: abortRun(run, 'Alpaca paper credentials not found', 'no alpaca credentials')};
   }

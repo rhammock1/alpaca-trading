@@ -548,6 +548,9 @@ ledger**, so they differ per sale from the average-cost P&L of the loss alerts; 
 A trade is one holding, from its first share to its last; the win rate counts what was sold out that day, "Realized" what was sold
 that day. Adjustments of the books are in no figure and are listed apart. What cannot be read (ledger, exit records, spend, marks,
 swing's files) is said to be unknown and the rest is reported; only Alpaca out of reach fails the report, and it is tried again.
+While fills are missing from the books (published late, or their sync failed) nothing that depends on them is stated: figures are
+unknown or "as of the last sync", the JSON has `complete: false`. Dust is labelled and is no open position. The close is recorded
+after the files are written.
 
 ### What it costs
 
@@ -584,8 +587,8 @@ up (`alert_given_up` in the journal and the report).
 | `the trading calendar could not be read` | No buys; holdings are sold by the earliest time they could be due. |
 | `price ... far below previous close (split or bad tick?)` | Its stop and target are suspended, its time exit is not. Look at it. |
 | `what is left of X ... It stays.` | Dust worth under $1.05 cannot be sold. X is not bought again. |
-| `the Mac's clock is N s behind/ahead` | Exits go by Alpaca's time all the same. Set the Mac's clock (buys need it within 5 s). |
-| `Alpaca's clock answer looked old` | Trades are newer than Alpaca's clock said; the Mac's is used in such a run. Nothing to set. |
+| `the Mac's clock is N s behind/ahead` | Exits go by Alpaca's time, but none is sent once the Mac's says that the session is over. Set the Mac's clock (buys need it within 5 s). |
+| `Alpaca's clock answer looked old` | Trades of two symbols (or of the only one) are newer than Alpaca's clock said; the Mac's is used in such a run. If it repeats, check the Mac's time. |
 | `daily report failed` | See the reason; the schedule tries again, 4 times in all. |
 
 ### Stopping it
@@ -622,10 +625,13 @@ The controller does 1-3 and the owner decides; nothing is loaded before 5.
 1. `npm run agent:test` (one known failure), the limits files and `sources.json` mode 444, `config.json` copied, directories made.
 2. `ledger check` for both agents: everything adds up. `check --agent day`.
 3. During market hours, against real data, with no orders: `npm run agent:day:dry` (account check balanced, no unexplained halts,
-   candidates sensible) and `day-session --dry-run` (the stub). Then `day-session --rehearse`: one real Claude call, its proposals
+   candidates sensible) and, within 20 minutes of a session's time, `day-session --dry-run` (the stub; it does nothing unless a
+   session is due). Then `day-session --rehearse`: one real Claude call, its proposals
    and its cost looked at.
 4. Owner, about 9:35 on a full trading day: `npm run agent:day` by hand. Expect `halted` absent, no intents, the sleeve started at
-   $1,000, and at 9:45 or after it a planning session started (`planning` in the summary; `logs/day-session.out.log`).
+   $1,000. **A second run after 9:45** starts the planning session (`planning` in its summary; `logs/day-session.out.log`). From the
+   moment anything is held nothing sells it but runs: **load the runner at once, or repeat `npm run agent:day` every 5 minutes
+   until it holds nothing**.
 5. Load the schedules (above) and watch: a run in `agents/day/logs/<date>.jsonl` every 5 minutes (`day_run_end` without `halted`),
    the first entries (`order_submitted`, `day-` in the dashboard), swing's monitor runs beside it without `skip_locked`.
 6. After 15:30: every `same_day` holding is sold by the close. Nothing of swing's moved (`ledger check`).

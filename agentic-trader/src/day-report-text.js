@@ -80,11 +80,18 @@ function positionLines({positions, problem}) {
   if(problem) {
     return [`- unknown: ${clip(problem, 200)}`];
   }
+  const late = 'its latest fills are not in the ledger yet';
   const rank = p => (p.plUsd === null ? Infinity : p.plUsd);
   const rows = [...positions].sort((a, b) => (rank(a) === rank(b) ? 0 : rank(a) - rank(b)));
   return rows.length ? rows.map((p) => {
+    if(p.isLagging) {
+      return `- ${p.symbol}: ${p.qty === null ? late : `${p.qty} sh in the books, ${late}`}`;
+    }
+    if(p.isDust) {
+      return `- ${p.symbol}: ${p.qty} sh, worth ${usd(p.qty * p.price)}: dust, less than Alpaca's smallest order. It stays`;
+    }
     const isPriced = p.price !== null;
-    const late = p.lateness ? ` (${p.lateness})` : '';
+    const due = p.lateness ? ` (${p.lateness})` : '';
     const assumed = p.isAssumed ? ' (at the earliest: the calendar could not be read)' : '';
     return `- ${[
       `${p.symbol}: ${p.qty} sh`,
@@ -92,7 +99,7 @@ function positionLines({positions, problem}) {
       isPriced ? `price ${usd(p.price)}` : 'price unknown',
       isPriced && p.plUsd !== null ? `unrealized ${signed(p.plUsd)}${share(p.plUsd, p.costUsd)}` : 'unrealized unknown',
       `${p.note ? `${p.note}: ` : ''}${p.horizon}`,
-      `sell from ${stamp(p.sellBy)}${late}${assumed}`,
+      `sell from ${stamp(p.sellBy)}${due}${assumed}`,
       p.stop === null ? 'no stop' : `stop ${toCents(p.stop)}`,
       p.target === null ? 'no target' : `target ${toCents(p.target)}`,
     ].join(', ')}`;
@@ -121,13 +128,30 @@ function tradeLine(trade, isToday) {
 }
 
 /**
+ * @description What a figure of books that lack fills is.
+ * @param {string} gap What is missing.
+ * @returns {string} line
+ */
+const caveat = gap => `- As of the last sync; ${clip(gap, 200)}`;
+
+/**
+ * @description The trades, if the books have all of them.
+ * @param {Object} f Facts.
+ * @returns {Object|null} trades
+ */
+const wholeTrades = ({trades, gap}) => (gap === null ? trades : null);
+
+/**
  * @description The trades of the day.
  * @param {Object} f Facts.
  * @returns {string[]} lines
  */
-function tradeLines({trades, isToday}) {
+function tradeLines({trades, gap, isToday}) {
   if(!trades) {
     return ['- unknown: the ledger could not be read'];
+  }
+  if(gap !== null) {
+    return [caveat(gap), `- By then: ${trades.bought.length} bought, ${trades.today.finished.length} sold out; the rest is unknown`];
   }
   const {bought, today, sold, adjustments, excess} = trades;
   const {finished, wins, losses, even, winRate, best, worst, avgHeldMs, realizedUsd} = today;
@@ -151,9 +175,9 @@ function tradeLines({trades, isToday}) {
  * @param {Object} f Facts.
  * @returns {string[]} lines
  */
-function reasonLines({trades}) {
-  if(!trades) {
-    return ['- unknown'];
+function reasonLines({trades, gap}) {
+  if(!trades || gap !== null) {
+    return trades ? [caveat(gap), '- unknown'] : ['- unknown'];
   }
   const {byReason} = trades.today;
   return byReason.length ? byReason.map(r => `- ${r.reason}: ${signed(r.pnlUsd)} (${count(r.trades, 'trade')})`) : ['- none'];
@@ -181,16 +205,20 @@ function sessionLines({sessions}) {
  * @param {Object} f Facts.
  * @returns {string[]} lines
  */
-function costLines({claude, trades, day}) {
-  const against = (cost, pnl) => {
-    const after = cost === null || pnl === null ? '' : `, after Claude ${signed(toCents(pnl) - cost)}`;
+function costLines({claude, day, ...f}) {
+  const trades = wholeTrades(f);
+  const least = claude.todayIsLeast;
+  const against = (cost, pnl, most = '') => {
+    const after = cost === null || pnl === null ? '' : `, after Claude ${most}${signed(toCents(pnl) - cost)}`;
     return `realized ${pnl === null ? 'unknown' : signed(pnl)}${after}`;
   };
   const month = claude.monthUsd === null ? 'unknown (usage file unreadable)' : `${usd(claude.monthUsd)} of $${claude.capUsd}`;
   const unanswered = claude.unanswered ? `- ${count(claude.unanswered, 'call')} without an answer: in the month's figure only` : null;
   return [
-    `- Today: Claude ${usd(claude.todayUsd)}, ${against(claude.todayUsd, trades ? trades.today.realizedUsd : null)}`,
+    `- Today: Claude ${least ? 'at least ' : ''}${usd(claude.todayUsd)}, `
+      + `${against(claude.todayUsd, trades ? trades.today.realizedUsd : null, least ? 'at most ' : '')}`,
     `- ${MONTHS[Number(day.slice(5, 7)) - 1]}: Claude ${month}, ${against(claude.monthUsd, trades ? trades.month.realizedUsd : null)}`,
+    ...trades ? [] : ['- All trades so far: unknown'],
     ...trades && trades.ever.finished.length ? [`- All trades so far: ${trades.ever.finished.length}, win rate `
       + `${Math.round(trades.ever.winRate * 100)}%, realized ${signed(trades.ever.realizedUsd)}`] : [],
     ...unanswered ? [unanswered] : [],
@@ -202,16 +230,16 @@ function costLines({claude, trades, day}) {
  * @param {Object} f Facts.
  * @returns {string[]} lines
  */
-function checkLines({check, problem}) {
+function checkLines({check, problem, gap}) {
   if(problem || !check) {
     return [`- not made: ${clip(problem || 'unknown', 200)}`];
   }
-  const {disputed, buyBlocks, buyHalts, lagging, hasOther} = check;
+  const {disputed, buyBlocks, buyHalts, hasOther} = check;
   const said = [
     ...Object.entries(disputed).map(([s, status]) => `- ${s}: ${status} (${DISPUTES.get(status) || 'cannot be compared: not bought'})`),
     ...Object.entries(buyBlocks).filter(([s]) => !(s in disputed)).map(([s, why]) => `- ${s} is not bought: ${clip(why, 140)}`),
     ...buyHalts.map(why => `- No buys: ${clip(why, 140)}`),
-    ...lagging === null ? ['- Fills of an unknown symbol are not in the ledger yet'] : [],
+    ...gap === null ? [] : [`- Incomplete: ${clip(gap, 200)}`],
   ];
   return [
     ...said.length ? said : ['- Everything adds up: the books and what Alpaca holds'],
@@ -259,15 +287,17 @@ function alertLines({alerts, unsent}) {
  * @param {Object} f Facts.
  * @returns {string} text, without the agent's name
  */
-function phoneLine({sleeve, dayPnlUsd, trades, positions, claude}) {
+function phoneLine({sleeve, dayPnlUsd, positions, claude, ...f}) {
+  const trades = wholeTrades(f);
+  const open = positions && f.gap === null ? positions.filter(p => !p.isDust).length : null;
   const cost = claude.monthUsd === null ? 'month unknown' : `${usd(claude.monthUsd)} of $${claude.capUsd} this month`;
   const sold = trades && trades.today.finished.length;
   return [
     sleeve.known ? `sleeve ${usd(sleeve.equityUsd)}` : `sleeve unknown (${clip(sleeve.reasons[0] || 'no reason given', 60)})`,
     `day ${signed(dayPnlUsd)}`,
     ...trades ? [`${trades.bought.length} bought`, `${sold} sold${sold ? ` (${trades.today.wins} won)` : ''}`] : ['trades unknown'],
-    positions ? `${positions.length} open` : 'positions unknown',
-    `Claude ${usd(claude.todayUsd)} today (${cost})`,
+    open === null ? 'positions unknown' : `${open} open`,
+    `Claude ${claude.todayIsLeast ? 'at least ' : ''}${usd(claude.todayUsd)} today (${cost})`,
   ].join(', ');
 }
 
@@ -302,22 +332,28 @@ const orNull = x => (typeof x === 'number' && Number.isFinite(x) ? toCents(x) : 
 /**
  * @description The report's figures, for programs.
  * @param {Object} f Facts.
- * @returns {Object} JSON
+ * @param {{sessionEnded: boolean}} o Whether the day's session is over.
+ * @returns {Object} JSON; what is not known, or only as of the last sync, is null
  */
-function reportJson(f) {
-  const {day, problem, sleeve, dayPnlUsd, positions, trades, claude, sessions, check, closeRecorded, orders} = f;
+function reportJson(f, {sessionEnded}) {
+  const {day, gap, sleeve, dayPnlUsd, claude, sessions, check, orders} = f;
+  const trades = wholeTrades(f);
+  const positions = gap === null ? f.positions : null;
   const brief = t => t && {symbol: t.symbol, pnlUsd: orNull(t.pnlUsd)};
   const isDisputed = check && Object.keys(check.disputed).length > 0;
-  const isWhole = check && !check.buyHalts.length && check.lagging !== null;
+  const isWhole = check && !check.buyHalts.length && gap === null;
   const verdict = isDisputed ? 'disputed' : (isWhole && 'ok') || 'incomplete';
   return {
     day,
     agent: 'day',
-    complete: problem === null,
+    complete: gap === null,
+    incomplete: gap && clip(gap, 200),
+    sessionEnded,
     sleeveEquityUsd: sleeve.known ? sleeve.equityUsd : null,
     dayPnlUsd: orNull(dayPnlUsd),
     realizedUsd: trades ? orNull(trades.today.realizedUsd) : null,
-    openPositions: positions ? positions.length : null,
+    openPositions: positions ? positions.filter(p => !p.isDust).length : null,
+    dust: positions ? positions.filter(p => p.isDust).length : null,
     bought: trades ? trades.bought.length : null,
     trades: trades && {
       soldOut: trades.today.finished.length,
@@ -332,9 +368,13 @@ function reportJson(f) {
     },
     pnlByExitReason: trades && Object.fromEntries(trades.today.byReason.map(r => [r.reason, orNull(r.pnlUsd)])),
     sessions: {calls: sessions.calls, buysAccepted: sessions.accepted, buysRejected: sessions.rejected},
-    claude: {todayUsd: orNull(claude.todayUsd), monthUsd: orNull(claude.monthUsd), capUsd: claude.capUsd},
-    accountCheck: check ? verdict : 'not made',
-    closeRecorded,
+    claude: {
+      todayUsd: orNull(claude.todayUsd),
+      todayIsLeast: claude.todayIsLeast,
+      monthUsd: orNull(claude.monthUsd),
+      capUsd: claude.capUsd,
+    },
+    accountCheck: verdict,
     submitted: orders.submitted,
     fills: orders.fills,
     rejected: orders.rejected,
