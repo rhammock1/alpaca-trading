@@ -31,8 +31,8 @@ cli.js monitor
   8. plan execution     state/plan.json -> intents: entries (price at or under limitPriceMax),
                         stop / target / review_by exits, trims
                         SELLS are gated and sent here, before Claude is asked; a stop or target first gets a
-                        second look at its price (back on the safe side of its trigger: not sold; no second
-                        price: sold on the first). With no check-in to make, buys go too, and the run
+                        second look at its price (back on the safe side of its trigger and more than 1% away:
+                        not sold; no second price: sold on the first). With no check-in to make, buys go too, and the run
                         ends (steps 12-14) without releasing the lock. A buy whose news could not be read waits
   9. triggers           code-only: -8% from entry, -5% on the day, new EDGAR 8-K/10-Q/10-K, earnings
                         within 2 trading days, review_by reached, entry price reached with fresh news

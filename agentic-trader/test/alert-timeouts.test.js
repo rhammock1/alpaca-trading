@@ -8,7 +8,7 @@ const path = require('path');
 const {spawnSync} = require('child_process');
 const {createAlertQueue} = require('../src/alert-queue');
 const {addPending, readPending, PENDING_FILE, MAX_FAILURES} = require('../src/pending-alerts');
-const {notifyOnce} = require('../src/notify');
+const {notifyOnce, NO_NOTIFY} = require('../src/notify');
 const {TODAY, tmp} = require('./account-run-helpers');
 
 const FILE = `alerts-${TODAY}.json`;
@@ -130,4 +130,41 @@ test('F: a drained alert gets 15 s; an urgent one (the process is being ended) k
   q.hold();
   q.flushUrgent({message: 'hung', opts: {}});
   assert.deepEqual(timeouts, [15000, 4000]);
+});
+
+test('at release, a durable alert whose id this run\'s drain already tried is not sent again', () => {
+  for(const [result, left] of [[TIMED_OUT, 1], [{sent: false, reason: 'x'}, 1], [{sent: true}, 0]]) {
+    const stateDir = tmp();
+    leftBehind(stateDir, 'loss:1');
+    const sent = [];
+    const q = createAlertQueue((m) => {
+      sent.push(m);
+      return result;
+    }, journalStub(), {stateDir});
+    q.drain();
+    q.hold();
+    q.notify('Loss: X again', {}, {id: 'loss:1', durable: true});
+    q.notify('Loss: Y', {}, {id: 'loss:2', durable: true});
+    q.release();
+    assert.deepEqual(sent, ['Loss: X', 'Loss: Y'], JSON.stringify(result));
+    assert.equal(readPending(stateDir).filter(p => p.id === 'loss:1').length, left);
+  }
+});
+
+test('at release, an alert a muted drain could not try is sent', () => {
+  const stateDir = tmp();
+  leftBehind(stateDir, 'loss:1');
+  let result = NO_NOTIFY;
+  const sent = [];
+  const q = createAlertQueue((m) => {
+    sent.push(m);
+    return result;
+  }, journalStub(), {stateDir});
+  q.drain();
+  result = {sent: true};
+  q.hold();
+  q.notify('Loss: X again', {}, {id: 'loss:1', durable: true});
+  q.release();
+  assert.deepEqual(sent, ['Loss: X', 'Loss: X again']);
+  assert.deepEqual(readPending(stateDir), []);
 });

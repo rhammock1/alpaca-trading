@@ -37,6 +37,8 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
   const canPersist = stateDir !== null && !isDry;
   let held = false;
   let queue = [];
+  // Ids this run's drain tried to send: a hung or failing phone is not tried twice for one alert in one run.
+  const tried = new Set();
 
   /**
    * @description Runs a pending-file or mark write; a failure is journaled, and never stops the alert or the run.
@@ -122,7 +124,8 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
       if(durable) {
         inFlight.add(id);
         tryWrite(() => {
-          if(!readPending(stateDir).some(p => p.id === id)) {
+          // What the drain tried is still pending, or it was sent or given up: raised again, it would go out twice.
+          if(!tried.has(id) && !readPending(stateDir).some(p => p.id === id)) {
             addPending(stateDir, item);
           }
         });
@@ -140,7 +143,7 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
       held = false;
       const toSend = queue;
       queue = [];
-      toSend.forEach(item => deliver(item));
+      toSend.forEach(item => (item.durable && tried.has(item.id) ? inFlight.delete(item.id) : deliver(item)));
     },
     /**
      * @description Sends what is queued, each send bounded, when this process is about to be ended. What does not get out
@@ -154,7 +157,8 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
     },
     /**
      * @description Sends what an earlier run could not. Call it when a run starts: each send is bounded, and the first
-     *   one that does not get through ends it, so it cannot hold up the exits. Skips alerts a live process is about to send itself.
+     *   one that does not get through ends it, so it cannot hold up the exits. What it tried is not sent again by this
+     *   queue's release. Skips alerts a live process is about to send itself.
      */
     drain: () => {
       if(!canPersist) {
@@ -164,7 +168,11 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
       const young = p => Date.now() - Date.parse(p.at) < OWNER_GRACE_MS;
       const owned = p => (mine(p) ? inFlight.has(p.id) : pidAlive(p.pid) && young(p));
       for(const p of readPending(stateDir).filter(x => !owned(x))) {
-        if(deliver({...p, durable: true}, {timeoutMs: DRAIN_TIMEOUT_MS}) !== 'sent') {
+        const outcome = deliver({...p, durable: true}, {timeoutMs: DRAIN_TIMEOUT_MS});
+        if(outcome !== 'muted') {
+          tried.add(p.id);
+        }
+        if(outcome !== 'sent') {
           break;
         }
       }

@@ -560,7 +560,7 @@ test('minor 5: "Couldn\'t sell" and "exits not sent" survive a crash before they
     },
   });
   await runMonitor(down);
-  assert.deepEqual(readPending(down.dirs.stateDir).map(p => p.id), [`exit-alerts-${TODAY}.json:MSFT`]);
+  assert.deepEqual(readPending(down.dirs.stateDir).map(p => p.id), [`exit-alerts-${TODAY}.json:second_look:MSFT`]);
 
   const gate = held(360);
   const hourAgo = new Date(Date.now() - 3600e3).toISOString();

@@ -173,15 +173,19 @@ test('E2: a target judged by the quote is priced on the lower of trade and mid',
   assert.deepEqual(bad.deps.broker.sent, []);
 });
 
-test('E3: a second price still past the trigger confirms, however far it moved (R3); back on the safe side refuses', async () => {
+test('E3: refused only when the second price is on the safe side AND more than the band from the first', async () => {
   const cases = [
     // first, second, sold
     [340, 344, true], // 1.2% up, still below the stop
     [300, 370, true], // exactly at the stop
-    [369, 370.01, false], // 0.3% up, but above the stop
+    [369.9, 370.1, true], // S1: hovers around the stop
+    [369, 372.69, true], // above the stop, exactly 1% up
+    [369, 372.7, false], // above the stop, a little over 1% up
+    [360, 400, false], // Q4
     [365, 200, true],
     [520, 500, true], // exactly at the target
-    [505, 499.99, false],
+    [505, 499.99, true], // below the target, 0.99% down
+    [505, 499.94, false],
     [501, 640, true],
   ];
   for(const [first, second, sold] of cases) {
@@ -195,6 +199,24 @@ test('E3: a second price still past the trigger confirms, however far it moved (
       assert.match(refusals[0], /back (above its stop|below its target)/);
     }
   }
+});
+
+test('E3: a quote that hovers around the stop sells (S2), priced on its mid', async () => {
+  const s = look([trade(369, T0, {bp: 370.2, ap: 370.3})]);
+  await runMonitor(s);
+  assert.deepEqual(s.deps.broker.sent, [['MSFT', 'stop']]);
+  assert.equal(s.deps.broker.submitted[0].referencePrice, 370.25);
+  assert.equal(s.deps.broker.submitted[0].limitPrice, limitAt(370.25));
+});
+
+test('E3: a refused second look does not use up the day\'s "Couldn\'t sell" alert', async () => {
+  const s = look([trade(360, T0), trade(400, T1)]);
+  await runMonitor(s);
+  s.deps.broker.getSnapshots = async () => ({MSFT: trade(360, new Date().toISOString())});
+  s.deps.broker.state.clock.is_open = false;
+  await runMonitor(s);
+  const refusals = s.notes.map(n => n.message).filter(m => /^Couldn't sell MSFT/.test(m));
+  assert.deepEqual(refusals.map(m => /market is not open/.test(m)), [false, true]);
 });
 
 test('E3: a confirmed stop is gated on the price it was set from; every other gate check still applies', async () => {
@@ -234,6 +256,8 @@ test('M1: a sell the broker rejected is not being sold: its check-in is made; a 
     [timeout, 0],
     [new BrokerError('Alpaca POST /v2/orders failed: HTTP 504', 504, null), 0],
     [new TypeError('fetch failed'), 0],
+    [new TypeError('terminated'), 0], // the answer's body could not be read
+    [new TypeError('x is not a function'), 1],
     [null, 0],
   ];
   for(const [err, calls] of cases) {
@@ -342,13 +366,15 @@ test('M3: a quick news read makes one attempt with a 5 s timeout', async () => {
 });
 
 /**
- * @description Journal records of monitor runs; each item says which symbols' buys were held for lack of news.
- * @param {Array} runs e.g. [['NVDA'], [], ['NVDA']].
+ * @description Journal records of monitor runs; each item says which symbols' buys were held for lack of news ('sent': a
+ *   buy was gated; none: no buy was wanted).
+ * @param {Array} runs e.g. [['NVDA'], [], ['NVDA'], 'sent'].
  * @param {string} [mode] Run mode.
  * @returns {Object[]} records
  */
 const runRecords = (runs, mode = 'paper') => runs.flatMap((symbols, i) => [
-  ...symbols.map(symbol => ({event: 'buy_held_no_news', cycleId: `mn${i}`, symbol})),
+  ...symbols === 'sent' ? [{event: 'gate_approved', cycleId: `mn${i}`, order: {side: 'buy', symbol: 'X'}}]
+    : symbols.map(symbol => ({event: 'buy_held_no_news', cycleId: `mn${i}`, symbol})),
   {event: 'monitor_end', cycleId: `mn${i}`, mode},
 ]);
 
@@ -364,11 +390,21 @@ function heldLines(records) {
 
 test('M3: buys held for lack of news are in the daily report once, after 3 runs in a row', () => {
   assert.deepEqual(heldLines(runRecords([['NVDA'], ['NVDA']])), []);
-  assert.deepEqual(heldLines(runRecords([['NVDA'], ['NVDA'], [], ['NVDA'], ['NVDA']])), [], 'not in a row');
+  assert.deepEqual(heldLines(runRecords([['NVDA'], ['NVDA'], 'sent', ['NVDA'], ['NVDA']])), [], 'not in a row');
   assert.equal(heldLines(runRecords([['NVDA'], ['AAPL'], ['NVDA', 'AAPL']])).length, 1);
-  const many = heldLines(runRecords([['NVDA'], ['NVDA'], ['NVDA'], [], ['AAPL'], ['AAPL'], ['AAPL'], ['AAPL']]));
+  const many = heldLines(runRecords([['NVDA'], ['NVDA'], ['NVDA'], 'sent', ['AAPL'], ['AAPL'], ['AAPL'], ['AAPL']]));
   assert.equal(many.length, 1);
   assert.match(many[0], /4 runs in a row/);
   assert.match(many[0], /AAPL, NVDA/);
   assert.deepEqual(heldLines(runRecords([['NVDA'], ['NVDA'], ['NVDA']], 'dry-run')), []);
+});
+
+test('M3: only runs in which a buy was wanted count: one without neither breaks a stretch nor adds to it', () => {
+  assert.deepEqual(heldLines(runRecords([['NVDA'], [], [], ['NVDA']])), []);
+  assert.match(heldLines(runRecords([['NVDA'], [], ['NVDA'], [], ['NVDA']])).join(), /3 runs in a row/);
+  const rejected = {event: 'gate_rejected', cycleId: 'mn2', intent: {side: 'buy'}, reasons: []};
+  const records = runRecords([['NVDA'], ['NVDA'], [], ['NVDA'], ['NVDA']]);
+  assert.deepEqual(heldLines([rejected, ...records]), [], 'a refused buy was wanted, with its news known');
+  const sells = [{...rejected, intent: {side: 'sell'}}, {...rejected, intent: null}];
+  assert.equal(heldLines([...sells, ...records]).length, 1, 'a sell is no buy');
 });

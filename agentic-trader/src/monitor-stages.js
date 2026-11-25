@@ -353,9 +353,10 @@ function allowedIntents(run, intents, snapshot) {
  * @param {Object} run Run state.
  * @param {Object} intent Intent.
  * @param {string[]} reasons Reasons.
+ * @param {string} [alertKey] Daily key of the alert (default: the symbol, for "Couldn't sell X").
  * @returns {void}
  */
-function refuse(run, intent, reasons) {
+function refuse(run, intent, reasons, alertKey) {
   run.journal.write('gate_rejected', {intent, reasons});
   run.summary.rejected += 1;
   const i = intent || {};
@@ -364,7 +365,7 @@ function refuse(run, intent, reasons) {
     notifyOnce(
       run,
       `exit-alerts-${run.today}.json`,
-      i.symbol,
+      alertKey || i.symbol,
       `Couldn't sell ${i.symbol}: ${reason}`,
       'Trader alert',
       {thread: 'ops', priority: 'high'},
@@ -476,9 +477,9 @@ async function secondPrices(run, snapshot, symbols) {
 }
 
 /**
- * @description A second look at the price before a stop or target is sold, so that one bad print cannot do it. A second
- *   price that is back on the safe side of the trigger refuses the sell; one at or past it confirms it, however far it
- *   moved. A stop is then priced, and gated, on the second price; a target on the lower of the two, so it does not rest
+ * @description A second look at the price before a stop or target is sold, so that one bad print cannot do it. The sell is
+ *   refused only when the second price is back on the safe side of the trigger AND more than maxLimitDeviationPct away from
+ *   the first; a price that only hovers around its trigger still sells. A stop is then priced, and gated, on the second price; a target on the lower of the two, so it does not rest
  *   above the market. When there is no second price to be had, the sell goes out on the first.
  * @param {Object} run Run state.
  * @param {Object[]} intents Intents.
@@ -503,14 +504,16 @@ async function secondLook(run, intents, snapshot, plan) {
       const first = snapshot.quotes[i.symbol];
       const isStop = i.kind === 'stop';
       const {stopPrice, targetPrice} = exitPlans.get(i.plan_entry_id);
-      const isConfirmed = isStop ? second.price <= stopPrice : second.price >= targetPrice;
-      if(isConfirmed) {
+      const isPast = isStop ? second.price <= stopPrice : second.price >= targetPrice;
+      // Float noise must not turn a move of exactly the band into a refusal.
+      const isNear = Math.abs(second.price - first.price) <= (first.price * limits.maxLimitDeviationPct) + 1e-9;
+      if(isPast || isNear) {
         const price = isStop ? second.price : Math.min(first.price, second.price);
         quotes[i.symbol] = {price, timestamp: simulateOpen ? first.timestamp : second.timestamp};
         out.push({...i, limit_price: ceilCents(price * (1 - limits.maxLimitDeviationPct))});
       } else {
         const back = isStop ? `above its stop (${stopPrice})` : `below its target (${targetPrice})`;
-        refuse(run, i, [`price is back ${back}: ${first.price}, then ${second.price}`]);
+        refuse(run, i, [`price is back ${back}: ${first.price}, then ${second.price}`], `second_look:${i.symbol}`);
       }
     } else {
       out.push(i);

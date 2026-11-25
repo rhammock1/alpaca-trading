@@ -317,14 +317,14 @@ async function reconcileFills(broker, journal, stateDir = STATE_DIR, limits = lo
 }
 
 /**
- * @description Whether a failed submit may have reached Alpaca all the same: a timeout, a network failure or a server error.
- *   A refusal (here, or a 4xx) did not.
+ * @description Whether a failed submit may have reached Alpaca all the same: a timeout, a network failure, an answer whose
+ *   body could not be read, or a server error. A refusal (here, or a 4xx) did not.
  * @param {*} err Error.
  * @returns {boolean} may be at Alpaca
  */
 function mayHaveReached(err) {
   return !!err && (err.name === 'TimeoutError' || err.name === 'AbortError' || err.status >= 500
-    || (err instanceof TypeError && /fetch failed/.test(err.message)));
+    || (err instanceof TypeError && /fetch failed|terminated/.test(err.message)));
 }
 
 /**

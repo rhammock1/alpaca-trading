@@ -179,7 +179,7 @@ function uniq(list) {
 
 /**
  * @description One alert for buys held because their news could not be read, when that went on for at least
- *   MIN_NEWS_OUTAGE_RUNS finished (not dry) monitor runs in a row.
+ *   MIN_NEWS_OUTAGE_RUNS finished (not dry) monitor runs in a row. Only runs in which a buy was wanted count.
  * @param {Object[]} records Journal records.
  * @returns {Object[]} [] or one alert record (the longest stretch; every symbol held in a long enough one)
  */
@@ -188,10 +188,14 @@ function newsOutage(records) {
   for(const r of records.filter(x => x.event === 'buy_held_no_news')) {
     heldBy.set(r.cycleId, [...heldBy.get(r.cycleId) || [], r.symbol]);
   }
+  const sideOf = r => (r.order || r.intent || {}).side;
+  const gated = records.filter(x => /^gate_(approved|rejected)$/.test(x.event) && sideOf(x) === 'buy');
+  const wanted = new Set([...heldBy.keys(), ...gated.map(r => r.cycleId)]);
   const symbols = new Set();
   let longest = 0;
   let streak = [];
-  for(const run of records.filter(x => x.event === 'monitor_end' && x.mode !== 'dry-run')) {
+  const ends = records.filter(x => x.event === 'monitor_end' && x.mode !== 'dry-run');
+  for(const run of ends.filter(x => wanted.has(x.cycleId))) {
     streak = heldBy.has(run.cycleId) ? [...streak, heldBy.get(run.cycleId)] : [];
     if(streak.length >= MIN_NEWS_OUTAGE_RUNS) {
       streak.flat().forEach(s => symbols.add(s));
