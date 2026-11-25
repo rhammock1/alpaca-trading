@@ -107,7 +107,8 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
   is stopped. Calls are abandoned after 5 minutes (check-in) or 15 (review), counted at their worst-case cost.
 - `PaperBroker` can make three writes only: `POST /v2/orders` with a gate-approved object, `DELETE /v2/orders/<id>` with a
   cancel that `approveCancel` in the gate issued (for `swg-` and `day-` orders only), and a PATCH to the account
-  configuration that can only tighten it. The trading URL is the constant
+  configuration that can only tighten it. Each is sent once; only a sell order that Alpaca answered with a 429 (not
+  accepted, for certain) is sent once more, after 2 s and with the same client order id. The trading URL is the constant
   `https://paper-api.alpaca.markets`, and keys starting with `AK` (live) are refused.
 
 ## Files

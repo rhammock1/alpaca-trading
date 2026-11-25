@@ -15,11 +15,13 @@ const ORDER_URL = `${PAPER_TRADING_BASE_URL}/v2/orders/${ID}`;
  * @description A minimal fetch Response.
  * @param {number} status HTTP status.
  * @param {*} [body] JSON body (undefined = empty body, as Alpaca's 204).
+ * @param {Object} [headers] Headers.
  * @returns {Object} response
  */
-const res = (status, body) => ({
+const res = (status, body, headers = {}) => ({
   ok: status >= 200 && status < 300,
   status,
+  headers: new Headers(headers),
   text: async () => (body === undefined ? '' : JSON.stringify(body)),
 });
 
@@ -73,12 +75,17 @@ const approve = (over = {}, reason = 'wash_conflict') => {
 };
 
 /**
- * @description A gate-approved submit order (a buy of SPY).
+ * @description A gate-approved submit order (a buy of SPY, or a sell of MSFT).
+ * @param {string} [side] Side.
  * @returns {Object} approved order
  */
-function approvedOrder() {
-  const intent = {symbol: 'SPY', side: 'buy', qty: 0.5, limit_price: 600, kind: 'entry', plan_entry_id: 'p1', confidence: 0.9, rationale: 'r'};
-  return evaluate({intents: [intent]}, makeSnapshot(), makeLimits(), {now: NOW, cycleId: 'c1'}).approved[0];
+function approvedOrder(side = 'buy') {
+  const buy = {symbol: 'SPY', side: 'buy', qty: 0.5, limit_price: 600, kind: 'entry', plan_entry_id: 'p1', confidence: 0.9, rationale: 'r'};
+  const sell = {symbol: 'MSFT', side: 'sell', qty: 1, limit_price: 420, kind: 'exit', plan_entry_id: 'p2', rationale: 'r'};
+  const intents = [side === 'buy' ? buy : sell];
+  const [approved] = evaluate({intents}, makeSnapshot(), makeLimits(), {now: NOW, cycleId: 'c1'}).approved;
+  assert.equal(approved.side, side);
+  return approved;
 }
 
 // ---------------------------------------------------------------- read retries
@@ -96,8 +103,37 @@ test('get retries on 429, 502, 503 and 504', async () => {
     // eslint-disable-next-line no-await-in-loop
     assert.deepEqual(await broker.getClock(), {ok: 1}, String(status));
     assert.equal(calls.length, 2);
-    assert.deepEqual(sleeps, [500]);
+    assert.deepEqual(sleeps, [status === 429 ? 2000 : 500]);
   }
+});
+
+test('get waits longer after a 429: as long as Retry-After says, up to 10 s, else 2 s and then 5 s', async () => {
+  const after = v => res(429, {message: 'x'}, v === undefined ? {} : {'Retry-After': v});
+  const waits = async (...steps) => {
+    const {broker, calls, sleeps} = scripted([...steps, res(200, {ok: 1})]);
+    assert.deepEqual(await broker.getClock(), {ok: 1});
+    assert.equal(calls.length, steps.length + 1);
+    return sleeps;
+  };
+  assert.deepEqual(await waits(after(), after()), [2000, 5000]);
+  assert.deepEqual(await waits(after('3'), after('1')), [3000, 1000]);
+  assert.deepEqual(await waits(after('10'), after('3600')), [10000, 10000]);
+  for(const bad of ['', '0', '-1', 'soon', 'NaN', 'Infinity', '1e9']) {
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual(await waits(after(bad), after(bad)), [2000, 5000], bad);
+  }
+  const [wait] = await waits(after(new Date(Date.now() + 6000).toUTCString()));
+  assert.ok(wait > 4000 && wait <= 6000, String(wait));
+  assert.deepEqual(await waits(after(new Date(Date.now() - 6000).toUTCString())), [2000], 'a date in the past');
+  assert.deepEqual(await waits(after(new Date(Date.now() + 3600e3).toUTCString())), [10000]);
+  // Each failure waits as its own kind says.
+  assert.deepEqual(await waits(after(), res(503, {})), [2000, 1500]);
+  assert.deepEqual(await waits(new TypeError('fetch failed'), after()), [500, 5000]);
+  const bare = await waits({ok: false, status: 429, text: async () => ''}, {ok: false, status: 429, headers: null, text: async () => ''});
+  assert.deepEqual(bare, [2000, 5000], 'no headers');
+  const unread = scripted([{...after('4'), text: async () => Promise.reject(new TypeError('terminated'))}, res(200, {ok: 1})]);
+  assert.deepEqual(await unread.broker.getClock(), {ok: 1});
+  assert.deepEqual(unread.sleeps, [4000], 'a 429 whose body cannot be read is a 429 all the same');
 });
 
 test('get gives up after 3', async () => {
@@ -190,13 +226,16 @@ const retryableFailures = () => [
   },
 ];
 
-test('post never retries, and neither does patch', async () => {
-  const writes = {
-    POST: b => b.submitOrder(approvedOrder()),
-    PATCH: b => b.patchAccountConfigurations({no_shorting: true}),
-  };
-  for(const [method, write] of Object.entries(writes)) {
-    for(const step of retryableFailures()) {
+test('post never retries, and neither does patch, but for a sell order that got a 429', async () => {
+  const writes = [
+    ['POST', 'buy', b => b.submitOrder(approvedOrder())],
+    ['POST', 'sell', b => b.submitOrder(approvedOrder('sell'))],
+    ['PATCH', null, b => b.patchAccountConfigurations({no_shorting: true})],
+  ];
+  for(const [method, side, write] of writes) {
+    const steps = retryableFailures().filter(step => side !== 'sell' || step.status !== 429);
+    assert.equal(steps.length, side === 'sell' ? 6 : 7);
+    for(const step of steps) {
       // Anything after the first attempt would succeed, so a hidden retry could not go unnoticed.
       const {broker, calls, sleeps} = scripted([step, res(200, {id: ID, status: 'canceled'})]);
       // eslint-disable-next-line no-await-in-loop
@@ -205,6 +244,33 @@ test('post never retries, and neither does patch', async () => {
       assert.deepEqual(sleeps, []);
     }
   }
+});
+
+test('a sell order that got a 429 is sent once more after 2 s, the same; whatever comes back then is final', async () => {
+  const limited = res(429, {message: 'too many requests'}, {'Retry-After': '9'});
+  const ok = scripted([limited, res(200, openOrder({symbol: 'MSFT', side: 'sell'})), res(500, {})]);
+  const approved = approvedOrder('sell');
+  assert.equal((await ok.broker.submitOrder(approved)).side, 'sell');
+  assert.deepEqual(ok.calls.map(c => [c.method, c.url]), Array(2).fill(['POST', `${PAPER_TRADING_BASE_URL}/v2/orders`]));
+  assert.equal(ok.calls[0].body, ok.calls[1].body);
+  assert.equal(JSON.parse(ok.calls[0].body).client_order_id, approved.clientOrderId);
+  assert.deepEqual(ok.sleeps, [2000]);
+  // A body that cannot be read does not make the 429 less certain.
+  const unread = scripted([{...limited, text: async () => Promise.reject(new TypeError('terminated'))}, res(200, openOrder())]);
+  await unread.broker.submitOrder(approvedOrder('sell'));
+  assert.equal(unread.calls.length, 2);
+
+  for(const step of retryableFailures()) {
+    const again = scripted([limited, step, res(200, openOrder())]);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(again.broker.submitOrder(approvedOrder('sell')));
+    assert.equal(again.calls.length, 2);
+    assert.deepEqual(again.sleeps, [2000]);
+  }
+  // Not for anything else, however it is asked for.
+  const {broker, calls} = scripted([limited, res(200, openOrder())]);
+  await assert.rejects(broker.trading('POST', '/v2/orders', {side: 'sell'}), /not an allowed write/);
+  assert.equal(calls.length, 0);
 });
 
 test('sleep is off the instance and never receives the transport', async () => {

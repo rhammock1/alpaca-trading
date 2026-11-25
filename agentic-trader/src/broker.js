@@ -14,8 +14,10 @@
  *   there is no cancel-all. It re-reads the order afterwards, because the order may have filled first, and because a
  *   failed DELETE (except 401/403, which throw) may still have reached Alpaca. Those reads are bounded (5 polls, one
  *   attempt and 5 s each): if none returns this order it throws CancelUnknownError (code CANCEL_UNKNOWN).
- * - Other reads (GET) retry up to twice on a network failure, timeout, 429, 502, 503 or 504. Writes (POST, PATCH,
- *   DELETE) make exactly one attempt.
+ * - Other reads (GET) retry up to twice on a network failure, timeout, 429, 502, 503 or 504; after a 429 they wait longer
+ *   (Retry-After up to 10 s, else 2 s and 5 s). Writes (POST, PATCH, DELETE) make exactly one attempt, with one exception:
+ *   a SELL order that got a 429, which Alpaca certainly did not accept, is sent once more after 2 s, byte for byte the
+ *   same (so with the same client order id). Nothing else that fails is ever sent again: it may have reached Alpaca.
  *
  * LIVE TRADING IS INTENTIONALLY NOT IMPLEMENTED. See README "Path to live" for what would be required
  * (explicit config flag + separate live key + interactive confirmation). Nothing here reads live keys or
@@ -39,8 +41,12 @@ const ACTIVITIES_MAX_PAGES = 20;
 const ORDERS_PAGE_SIZE = 500;
 const ORDERS_MAX_PAGES = 20;
 const REQUEST_TIMEOUT_MS = 20000;
-// Waits before the 2nd and 3rd attempt of a GET (except cancel polls). Nothing else is ever attempted twice.
+// Waits before the 2nd and 3rd attempt of a GET (except cancel polls), and those after a 429 without a usable Retry-After.
 const READ_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
+const RATE_LIMIT_DELAYS_MS = Object.freeze([2000, 5000]);
+const MAX_RETRY_AFTER_MS = 10000;
+// Wait before a sell order that got a 429 is sent the second and last time. No other write is ever attempted twice.
+const SELL_RESEND_DELAY_MS = 2000;
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
 const CANCEL_POLLS = 5;
 const CANCEL_POLL_DELAY_MS = 400;
@@ -165,20 +171,58 @@ function send(transport, url, method, payload, timeoutMs = REQUEST_TIMEOUT_MS) {
 const isFinalClientError = status => status >= 400 && status < 500 && status !== 429;
 
 /**
+ * @description How long a 429 asks to wait.
+ * @param {Object} res Response.
+ * @returns {number|null} ms, at most MAX_RETRY_AFTER_MS; null when it does not say (or says nothing usable)
+ */
+function retryAfterMs(res) {
+  const value = res.headers && typeof res.headers.get === 'function' ? res.headers.get('retry-after') : null;
+  if(typeof value !== 'string' || !value.trim()) {
+    return null;
+  }
+  // Seconds, or a date.
+  const ms = /^\d+$/.test(value.trim()) ? Number(value) * 1000 : Date.parse(value) - Date.now();
+  return ms > 0 ? Math.min(ms, MAX_RETRY_AFTER_MS) : null;
+}
+
+/**
+ * @description Sends an order: once, or, when it is a sell that got a 429, twice.
+ * @param {Object} transport Private transport {fetch, headers, sleep}.
+ * @param {string} url Checked URL.
+ * @param {string} payload Serialised JSON body.
+ * @param {boolean} isSell Whether the order is a sell.
+ * @returns {Promise<{res: Object, text: string}>} Last response, or rejects with the last network failure.
+ */
+async function sendOrder(transport, url, payload, isSell) {
+  const first = await send(transport, url, 'POST', payload);
+  if(!isSell || first.status !== 429) {
+    return {res: first, text: await first.text()};
+  }
+  await first.text().catch(() => '');
+  const {sleep} = transport;
+  await sleep(SELL_RESEND_DELAY_MS);
+  const second = await send(transport, url, 'POST', payload);
+  return {res: second, text: await second.text()};
+}
+
+/**
  * @description Attempts a GET up to 3 times (see READ_RETRY_DELAYS_MS), a cancel poll once with a short timeout, and
- *   any other method exactly once.
+ *   any other method exactly once (orders: see sendOrder).
  * @param {Object} transport Private transport {fetch, headers, sleep}.
  * @param {string} url Checked URL.
  * @param {string} method HTTP method.
  * @param {string} [payload] Serialised JSON body.
- * @param {boolean} [isPoll] Whether this GET is a cancel poll. Ignored for every other method.
+ * @param {Object} [kind] {isPoll: whether this GET is a cancel poll, isSell: whether this POST is a sell order}.
  * @returns {Promise<{res: Object, text: string}>} Last response, or rejects with the last network failure.
  */
-async function attemptWithReadRetries(transport, url, method, payload, isPoll = false) {
+async function attemptWithReadRetries(transport, url, method, payload, {isPoll = false, isSell = false} = {}) {
   if(method === 'DELETE') {
     // Only the status matters, so a body that cannot be read must not hide it (a 401 is still a 401).
     const res = await send(transport, url, method, payload);
     return {res, text: await res.text().catch(() => '')};
+  }
+  if(method === 'POST') {
+    return sendOrder(transport, url, payload, isSell);
   }
   if(method !== 'GET') {
     const res = await send(transport, url, method, payload);
@@ -189,11 +233,15 @@ async function attemptWithReadRetries(transport, url, method, payload, isPoll = 
     return {res, text: await res.text()};
   }
   const {sleep} = transport;
-  for(const delay of READ_RETRY_DELAYS_MS) {
+  for(const [i, normalDelay] of READ_RETRY_DELAYS_MS.entries()) {
     let res = null;
+    let delay = normalDelay;
     try {
       // eslint-disable-next-line no-await-in-loop
       res = await send(transport, url, method, payload);
+      if(res.status === 429) {
+        delay = retryAfterMs(res) || RATE_LIMIT_DELAYS_MS[i];
+      }
       // eslint-disable-next-line no-await-in-loop
       const text = await res.text();
       if(!RETRYABLE_STATUSES.has(res.status)) {
@@ -293,7 +341,7 @@ class PaperBroker {
   }
 
   /**
-   * @description Performs a request against an allowed base URL. GETs retry; writes make exactly one attempt.
+   * @description Performs a request against an allowed base URL. GETs retry; writes make exactly one attempt (but see sendOrder).
    * @param {string} base
    * @param {string} method
    * @param {string} pathAndQuery
@@ -328,7 +376,8 @@ class PaperBroker {
       throw new NotSentError('broker transport missing');
     }
     const payload = body ? JSON.stringify(body) : undefined;
-    const {res, text} = await attemptWithReadRetries(transport, url, method, payload, capability === POLL_READ);
+    const kind = {isPoll: capability === POLL_READ, isSell: capability === ORDER_WRITE && body.side === 'sell'};
+    const {res, text} = await attemptWithReadRetries(transport, url, method, payload, kind);
     let parsed = null;
     try {
       parsed = text ? JSON.parse(text) : null;
@@ -567,7 +616,8 @@ class PaperBroker {
   }
 
   /**
-   * @description Submits a gate-approved order. Anything not produced by the risk gate is refused (NotSentError).
+   * @description Submits a gate-approved order. Anything not produced by the risk gate is refused (NotSentError). A sell that
+   *   Alpaca answers with a 429 is sent once more after 2 s.
    * @param {Object} approved
    * @returns {Promise<Object>} Alpaca order
    */
