@@ -288,6 +288,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `position_price_missing` | info | No Alpaca price · SYM |
 | `attribution_sync_failed` | alert | Fills could not be attributed (once a day; body: whether sells can go on) |
 | `account_disputed` | alert | Disputed shares · SYM (once a day per status; body: short, extra or error, and the quantities) |
+| `account_unreadable` | alert | Account check incomplete (once a day) |
 | `other_agent_unreadable` | alert | The other agent's ledger is unreadable |
 | `cost_basis_disagrees` | alert | Cost basis and ledger disagree |
 | `day_pnl_unknown` | alert | Day P&L unknown (once a day) |

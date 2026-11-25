@@ -585,6 +585,8 @@ test('a sale that a late fill turns into a loss is alerted and starts its cooldo
   const gain = await lateBuy({late: '90', notes: none});
   assert.deepEqual(none, []);
   assert.equal(saved(gain.dir).sleeve.realizedPnlUsd, 9);
+  await lateBuy({late: '102', notes: none});
+  assert.deepEqual(none, [], 'a smaller gain is no loss');
 });
 
 test('a book that did not agree with the ledger before is not silently replaced by a late fill', async () => {

@@ -110,7 +110,7 @@ const HALT_EVENTS = ['halt', 'daily_halt', 'drawdown_halt', 'plan_unreadable', '
   'plan_mark_failed', 'plan_merge_failed', 'review_error', 'review_no_output', 'position_unprotected',
   'spend_file_unreadable', 'report_error', 'reconcile_skipped_locked', 'notify_failed', 'watchdog_expired',
   'hwm_update_failed', 'review_not_saved', 'review_skipped_busy', 'checkin_skipped_busy', 'checkin_discarded',
-  'attribution_sync_failed', 'account_disputed', 'other_agent_unreadable', 'cost_basis_disagrees', 'day_pnl_unknown',
+  'attribution_sync_failed', 'account_disputed', 'account_unreadable', 'other_agent_unreadable', 'cost_basis_disagrees', 'day_pnl_unknown',
   'sell_withheld_conflict', 'order_cancel_failed', 'fill_held_back', 'fills_missing', 'ledger_oversell', 'ledger_incomplete',
   'adjustment_mismatch', 'realized_restated', 'sleeve_close_failed'];
 // plan_event types (executor) shown under "Halts and alerts".

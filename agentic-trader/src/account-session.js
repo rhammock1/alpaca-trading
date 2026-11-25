@@ -10,7 +10,8 @@
  * cannot be known (a failed sync, the other agent's ledger, a held-back fill) stops buys. Sells go on from the positions
  * the view can prove; when the sync cannot complete at all there are none, so nothing can be sold.
  *
- * Alerts and the journal: each held-back fill, lost line and so on at most once a day.
+ * Alerts and the journal: each held-back fill, lost line and so on at most once a day. What lagging fills cause is not
+ * alerted before a second run sees it.
  */
 
 const fs = require('fs');
@@ -34,6 +35,7 @@ const DAILY_EVENTS = Object.freeze({
   ledger_incomplete: [],
   adjustment_mismatch: ['id'],
   account_disputed: ['symbol', 'status'],
+  account_unreadable: [],
   attribution_sync_failed: ['sells'],
   other_agent_unreadable: [],
   cost_basis_disagrees: [],
@@ -64,14 +66,17 @@ const dailyKey = (event, data) => [event, ...DAILY_EVENTS[event].map(k => String
  *   and keeps them all, written or not, in `seen`.
  * @param {Object} journal Journal.
  * @param {string} logDir Journal directory.
- * @returns {{write: Function, seen: Object[]}} journal
+ * @returns {{write: Function, seen: Object[], wasWritten: Function}} journal; wasWritten(event, data) says whether an
+ *   earlier run wrote it today
  */
 function dailyJournal(journal, logDir) {
   const today = readJournal(etDate(), logDir).filter(r => DAILY_EVENTS[r.event]);
+  const earlier = new Set(today.filter(r => r.cycleId !== journal.cycleId).map(r => dailyKey(r.event, r)));
   const written = new Set(today.map(r => dailyKey(r.event, r)));
   const seen = [];
   return {
     seen,
+    wasWritten: (event, data = {}) => earlier.has(dailyKey(event, data)),
     write: (event, data = {}) => {
       if(!DAILY_EVENTS[event]) {
         journal.write(event, data);
@@ -343,7 +348,7 @@ async function openAccountSession(p) {
       const sells = own.ok ? 'No buys; sells continue from the positions it could prove.'
         : 'No orders, sells included, until it completes.';
       const why = redactClip(own.error.message, 120);
-      alert('attribution_sync_failed', `Trader: fills could not be attributed (${why}). ${sells}`, HIGH, !own.ok);
+      alert(`attribution_sync_failed:${own.ok ? 'buys' : 'all'}`, `Trader: fills could not be attributed (${why}). ${sells}`, HIGH, !own.ok);
     }
     daily.seen.forEach(({key, event, data}) => {
       const message = eventMessage(event, data);
@@ -364,7 +369,7 @@ async function openAccountSession(p) {
           HIGH,
           true,
         );
-      } else {
+      } else if(r.lagging !== null || r.alpaca === null || daily.wasWritten('account_disputed', r)) {
         const what = r.status === 'extra' ? 'Alpaca holds more shares than the agents own' : `it cannot be checked (${r.error})`;
         const message = `Trader: ${r.symbol} is disputed: ${what} (${owned}). No buys of it; sells continue.`;
         alert(`account_${r.status}:${r.symbol}`, message);
@@ -374,7 +379,7 @@ async function openAccountSession(p) {
       const why = redactClip(other.error, 100);
       alert('other_agent_unreadable', `Trader: the ${otherId} agent's ledger is unreadable (${why}). No buys; sells continue.`, HIGH);
     }
-    if(isUnreadable || checkError) {
+    if(checkError || (isUnreadable && daily.wasWritten('account_unreadable'))) {
       alert('account_check_failed', 'Trader: the account check could not be made. No buys; sells continue.', HIGH);
     }
   };
@@ -406,6 +411,9 @@ async function openAccountSession(p) {
   }
   if(own.ok) {
     rows.forEach(r => daily.write('account_disputed', r));
+    if(isUnreadable) {
+      daily.write('account_unreadable', {reason: 'a position or what an agent has filled cannot be read'});
+    }
     if(other.state === 'unreadable') {
       daily.write('other_agent_unreadable', {agent: otherId, error: other.error});
     }

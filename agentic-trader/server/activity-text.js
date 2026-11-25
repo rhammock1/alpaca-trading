@@ -562,6 +562,7 @@ const EVENT_TEXT = Object.freeze({
     body: `${text(r.status, 'disputed')}: swing ${text(r.swing, '?')}, day ${text(r.day, '?')}, Alpaca ${text(r.alpaca, '?')}. `
       + `${r.status === 'short' ? 'Neither bought nor sold' : 'Not bought'} until it adds up`,
   }),
+  account_unreadable: r => ({kind: 'alert', title: 'Account check incomplete', body: `${detail(r, 'Unknown')}. No buys`}),
   other_agent_unreadable: r => ({
     kind: 'alert',
     title: 'The other agent\'s ledger is unreadable',

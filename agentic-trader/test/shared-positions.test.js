@@ -253,6 +253,42 @@ test('a held-back fill stops buys of its symbol only; one without a symbol stops
   }
 });
 
+test('a fill first held back by the snapshot\'s own read is alerted in that run, and stops that run\'s buy', async () => {
+  const ex = bothHoldSpy();
+  const s = monitorOn(ex);
+  const inner = ex.getFillActivitiesSince.bind(ex);
+  let reads = 0;
+  ex.getFillActivitiesSince = async (...a) => {
+    reads += 1;
+    const ghost = {order_id: 'zz', symbol: 'NVDA', side: 'buy', qty: '1', price: '1', transaction_time: new Date().toISOString()};
+    return [...await inner(...a), ...reads > 2 ? [ghost] : []]; // after both syncs; it has no id
+  };
+  await runMonitor(s);
+  assert.equal(events(s, 'attribution')[0].heldBack, 0);
+  assert.match(rejection(s, 'NVDA').join(), /not bought: a fill is held back/);
+  assert.equal(about(s, /NVDA cannot be attributed/).length, 1);
+});
+
+test('filings are read for what swing holds: not for the day agent\'s shares, nor for what swing has sold', async () => {
+  const ex = bothHoldSpy();
+  ex.trade({tag: 'day-c2-entry-0', symbol: 'AAPL', side: 'buy', qty: 1, price: 200, at: daysAgo(1)});
+  ex.state.prices.AAPL = 200;
+  ex.trade({tag: 'swg-c2-entry-0', symbol: 'MSFT', side: 'buy', qty: 1, price: 400, at: daysAgo(3)});
+  ex.trade({tag: 'swg-c2-exit-0', symbol: 'MSFT', side: 'sell', qty: 1, price: 400, at: daysAgo(2)});
+  const asked = [];
+  const edgar = {
+    recentFilings: async (symbol) => {
+      asked.push(symbol);
+      return [];
+    },
+  };
+  const s = monitorOn(ex, {edgar});
+  await runMonitor(s);
+  assert.deepEqual(asked, ['SPY']);
+  const seen = JSON.parse(fs.readFileSync(path.join(s.dirs.stateDir, 'edgar-seen.json'), 'utf8'));
+  assert.deepEqual(Object.keys(seen), ['SPY']);
+});
+
 // ---------------------------------------------------------------- the account check
 
 test('short: nobody can say whose shares are gone, so neither buys nor sells; others trade; urgent, durable, once a day', async () => {
@@ -327,6 +363,74 @@ test('a position row whose symbol is unreadable: no buys at all, sells go', asyn
   await runMonitor(s);
   assert.deepEqual(ex.sent.map(o => o.slice(0, 2)), [['SPY', 'sell']]);
   assert.match(rejection(s, 'NVDA').join(), /positions or fills unreadable/);
+  assert.equal(about(s, /account check could not be made/).length, 0, 'not before a second run sees it');
+  await runMonitor(s);
+  await runMonitor(s);
+  assert.equal(about(s, /account check could not be made/).length, 1);
+  assert.equal(events(s, 'account_unreadable').length, 1);
+});
+
+test('a run with a check-in looks at the account twice, which is still one run', async () => {
+  const ex = bothHoldSpy({price: 560});
+  const inner = ex.getPositions.bind(ex);
+  ex.getPositions = async () => [...await inner(), {symbol: null, qty: '1'}];
+  const s = monitorOn(ex, {entries: [hold('SPY', 400, 700)]});
+  s.deps.config = {...s.deps.config, triggers: {dropFromEntryPct: 5, dropOnDayPct: 90}};
+  const res = await runMonitor(s);
+  assert.equal(res.checkIns, 1);
+  assert.equal(events(s, 'attribution').length, 2);
+  assert.deepEqual(about(s, /account check could not be made/), []);
+});
+
+test('what an own order has filled is unreadable: its symbol is in error, alerted when a second run still sees it', async () => {
+  const ex = bothHoldSpy({price: 560});
+  const s = monitorOn(ex);
+  const o = ex.place({tag: 'swg-c5-entry-0', symbol: 'MSFT', side: 'buy', qty: 0.1, limit: 390});
+  o.filled_qty = 'x';
+  o.status = 'canceled';
+  ex.getOrder = async () => ({...o});
+  for(const [alerts, round] of [[0, 1], [1, 2], [1, 3]]) {
+    // eslint-disable-next-line no-await-in-loop
+    await runMonitor(s);
+    assert.equal(about(s, /MSFT is disputed/).length, alerts, `run ${round}`);
+  }
+  assert.deepEqual(ex.sent.map(x => x.slice(0, 2)), [['SPY', 'sell']], 'the sleeve is unknown, so no buys');
+});
+
+test('a swing buy cancelled for day\'s sell stays in the plan and is sent again by swing\'s next run', async () => {
+  const ex = bothHoldSpy();
+  const s = monitorOn(ex, {limits: {limits: makeLimits({maxOrdersPerDay: 1}), sha256: 'x'}});
+  await runMonitor(s);
+  ex.state.prices.SPY = 600;
+  const [o] = ex.open;
+  o.status = 'canceled'; // as the day agent's run does it
+  const journal = path.join(s.dirs.logDir, `${TODAY}.jsonl`);
+  const aged = fs.readFileSync(journal, 'utf8').replace(/"ts":"[^"]+"/g, `"ts":"${new Date(Date.now() - 600e3).toISOString()}"`);
+  fs.writeFileSync(journal, aged);
+  assert.equal(readPlan(s.dirs).entries[1].status, 'active');
+  await runMonitor(s);
+  assert.deepEqual(ex.sent.map(x => x[0]), ['NVDA', 'NVDA']);
+});
+
+test('a sync that fails worse later the same day is alerted again', async () => {
+  const t = monitorOn(bothHoldSpy({price: 620}), {entries: []});
+  const inner = fs.renameSync;
+  fs.renameSync = (from, to) => {
+    if(String(to).endsWith('order-agent.json')) {
+      throw new Error('disk full');
+    }
+    inner(from, to);
+  };
+  try {
+    await runMonitor(t);
+  } finally {
+    fs.renameSync = inner;
+  }
+  t.deps.broker.getOrdersSince = async () => {
+    throw new Error('orders down');
+  };
+  await runMonitor(t);
+  assert.deepEqual(about(t, /could not be attributed/).map(n => /sells included/.test(n.message)), [false, true]);
 });
 
 test('day\'s ledger: missing state is an empty book; an unreadable ledger stops every buy and no sell', async () => {
@@ -521,6 +625,13 @@ test('a cancel that is unknown, fails, or leaves the order open withholds that s
   }
 });
 
+test('a withheld sell does not use up the day\'s orders', async () => {
+  const c = conflict({limits: {limits: makeLimits({maxOrdersPerDay: 1}), sha256: 'x'}});
+  c.ex.onCancel = () => 'unknown';
+  await runMonitor(c);
+  assert.deepEqual(c.ex.sent.map(o => o[0]), ['NVDA']);
+});
+
 test('a cancel raced by a fill: the sell goes, for swing\'s own quantity and no more', async () => {
   const c = conflict();
   c.ex.onCancel = (cancel, o) => {
@@ -574,6 +685,16 @@ test('resolveConflicts cancels either agent\'s buys for either agent\'s sell, an
   const res = await resolveConflicts({intents: [sell], broker: ex, agent: getAgent('day'), journal, allOpenOrders: await ex.getOpenOrders()});
   assert.deepEqual(res, {send: [sell], withheld: [], skipped: []});
   assert.deepEqual(ex.cancelled.map(x => x.clientOrderId), ['swg-c7-entry-0', 'day-c7-entry-0']);
+  const buyAgain = {...sell, side: 'buy', kind: 'add'};
+  ex.place({tag: 'swg-c8-trim-0', symbol: 'SPY', side: 'sell', qty: 0.1, limit: 700});
+  const own = await resolveConflicts({
+    intents: [buyAgain],
+    broker: ex,
+    agent: getAgent('swing'),
+    journal,
+    allOpenOrders: await ex.getOpenOrders(),
+  });
+  assert.deepEqual(own.send, [buyAgain], 'its own orders are the gate\'s business');
   const lookalike = {intents: [], allOpenOrders: [], broker: ex, agent: {...getAgent('day')}, journal};
   await assert.rejects(resolveConflicts(lookalike), /known agent/);
 });
@@ -610,6 +731,7 @@ test('cancelled buys that filled nothing count toward no limit; partly filled, e
     fs.appendFileSync(path.join(s.dirs.logDir, `${TODAY}.jsonl`), `${JSON.stringify(row)}\n`);
     change(o, ex);
     await runMonitor(s);
+    assert.equal(events(s, 'account_snapshot')[0].ordersSubmittedToday, ex.sent.length ? 0 : 1);
     return [ex.sent.map(x => x[0]), rejection(s, 'NVDA').join()];
   };
   assert.deepEqual(await run((o) => {
@@ -760,6 +882,10 @@ test('a dry run writes nothing and cancels nothing, with conflicts, new fills, d
   assert.deepEqual([contents(c.dirs.stateDir), contents(c.dayDir)], before);
   assert.deepEqual([c.ex.cancelled, c.ex.sent, c.notes.filter(n => /Trader alert/.test(n.title))], [[], [], []]);
   assert.ok(res.approved >= 1, JSON.stringify(res));
+  const lost = bothHoldSpy();
+  const u = monitorOn(lost, {stateDir: migratedState(lost, 'swing', {closeUsd: 9000})});
+  await runWeeklyReview({dryRun: true, ...u});
+  assert.deepEqual(fs.readdirSync(u.dirs.stateDir).filter(n => /^halt-/.test(n)), []);
   assert.deepEqual(events(c, 'conflict_cancel_dry_run').map(e => [e.symbol, e.agent]), [['SPY', 'day']]);
   assert.ok(events(c, 'alert_dry_run').some(e => /account_extra:NVDA/.test(e.key)));
 });

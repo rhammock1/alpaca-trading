@@ -17,7 +17,7 @@ positions for days to weeks. Claude is called once a week, plus a few capped che
 
 ```
 cli.js monitor
-  1. (locking)          steps 5-9 and 11-14 each hold the account lock (state/cycle.lock, shared by both agents; a
+  1. (locking)          steps 5-9 and 11-15 each hold the account lock (state/cycle.lock, shared by both agents; a
                         monitor waits up to 200 s for it). EDGAR and news for the triggers are read before it. The
                         check-in runs without it, under state/review.lock, for at most 5 minutes
   2. risk-limits.json   load; refuse if writable, unknown keys, above hard caps, or live flag set
@@ -27,21 +27,25 @@ cli.js monitor
                         no Anthropic key => code-only entries and exits still run, check-ins are skipped
   5. account guard      PATCH /v2/account/configurations -> max_margin_multiplier=1, no_shorting=true
   6. ledger, snapshot   fills first (step 7), then the snapshot (code): clock, account, positions, open orders, fills, assets, quotes
-  7. ledger             fills -> state/cost-basis.json; realized P&L; loss alerts and re-buy cooldowns
+  7. ledger             swing's own fills -> state/ledger.jsonl -> state/cost-basis.json; realized P&L; loss alerts and
+                        re-buy cooldowns. Alpaca's positions are compared with both agents' books (a disputed
+                        symbol is not bought; one that is short is not sold either)
   8. plan execution     state/plan.json -> intents: entries (price at or under limitPriceMax),
                         stop / target / review_by exits, trims
                         SELLS are gated and sent here, before Claude is asked; a stop or target first gets a
                         second look at its price (back on the safe side of its trigger and more than 1% away:
                         not sold; no second price: sold on the first). With no check-in to make, buys go too, and the run
-                        ends (steps 12-14) without releasing the lock. A buy whose news could not be read waits
+                        ends (steps 12-15) without releasing the lock. A buy whose news could not be read waits
   9. triggers           code-only: -8% from entry, -5% on the day, new EDGAR 8-K/10-Q/10-K, earnings
                         within 2 trading days, review_by reached, entry price reached with fresh news
  10. check-in (maybe)   narrow Claude call about the triggering symbols; its plan changes are validated
  11. FRESH snapshot     only after a check-in: kill switch, limits, account, fills and plan re-read, then, for what
                         was not ordered yet,
  12. risk gate          evaluate() in src/risk-gate.js: pure function of (intents, snapshot, frozen limits)
- 13. paper broker       submits only gate-approved objects (WeakSet token): limit / day / regular hours
- 14. journal            logs/<ET-date>.jsonl
+ 13. conflicts          before a sell, an open buy of it by either agent is cancelled (if that can't be confirmed, the
+                        sell waits for the next run); a buy is skipped while the other agent sells the symbol
+ 14. paper broker       submits only gate-approved objects (WeakSet token): limit / day / regular hours
+ 15. journal            logs/<ET-date>.jsonl
 ```
 
 Exits are executed by code from the stops and targets Claude chose in advance. A price can gap through a stop
@@ -113,6 +117,9 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/monitor.js`, `src/monitor-stages.js`, `src/check-in.js`, `src/executor.js`, `src/triggers.js` | monitor run, plan to intents, trigger detection and check-ins |
 | `src/review.js`, `src/plan.js`, `src/grounding.js`, `src/universe.js`, `src/features.js` | weekly review, plan validation and storage, source grounding, candidate selection, indicators |
 | `src/ledger.js` | fills to cost basis, realized P&L, loss alerts, cooldowns, high-water mark |
+| `src/agent-view.js`, `src/lots.js`, `src/order-plan.js` | one agent's orders, fills and positions on the shared account; its fill ledger and lots; which plan entry an order is for |
+| `src/account-session.js`, `src/account-check.js`, `src/conflicts.js` | a run's synced view and what the account check means for it; the check; wash-trade conflicts between agents |
+| `src/sleeve.js`, `src/sleeve-close.js` | sleeve cash and equity; the day P&L from the last close |
 | `src/cycle.js`, `src/lock.js` | snapshot building and order submission helpers; exclusive lock |
 | `src/account-lock.js`, `src/account-phase.js`, `src/review-lock.js` | the shared account lock; a stretch of work under it; one planning call per agent |
 | `src/watchdog.js`, `src/deadline.js` | ends a run that holds the account lock too long; bounds planning calls |
