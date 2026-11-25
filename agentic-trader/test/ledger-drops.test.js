@@ -552,6 +552,34 @@ test('a decision about an adjustment that the ledger no longer has means nothing
   }
 });
 
+test('decisions about an order and an adjustment: parts add up and count once; lines without a part count as they did', () => {
+  const dir = stateDir();
+  const line = {v: 1, orderId: 'v1', adjustmentId: 'adj', symbol: 'SPY', side: 'buy', reason: 'r', at: '2026-11-25T18:00:00.000Z'};
+  const same = (qty, over = {}) => ({...line, type: 'same', qty, fillIds: [], ...over});
+  appendDecisions(dir, [
+    same('2'), // from before: the first about the two counts
+    same('4'), // and a second did nothing
+    {...line, type: 'different'},
+    same('1', {part: 1}),
+    same('1', {part: 1}), // written twice
+    same('3', {part: 2, adjustmentId: 'other'}),
+    {...line, type: 'different', part: 2},
+    same('5', {part: 3}),
+  ]);
+  const read = readDecisions(dir);
+  assert.deepEqual([...read.doubles.values()].map(d => [d.type, d.adjustmentId, d.qty, d.part]), [
+    ['same', 'adj', '2', undefined], ['same', 'adj', '1', 1], ['same', 'other', '3', 2], ['different', 'adj', undefined, 2],
+    ['same', 'adj', '5', 3]]);
+  assert.equal(read.lines, 8);
+  const first = stateDir();
+  appendDecisions(first, [{...line, type: 'different'}, same('2'), same('2', {part: 1})]);
+  assert.deepEqual([...readDecisions(first).doubles.values()].map(d => [d.type, d.part]), [['different', undefined], ['same', 1]]);
+  for(const part of [0, -1, 1.5, '1', null]) {
+    assert.throws(() => appendDecisions(dir, [same('1', {part})]), /malformed part/, String(part));
+    assert.throws(() => appendDecisions(dir, [{...line, type: 'different', part}]), /malformed part/, String(part));
+  }
+});
+
 // ---------------------------------------------------------------- migration
 
 test('migrateSwing: dry proves and writes nothing; an oversell refuses; the proof shows both sides', async () => {

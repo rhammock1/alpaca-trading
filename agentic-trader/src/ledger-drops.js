@@ -8,10 +8,16 @@
  *     again (key: its fill id, or its text; the others null where the row was unreadable)
  *   {v: 1, type: 'settled', orderId, symbol, side, qty, submittedAt, reason, at}: an order that reserves nothing and is missing
  *     nothing, for as long as Alpaca says no more about it (what it was for, null where unknown)
- *   {v: 1, type: 'same', orderId, adjustmentId, symbol, side, qty, fillIds, fillQty, reason, at}: an order in doubt (the
- *     adjustment was said not to be for it, notFor) whose shares are the adjustment's after all: qty of it is covered, fillIds
- *     (fillQty together) among it. Means nothing while the ledger lacks the adjustment
- *   {v: 1, type: 'different', orderId, adjustmentId, symbol, side, reason, at}: they were other shares
+ *   {v: 1, type: 'same', orderId, adjustmentId, symbol, side, qty, fillIds, fillQty, part, reason, at}: qty of an order's shares
+ *     are an adjustment's after all (one that named no order): the adjustment stands for them and they book nothing. fillIds
+ *     (fillQty together) are the order's fills that the decisions about the order cover whole so far. Means nothing while the
+ *     ledger lacks the adjustment
+ *   {v: 1, type: 'different', orderId, adjustmentId, symbol, side, part, reason, at}: what the adjustment has left is not the
+ *     order's: its other fills are booked
+ *   part (1, 2, ...) numbers the decisions about one order and adjustment. Those with a part all count, the quantities of
+ *   'same' adding up; one written twice (the same part) counts once. A line without a part is from before there were parts,
+ *   when one decision settled an order and an adjustment for good: of those about the two only the first counts, as it did
+ *   then.
  */
 
 const path = require('path');
@@ -62,14 +68,16 @@ function validateDecision(line) {
   if(type === 'same' || type === 'different') {
     check(isText(line.orderId), 'orderId');
     check(isText(line.adjustmentId), 'adjustmentId');
+    check(line.part === undefined || (Number.isSafeInteger(line.part) && line.part > 0), 'part');
     const pair = {v, type, orderId: line.orderId, adjustmentId: line.adjustmentId, symbol, side};
+    const rest = {...line.part === undefined ? {} : {part: line.part}, reason, at};
     if(type === 'different') {
-      return {...pair, reason, at};
+      return {...pair, ...rest};
     }
     const {qty, fillIds, fillQty = '0'} = line;
     check(isQty(qty) && isQty(fillQty), 'qty');
     check(Array.isArray(fillIds) && fillIds.every(isText), 'fillIds');
-    return {...pair, qty, fillIds, fillQty, reason, at};
+    return {...pair, qty, fillIds, fillQty, ...rest};
   }
   check(isText(line.key), 'key');
   return {v, type, key: line.key, fillId: optional('fillId'), orderId: optional('orderId'), symbol, side, reason, at};
@@ -94,7 +102,8 @@ function isWhole(text) {
  * @param {string} stateDir State directory.
  * @param {{journal?: Object}} [opts] Journal.
  * @returns {{drops: Map<string, Object>, settled: Map<string, Object>, doubles: Map<string, Object>, lines: number}} lines by
- *   key, by order id, and by order and adjustment id (the first of each), and how many lines there are
+ *   key and by order id (the first of each); the 'same' and 'different' lines that count (see above), in file order, by
+ *   order id, adjustment id and part; and how many lines there are
  */
 function readDecisions(stateDir, {journal = null} = {}) {
   const {rows} = readRows(path.join(stateDir, DROPS_FILE), {isWhole, journal});
@@ -106,11 +115,13 @@ function readDecisions(stateDir, {journal = null} = {}) {
     } catch(err) {
       throw new Error(`${DROPS_FILE} line ${i + 1} is malformed: ${err.message}`);
     }
+    // Lines without a part share one key: the first of them counts, whichever it says.
+    const decision = JSON.stringify([line.orderId, line.adjustmentId, line.part || 0]);
     const [map, key] = {
       drop: [out.drops, line.key],
       settled: [out.settled, line.orderId],
-      same: [out.doubles, `${line.orderId} ${line.adjustmentId}`],
-      different: [out.doubles, `${line.orderId} ${line.adjustmentId}`],
+      same: [out.doubles, decision],
+      different: [out.doubles, decision],
     }[line.type];
     if(!map.has(key)) {
       map.set(key, line);

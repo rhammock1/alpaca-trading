@@ -992,7 +992,7 @@ test('settle-double --not-double: other shares: the fills are booked, and all bl
   assert.deepEqual((await sessionOn(s)).status.disputed, {});
 });
 
-test('settle-double: an order that filled more than the adjustment covers: says what to adjust first; less is shown', async () => {
+test('settle-double: an order that filled more than the adjustment covers: it covers what it has, and says how to book the rest', async () => {
   const start = async (adjusted, filled) => {
     const s = setup();
     const o = s.ex.place({tag: 'swg-c2-add-0', symbol: 'SPY', side: 'buy', qty: 3, limit: 610, at: daysAgo(1)});
@@ -1011,10 +1011,14 @@ test('settle-double: an order that filled more than the adjustment covers: says 
     if(isListed) {
       s.ex.state.orders.push(o);
     }
-    await refuses(s, () => s.ledger(settle(o, adjustment)), new RegExp(`--side buy --qty 1 --order-id ${o.id}`));
-    assert.equal(await s.ledger(adjustArgs({'side': 'buy', 'qty': '1', 'price': '610', 'order-id': o.id})), 0, s.text());
-    assert.deepEqual((await sessionOn(s)).view.possibleDoubleCounts(), ['SPY'], 'the rest is still open');
+    // It covers what it has; the rest is nobody else's to cover, so the owner is told how to book it.
     assert.equal(await s.ledger(settle(o, adjustment)), 0, s.text());
+    assert.match(s.shown.at(-1), /covers 2 of the 3/);
+    assert.match(s.text(), new RegExp(`book the rest.*--side buy --qty 1 --order-id ${o.id}`, 's'));
+    const part = await sessionOn(s);
+    assert.deepEqual([part.view.book().SPY.qty, part.view.heldBackFills().length], ['5', 1], 'the rest is still open');
+    assert.equal(await s.ledger(adjustArgs({'side': 'buy', 'qty': '1', 'price': '610', 'order-id': o.id})), 0, s.text());
+    await assert.rejects(s.ledger(settle(o, adjustment)), /is not in doubt|no adjustment/);
     const {status, view} = await sessionOn(s);
     assert.deepEqual([view.book().SPY.qty, status.disputed, status.buyBlocks], ['6', {}, {}]);
     const less = await start('2', 1);
@@ -1086,6 +1090,270 @@ test('settle-double: two adjustments that excluded the order: same ends it for b
   const u = await releasedAt('buy');
   assert.equal(await u.s.ledger(u.adj({}, '--none-of-these')), 0);
   await refuses(u.s, () => u.s.ledger(settle(u.o, readLedger(u.s.dirs.stateDir).at(-1).id)), /is not in doubt/);
+});
+
+// ---------------------------------------------------------------- settled in parts
+
+/**
+ * @description Swing has 8 SPY and day 2. An order of swing's for 6 vanished and was released; adjustments were made without it.
+ * @param {Object} o {side, adjusted (quantities of the adjustments)}.
+ * @returns {Promise<Object>} {s, o, ids (of the adjustments), fill: (qty, isListed) => its fill appears, end (swing's SPY when all is
+ *   settled as the same shares)}
+ */
+async function vanished({side, adjusted = ['6']}) {
+  const ex = new Exchange({prices: {SPY: 610, MSFT: 400}});
+  ex.trade(spy({qty: 8}));
+  ex.trade(spy({tag: 'day-c1-entry-0', qty: 2, price: 605, at: daysAgo(1)}));
+  const s = setup({ex});
+  const o = ex.place({tag: 'swg-c2-add-0', symbol: 'SPY', side, qty: 6, limit: 610, at: daysAgo(1)});
+  await viewOn(s);
+  ex.state.orders = ex.state.orders.filter(q => q !== o);
+  assert.equal(await s.ledger(['release-order', '--order-id', o.id, '--reason', 'lost']), 0, s.text());
+  for(const qty of adjusted) {
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal(await s.ledger([...adjustArgs({side, qty, price: '610'}), '--none-of-these']), 0, s.text());
+  }
+  const ids = readLedger(s.dirs.stateDir).filter(l => l.type === 'adjustment').map(l => l.id);
+  let hours = 12;
+  const fill = (qty, isListed) => {
+    if(isListed && !ex.state.orders.includes(o)) {
+      ex.state.orders.push(o);
+    }
+    hours -= 1;
+    return ex.fill(o, {qty, at: new Date(Date.now() - (hours * 3600e3))});
+  };
+  return {s, o, ids, fill, end: side === 'buy' ? '14' : '2'};
+}
+
+/**
+ * @description What a run knows of SPY.
+ * @param {Object} s Setup.
+ * @returns {Promise<Object>} {qty, available, held (quantities held back), doubles, blocks, disputed, lagging, inconsistent, orders}
+ */
+async function spyOn(s) {
+  const {status, view} = await sessionOn(s);
+  const [position] = await view.getPositions();
+  return {
+    qty: (view.book().SPY || {qty: '0'}).qty,
+    available: position ? position.qty_available : '0',
+    held: view.heldBackFills().map(f => f.qty),
+    doubles: view.possibleDoubleCounts(),
+    blocks: Object.keys(status.buyBlocks),
+    disputed: status.disputed,
+    lagging: status.lagging,
+    inconsistent: view.inconsistentSymbols(),
+    orders: view.laggingOrders().map(x => x.orderId),
+  };
+}
+const sells = async s => (await monitorRun(s, [hold('SPY', 615, 900)])).sent.map(x => [x[0], x[1], x[3]]);
+const decided = s => [...readDecisions(s.dirs.stateDir).doubles.values()].map(d => [d.type, d.qty, d.part]);
+const SETTLED = {held: [], doubles: [], blocks: [], disputed: {}, lagging: [], inconsistent: [], orders: []};
+const PARTS = ['buy', 'sell'].flatMap(side => [false, true].map(isListed => ({side, isListed})));
+
+test('settle-double in parts (a, b): a later fill of the order is in doubt again, not booked; the same answer settles it', async () => {
+  for(const c of PARTS) {
+    /* eslint-disable no-await-in-loop */
+    const name = JSON.stringify(c);
+    const {s, o, ids: [adjustment], fill, end} = await vanished(c);
+    const older = c.side === 'buy' ? [['SPY', 'sell', 8]] : [['SPY', 'sell', 2]]; // what was adjusted today stays until tomorrow
+    fill(2, false);
+    assert.deepEqual((await spyOn(s)).held, ['2'], name);
+    assert.equal(await s.ledger(settle(o, adjustment)), 0, `${name} ${s.text()}`);
+    assert.match(s.shown.at(-1), /4 more than/, name);
+    assert.deepEqual(decided(s), [['same', '2', 1]], name);
+    const first = await spyOn(s);
+    assert.deepEqual([first.qty, first.held, first.doubles, first.blocks], [end, [], [], []], name);
+    assert.deepEqual(first.inconsistent, [], name);
+
+    // The rest of the order fills. The adjustment has 4 left that may be these.
+    fill(4, c.isListed);
+    const again = await spyOn(s);
+    assert.deepEqual([again.qty, again.held, again.doubles, again.blocks], [end, ['4'], ['SPY'], ['SPY']], `${name}: not booked`);
+    assert.deepEqual([again.inconsistent, again.lagging], [[], []], name);
+    assert.equal(again.available, c.side === 'buy' ? end : '0', `${name}: a sell stays reserved`);
+    s.out.length = 0;
+    assert.equal(await s.ledger(['check']), 1, name);
+    assert.match(s.text(), new RegExp(`settle-double --agent swing --order-id ${o.id} --adjustment ${adjustment}`), name);
+    await refuses(s, () => s.ledger(settle(o, adjustment), {deps: {confirm: async () => 'same SPY 6'}}), /confirmation failed/);
+    if(c.side === 'sell') {
+      assert.deepEqual(await sells(s), [], `${name}: the monitor sells none of them meanwhile`);
+    }
+
+    assert.equal(await s.ledger(settle(o, adjustment)), 0, `${name} ${s.text()}`);
+    assert.match(s.shown.at(-1), /SAME/, name);
+    assert.deepEqual(decided(s), [['same', '2', 1], ['same', '4', 2]], `${name}: a second line, which counts`);
+    assert.deepEqual(events(s, 'ledger_double_settled').map(e => e.qty), ['2', '4'], name);
+    assert.deepEqual(await spyOn(s), {...SETTLED, qty: end, available: end}, name);
+    assert.deepEqual(agrees(s.dirs.stateDir), [], name);
+    assert.deepEqual(await sells(s), older, name);
+
+    // Said again, it changes nothing and says so; neither does losing the cache, or Alpaca listing the order after all.
+    const before = contents(s.dirs.stateDir)['ledger-drops.jsonl'];
+    await assert.rejects(s.ledger(settle(o, adjustment)), /nothing to settle|is not in doubt/);
+    assert.equal(contents(s.dirs.stateDir)['ledger-drops.jsonl'], before, name);
+    fs.rmSync(path.join(s.dirs.stateDir, 'order-agent.json'));
+    if(!c.isListed) {
+      s.ex.state.orders.push(o);
+    }
+    const late = await spyOn(s);
+    assert.deepEqual([late.qty, late.held, late.doubles, late.orders, late.inconsistent], [end, [], [], [], []], name);
+    // The adjustment is used up: it cannot stand for another order's shares as well.
+    const next = s.ex.trade(spy({tag: 'swg-c3-add-0', side: c.side, qty: 1, price: 610, at: daysAgo(0.2), hidden: true}));
+    await assert.rejects(s.ledger(settle(next, adjustment)), /is not in doubt/, name);
+    /* eslint-enable no-await-in-loop */
+  }
+});
+
+test('settle-double in parts: the later fill can also be other shares (--not-double), or be booked for the order by hand', async () => {
+  for(const c of PARTS) {
+    /* eslint-disable no-await-in-loop */
+    const name = JSON.stringify(c);
+    const {s, o, ids: [adjustment], fill} = await vanished(c);
+    fill(2, false);
+    assert.equal(await s.ledger(settle(o, adjustment)), 0, `${name} ${s.text()}`);
+    fill(4, c.isListed);
+    const not = settle(o, adjustment, '--not-double');
+    if(c.side === 'sell') {
+      // Swing had 8 and the adjustment sold 6: it cannot have sold 4 more.
+      await refuses(s, () => s.ledger(not), /negative/);
+      await refuses(s, () => s.ledger(adjustArgs({'qty': '4', 'price': '610', 'order-id': o.id})), /negative/);
+      assert.equal(await s.ledger(settle(o, adjustment)), 0, `${name}: the way out ${s.text()}`);
+      assert.deepEqual(await spyOn(s), {...SETTLED, qty: '2', available: '2'}, name);
+      continue; // eslint-disable-line no-continue
+    }
+    s.ex.extra.SPY = 4; // the rest of what was adjusted came from elsewhere
+    assert.equal(await s.ledger(not), 0, `${name} ${s.text()}`);
+    assert.deepEqual(decided(s), [['same', '2', 1], ['different', undefined, 2]], name);
+    assert.deepEqual(await spyOn(s), {...SETTLED, qty: '18', available: '18'}, `${name}: booked, and the pair is closed`);
+    assert.deepEqual(agrees(s.dirs.stateDir), [], name);
+    await assert.rejects(s.ledger(not), /nothing to settle|is not in doubt/);
+
+    const t = await vanished(c);
+    t.fill(2, false);
+    assert.equal(await t.s.ledger(settle(t.o, t.ids[0])), 0, `${name} ${t.s.text()}`);
+    t.fill(4, c.isListed);
+    t.s.ex.extra.SPY = 4;
+    const byHand = adjustArgs({'side': 'buy', 'qty': '4', 'price': '610', 'order-id': t.o.id});
+    assert.equal(await t.s.ledger(byHand), 0, `${name} ${t.s.text()}`);
+    assert.deepEqual(await spyOn(t.s), {...SETTLED, qty: '18', available: '18'}, name);
+    /* eslint-enable no-await-in-loop */
+  }
+});
+
+test('settle-double in parts (c): two adjustments for one order are settled one after the other, in either order', async () => {
+  for(const c of PARTS.flatMap(p => [[0, 1], [1, 0]].map(order => ({...p, order})))) {
+    /* eslint-disable no-await-in-loop */
+    const name = JSON.stringify(c);
+    const {s, o, ids, fill, end} = await vanished({...c, adjusted: ['2', '4']});
+    const [one, other] = c.order.map(i => ids[i]);
+    const [qty, rest] = c.order.map(i => ['2', '4'][i]);
+    fill(6, c.isListed);
+    const start = await spyOn(s);
+    assert.deepEqual([start.qty, start.held, start.doubles, start.available], [end, ['6'], ['SPY'], c.side === 'buy' ? end : '0'], name);
+    if(c.side === 'sell') {
+      await refuses(s, () => s.ledger(settle(o, one, '--not-double')), /negative/);
+    }
+
+    assert.equal(await s.ledger(settle(o, one)), 0, `${name} ${s.text()}`);
+    assert.match(s.shown.at(-1), new RegExp(`covers ${qty} of the 6`), name);
+    assert.match(s.shown.at(-1), new RegExp(`Type "same SPY ${qty}"`), name);
+    assert.match(s.text(), new RegExp(`${rest} of order ${o.id}.*settle-double --agent swing --order-id ${o.id} --adjustment ${other}`, 's'), name);
+    assert.doesNotMatch(s.text(), /book the rest/, `${name}: the other adjustment has shares left`);
+    const half = await spyOn(s);
+    assert.deepEqual([half.qty, half.doubles, half.blocks, half.inconsistent], [end, ['SPY'], ['SPY'], []], name);
+    assert.deepEqual(half.held, ['6'], `${name}: its one fill is not covered yet`);
+    assert.equal(half.available, c.side === 'buy' ? end : '0', `${name}: the other 4 stay reserved`);
+    if(c.side === 'sell') {
+      assert.deepEqual(await sells(s), [], `${name}: the monitor sells none of them meanwhile`);
+    }
+    await assert.rejects(s.ledger(settle(o, one)), /no adjustment/, `${name}: it has nothing left`);
+
+    assert.equal(await s.ledger(settle(o, other)), 0, `${name} ${s.text()}`);
+    assert.deepEqual(decided(s), [['same', qty, 1], ['same', rest, 1]], name);
+    const covered = [...readDecisions(s.dirs.stateDir).doubles.values()].map(d => [d.fillIds.length, d.fillQty]);
+    assert.deepEqual(covered, [[0, '0'], [1, '6']], `${name}: the fill is covered once the two together cover it whole`);
+    assert.deepEqual(events(s, 'ledger_double_settled').map(e => e.qty), [qty, rest], name);
+    assert.deepEqual(await spyOn(s), {...SETTLED, qty: end, available: end}, name);
+    assert.deepEqual(agrees(s.dirs.stateDir), [], name);
+    assert.deepEqual(await sells(s), c.side === 'buy' ? [['SPY', 'sell', 8]] : [['SPY', 'sell', 2]], name);
+    await assert.rejects(s.ledger(settle(o, other)), /nothing to settle|is not in doubt/);
+    // The day agent's shares were never in it, and bought shares can be adjusted again.
+    assert.equal(loadSleeve(s.dirs.otherStateDir).book.SPY.qty, 2, name);
+    const dayDirs = {...s.dirs, stateDir: s.dirs.otherStateDir, otherStateDir: s.dirs.stateDir, logDir: tmp()};
+    const bought = adjustArgs({side: 'buy', qty: '1', price: '610'});
+    if(c.isListed) { // (the fill of an order that Alpaca cannot find is held back in the day agent's view too)
+      assert.equal(await s.ledger(bought, {agent: 'day', deps: {dirs: dayDirs}}), 0, `${name} ${s.text()}`);
+    }
+    /* eslint-enable no-await-in-loop */
+  }
+});
+
+test('settle-double in parts: a crash loses and repeats nothing; decisions from before there were parts mean what they did', async () => {
+  for(const at of ['backup', 'append']) {
+    /* eslint-disable no-await-in-loop */
+    const {s, o, ids: [adjustment], fill} = await vanished({side: 'sell'});
+    fill(2, false);
+    assert.equal(await s.ledger(settle(o, adjustment)), 0, s.text());
+    fill(4, at === 'append');
+    const onStep = (step) => {
+      if(step === at) {
+        throw new Error('crash');
+      }
+    };
+    await assert.rejects(s.ledger(settle(o, adjustment), {deps: {onStep}}), at === 'backup' ? /crash/ : /next run/);
+    assert.equal(decided(s).length, at === 'backup' ? 1 : 2, at);
+    await monitorRun(s, []);
+    const after = await spyOn(s);
+    assert.deepEqual([after.qty, after.held, after.inconsistent], ['2', at === 'backup' ? ['4'] : [], []], at);
+    if(at === 'backup') {
+      assert.equal(await s.ledger(settle(o, adjustment)), 0, s.text());
+    } else {
+      await assert.rejects(s.ledger(settle(o, adjustment)), /nothing to settle|is not in doubt/);
+    }
+    assert.deepEqual(decided(s), [['same', '2', 1], ['same', '4', 2]], at);
+    assert.deepEqual(await spyOn(s), {...SETTLED, qty: '2', available: '2'}, at);
+    /* eslint-enable no-await-in-loop */
+  }
+
+  // A decision that does not count (here: its line is lost before it is read back) is never reported as settled.
+  const lost = await vanished({side: 'buy'});
+  lost.fill(2, false);
+  const file = path.join(lost.s.dirs.stateDir, 'ledger-drops.jsonl');
+  const onStep = (step) => {
+    if(step === 'append') {
+      const rows = fs.readFileSync(file, 'utf8').trimEnd().split('\n');
+      fs.writeFileSync(file, `${rows.slice(0, -1).join('\n')}\n`);
+    }
+  };
+  lost.s.out.length = 0;
+  const settling = lost.s.ledger(settle(lost.o, lost.ids[0]), {deps: {onStep}});
+  await assert.rejects(settling, /nothing changed.*nothing is settled/s);
+  assert.doesNotMatch(lost.s.text(), /settled/);
+  assert.deepEqual((await spyOn(lost.s)).held, ['2']);
+
+  // What a decision covered stays covered when Alpaca no longer returns that fill: a later one is not covered in its place.
+  const gone = await vanished({side: 'buy'});
+  const early = gone.fill(2, false);
+  assert.equal(await gone.s.ledger(settle(gone.o, gone.ids[0])), 0, gone.s.text());
+  gone.s.ex.state.fills = gone.s.ex.state.fills.filter(f => f.id !== early.id);
+  gone.fill(4, false);
+  const kept = await spyOn(gone.s);
+  assert.deepEqual([kept.qty, kept.held, kept.doubles], ['14', ['4'], ['SPY']]);
+
+  // A drops file as it was written before: the first decision counts, the second (which did nothing then) still does nothing.
+  for(const isListed of [false, true]) {
+    /* eslint-disable no-await-in-loop */
+    const {s, o, ids: [adjustment], fill} = await vanished({side: 'buy'});
+    const line = {v: 1, type: 'same', orderId: o.id, adjustmentId: adjustment, symbol: 'SPY', side: 'buy', reason: 'r', at: new Date().toISOString()};
+    const [f1, f2] = [fill(2, false), fill(4, isListed)];
+    appendDecisions(s.dirs.stateDir, [{...line, qty: '2', fillIds: [f1.id], fillQty: '2'}, {...line, qty: '4', fillIds: [f2.id], fillQty: '4'}]);
+    const old = await spyOn(s);
+    assert.deepEqual([old.qty, old.held, old.doubles], ['14', ['4'], ['SPY']], `in doubt, not booked, not covered unasked (${isListed})`);
+    assert.equal(await s.ledger(settle(o, adjustment)), 0, s.text());
+    assert.deepEqual(decided(s), [['same', '2', undefined], ['same', '4', 1]]);
+    assert.deepEqual(await spyOn(s), {...SETTLED, qty: '14', available: '14'}, String(isListed));
+    /* eslint-enable no-await-in-loop */
+  }
 });
 
 test('P1: a sell in doubt that was real does not withhold exits, listed or not, in either agent\'s check', async () => {
@@ -1196,10 +1464,10 @@ test('M1, M2: an adjustment for an order covers its quantity and no more; advice
   b.s.ex.fill(b.o, {qty: 2, at: daysAgo(0.5)});
   b.s.ex.fill(b.o, {qty: 1, at: daysAgo(0.4)});
   const {id} = readLedger(b.s.dirs.stateDir).at(-1);
-  await refuses(b.s, () => b.s.ledger(settle(b.o, id)), /filled 3.*--qty 2 --order-id/s);
-  await refuses(b.s, () => b.s.ledger(sell(b.o, '3.5')), /only 3 |negative/);
-  assert.equal(await b.s.ledger(sell(b.o, '2')), 0, b.s.text());
   assert.equal(await b.s.ledger(settle(b.o, id)), 0, b.s.text());
+  assert.match(b.s.text(), /book the rest.*--qty 2 --order-id/s);
+  await refuses(b.s, () => b.s.ledger(sell(b.o, '2.5')), /only 2 |negative/);
+  assert.equal(await b.s.ledger(sell(b.o, '2')), 0, b.s.text());
   const end = await sessionOn(b.s);
   assert.deepEqual(result(end), [{}, [], {}, {}]);
 });

@@ -368,8 +368,26 @@ function settleCommands(agentId, d) {
     return [`shares of ${symbol} filled beyond what its adjustments cover (${what}): ledger adjust --agent ${agentId} --order-id `
       + `${d.orderId}, or ledger settle-double`];
   }
-  return excluding.map(l => `shares of ${symbol} may be counted twice (${what}, ${l.qty} of an adjustment): ledger settle-double `
+  return excluding.map(l => `shares of ${symbol} may be counted twice (${what}, ${l.leftQty} of an adjustment): ledger settle-double `
     + `--agent ${agentId} --order-id ${d.orderId} --adjustment ${l.id}`);
+}
+
+/**
+ * @description What is left to do about an order after a decision about it: one line per adjustment that could still be its
+ *   shares, and only when there is none, how to book the rest.
+ * @param {string} agentId Agent id.
+ * @param {Object} d From view.doubtfulOrders().
+ * @returns {string[]} lines
+ */
+function restCommands(agentId, d) {
+  const qty = d.missingQty === null ? '?' : d.missingQty;
+  const what = `${qty} of order ${d.orderId} ${d.missingQty === '1' ? 'is' : 'are'} not settled yet`;
+  if(!d.adjustments.length) {
+    return [`${what}: no adjustment has shares left that could be these, so book the rest with ledger adjust --agent ${agentId} `
+      + `--symbol ${d.symbol} --side ${d.side} --qty ${qty} --order-id ${d.orderId}`];
+  }
+  return d.adjustments.map(l => `${what} (${l.leftQty} of an adjustment could be): ledger settle-double --agent ${agentId} `
+    + `--order-id ${d.orderId} --adjustment ${l.id}`);
 }
 
 // ---------------------------------------------------------------- check
@@ -906,18 +924,21 @@ async function settleDouble(run) {
     const view = await syncedView(run, noteJournal(), false);
     return {...look(view), line: view.ledgerLines().find(l => l.id === adjustmentId)};
   });
-  const {symbol, side, missingQty, adjustment, line} = shown;
+  const {symbol, side, missingQty, adjustment, line, coversQty, restQty} = shown;
   const filled = missingQty === null ? 'an unknown quantity' : missingQty;
-  const spare = missingQty === null ? null : formatQty(parseQty(adjustment.leftQty) - parseQty(missingQty));
+  const isPart = !notDouble && restQty !== '0';
+  const spare = notDouble || missingQty === null ? '0' : formatQty(parseQty(adjustment.leftQty) - parseQty(coversQty));
   await confirmed(run, [
     `A possible double count in the ${agent.id} agent's books (${stateDir})`,
     `  order ${orderId}: ${side} ${filled} ${symbol}, not booked${shown.isListed ? '' : ' (Alpaca does not list it; its fill is held back)'}`,
     `  adjustment ${adjustmentId}: ${line.side} ${line.qty} ${line.symbol} at $${line.price}, ${line.time} (${line.reason})`,
     notDouble ? '  They are OTHER shares: the order is booked as well'
-      : '  They are the SAME shares: the order books nothing, and the adjustment stands for it',
-    ...!notDouble && spare !== null && spare !== '0' ? [`  NOTE: the adjustment has ${spare} more than the order filled`] : [],
+      : '  They are the SAME shares: the order books nothing of them, and the adjustment stands for them',
+    ...isPart ? [`  NOTE: the adjustment has ${adjustment.leftQty} left, so this covers ${coversQty} of the ${filled}: the other ${restQty} `
+      + 'stay as they are, and you are told what to do about them'] : [],
+    ...spare === '0' ? [] : [`  NOTE: the adjustment has ${spare} more than the order filled: more that it fills is asked about again`],
     `  reason: ${reason}`,
-  ], `${notDouble ? 'other' : 'same'} ${symbol} ${filled}`);
+  ], notDouble ? `other ${symbol} ${filled}` : `same ${symbol} ${missingQty === null ? filled : coversQty}`);
   const journal = realJournal(run);
   return locked(run, journal, async (alerts) => {
     const changed = new Error('the books changed while you were typing: nothing was settled. Run the command again');
@@ -934,17 +955,28 @@ async function settleDouble(run) {
     if(!isSame(view)) {
       throw changed;
     }
+    const doubtOf = v => v.doubtfulOrders().find(d => d.orderId === orderId) || null;
+    const before = doubtOf(view);
     view.settleDouble({...choice, reason});
     let left;
+    let rest;
     try {
       onStep('append');
       const after = await syncedView(run, notes, true);
       await reconcileFillsAndLedger({broker: after, journal, stateDir, notify: alerts.notify, limits, now: run.now});
       left = costBasisDiffs(stateDir, after.ledgerSummary());
+      rest = doubtOf(after);
     } catch(err) {
       throw new Error(`the decision is recorded, but the books were not updated (${err.message}): the next run does it`);
     }
-    run.print(`${agent.id}: settled`);
+    if(JSON.stringify(rest) === JSON.stringify(before)) {
+      // Never "settled" for a decision that did nothing.
+      throw new Error(`nothing changed for order ${orderId}: the decision did not count, and nothing is settled. Run ledger check`);
+    }
+    run.print(`${agent.id}: settled${notDouble ? '' : `: ${coversQty} of order ${orderId} are the adjustment's`}`);
+    if(rest) {
+      restCommands(agent.id, rest).forEach(text => run.print(`${agent.id}: ${text}`));
+    }
     if(left.length) {
       run.print(`${agent.id}: cost-basis.json and ${LEDGER_FILE} disagree: ${left.join('; ')}`);
     }

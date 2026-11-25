@@ -32,7 +32,8 @@
  * that cannot be read, make sync read every fill since the sleeve started.
  *
  * What the owner decided about held-back fills and orders is kept apart (ledger-drops.js), so that losing the cache forgets
- * none of it.
+ * none of it. Decisions that shares of an order are an adjustment's add up, each for a quantity; while that adjustment has
+ * units left, more that the order fills is held back and asked about again, never booked beside it.
  */
 
 const fs = require('fs');
@@ -651,32 +652,43 @@ const dropLine = ({key, reason, at}) => ({
 
 /**
  * @description What is in doubt: orders that the owner said an adjustment does not stand for (notFor), and what the owner has
- *   decided about them since (ledger-drops.js 'same' and 'different').
+ *   decided about them since (ledger-drops.js 'same' and 'different'). An order and an adjustment stay open, however much of the
+ *   order was said to be the adjustment's, until the adjustment has no units left or the owner says the rest are other shares:
+ *   whatever the order fills meanwhile may be the adjustment's too.
  * @param {Object[]} lines Ledger lines.
- * @param {Map<string, Object>} doubles Decisions, by order and adjustment id.
- * @returns {{open: Function, same: Function, mapped: Object[], leftOf: Function, free: Function}} open(order id, {symbol, side}): the undecided adjustments that could be about the same shares (a null symbol or
- *   side is any); same(order id): the decisions that its shares are an adjustment's; mapped: adjustment lines that stand for an
- *   order by such a decision; leftOf(adjustment): units of it no order has taken; free({symbol, side}): the adjustments of these
- *   with some left
+ * @param {Map<string, Object>} doubles The decisions that count, from readDecisions.
+ * @returns {{open: Function, same: Function, isOther: Function, mapped: Object[], leftOf: Function, free: Function,
+ *   nextPart: Function}} open(order id, {symbol, side}): the adjustments that excluded the order and could still be about the
+ *   same shares (a null symbol or side is any); same(order id): the decisions that shares of it are an adjustment's;
+ *   isOther(order id, adjustment id): whether the rest of the two was said to be other shares; mapped: adjustment lines that
+ *   stand for an order by such decisions, one per decision, for its quantity; leftOf(adjustment): units of it no order has taken;
+ *   free({symbol, side}): the adjustments of these with some left; nextPart(order id, adjustment id): the number of the next
+ *   decision about the two
  */
 function doubtsOf(lines, doubles) {
   const adjustments = new Map(lines.filter(l => l.type === 'adjustment').map(l => [l.id, l]));
   const excluded = new Map();
   adjustments.forEach(l => (l.notFor || []).forEach(id => excluded.set(id, [...excluded.get(id) || [], l])));
-  const decided = [...doubles.values()].filter(d => adjustments.has(d.adjustmentId));
-  const same = id => decided.filter(d => d.type === 'same' && d.orderId === id);
-  const isDecided = (id, l) => decided.some(d => d.orderId === id && d.adjustmentId === l.id);
+  const all = [...doubles.values()];
+  const decided = all.filter(d => adjustments.has(d.adjustmentId));
+  const sames = decided.filter(d => d.type === 'same');
+  const same = id => sames.filter(d => d.orderId === id);
+  const isOther = (id, adjustmentId) => decided
+    .some(d => d.type === 'different' && d.orderId === id && d.adjustmentId === adjustmentId);
   const leftOf = l => (l.orderId === undefined ? parseQty(l.qty) : 0n)
-    - decided.filter(d => d.type === 'same' && d.adjustmentId === l.id).reduce((sum, d) => sum + parseQty(d.qty), 0n);
+    - sames.filter(d => d.adjustmentId === l.id).reduce((sum, d) => sum + parseQty(d.qty), 0n);
   const isLike = ({symbol, side}) => l => (symbol === null || l.symbol === symbol)
     && (side === null || l.side === side);
   return {
     same,
+    isOther,
     leftOf,
     free: about => [...adjustments.values()].filter(isLike(about)).filter(l => leftOf(l) > 0n),
-    open: (id, about) => (excluded.get(id) || []).filter(isLike(about)).filter(l => !isDecided(id, l)),
-    mapped: decided.filter(d => d.type === 'same').map(({orderId, adjustmentId, qty}) => (
-      {...adjustments.get(adjustmentId), orderId, qty})),
+    open: (id, about) => (excluded.get(id) || []).filter(isLike(about))
+      .filter(l => !isOther(id, l.id) && leftOf(l) > 0n),
+    nextPart: (id, adjustmentId) => all.filter(d => d.orderId === id && d.adjustmentId === adjustmentId)
+      .reduce((most, d) => Math.max(most, d.part || 0), 0) + 1,
+    mapped: sames.map(({orderId, adjustmentId, qty}) => ({...adjustments.get(adjustmentId), orderId, qty})),
   };
 }
 
@@ -1186,7 +1198,9 @@ function createAgentView(options) {
         return false;
       }
       const undecided = doubts.open(f.orderId, f);
-      if(undecided.length || (!fits && adjustmentsOf(f.orderId, o || f, applied).length)) {
+      // Not those whose rest the owner said is other shares: that is what this fill is.
+      const holding = adjustmentsOf(f.orderId, o || f, applied).filter(l => !doubts.isOther(f.orderId, l.id));
+      if(undecided.length || (!fits && holding.length)) {
         const why = undecided.length ? `adjustment ${undecided[0].id} was made without its order` : 'more than its adjustments cover';
         doubtful.push({...f, owner: agent.id, isDoubtful: true, reason: `possible double count: ${why}`});
         return false;
@@ -1317,7 +1331,8 @@ function createAgentView(options) {
   /**
    * @description Units of the orders of which fills are held back as doubtful, less what their adjustments cover.
    * @param {Object} state Last sync's result.
-   * @returns {Map<string, {fills: Object[], units: bigint}>} by order id
+   * @returns {Map<string, {fills: Object[], units: bigint, cover: bigint}>} by order id; cover: units of its adjustments that
+   *   no fill has taken
    */
   const doubtfulFills = (state) => {
     const out = new Map();
@@ -1328,8 +1343,8 @@ function createAgentView(options) {
     out.forEach((entry, id) => {
       const total = entry.fills.reduce((sum, f) => sum + f.units, 0n);
       const cover = coverLeft(id, entry.fills[0], state.applied) - (state.taken.get(id) || 0n);
-      const rest = total - (cover > 0n ? cover : 0n);
-      entry.units = rest > 0n ? rest : 0n;
+      entry.cover = cover > 0n ? cover : 0n;
+      entry.units = total > entry.cover ? total - entry.cover : 0n;
     });
     return out;
   };
@@ -1852,8 +1867,9 @@ function createAgentView(options) {
      * @description Orders in doubt that have filled something (shares that may stand in the books as an adjustment already, or
      *   more than their adjustments cover), and finished ones missing shares that some adjustment could be.
      * @returns {Object[]} {orderId, symbol, side, missingQty (filled, and neither booked nor covered; null when unknown), isInDoubt,
-     *   isOpen, isListed (Alpaca lists it), fillIds and fillQty (its fills held back), adjustments: [{id, qty, leftQty, isExcluding
-     *   (it was said not to be for the order, undecided)}] it could be}
+     *   isOpen, isListed (Alpaca lists it), fillIds and fillQty (its fills held back), adjustments: [{id, qty, leftQty (what no
+     *   order has taken of it: never 0 here), isExcluding (it was said not to be for the order, and the two are still open)}] it
+     *   could be}
      */
     doubtfulOrders() {
       const state = requireSync();
@@ -1886,7 +1902,9 @@ function createAgentView(options) {
     /**
      * @description Checks a decision about an order in doubt. Throws, saying why, when it must not be made.
      * @param {Object} p {orderId, adjustmentId, isSame}.
-     * @returns {Object} the entry of doubtfulOrders(), with `adjustment` (the one meant)
+     * @returns {Object} the entry of doubtfulOrders(), with `adjustment` (the one meant) and, for the same shares, coversQty
+     *   (what the decision covers: what is missing, at most what the adjustment has left) and restQty (what stays missing);
+     *   both null for other shares
      */
     checkDouble({orderId, adjustmentId, isSame}) {
       const state = requireSync();
@@ -1907,11 +1925,6 @@ function createAgentView(options) {
         throw new Error(`order ${clip(orderId)} is still open: wait until it is finished, or cancel it in the dashboard`);
       }
       const {missingQty, symbol, side} = entry;
-      if(isSame && missingQty !== null && parseQty(missingQty) > parseQty(adjustment.leftQty)) {
-        const more = formatQty(parseQty(missingQty) - parseQty(adjustment.leftQty));
-        throw new Error(`order ${clip(orderId)} filled ${missingQty}, and adjustment ${adjustmentId} covers ${adjustment.leftQty}: `
-          + `first book the rest with ledger adjust --symbol ${symbol} --side ${side} --qty ${more} --order-id ${orderId}`);
-      }
       if(!isSame && missingQty !== null && side === 'sell') {
         const [was, is] = [[], [{...state.lines[0], type: 'adjustment', id: 'x', symbol, side, qty: missingQty, time: now().toISOString()}]]
           .map(more => summarize([...state.lines, ...more]).excess.filter(e => e.symbol === symbol)
@@ -1921,13 +1934,21 @@ function createAgentView(options) {
             + 'same shares');
         }
       }
-      return {...entry, adjustment};
+      if(!isSame) {
+        return {...entry, adjustment, coversQty: null, restQty: null};
+      }
+      // As much of the order as the adjustment has left: the rest stays for another adjustment, or to be booked.
+      const left = parseQty(adjustment.leftQty);
+      const missing = missingQty === null ? left : parseQty(missingQty);
+      const covers = missing < left ? missing : left;
+      return {...entry, adjustment, coversQty: formatQty(covers), restQty: formatQty(missing - covers)};
     },
 
     /**
-     * @description Records the owner's decision about an order in doubt: its shares are the adjustment's (it books nothing, and
-     *   its fills are covered), or they are others (its fills are booked as usual). Takes effect with the next sync. Throws
-     *   unless the last sync was persisted, there is a reason, and checkDouble allows it.
+     * @description Records the owner's decision about an order in doubt: shares of it are the adjustment's (as many as that has
+     *   left: they book nothing, and fills of the order are covered up to them), or the rest of the two are other shares (the
+     *   order's fills are booked as usual). One more line each time, numbered. Takes effect with the next sync. Throws unless
+     *   the last sync was persisted, there is a reason, and checkDouble allows it.
      * @param {Object} p {orderId, adjustmentId, isSame, reason}.
      * @returns {Object} checkDouble's answer
      */
@@ -1939,7 +1960,16 @@ function createAgentView(options) {
         throw new Error('settleDouble needs a reason');
       }
       const checked = own.checkDouble({orderId, adjustmentId, isSame});
-      const {symbol, side, missingQty, fillIds, fillQty, adjustment} = checked;
+      const {symbol, side, missingQty, coversQty} = checked;
+      // The held-back fills that all the decisions about the order now cover whole; a fill covered in part stays held back.
+      const {fills, cover} = doubtfulFills(requireSync()).get(orderId) || {fills: [], cover: 0n};
+      let room = isSame ? cover + parseQty(coversQty) : 0n;
+      const whole = fills.filter((f) => {
+        const fits = f.units <= room;
+        room -= fits ? f.units : 0n;
+        return fits;
+      });
+      const fillQty = formatQty(whole.reduce((sum, f) => sum + f.units, 0n));
       appendDecisions(stateDir, [{
         v: 1,
         type: isSame ? 'same' : 'different',
@@ -1947,7 +1977,8 @@ function createAgentView(options) {
         adjustmentId,
         symbol,
         side,
-        ...isSame ? {qty: missingQty === null ? adjustment.leftQty : missingQty, fillIds, fillQty} : {},
+        ...isSame ? {qty: coversQty, fillIds: whole.map(f => f.fillId), fillQty} : {},
+        part: doubts.nextPart(orderId, adjustmentId),
         reason: clip(reason),
         at: now().toISOString(),
       }], {journal});
@@ -1957,7 +1988,7 @@ function createAgentView(options) {
         orderId: clip(orderId),
         adjustmentId: clip(adjustmentId),
         verdict: isSame ? 'same' : 'different',
-        qty: missingQty,
+        qty: isSame ? coversQty : missingQty,
         reason: clip(reason),
       });
       return checked;
