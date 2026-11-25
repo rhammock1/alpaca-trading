@@ -414,9 +414,9 @@ function dropRecentlyOrdered(run, intents, snapshot) {
 
 /**
  * @description What may go to the gate: not a symbol this run already sent an order for (a sell is never repeated, and a
- *   symbol is never bought and sold in one run), no buys when something halted them, beyond the run's intent cap, or whose
+ *   symbol is never bought and sold in one run), no buys when something halted them, beyond the run's cap on buy intents, or whose
  *   news could not be read.
- * @param {Object} run Run state (ordered: symbols sent so far; gated: intents gated so far; newsKnown).
+ * @param {Object} run Run state (ordered: symbols sent so far; gatedBuys: buy intents gated so far; newsKnown).
  * @param {Object[]} intents Intents.
  * @param {Object} snapshot Snapshot.
  * @returns {Object[]} intents
@@ -429,7 +429,7 @@ function allowedIntents(run, intents, snapshot) {
     summary.rejected += 1;
     return false;
   };
-  let room = limits.maxProposalsPerCycle - run.gated - left.filter(i => i.side === 'sell').length;
+  let room = limits.maxProposalsPerCycle - run.gatedBuys;
   return left.filter((i) => {
     if(i.side !== 'buy') {
       return true;
@@ -441,7 +441,7 @@ function allowedIntents(run, intents, snapshot) {
       journal.write('buy_held_no_news', {symbol: i.symbol, kind: i.kind});
       return false;
     }
-    if(run.gated > 0 && room <= 0) {
+    if(run.gatedBuys > 0 && room <= 0) {
       return reject(i, [`more than maxProposalsPerCycle (${limits.maxProposalsPerCycle}) intents`]);
     }
     room -= 1;
@@ -579,7 +579,7 @@ async function secondPrices(run, snapshot, symbols) {
 
 /**
  * @description A second look at the price before a stop or target is sold, so that one bad print cannot do it. The sell is
- *   refused only when the second price is back on the safe side of the trigger AND more than maxLimitDeviationPct away from
+ *   refused only when the second price is back on the safe side of the trigger AND more than maxSellDeviationPct away from
  *   the first; a price that only hovers around its trigger still sells. A stop is then priced, and gated, on the second price; a target on the lower of the two, so it does not rest
  *   above the market. When there is no second price to be had, the sell goes out on the first.
  * @param {Object} run Run state.
@@ -607,11 +607,11 @@ async function secondLook(run, intents, snapshot, plan) {
       const {stopPrice, targetPrice} = exitPlans.get(i.plan_entry_id);
       const isPast = isStop ? second.price <= stopPrice : second.price >= targetPrice;
       // Float noise must not turn a move of exactly the band into a refusal.
-      const isNear = Math.abs(second.price - first.price) <= (first.price * limits.maxLimitDeviationPct) + 1e-9;
+      const isNear = Math.abs(second.price - first.price) <= (first.price * limits.maxSellDeviationPct) + 1e-9;
       if(isPast || isNear) {
         const price = isStop ? second.price : Math.min(first.price, second.price);
         quotes[i.symbol] = {price, timestamp: simulateOpen ? first.timestamp : second.timestamp};
-        out.push({...i, limit_price: ceilCents(price * (1 - limits.maxLimitDeviationPct))});
+        out.push({...i, limit_price: ceilCents(price * (1 - limits.maxSellDeviationPct))});
       } else {
         const back = isStop ? `above its stop (${stopPrice})` : `below its target (${targetPrice})`;
         refuse(run, i, [`price is back ${back}: ${first.price}, then ${second.price}`], `second_look:${i.symbol}`);
@@ -769,9 +769,9 @@ async function cancelBuysOfRefusedExits(run, rejected, allOpenOrders) {
  * @returns {Promise<Object>} gate result
  */
 async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
-  const {journal, summary, limits} = run;
+  const {journal, summary, limits, session: {agent}} = run;
   const {intents, snapshot} = await secondLook(run, wanted, taken, plan);
-  const result = evaluate({intents}, snapshot, limits, {now: new Date(), cycleId});
+  const result = evaluate({intents}, snapshot, limits, {now: new Date(), cycleId, agent});
   for(const r of result.rejected) {
     refuse(run, r.intent, r.reasons);
   }
@@ -782,7 +782,7 @@ async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
     }
   }
   summary.approved += result.approved.length;
-  run.gated += intents.length;
+  run.gatedBuys += intents.filter(i => i.side === 'buy').length;
   // Counted as sent even if the submit fails: it may have reached Alpaca all the same.
   result.approved.forEach(a => run.ordered.add(a.symbol));
   if(result.approved.length) {
@@ -871,8 +871,9 @@ async function gateBuys(run, intents, snapshot, opts) {
     dollarVolumes(session, snapshot, buys.map(i => i.symbol), limits, journal),
     recordOrderFills(run),
   ]);
-  // The sells just sent count toward the day's orders, as they do when the gate sees them in one batch with the buys.
-  const sent = run.ordered.size - run.unsent.size - opts.sentBefore;
+  // The sells just sent count toward the day's orders, as they do when the gate sees them in one batch with the buys (or do not,
+  // for an agent of which only buys count).
+  const sent = session.agent.capCountsBuysOnly ? 0 : run.ordered.size - run.unsent.size - opts.sentBefore;
   const after = {...snapshot, avgDollarVolume20d, ordersSubmittedToday: snapshot.ordersSubmittedToday + sent};
   return gateAndSubmit(run, allowedIntents(run, buys, after), after, opts);
 }

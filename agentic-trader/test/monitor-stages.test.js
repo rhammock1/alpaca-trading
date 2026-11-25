@@ -122,21 +122,23 @@ test('a stop resting on this run\'s own order is not reported as held back', asy
   assert.equal(s.notes.filter(n => /open order is resting/.test(n.message)).length, 0, JSON.stringify(s.notes));
 });
 
-test('the intent cap counts both stages for buys, and never holds back a sell of the second', async () => {
+test('the intent cap is for buys: the sells of neither stage use it up or are held back by it', async () => {
   const run = async (aaplAfter) => {
     const broker = withTrigger(360);
     broker.state.positions.push(position('AAPL', 1, 200, 200));
+    broker.state.prices.JPM = 250;
     const limits = {limits: makeLimits({maxProposalsPerCycle: 1}), sha256: 'x'};
-    const entries = [hold('MSFT', 370, 500), hold('AAPL', 180, 300), XOM_HOLD, buy('NVDA', 185, 60)];
+    const entries = [hold('MSFT', 370, 500), hold('AAPL', 180, 300), XOM_HOLD, buy('NVDA', 185, 60), buy('JPM', 260, 60)];
     const s = checkInSetup(() => broker.setPrice('AAPL', aaplAfter), {broker, limits, entries});
     writeLedger(s.dirs, {...XOM_BOOK, AAPL: {qty: 1, avgCost: 200}});
     await runMonitor(s);
-    const rejected = events(s.dirs, 'gate_rejected').find(r => r.intent.symbol === 'NVDA');
-    assert.match(rejected.reasons.join(), /maxProposalsPerCycle/);
+    const rejected = events(s.dirs, 'gate_rejected');
+    assert.deepEqual(rejected.map(r => r.intent.symbol), ['JPM'], JSON.stringify(rejected));
+    assert.match(rejected[0].reasons.join(), /maxProposalsPerCycle/);
     return broker.sent;
   };
-  assert.deepEqual(await run(200), [['MSFT', 'stop']], 'the stop used up the cap: no buy after the call');
-  assert.deepEqual(await run(150), [['MSFT', 'stop'], ['AAPL', 'stop']]);
+  assert.deepEqual(await run(200), [['MSFT', 'stop'], ['NVDA', 'entry']]);
+  assert.deepEqual(await run(150), [['MSFT', 'stop'], ['AAPL', 'stop'], ['NVDA', 'entry']]);
 });
 
 test('a sell the gate refused before the call is tried again after it', async () => {

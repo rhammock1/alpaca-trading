@@ -20,6 +20,7 @@ const {sessionFor} = require('./swing-fixture');
 const AGENT_DIR = path.join(__dirname, '..');
 const PRESETS_DIR = path.join(AGENT_DIR, 'limit-presets');
 const STANDARD = path.join(PRESETS_DIR, 'standard.json');
+const DAY_LIMITS = path.join(AGENT_DIR, 'agents', 'day', 'risk-limits.json');
 const DAY_DIR = path.join(AGENT_DIR, 'agents', 'day');
 const IDS = ['swing', 'day'];
 
@@ -81,6 +82,7 @@ test('swing paths unchanged', () => {
     id: 'swing',
     prefix: 'swg-',
     sandboxOnly: false,
+    capCountsBuysOnly: false,
     limitsPath: path.join(AGENT_DIR, 'risk-limits.json'),
     configPath: path.join(AGENT_DIR, 'config.json'),
     stateDir: path.join(AGENT_DIR, 'state'),
@@ -101,6 +103,7 @@ test('day profile lives in agents/day', () => {
     id: 'day',
     prefix: 'day-',
     sandboxOnly: true,
+    capCountsBuysOnly: true,
     limitsPath: path.join(DAY_DIR, 'risk-limits.json'),
     configPath: path.join(DAY_DIR, 'config.json'),
     stateDir: path.join(DAY_DIR, 'state'),
@@ -349,12 +352,12 @@ test('loadLimits for an agent reads that agent\'s file, and never falls back', (
   const missing = path.join(dir, 'risk-limits.json');
   assert.throws(() => loadLimits({agent: getAgent('day'), filePath: missing}), /limits file for the day agent not found/);
   assert.throws(() => loadLimits({agent: {...getAgent('day')}}), /known agent profile/);
-  fs.copyFileSync(STANDARD, missing);
+  fs.copyFileSync(DAY_LIMITS, missing);
   fs.chmodSync(missing, 0o444);
   assert.equal(loadLimits({agent: getAgent('day'), filePath: missing}).limits.mode, 'paper');
   for(const over of [{mode: 'live'}, {liveTrading: {enabled: true}}]) {
     fs.chmodSync(missing, 0o644);
-    fs.writeFileSync(missing, JSON.stringify({...JSON.parse(fs.readFileSync(STANDARD, 'utf8')), ...over}));
+    fs.writeFileSync(missing, JSON.stringify({...JSON.parse(fs.readFileSync(DAY_LIMITS, 'utf8')), ...over}));
     fs.chmodSync(missing, 0o444);
     assert.throws(() => loadLimits({agent: getAgent('day'), filePath: missing}), /sandbox-only/);
   }
@@ -362,21 +365,23 @@ test('loadLimits for an agent reads that agent\'s file, and never falls back', (
   assert.equal(loadLimits({agent: getAgent('swing')}).path, getAgent('swing').limitsPath);
 });
 
-test('applyPreset for day needs an existing day limits file and refuses a live preset', async () => {
+test('applyPreset refuses the day agent before anything else, and refuses a live preset for swing', async () => {
   const dir = tmp();
   const limitsPath = path.join(dir, 'risk-limits.json');
   const day = getAgent('day');
   const args = {presetName: 'aggressive', isTTY: true, confirm: async () => 'aggressive', agent: day, limitsPath};
-  await assert.rejects(applyPreset(args), /limits file for the day agent not found/);
+  await assert.rejects(applyPreset(args), /the day agent has no presets/);
   assert.equal(fs.existsSync(limitsPath), false);
   fs.copyFileSync(STANDARD, limitsPath);
   fs.chmodSync(limitsPath, 0o444);
   await assert.rejects(applyPreset({...args, agent: {...day}}), /known agent profile/);
-  await assert.rejects(applyPreset({...args, isTTY: false}), /interactive terminal/);
+  await assert.rejects(applyPreset({...args, isTTY: false}), /no presets/);
+  const swing = {...args, agent: getAgent('swing')};
+  await assert.rejects(applyPreset({...swing, isTTY: false}), /interactive terminal/);
   const presetsDir = tmp();
   fs.writeFileSync(path.join(presetsDir, 'aggressive.json'), JSON.stringify({...makeLimits(), mode: 'live'}));
-  await assert.rejects(applyPreset({...args, presetsDir}), /sandbox-only/);
-  assert.equal((await applyPreset(args)).changed, true);
+  await assert.rejects(applyPreset({...swing, presetsDir}), /mode must be "paper"/);
+  assert.equal((await applyPreset(swing)).changed, true);
   assert.deepEqual(fs.readFileSync(limitsPath), fs.readFileSync(path.join(PRESETS_DIR, 'aggressive.json')));
   assert.equal(fs.statSync(limitsPath).mode.toString(8).slice(-3), '444');
 });
@@ -436,10 +441,10 @@ test('cli: monitor, review and report never run for day, and write nothing', () 
   assert.deepEqual(fs.readdirSync(dir).sort(), before);
 });
 
-test('cli: check, limits and resume for day say the limits file is missing, and create nothing', () => {
+test('cli: check, limits show and resume for day say the limits file is missing, and create nothing', () => {
   const {dir, cli} = sandbox();
   const before = fs.readdirSync(dir).sort();
-  for(const args of [['check'], ['limits', 'use', 'standard'], ['resume']]) {
+  for(const args of [['check'], ['limits', 'show'], ['resume']]) {
     const r = cli(...args, '--agent', 'day');
     assert.equal(r.status, 1, args.join(' '));
     assert.equal(r.stderr.trim(), `agentic-trader: risk limits file for the day agent not found at ${path.join(dir, 'agents', 'day', 'risk-limits.json')}`);
@@ -452,7 +457,7 @@ test('cli: resume clears only the chosen agent', () => {
   const states = {swing: path.join(dir, 'state'), day: path.join(dir, 'agents', 'day', 'state')};
   const logs = {swing: path.join(dir, 'logs'), day: path.join(dir, 'agents', 'day', 'logs')};
   fs.mkdirSync(path.join(dir, 'agents', 'day'), {recursive: true});
-  fs.copyFileSync(STANDARD, path.join(dir, 'agents', 'day', 'risk-limits.json'));
+  fs.copyFileSync(DAY_LIMITS, path.join(dir, 'agents', 'day', 'risk-limits.json'));
   fs.chmodSync(path.join(dir, 'agents', 'day', 'risk-limits.json'), 0o444);
   const halt = id => path.join(states[id], 'drawdown-halt.json');
   const arm = () => IDS.forEach((id) => {
@@ -486,7 +491,7 @@ test('cli: resume names the agent when no halt was active', () => {
 test('cli: check names the agent', () => {
   const {dir, node} = sandbox();
   fs.mkdirSync(path.join(dir, 'agents', 'day'), {recursive: true});
-  fs.copyFileSync(STANDARD, path.join(dir, 'agents', 'day', 'risk-limits.json'));
+  fs.copyFileSync(DAY_LIMITS, path.join(dir, 'agents', 'day', 'risk-limits.json'));
   fs.chmodSync(path.join(dir, 'agents', 'day', 'risk-limits.json'), 0o444);
   // Credential lookups are stubbed before cli.js loads them: no Keychain, no .env, no network.
   const script = args => `

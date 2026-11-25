@@ -550,13 +550,11 @@ test('own resting buy: a stop cancels it first and goes, for the quantity held b
 
 test('own resting buy that filled in part while it was cancelled: the rest is sold by the next run', async () => {
   const ex = both();
-  const s = monitorOn(ex, {
-    entries: [hold('SPY', 570, 700)],
-    limits: {limits: makeLimits({blockSameDaySells: false}), sha256: 'x'},
-  });
-  ex.place({tag: 'swg-c9-add-0', symbol: 'SPY', side: 'buy', qty: 0.1, limit: 565});
+  const s = monitorOn(ex, {entries: [hold('SPY', 570, 700)]});
+  // Dated yesterday: shares bought today would stay until tomorrow.
+  ex.place({tag: 'swg-c9-add-0', symbol: 'SPY', side: 'buy', qty: 0.1, limit: 565, at: daysAgo(1)});
   ex.onCancel = (cancel, o) => {
-    ex.fill(o, {qty: 0.04});
+    ex.fill(o, {qty: 0.04, at: daysAgo(1)});
     o.status = 'canceled';
     return {...o};
   };

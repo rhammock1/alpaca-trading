@@ -60,15 +60,16 @@ only, no same-day sells).
 ### What the gate allows
 - **Buy**: an eligible (not OTC, not leveraged/inverse, enough dollar volume and price, not excluded by symbol or name),
   active, tradable US equity or ETF; limit order only; regular hours, not within
-  `noNewOrdersMinutesBeforeClose` of the close. Quantity is fractional (4 decimals) only when
+  `noNewBuysMinutesBeforeClose` of the close (by Alpaca's clock, so a half day's is earlier). Quantity is fractional (4 decimals) only when
   `allowFractional` is on and the asset is fractionable, otherwise whole shares. Position size is scaled by
   the plan's confidence, and a buy needs at least `minConfidenceForBuy`. Paid only from **estimated settled
   cash**: `min(cash − open-buy notional, buying_power, non_marginable_buying_power) − sell proceeds from the
   last `unsettledLookbackDays` − pending transfers out − `cashReserveUsd`, reduced cumulatively across a batch.
   Limits on the notional per order, minimum order size, total deployed capital, open positions, new buys per
-  week, orders per day and intents per run all apply. A symbol sold at a loss is blocked from re-buying for
-  `lossRebuyCooldownDays`.
-- **Sell**: only a symbol held long, at most `min(qty, qty_available)`. With `blockSameDaySells`, shares bought today stay:
+  week, orders per day (swing's count its sells; the day agent's only its buys) and buy intents per run all apply. A symbol sold
+  at a loss is blocked from re-buying for `lossRebuyCooldownDays`, and for `rebuyCooldownMinutes` from the loss's fill if that is set.
+- **Sell**: only a symbol held long, at most `min(qty, qty_available)`, at most `maxSellDeviationPct` under the last price, until
+  `noSellsMinutesBeforeClose` before the close. It needs no asset data from Alpaca. With `blockSameDaySells`, shares bought today stay:
   at most that less the quantity bought today (from the fill ledger, exactly) may be sold, and the rest the next day; where
   that quantity is unknown, nothing of the symbol. When an exit is due but all of it was bought today, the trader's own open
   buy of the symbol is cancelled, so it doesn't keep buying at its stop. An own open sell blocks a second sell. No eligibility or confidence check: a held position can always be exited.
@@ -109,21 +110,22 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
   is stopped. Calls are abandoned after 5 minutes (check-in) or 15 (review), counted at their worst-case cost.
 - `PaperBroker` can make three writes only: `POST /v2/orders` with a gate-approved object, `DELETE /v2/orders/<id>` with a
   cancel that `approveCancel` in the gate issued (for `swg-` and `day-` orders only), and a PATCH to the account
-  configuration that can only tighten it. Each is sent once; only a sell order that Alpaca answered with a 429 (not
-  accepted, for certain) is sent once more, after 2 s and with the same client order id. The trading URL is the constant
+  configuration that can only tighten it. Each is sent once; only a sell order that Alpaca answered with a 429 is
+  sent once more, after 2 s and with the same client order id, so it can never be there twice. The trading URL is the constant
   `https://paper-api.alpaca.markets`, and keys starting with `AK` (live) are refused.
 
 ## Files
 
 | Path | Purpose |
 |---|---|
-| `cli.js` | `monitor`, `review`, `report`, `check`, `limits use`, `resume`, `ledger`, `enforce-account`, `serve` (`cycle` is retired and exits 2) |
+| `cli.js` | `monitor`, `review`, `report`, `check`, `limits use`, `limits show`, `resume`, `ledger`, `enforce-account`, `serve` (`cycle` is retired and exits 2) |
 | `risk-limits.json` | all risk limits (chmod 444) |
-| `limit-presets/` | `conservative`, `standard`, `aggressive`; applied with `limits use` |
+| `agents/day/risk-limits.json` | the day agent's risk limits (chmod 444) |
+| `limit-presets/` | swing's `conservative`, `standard`, `aggressive`; applied with `limits use` |
 | `sources.json` | approved domains Claude may cite and search (chmod 444) |
 | `config.json` | non-safety settings: model, effort, token limits, spend cap, check-in caps, trigger thresholds, universe size, notify paths |
 | `src/risk-gate.js`, `src/eligibility.js` | the gate and the security eligibility rules |
-| `src/limits.js`, `src/limits-cli.js` | limits loading, validation, hard caps; `limits use` and `resume` |
+| `src/limits.js`, `src/limits-cli.js` | limits loading, validation, hard caps; `limits use`, `limits show` and `resume` |
 | `src/account-guard.js`, `src/broker.js` | account config enforcement and settled-cash estimate; paper-only Alpaca client |
 | `src/monitor.js`, `src/monitor-stages.js`, `src/check-in.js`, `src/executor.js`, `src/triggers.js` | monitor run, plan to intents, trigger detection and check-ins |
 | `src/review.js`, `src/plan.js`, `src/grounding.js`, `src/universe.js`, `src/features.js` | weekly review, plan validation and storage, source grounding, candidate selection, indicators |
@@ -391,7 +393,12 @@ of a day without a session is passed over for the one before it, up to 5 days ba
 - **Changing limits**: `npm run agent:limits -- <conservative|standard|aggressive>` (same as
   `node agentic-trader/cli.js limits use <preset>`). It works only at an interactive terminal, asks you to type
   the preset name, and replaces `risk-limits.json` with the preset (chmod 444). The change is journaled.
-  Editing by hand still works: `chmod 644`, edit, `chmod 444`.
+  Editing by hand still works: `chmod 644`, edit, `chmod 444`. A checkout or a merge that writes the file leaves it writable,
+  and then nothing runs until `chmod 444`.
+- **The day agent's limits** (`agents/day/risk-limits.json`) have no presets: `limits use --agent day` is refused. To see an
+  agent's: `limits show [--agent day]`. Only an agent marked `sandboxOnly` in `src/agents.js`, which can never run live, may have
+  `lossRebuyCooldownDays` under 31, `blockSameDaySells` false or no weekly cap (`maxNewBuysPerWeek` null): the loader and the
+  gate refuse them for swing. Its denylists and `newListingSymbols` must be swing's (a test compares them), so change both files.
 - **Exclusions and new listings** (in every preset, so `limits use` keeps them; buys only, a held symbol can always be
   sold):
   - `symbolDenylist`: tickers never bought (Musk companies, Meta, Palantir, companies that mainly serve defense contracts

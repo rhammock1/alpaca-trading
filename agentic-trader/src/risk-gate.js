@@ -13,20 +13,22 @@
  *          4 decimals) only when limits.allowFractional and the asset is fractionable; otherwise whole shares.
  *          Position size is scaled by confidence (maxPositionUsdFor).
  *   - SELL of shares already held long, up to min(qty, qty_available), at most 9 decimals (Alpaca's maximum, so a
- *          full exit leaves no dust). qty_available and the bought-today list must be known. With blockSameDaySells,
- *          shares bought today stay: at most qty_available less the quantity bought today (snapshot.boughtTodayQty, exact
+ *          full exit leaves no dust). qty_available must be known. With blockSameDaySells (every agent but a sandboxOnly one
+ *          has it, see agents.js) the bought-today list must be too, and shares bought today stay: at most qty_available less the quantity bought today (snapshot.boughtTodayQty, exact
  *          units; unknown: none of a symbol bought today) may be sold (same-day.js). No eligibility or confidence check:
  *          we must always be able to exit a position we hold. Nor is asset metadata needed; if there is some, the asset must
  *          be tradable.
  * Rejected: everything else (shorting, options, crypto, margin, notional orders, market orders, extended hours,
  *          unknown fields, malformed values...).
  *
- * Halts are split in two:
- *   - haltReasons: everything stops (kill switch, account guard, stale snapshot, market closed/near close,
- *     settled cash unknown, positions/orders unknown, disallowed positions).
- *   - buyHaltReasons: buys are rejected, sells continue (daily loss, sticky daily halt, drawdown halt,
- *     day P&L unknown, orders-today unknown, sleeve unknown, account check unknown, snapshot.buyHalts, or any buy-only
- *     snapshot field missing).
+ * Halts are split in two (the close is the clock's next_close, so a half day's is earlier):
+ *   - haltReasons: everything stops (kill switch, account guard, stale snapshot, market closed or within
+ *     noSellsMinutesBeforeClose of its close, settled cash unknown, positions/orders unknown, disallowed positions).
+ *   - buyHaltReasons: buys are rejected, sells continue (within noNewBuysMinutesBeforeClose, daily loss, sticky daily halt,
+ *     drawdown halt, day P&L unknown, orders-today unknown, sleeve unknown, account check unknown, snapshot.buyHalts, or any
+ *     buy-only snapshot field missing).
+ * - Counted: maxProposalsPerCycle and maxOrdersPerDay only ever stop buys. A batch's sells do not count toward the first; they
+ *   count toward the second, but not for an agent whose profile says capCountsBuysOnly (its snapshot's count is of buys too).
  * - Per symbol (the account is shared, see account-session.js): no buys in a disputed symbol (snapshot.disputed) or one in
  *     snapshot.buyBlocks; no sells in a symbol disputed as `short`. Any open order of the agent's own blocks a buy of its
  *     symbol, an open sell a second sell; other conflicts are conflicts.js's business.
@@ -44,7 +46,7 @@
 const {SYMBOL_RE} = require('./limits');
 const {eligibilityReasons, hasAssetName} = require('./eligibility');
 const {openBuyNotionalOf} = require('./sleeve');
-const {getAgent, assertKnownAgent, assertAgentMode} = require('./agents');
+const {getAgent, assertKnownAgent, assertAgentLimits} = require('./agents');
 const {SAME_DAY_REASON, sellableToday} = require('./same-day');
 
 const approvedRegistry = new WeakSet();
@@ -216,8 +218,8 @@ function batchHaltReasons(snapshot, limits, now) {
     const nextClose = Date.parse(clock.next_close);
     if(!Number.isFinite(nextClose)) {
       reasons.push('market close time unknown');
-    } else if((nextClose - now.getTime()) / 60000 < limits.noNewOrdersMinutesBeforeClose) {
-      reasons.push(`within ${limits.noNewOrdersMinutesBeforeClose} minutes of market close`);
+    } else if((nextClose - now.getTime()) / 60000 < limits.noSellsMinutesBeforeClose) {
+      reasons.push(`within ${limits.noSellsMinutesBeforeClose} minutes of market close`);
     }
   }
   const settled = num(snapshot.settledCashUsd);
@@ -254,10 +256,14 @@ function sleeveUnknownReason(sleeve) {
  * @description Checks that halt buys only (sells continue). Missing buy-only state fails closed here.
  * @param {Object} snapshot Broker snapshot (already passed batchHaltReasons).
  * @param {Object} limits Frozen limits.
+ * @param {Date} now Current time.
  * @returns {string[]} buy-halt reasons
  */
-function buyHaltReasonsFor(snapshot, limits) {
+function buyHaltReasonsFor(snapshot, limits, now) {
   const reasons = [];
+  if(!((Date.parse(snapshot.clock.next_close) - now.getTime()) / 60000 >= limits.noNewBuysMinutesBeforeClose)) {
+    reasons.push(`within ${limits.noNewBuysMinutesBeforeClose} minutes of market close`);
+  }
   if(snapshot.dailyHaltActive !== false) {
     reasons.push('trading halted for the day (daily loss limit) or halt state unknown');
   }
@@ -280,6 +286,9 @@ function buyHaltReasonsFor(snapshot, limits) {
   }
   if(!isPlainObject(snapshot.lossCooldownUntil)) {
     reasons.push('loss cooldown state unknown');
+  }
+  if(limits.rebuyCooldownMinutes !== null && !isPlainObject(snapshot.lossFillTimes)) {
+    reasons.push('when losses were last taken is unknown');
   }
   if(!isPlainObject(snapshot.avgDollarVolume20d)) {
     reasons.push('average dollar volume data unknown');
@@ -467,7 +476,7 @@ function initialState(snapshot) {
     cashRemaining,
     // Which figure caps buy cash (only names it in the rejection; both shrink by the same buys, so it never changes).
     cashBoundBySleeve: sleeveCash <= settledCash + EPS,
-    // Unknown count halts buys (buyHaltReasons). Sells are exempt from maxOrdersPerDay but still counted.
+    // Unknown count halts buys (buyHaltReasons). Sells are exempt from maxOrdersPerDay (see evaluate for whether they count).
     ordersSoFar: Number.isInteger(ordersToday) && ordersToday >= 0 ? ordersToday : 0,
     symbolsInBatch: new Set(),
     newPositionsInBatch: 0,
@@ -502,11 +511,31 @@ function quoteCheck(snapshot, symbol, limits, now) {
 }
 
 /**
- * @description Buy-specific reasons (eligibility, confidence, sizing, cash, caps, cooldown).
- * @param {Object} ctx {p, asset, ref, qty, notional, snapshot, limits, state}
+ * @description Why a symbol may not be bought yet after a loss on it (limits.rebuyCooldownMinutes), from when that loss filled.
+ * @param {string} symbol Symbol.
+ * @param {Object} snapshot Snapshot (lossFillTimes; unknown ones halt all buys, see buyHaltReasonsFor).
+ * @param {Object} limits Frozen limits.
+ * @param {Date} now Current time.
  * @returns {string[]} reasons
  */
-function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state}) {
+function rebuyReasons(symbol, {lossFillTimes}, {rebuyCooldownMinutes: minutes}, now) {
+  const at = own(lossFillTimes, symbol);
+  if(minutes === null || at === undefined) {
+    return [];
+  }
+  const until = typeof at === 'string' ? Date.parse(at) + (minutes * 60000) : NaN;
+  if(Number.isNaN(until)) {
+    return [`loss time of ${symbol} is invalid`];
+  }
+  return now.getTime() < until ? [`loss rebuy cooldown until ${new Date(until).toISOString()}`] : [];
+}
+
+/**
+ * @description Buy-specific reasons (eligibility, confidence, sizing, cash, caps, cooldown).
+ * @param {Object} ctx {p, asset, ref, qty, notional, snapshot, limits, state, now}
+ * @returns {string[]} reasons
+ */
+function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state, now}) {
   const reasons = [];
   const {symbol, confidence} = p;
   if(asset) {
@@ -551,7 +580,7 @@ function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state}) {
   if(!held && state.positions.size + state.newPositionsInBatch >= limits.maxOpenPositions) {
     reasons.push(`maxOpenPositions (${limits.maxOpenPositions}) reached`);
   }
-  if(!state.buySymbolsThisWeek.has(symbol)
+  if(limits.maxNewBuysPerWeek !== null && !state.buySymbolsThisWeek.has(symbol)
     && !(state.buySymbolsThisWeek.size + state.newWeeklySymbolsInBatch.size < limits.maxNewBuysPerWeek)) {
     reasons.push(`maxNewBuysPerWeek (${limits.maxNewBuysPerWeek}) reached`);
   }
@@ -564,6 +593,7 @@ function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state}) {
       reasons.push(`loss rebuy cooldown until ${until}`);
     }
   }
+  reasons.push(...rebuyReasons(symbol, snapshot, limits, now));
   return reasons;
 }
 
@@ -598,7 +628,7 @@ function sellReasons({symbol, qty, limitPrice, asset, limits, state, snapshot}) 
   } else {
     reasons.push('cannot sell a symbol that is not held (no shorting)');
   }
-  if(state.boughtToday === null) {
+  if(limits.blockSameDaySells && state.boughtToday === null) {
     reasons.push('bought-today state unknown');
   } else if(limits.blockSameDaySells) {
     const unheld = state.boughtToday.has(symbol) ? 0 : null;
@@ -621,7 +651,7 @@ function sellReasons({symbol, qty, limitPrice, asset, limits, state, snapshot}) 
  * @param {Date} [opts.now] Current time.
  * @param {string} [opts.cycleId] Cycle id (used in clientOrderId).
  * @param {Object} [opts.agent] Profile from getAgent (its prefix starts clientOrderId). Default swing; anything that is
- *   not a known profile object throws.
+ *   not a known profile object throws, and so do limits it may not have.
  * @returns {{approved: Object[], rejected: Object[], haltReasons: string[], buyHaltReasons: string[]}} result
  */
 function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle', agent = getAgent('swing')} = {}) {
@@ -631,7 +661,7 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
   if(!limits || !Object.isFrozen(limits)) {
     throw new Error('risk gate requires frozen, validated limits');
   }
-  assertAgentMode(agent, limits);
+  assertAgentLimits(agent, limits);
 
   if(!isPlainObject(input) || !Array.isArray(input.intents)) {
     return {
@@ -653,10 +683,13 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
     const reasons = [`account holds disallowed positions: ${state.badPositions.join(', ')}`];
     return {approved, rejected: intents.map(p => ({intent: p, reasons: ['batch halted', ...reasons]})), haltReasons: reasons, buyHaltReasons: []};
   }
-  const buyHaltReasons = buyHaltReasonsFor(snapshot, limits);
+  const buyHaltReasons = buyHaltReasonsFor(snapshot, limits, now);
 
+  let buysSeen = 0;
   intents.forEach((p, index) => {
-    if(index >= limits.maxProposalsPerCycle) {
+    // Whatever is not plainly a sell counts as a buy.
+    buysSeen += own(p, 'side') === 'sell' ? 0 : 1;
+    if(own(p, 'side') !== 'sell' && buysSeen > limits.maxProposalsPerCycle) {
       rejected.push({intent: p, reasons: [`more than maxProposalsPerCycle (${limits.maxProposalsPerCycle}) intents`]});
       return;
     }
@@ -685,7 +718,7 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
     if((side === 'sell' ? state.openSellSymbols : state.openOrderSymbols).has(symbol)) {
       reasons.push('an open order already exists for this symbol');
     }
-    // Sells (stops, targets, exits, trims) are never blocked by the daily order cap; they still count toward it.
+    // Sells (stops, targets, exits, trims) are never blocked by the daily order cap; they still count toward swing's.
     if(side === 'buy' && state.ordersSoFar >= limits.maxOrdersPerDay) {
       reasons.push(`maxOrdersPerDay (${limits.maxOrdersPerDay}) reached`);
     }
@@ -710,8 +743,9 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
       if(side === 'buy' && limitPrice > ref * (1 + limits.maxLimitDeviationPct)) {
         reasons.push(`buy limit ${limitPrice} more than ${limits.maxLimitDeviationPct * 100}% above reference ${ref}`);
       }
-      if(side === 'sell' && limitPrice < ref * (1 - limits.maxLimitDeviationPct)) {
-        reasons.push(`sell limit ${limitPrice} more than ${limits.maxLimitDeviationPct * 100}% below reference ${ref}`);
+      // Exactly at the band is allowed, whatever floating point makes of it.
+      if(side === 'sell' && limitPrice < (ref * (1 - limits.maxSellDeviationPct)) - EPS) {
+        reasons.push(`sell limit ${limitPrice} more than ${limits.maxSellDeviationPct * 100}% below reference ${ref}`);
       }
     }
     limitPrice = Number(limitPrice.toFixed(2));
@@ -719,7 +753,7 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
 
     const assetOrNull = isPlainObject(asset) ? asset : null;
     if(side === 'buy') {
-      const ctx = {p, asset: assetOrNull, ref, qty, notional, snapshot, limits, state};
+      const ctx = {p, asset: assetOrNull, ref, qty, notional, snapshot, limits, state, now};
       reasons.push(...buyReasons(ctx));
     } else {
       const ctx = {symbol, qty, limitPrice, asset: assetOrNull, limits, state, snapshot};
@@ -750,7 +784,7 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
     approved.push(order);
 
     state.symbolsInBatch.add(symbol);
-    state.ordersSoFar += 1;
+    state.ordersSoFar += side === 'sell' && agent.capCountsBuysOnly ? 0 : 1;
     if(side === 'buy') {
       state.cashRemaining -= notional;
       state.deployed += notional;

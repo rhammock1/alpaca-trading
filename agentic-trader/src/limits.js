@@ -9,13 +9,14 @@
  *    "Path to live"), which the agent user cannot change.
  *  - Unknown keys are refused (catches typos that would silently disable a limit).
  *  - Every value is bounded by HARD_CAPS compiled into this file; a config above a cap is refused.
+ *  - Values below swing's floors are refused for every agent but a sandboxOnly one (agents.js sandboxOnlyReasons).
  *  - liveTrading.enabled === true is refused: live trading is not implemented in this phase.
  *  - The returned object is deep-frozen.
  */
 
 const fs = require('fs');
 const crypto = require('crypto');
-const {getAgent, assertAgentMode, assertKnownAgent} = require('./agents');
+const {getAgent, assertAgentMode, assertKnownAgent, sandboxOnlyReasons} = require('./agents');
 
 const HARD_CAPS = Object.freeze({
   maxNotionalPerOrderUsd: 10000,
@@ -26,6 +27,7 @@ const HARD_CAPS = Object.freeze({
   maxNewBuysPerWeek: 30,
   maxProposalsPerCycle: 20,
   maxLimitDeviationPct: 0.05,
+  maxSellDeviationPct: 0.05,
   drawdownHaltPct: 0.5,
   maxQuoteAgeSeconds: 3600,
   maxSnapshotAgeSeconds: 600,
@@ -53,6 +55,8 @@ const SCHEMA = Object.freeze({
   dailyLossLimitUsd: 'number',
   drawdownHaltPct: 'number',
   lossRebuyCooldownDays: 'number',
+  rebuyCooldownMinutes: 'number',
+  maxHoldTradingDays: 'number',
   minConfidenceForBuy: 'number',
   minAvgDollarVolumeUsd: 'number',
   minOrderNotionalUsd: 'number',
@@ -62,9 +66,11 @@ const SCHEMA = Object.freeze({
   minSharePriceUsd: 'number',
   allowFractional: 'boolean',
   maxLimitDeviationPct: 'number',
+  maxSellDeviationPct: 'number',
   maxQuoteAgeSeconds: 'number',
   maxSnapshotAgeSeconds: 'number',
-  noNewOrdersMinutesBeforeClose: 'number',
+  noNewBuysMinutesBeforeClose: 'number',
+  noSellsMinutesBeforeClose: 'number',
   blockSameDaySells: 'boolean',
   unsettledLookbackDays: 'number',
   symbolDenylist: 'array',
@@ -74,6 +80,9 @@ const SCHEMA = Object.freeze({
   _comment: 'string',
 });
 
+// Keys whose value may be null: no such limit. (For maxNewBuysPerWeek only a sandboxOnly agent; see also agentReasons.)
+const NULLABLE = new Set(['maxNewBuysPerWeek', 'rebuyCooldownMinutes', 'maxHoldTradingDays']);
+
 // [key, min, max, integer]: inclusive range checks (exclusive lower bounds are handled separately).
 const RANGES = Object.freeze([
   ['maxOpenPositions', 1, 25, true],
@@ -81,7 +90,9 @@ const RANGES = Object.freeze([
   ['maxOrdersPerDay', 1, 50, true],
   ['maxProposalsPerCycle', 1, 20, true],
   ['drawdownHaltPct', 0.02, 0.5, false],
-  ['lossRebuyCooldownDays', 31, 365, true],
+  ['lossRebuyCooldownDays', 0, 365, true], // swing: from 31, see sandboxOnlyReasons
+  ['rebuyCooldownMinutes', 1, 1440, true],
+  ['maxHoldTradingDays', 1, 2, true],
   ['minConfidenceForBuy', 0.5, 0.95, false],
   ['minAvgDollarVolumeUsd', 1000000, Infinity, false],
   ['minSharePriceUsd', 1, Infinity, false],
@@ -106,11 +117,32 @@ function deepFreeze(obj) {
 }
 
 /**
+ * @description What in an agent's limits does not go together with what it is.
+ * @param {Object} agent Profile from getAgent.
+ * @param {Object} raw Limits, every key present and of its type.
+ * @returns {string[]} reasons
+ */
+function agentReasons(agent, raw) {
+  const reasons = sandboxOnlyReasons(agent, raw);
+  if(raw.lossRebuyCooldownDays === 0 && raw.rebuyCooldownMinutes === null) {
+    reasons.push('"rebuyCooldownMinutes" must be a number when lossRebuyCooldownDays is 0');
+  }
+  // It is only enforced for a sandboxOnly agent (its executor), which must have it.
+  if(agent.sandboxOnly !== (raw.maxHoldTradingDays !== null)) {
+    reasons.push(`"maxHoldTradingDays" must be ${agent.sandboxOnly ? 'a number' : 'null'} for the ${agent.id} agent`);
+  }
+  return reasons;
+}
+
+/**
  * @description Validates a parsed limits object. Throws LimitsError listing every problem.
  * @param {Object} raw
+ * @param {Object} [opts]
+ * @param {Object} [opts.agent] Profile from getAgent. Default swing, for which the most is refused.
  * @returns {Object} deep-frozen limits
  */
-function validateLimits(raw) {
+function validateLimits(raw, {agent = getAgent('swing')} = {}) {
+  assertKnownAgent(agent);
   const errors = [];
   if(!raw || typeof raw !== 'object' || Array.isArray(raw)) {
     throw new LimitsError('risk limits must be a JSON object');
@@ -125,12 +157,13 @@ function validateLimits(raw) {
       continue;
     }
     const v = raw[key];
+    const isSet = !(v === null && NULLABLE.has(key));
     if(v === undefined) {
       errors.push(`missing key "${key}"`);
       // eslint-disable-next-line valid-typeof
-    } else if(type === 'array' ? !Array.isArray(v) : (typeof v !== type || v === null)) {
+    } else if(isSet && (type === 'array' ? !Array.isArray(v) : typeof v !== type || v === null)) {
       errors.push(`"${key}" must be ${type}`);
-    } else if(type === 'number' && !Number.isFinite(v)) {
+    } else if(isSet && type === 'number' && !Number.isFinite(v)) {
       errors.push(`"${key}" must be finite`);
     }
   }
@@ -148,18 +181,18 @@ function validateLimits(raw) {
     errors.push('liveTrading.enabled must be false: live trading is disabled in this build (see README "Path to live")');
   }
   const positive = ['maxNotionalPerOrderUsd', 'maxDeployedCapitalUsd', 'maxPositionPctOfBudget',
-    'dailyLossLimitUsd', 'maxLimitDeviationPct', 'maxQuoteAgeSeconds', 'maxSnapshotAgeSeconds'];
+    'dailyLossLimitUsd', 'maxLimitDeviationPct', 'maxSellDeviationPct', 'maxQuoteAgeSeconds', 'maxSnapshotAgeSeconds'];
   for(const k of positive) {
     if(!(raw[k] > 0)) {
       errors.push(`"${k}" must be > 0`);
     }
   }
-  for(const k of ['cashReserveUsd', 'noNewOrdersMinutesBeforeClose', 'unsettledLookbackDays']) {
+  for(const k of ['cashReserveUsd', 'noNewBuysMinutesBeforeClose', 'noSellsMinutesBeforeClose', 'unsettledLookbackDays']) {
     if(!(raw[k] >= 0)) {
       errors.push(`"${k}" must be >= 0`);
     }
   }
-  for(const [k, min, max, integer] of RANGES) {
+  for(const [k, min, max, integer] of RANGES.filter(r => raw[r[0]] !== null)) {
     if(!(raw[k] >= min && raw[k] <= max)) {
       errors.push(`"${k}" must be between ${min} and ${max}`);
     }
@@ -171,6 +204,10 @@ function validateLimits(raw) {
     if(raw[k] > cap) {
       errors.push(`"${k}"=${raw[k]} exceeds hard cap ${cap}`);
     }
+  }
+  errors.push(...agentReasons(agent, raw));
+  if(raw.noNewBuysMinutesBeforeClose < raw.noSellsMinutesBeforeClose) {
+    errors.push('noNewBuysMinutesBeforeClose must be >= noSellsMinutesBeforeClose');
   }
   if(raw.maxNotionalPerOrderUsd > raw.maxDeployedCapitalUsd) {
     errors.push('maxNotionalPerOrderUsd must be <= maxDeployedCapitalUsd');
@@ -233,7 +270,7 @@ function missingLimitsError(agent, filePath) {
 
 /**
  * @description Reads an agent's risk-limits.json from its fixed path, verifies it is not writable, validates it, and
- *   refuses limits the agent may not run with (assertAgentMode).
+ *   refuses limits the agent may not run with (assertAgentMode, sandboxOnlyReasons).
  * @param {Object} [opts]
  * @param {Object} [opts.agent] Profile from getAgent. Default swing.
  * @param {string} [opts.filePath] - only overridable for tests
@@ -267,7 +304,7 @@ function loadLimits({agent = getAgent('swing'), filePath = agent.limitsPath} = {
   }
   assertAgentMode(agent, parsed);
   return {
-    limits: validateLimits(parsed),
+    limits: validateLimits(parsed, {agent}),
     sha256: crypto.createHash('sha256').update(text).digest('hex'),
     path: filePath,
     ownerUid: stat.uid,

@@ -1,6 +1,7 @@
 const fs = require('fs');
 const path = require('path');
 const {validateLimits} = require('../src/limits');
+const {getAgent} = require('../src/agents');
 
 const NOW = new Date('2026-11-16T16:00:00.000Z'); // Monday 11:00 ET
 
@@ -12,6 +13,16 @@ const NOW = new Date('2026-11-16T16:00:00.000Z'); // Monday 11:00 ET
 function makeLimits(overrides = {}) {
   const raw = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'limit-presets', 'standard.json'), 'utf8'));
   return validateLimits({...raw, ...overrides});
+}
+
+/**
+ * @description The day agent's limits, with optional overrides.
+ * @param {Object} [overrides] Keys to replace.
+ * @returns {Object} frozen limits
+ */
+function makeDayLimits(overrides = {}) {
+  const agent = getAgent('day');
+  return validateLimits({...JSON.parse(fs.readFileSync(agent.limitsPath, 'utf8')), ...overrides}, {agent});
 }
 
 /**
@@ -60,4 +71,4 @@ function makeSnapshot(overrides = {}) {
   return {...base, ...overrides};
 }
 
-module.exports = {NOW, makeLimits, makeSnapshot};
+module.exports = {NOW, makeLimits, makeDayLimits, makeSnapshot};

@@ -196,7 +196,7 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
     if(ref === null) {
       return;
     }
-    const limit = ceilCents(ref * (1 - limits.maxLimitDeviationPct));
+    const limit = ceilCents(ref * (1 - limits.maxSellDeviationPct));
     const avail = sellable(pos, limit);
     if(e.action === 'exit') {
       sell(e, 'exit', avail, limit);
@@ -290,7 +290,7 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
       return;
     }
     // Targets are priced like stops (marketable sell limit) so a target exit fills instead of resting above the market.
-    const limit = ceilCents(ref * (1 - limits.maxLimitDeviationPct));
+    const limit = ceilCents(ref * (1 - limits.maxSellDeviationPct));
     sell(e, kind, sellable(pos, limit), limit);
   };
 

@@ -1,0 +1,43 @@
+{
+  "_comment": "Swing-trader limits (standard preset). Apply with: node agentic-trader/cli.js limits use <preset>. Must stay chmod 444 or the agent refuses to run.",
+  "version": 2,
+  "mode": "paper",
+  "maxDeployedCapitalUsd": 1000,
+  "sleeveStartingCapitalUsd": 1000,
+  "maxPositionPctOfBudget": 0.35,
+  "maxNotionalPerOrderUsd": 350,
+  "minOrderNotionalUsd": 25,
+  "maxOpenPositions": 6,
+  "maxNewBuysPerWeek": 10,
+  "maxOrdersPerDay": 6,
+  "maxProposalsPerCycle": 10,
+  "dailyLossLimitUsd": 75,
+  "drawdownHaltPct": 0.15,
+  "lossRebuyCooldownDays": 31,
+  "minConfidenceForBuy": 0.6,
+  "minAvgDollarVolumeUsd": 20000000,
+  "minSharePriceUsd": 5,
+  "allowFractional": true,
+  "cashReserveUsd": 10,
+  "maxLimitDeviationPct": 0.01,
+  "maxQuoteAgeSeconds": 900,
+  "maxSnapshotAgeSeconds": 180,
+  "noNewOrdersMinutesBeforeClose": 15,
+  "blockSameDaySells": true,
+  "unsettledLookbackDays": 4,
+  "symbolDenylist": [
+    "TSLA", "SPCX", "TSLP", "XSHP", "XAIW", "DXYZ",
+    "META", "METAM", "MTAW", "FBY", "FBYY", "METW", "PLTR", "PLTY", "PLTW", "PLYY", "PLIB", "TSLY", "TSLW", "TSYY", "TSII", "TSL", "TEST", "TLA", "TSIB", "YSPC", "XVMT",
+    "XVPT", "XVSP", "XVTS", "MEA", "MEIB", "PLA",
+    "LMT", "NOC", "RTX", "GD", "LHX", "HII", "BA", "LDOS", "KTOS", "AVAV", "CACI", "SAIC", "BAH", "CW", "MRCY", "DRS", "AMTM", "VVX", "KRMN", "VOYG", "BWXT", "RCAT", "UMAC", "ONDS", "DCO",
+    "MOG.A", "ESLT", "NPK", "BBAI", "DFNS", "FITE", "ITA", "PPA", "XAR", "SHLD", "MISL", "EUAD", "IDEF", "GCAD", "WAR", "JEDI", "NATO", "KDEF", "WDEF", "ARMY", "SHLA", "FOWF",
+    "ARKX", "WEPN", "WDAF", "WDGF", "XDEF", "DUTY", "AMMO", "AIRO"
+  ],
+  "nameDenylist": [
+    "Tesla", "TSLA", "SpaceX", "Space X", "Space Exploration", "SPCX", "Meta Platforms", "META", "Palantir", "PLTR",
+    "defense", "defence", "military", "missile", "missiles", "munition", "munitions", "armament", "armaments",
+    "weapon", "weapons", "warfare", "drone", "drones"
+  ],
+  "newListingSymbols": ["ANT"],
+  "liveTrading": {"enabled": false}
+}

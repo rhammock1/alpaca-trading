@@ -11,6 +11,9 @@ const path = require('path');
 const {AGENT_DIR, AGENTS_DIR, KILL_SWITCH_PATH, LOG_DIR, STATE_DIR, REPORT_DIR} = require('./paths');
 const {RISK_LIMITS_PATH, AGENT_CONFIG_PATH} = require('./paths');
 
+// No agent but a sandboxOnly one buys a stock back within this many days of selling it at a loss (US wash sales).
+const MIN_LOSS_COOLDOWN_DAYS = 31;
+
 const DAY_DIR = path.join(AGENTS_DIR, 'day');
 
 /**
@@ -24,6 +27,7 @@ const SWING = Object.freeze({
   id: 'swing',
   prefix: 'swg-',
   sandboxOnly: false,
+  capCountsBuysOnly: false,
   limitsPath: RISK_LIMITS_PATH,
   configPath: AGENT_CONFIG_PATH,
   stateDir: STATE_DIR,
@@ -36,6 +40,7 @@ const DAY = Object.freeze({
   id: 'day',
   prefix: 'day-',
   sandboxOnly: true,
+  capCountsBuysOnly: true,
   limitsPath: path.join(DAY_DIR, 'risk-limits.json'),
   configPath: path.join(DAY_DIR, 'config.json'),
   stateDir: path.join(DAY_DIR, 'state'),
@@ -49,8 +54,8 @@ const AGENTS = new Map([SWING, DAY].map(a => [a.id, a]));
 /**
  * @description The profile for an agent id. Throws on anything but 'swing' or 'day'.
  * @param {string} id Agent id.
- * @returns {Object} Frozen profile {id, prefix, sandboxOnly, limitsPath, configPath, stateDir, logDir, reportDir,
- *   killSwitchPaths}
+ * @returns {Object} Frozen profile {id, prefix, sandboxOnly, capCountsBuysOnly (whether maxOrdersPerDay counts its buys alone),
+ *   limitsPath, configPath, stateDir, logDir, reportDir, killSwitchPaths}
  */
 function getAgent(id) {
   const agent = AGENTS.get(id);
@@ -109,6 +114,38 @@ function assertAgentMode(agent, limits) {
 }
 
 /**
+ * @description The values in limits that only a sandboxOnly agent may have, for any other agent: the one place that decides it,
+ *   by the profile object itself. Called wherever limits are validated, and again by the gate.
+ * @param {Object} agent Profile from getAgent.
+ * @param {Object} limits Limits (validated or not).
+ * @returns {string[]} one reason per value; none for a sandboxOnly agent
+ */
+function sandboxOnlyReasons(agent, limits) {
+  assertKnownAgent(agent);
+  const {lossRebuyCooldownDays: days, blockSameDaySells, maxNewBuysPerWeek} = limits;
+  const only = text => `${text}: only for a sandbox-only agent`;
+  return agent.sandboxOnly ? [] : [
+    ...typeof days === 'number' && days < MIN_LOSS_COOLDOWN_DAYS
+      ? [only(`"lossRebuyCooldownDays" ${days} is below ${MIN_LOSS_COOLDOWN_DAYS}`)] : [],
+    ...blockSameDaySells === false ? [only('"blockSameDaySells" false')] : [],
+    ...maxNewBuysPerWeek === null ? [only('"maxNewBuysPerWeek" null')] : [],
+  ];
+}
+
+/**
+ * @description Throws when limits may not be used for an agent: see assertAgentMode and sandboxOnlyReasons.
+ * @param {Object} agent Profile from getAgent.
+ * @param {Object} limits Limits.
+ */
+function assertAgentLimits(agent, limits) {
+  assertAgentMode(agent, limits);
+  const reasons = sandboxOnlyReasons(agent, limits);
+  if(reasons.length) {
+    throw new Error(`the ${agent.id} agent may not have these limits: ${reasons.join('; ')}`);
+  }
+}
+
+/**
  * @description The first kill switch file that exists. Throws when there is no path to check, so a missing argument
  *   never reads as "off".
  * @param {string|string[]} killSwitchPaths One path, or a list such as a profile's killSwitchPaths.
@@ -122,4 +159,13 @@ function activeKillSwitch(killSwitchPaths) {
   return list.find(p => fs.existsSync(p)) || null;
 }
 
-module.exports = {getAgent, isKnownAgent, assertKnownAgent, agentOfClientOrderId, assertAgentMode, activeKillSwitch};
+module.exports = {
+  getAgent,
+  isKnownAgent,
+  assertKnownAgent,
+  agentOfClientOrderId,
+  assertAgentMode,
+  assertAgentLimits,
+  sandboxOnlyReasons,
+  activeKillSwitch,
+};

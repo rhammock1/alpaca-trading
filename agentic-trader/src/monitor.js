@@ -295,7 +295,7 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
     unsent: new Set(),
     soldQty: new Map(),
     newsKnown: new Set(),
-    gated: 0,
+    gatedBuys: 0,
     reviewLock: null,
     marked: new Set(),
     seenEvents: new Set(),

@@ -11,7 +11,7 @@ const {readWindows} = require('./agent-view');
 const {BrokerError} = require('./broker');
 const {formatQty, parseQty} = require('./lots');
 const {readConflictCancels} = require('./conflict-log');
-const {loadCooldowns, loadSleeve} = require('./ledger');
+const {loadCooldowns, loadSleeve, lossFillTimes} = require('./ledger');
 const {computeSleeve} = require('./sleeve');
 const {sleeveDayPnl} = require('./sleeve-close');
 const {featuresForSymbol} = require('./features');
@@ -97,6 +97,13 @@ function snapshotSleeve(stateDir, positions, openOrders, disputed = {}, lagging 
 }
 
 /**
+ * @description Whether an order certainly filled nothing. One whose filled quantity cannot be read may have.
+ * @param {Object} o Order.
+ * @returns {boolean} whether it filled nothing
+ */
+const isUnfilled = o => o.filled_qty !== null && o.filled_qty !== undefined && o.filled_qty !== '' && Number(o.filled_qty) === 0;
+
+/**
  * @description Buy orders that one of the agents set out to cancel for a sell (conflict-log.js) and that were cancelled
  *   without filling anything. They count toward no limit. Any other cancelled order does, and so does one whose filled
  *   quantity cannot be read.
@@ -109,9 +116,50 @@ function snapshotSleeve(stateDir, positions, openOrders, disputed = {}, lagging 
 function conflictCancelledBuys(orders, {otherStateDir}, stateDir, journal) {
   const dirs = [stateDir, otherStateDir].filter(Boolean);
   const recorded = new Set(dirs.flatMap(dir => readConflictCancels(dir, journal).cancels.map(c => c.orderId)));
-  const isUnfilled = o => o.filled_qty !== null && o.filled_qty !== undefined && o.filled_qty !== '' && Number(o.filled_qty) === 0;
   const isCancelled = o => o.side === 'buy' && o.status === 'canceled' && isUnfilled(o) && recorded.has(o.id);
   return new Set(orders.filter(isCancelled).map(o => o.id));
+}
+
+/**
+ * @description How many of today's orders count toward maxOrdersPerDay, conflict-cancelled buys left out.
+ *   Swing: all of them, buys and sells in any state, or as many as its journal has as submitted if those are more.
+ *   An agent of which only buys count (agents.js capCountsBuysOnly): each of today's orders, by id, that Alpaca lists or the
+ *   journal has as submitted, but not a sell (one that does not say what it is counts as a buy), not one that Alpaca lists as
+ *   rejected, nor one it lists as cancelled with nothing filled. An order that Alpaca refused has no id and is in neither. Nor
+ *   are cancels: those are requests about an order, not orders.
+ * @param {Object} p {agent, orders (this week's, listed), today (today's of those), submitted (today's order_submitted records),
+ *   cancelled (ids of conflict-cancelled buys)}.
+ * @returns {number} orders
+ */
+function ordersCountedToday({agent, orders, today, submitted, cancelled}) {
+  const isCounted = id => !cancelled.has(id);
+  const todays = today.filter(o => isCounted(o.id));
+  const records = submitted.filter(r => isCounted(r.orderId));
+  if(!agent.capCountsBuysOnly) {
+    return Math.max(todays.length, records.length);
+  }
+  const listed = new Set(orders.map(o => o.id));
+  const isVoid = o => (o.status === 'rejected' && !(Number(o.filled_qty) > 0)) || (o.status === 'canceled' && isUnfilled(o));
+  const buys = todays.filter(o => o.side !== 'sell' && !isVoid(o));
+  const unlisted = records.filter(r => r.side !== 'sell' && !listed.has(r.orderId));
+  return buys.length + unlisted.length;
+}
+
+/**
+ * @description When this agent last took a loss in each symbol, for rebuyCooldownMinutes. When that cannot be worked out it is
+ *   unknown, which halts buys in the gate.
+ * @param {Object} view View.
+ * @param {Object} limits Frozen limits.
+ * @param {Object} journal Journal.
+ * @returns {Object|null} {[symbol]: time}; null when unknown, or when there is no such cooldown
+ */
+function lossTimes(view, {rebuyCooldownMinutes}, journal) {
+  try {
+    return rebuyCooldownMinutes === null ? null : lossFillTimes(view.ledgerFills());
+  } catch(err) {
+    journal.write('context_error', {source: 'losses', error: redactClip(err.message, 200)});
+    return null;
+  }
 }
 
 /**
@@ -303,7 +351,8 @@ function journalWarningsOnce(warnings, today, logDir, journal) {
  *   Adds the swing-trader fields: sleeve ({known, reasons, cashUsd, equityUsd}, see snapshotSleeve),
  *   drawdownHaltActive (read-only from stored state against sleeve equity; the monitor replaces it with
  *   updateHighWaterMark's result in paper mode), buySymbolsThisWeek (buy orders created since Monday 00:00 ET),
- *   lossCooldownUntil (loadCooldowns; null passes through so buys fail closed), avgDollarVolume20d, assets[s].name,
+ *   lossCooldownUntil (loadCooldowns; null passes through so buys fail closed), lossFillTimes (lossTimes), ordersSubmittedToday
+ *   (ordersCountedToday), avgDollarVolume20d, assets[s].name,
  *   todayEtDate, and dailyHaltNew (true only when this call wrote today's daily-loss halt file).
  * @param {Object} session From openAccountSession.
  * @param {Object} limits Frozen limits.
@@ -380,8 +429,9 @@ async function buildSnapshot(session, limits, {
   const cancelled = conflictCancelledBuys(ordersThisWeek, session, stateDir, journal);
   const countedOrders = ordersThisWeek.filter(o => !cancelled.has(o.id));
   const todays = readJournal(today, logDir);
-  const journalSubmitted = todays.filter(r => r.event === 'order_submitted' && !cancelled.has(r.orderId)).length;
   const todayOrders = countedOrders.filter(o => etDate(new Date(o.created_at)) === today);
+  const submitted = todays.filter(r => r.event === 'order_submitted');
+  const counting = {agent: session.agent, orders: ordersThisWeek, today: todayOrders, submitted, cancelled};
   const symbolsBoughtToday = await boughtToday({view, orders: todayOrders, since, today, journal});
   const boughtTodayQty = boughtTodayQuantities(view, today);
   const {disputed, buyBlocks, buyHalts, lagging} = session.status();
@@ -425,11 +475,12 @@ async function buildSnapshot(session, limits, {
     // Every order of this agent that Alpaca listed (created this week in any state, or open), by id.
     orderStates: Object.fromEntries([...ordersThisWeek, ...openOrders]
       .map(o => [o.id, {status: o.status, filledQty: Number(o.filled_qty) || 0}])),
-    ordersSubmittedToday: Math.max(todayOrders.length, journalSubmitted),
+    ordersSubmittedToday: ordersCountedToday(counting),
     symbolsBoughtToday,
     boughtTodayQty,
     buySymbolsThisWeek: [...new Set(countedOrders.filter(o => o.side === 'buy').map(o => o.symbol))],
     lossCooldownUntil: loadCooldowns(stateDir),
+    lossFillTimes: lossTimes(view, limits, journal),
     avgDollarVolume20d,
     todayEtDate: today,
     settledCashUsd,

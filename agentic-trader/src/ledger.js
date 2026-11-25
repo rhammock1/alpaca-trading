@@ -336,6 +336,30 @@ function replaySymbol(lines) {
 }
 
 /**
+ * @description When each symbol was last sold at a loss: below its moving average cost, however little (nothing is rounded), or at
+ *   a cost that is not known, for any of it. Throws when a line's time cannot be read.
+ * @param {Object[]} lines Every ledger line of one agent, in order (see agent-view.js ledgerFills).
+ * @returns {Object} {[symbol]: time of the fill, as the ledger has it}
+ */
+function lossFillTimes(lines) {
+  const out = {};
+  let book = {};
+  for(const f of lines) {
+    if(Number.isNaN(Date.parse(f.transaction_time))) {
+      throw new Error('a ledger line has no readable time');
+    }
+    const known = book[f.symbol];
+    ({book} = applyFill(book, f));
+    // Float noise of an average is not a loss.
+    const isBelowCost = () => !(Number(f.price) >= known.avgCost * (1 - 1e-9));
+    if(f.side !== 'buy' && (!known || Number(f.qty) - known.qty > QTY_EPSILON || isBelowCost())) {
+      out[f.symbol] = f.transaction_time;
+    }
+  }
+  return out;
+}
+
+/**
  * @description Symbols with a new line that belongs before one already applied (an activity Alpaca published late), and
  *   whose book entry is what the applied lines give. Their moving average has to be worked out again from the start, or
  *   the book would never agree with the ledger.
@@ -629,6 +653,7 @@ module.exports = {
   applyFill,
   reconcileFillsAndLedger,
   recordOrderFills,
+  lossFillTimes,
   updateHighWaterMark,
   loadCooldowns,
   loadSleeve,

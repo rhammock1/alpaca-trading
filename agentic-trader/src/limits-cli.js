@@ -1,6 +1,6 @@
 /*
- * Operator commands that change risk state: `limits use <preset>` and `resume`.
- * Both are meant to be run by a human at a terminal; neither is reachable from the trading cycle.
+ * Operator commands that change risk state: `limits use <preset>` (swing only) and `resume`; and `limits show`, which only reads.
+ * They are meant to be run by a human at a terminal; none is reachable from the trading cycle.
  */
 
 const fs = require('fs');
@@ -8,8 +8,8 @@ const path = require('path');
 const crypto = require('crypto');
 const readline = require('readline');
 const {AGENT_DIR, STATE_DIR} = require('./paths');
-const {getAgent, assertAgentMode, assertKnownAgent} = require('./agents');
-const {validateLimits, missingLimitsError, LimitsError} = require('./limits');
+const {getAgent, assertKnownAgent} = require('./agents');
+const {loadLimits, validateLimits, LimitsError} = require('./limits');
 
 const PRESETS_DIR = path.join(AGENT_DIR, 'limit-presets');
 const PRESET_NAME_RE = /^[a-z]+$/;
@@ -52,8 +52,8 @@ function diffLimits(oldObj, newObj) {
 }
 
 /**
- * @description Replaces an agent's risk-limits.json with a named preset after an interactive typed confirmation. For any
- *   agent but swing the file must already exist.
+ * @description Replaces swing's risk-limits.json with a named preset after an interactive typed confirmation. The presets are
+ *   swing's: any other agent is refused.
  * @param {Object} opts
  * @param {string} opts.presetName - conservative | standard | aggressive (any file in presetsDir)
  * @param {boolean} opts.isTTY - refused unless true
@@ -72,8 +72,9 @@ async function applyPreset({
   presetsDir = PRESETS_DIR,
 }) {
   assertKnownAgent(agent);
-  if(agent !== getAgent('swing') && !fs.existsSync(limitsPath)) {
-    throw missingLimitsError(agent, limitsPath);
+  if(agent !== getAgent('swing')) {
+    throw new LimitsError(`the ${agent.id} agent has no presets (those are swing's): its limits are ${limitsPath}, which only the owner `
+      + `edits. To see them: limits show --agent ${agent.id}`);
   }
   if(!isTTY) {
     throw new LimitsError('limits use requires an interactive terminal (no TTY detected)');
@@ -88,8 +89,7 @@ async function applyPreset({
   }
   const presetText = fs.readFileSync(presetPath, 'utf8');
   const preset = JSON.parse(presetText);
-  assertAgentMode(agent, preset);
-  validateLimits(preset);
+  validateLimits(preset, {agent});
 
   let oldText = null;
   let oldObj = {};
@@ -114,6 +114,16 @@ async function applyPreset({
   }
   writeFileAtomic(limitsPath, presetText, 0o444);
   return {changed: true, sha256: newSha, previousSha256: oldSha};
+}
+
+/**
+ * @description An agent's limits as a run would load them. Reads only; throws when they would be refused.
+ * @param {Object} agent Profile from getAgent.
+ * @returns {{agent: string, path: string, sha256: string, limits: Object}} limits
+ */
+function showLimits(agent) {
+  const {limits, sha256, path: from} = loadLimits({agent});
+  return {agent: agent.id, path: from, sha256, limits};
 }
 
 /**
@@ -146,4 +156,4 @@ function readlineConfirm(diffText) {
   });
 }
 
-module.exports = {applyPreset, resumeBuying, readlineConfirm, diffLimits, PRESETS_DIR};
+module.exports = {applyPreset, showLimits, resumeBuying, readlineConfirm, diffLimits, PRESETS_DIR};

@@ -20,7 +20,7 @@ const {FixtureBroker} = require('../src/fixture-broker');
 const {readJournal} = require('../src/journal');
 const {readPending} = require('../src/pending-alerts');
 const {etDate} = require('../src/time');
-const {NOW, makeLimits, makeSnapshot} = require('./helpers');
+const {NOW, makeLimits, makeDayLimits, makeSnapshot} = require('./helpers');
 const h = require('./account-run-helpers');
 const {Exchange, migratedState, swingOn, tmp, daysAgo, etDaysAgo} = require('./exchange');
 
@@ -511,9 +511,9 @@ test('S1: an own buy that cannot be cancelled while its exit is due is alerted',
 test('S1: the gate and the executor, in exact units', () => {
   const held = (qty, available = qty) => [{symbol: 'MSFT', qty, qty_available: available, side: 'long', asset_class: 'us_equity', market_value: '420'}];
   const intent = {symbol: 'MSFT', side: 'sell', qty: 1, limit_price: 420, kind: 'stop', plan_entry_id: 'p', rationale: 'r'};
-  const gate = (qty, over, limits = makeLimits()) => {
+  const gate = (qty, over, limits = makeLimits(), agent = getAgent('swing')) => {
     const intents = [{...intent, qty}];
-    return evaluate({intents}, makeSnapshot(over), limits, {now: NOW});
+    return evaluate({intents}, makeSnapshot(over), limits, {now: NOW, agent});
   };
   const day = {symbolsBoughtToday: ['MSFT']};
   const cases = [
@@ -543,8 +543,8 @@ test('S1: the gate and the executor, in exact units', () => {
     }
   }
   assert.equal(gate(0.5, {positions: held('0.6'), ...day}).approved.length, 0, 'quantities unknown: the whole symbol waits');
-  const off = makeLimits({blockSameDaySells: false});
-  assert.equal(gate(0.6, {positions: held('0.6'), ...day, boughtTodayQty: {MSFT: '0.6'}}, off).approved.length, 1);
+  const off = makeDayLimits(); // only a sandbox-only agent may have the rule off
+  assert.equal(gate(0.6, {positions: held('0.6'), ...day, boughtTodayQty: {MSFT: '0.6'}}, off, getAgent('day')).approved.length, 1);
 
   const plan = kind => ({
     stop: {entries: [hold('MSFT', 430, 900)]},

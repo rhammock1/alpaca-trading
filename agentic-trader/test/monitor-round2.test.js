@@ -511,9 +511,12 @@ test('minor 1: a sell is held back after a just-placed sell that filled or is un
     broker.state.fills = orders.filter(o => o.filled_qty !== '0').map(fillOf);
     const s = quietRun(broker, [hold('MSFT', 370, 500)]);
     otherRunOrdered(s.dirs, {symbol: 'MSFT', side, orderId: 'o1'});
-    s.deps.limits = {limits: makeLimits({blockSameDaySells: false}), sha256: 'x'};
     await runMonitor(s);
-    return broker.sent.length;
+    // Whether the sell got as far as the gate, which stops one of shares bought today.
+    const gated = [...events(s.dirs, 'gate_approved').map(e => e.order), ...events(s.dirs, 'gate_rejected').map(e => e.intent)];
+    const isSkipped = events(s.dirs, 'order_skipped_recent').some(e => e.side === 'sell');
+    assert.equal(gated.length, isSkipped ? 0 : 1);
+    return gated.filter(i => i.side === 'sell').length;
   };
   assert.equal(await run('sell', listed('sell', 'filled', '1')), 0, 'filled: the position may lag');
   assert.equal(await run('sell', listed('sell', 'canceled', '0.5')), 0, 'partly filled');

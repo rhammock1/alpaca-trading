@@ -6,7 +6,8 @@
  *   node agentic-trader/cli.js review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js report [--scheduled] [--no-notify]
  *   node agentic-trader/cli.js check [--agent swing|day]
- *   node agentic-trader/cli.js limits use <conservative|standard|aggressive> [--agent swing|day]
+ *   node agentic-trader/cli.js limits use <conservative|standard|aggressive>
+ *   node agentic-trader/cli.js limits show [--agent swing|day]
  *   node agentic-trader/cli.js resume [--agent swing|day]
  *   node agentic-trader/cli.js ledger check|adjust|drop-held-back|release-order|settle-double|migrate ... [--agent swing|day]
  *   node agentic-trader/cli.js serve [--allow-loopback-for-test]
@@ -28,7 +29,9 @@
  *                  --offline (dry-run only) uses fixture data and skips EDGAR/FRED
  * report           end-of-day report + phone summary
  * check            read-only: validate limits, credentials, account configuration and state
- * limits use      interactive (TTY) only: replace risk-limits.json with a preset after typing its name
+ * limits use      interactive (TTY) only: replace risk-limits.json with a preset after typing its name. The day agent has no
+ *                  presets, so it refuses it
+ * limits show     read-only: an agent's limits, as a run would load them
  * resume          clear the drawdown buy halt and reset the equity high-water mark
  * ledger          the agents' books (src/ledger-cli.js; README "Ledger repair"). check is read-only and exits 1 when something is
  *                  wrong; migrate is dry without --apply; the others are for a terminal, and ask for a typed confirmation
@@ -212,11 +215,16 @@ async function main(argv) {
     }
   }
   const mods = trading();
-  const {applyPreset, readlineConfirm, Journal, resumeBuying, runMonitor, runWeeklyReview, runReport} = mods;
+  const {applyPreset, showLimits, readlineConfirm, resumeBuying} = mods;
+  const {Journal, runMonitor, runWeeklyReview, runReport} = mods;
   const {loadAlpacaPaperCredentials, enforceAccountConfig, loadLimits, PaperBroker, NO_NOTIFY} = mods;
   if(cmd === 'limits') {
+    if(positional[0] === 'show' && positional.length === 1) {
+      console.log(JSON.stringify(showLimits(agent), null, 2));
+      return;
+    }
     if(positional[0] !== 'use' || positional.length !== 2) {
-      throw new Error('usage: limits use <preset>');
+      throw new Error('usage: limits use <preset> | limits show');
     }
     const isTTY = !!process.stdin.isTTY;
     const res = await applyPreset({presetName: positional[1], isTTY, confirm: readlineConfirm, agent});
@@ -280,7 +288,7 @@ async function main(argv) {
   } else {
     console.log('usage: node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify] '
       + '| review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify] | report [--scheduled] [--no-notify] | check [--agent swing|day] '
-      + '| limits use <preset> [--agent swing|day] | resume [--agent swing|day] '
+      + '| limits use <preset> | limits show [--agent swing|day] | resume [--agent swing|day] '
       + '| ledger check|adjust|drop-held-back|release-order|settle-double|migrate | enforce-account | serve [--allow-loopback-for-test]');
     process.exitCode = 2;
   }
