@@ -519,6 +519,11 @@ const EVENT_TEXT = Object.freeze({
     title: isOurSymbol(r, ctx) ? `Held-back fill dropped · ${sym(r)}` : 'Held-back fill dropped',
     body: isOurSymbol(r, ctx) ? detail(r, 'By the owner') : 'By the owner',
   }),
+  ledger_order_released: r => ({
+    kind: 'info',
+    title: `Order released · ${sym(r)}`,
+    body: `${detail(r, 'By the owner')}. It reserves no shares any more`,
+  }),
   fill_covered_by_adjustment: r => ({
     kind: 'info',
     title: `Late fill already adjusted · ${sym(r)}`,

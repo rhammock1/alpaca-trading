@@ -27,9 +27,12 @@
  * order (orderId) covers it too.
  *
  * state/order-agent.json: {[order id]: 'swing'|'day'|'none'} plus reserved keys: lastSyncAt (last successful sync),
- * ledger (fingerprint of the ledger then), heldBack, laggingOrders, dropped (held-back fills the owner dropped) and
+ * ledger (fingerprint of the ledger then), heldBack, laggingOrders, dropped (from before ledger-drops.js; moved there) and
  * oldCursor (where reading old history goes on). A ledger that lost or changed lines since, or is missing, and a cache
  * that cannot be read, make sync read every fill since the sleeve started.
+ *
+ * What the owner decided about held-back fills and orders is kept apart (ledger-drops.js), so that losing the cache forgets
+ * none of it.
  */
 
 const fs = require('fs');
@@ -41,6 +44,7 @@ const {deadlinesFor, withDeadline} = require('./deadline');
 const {redactClip} = require('./journal');
 const {loadSleeve, writeFileAtomic} = require('./ledger');
 const {AVG_COST_TOLERANCE, costBasisDiffs} = require('./ledger-agreement');
+const {appendDecisions, readDecisions} = require('./ledger-drops');
 const {recordOrderPlan, readOrderPlans} = require('./order-plan');
 const {etMidnight} = require('./time');
 const {
@@ -629,6 +633,23 @@ function writeCache(stateDir, {answers, lastSyncMs, ledger, heldBack, laggingOrd
 }
 
 /**
+ * @description The drops-file line of a drop of which only the key is known.
+ * @param {{key: string, reason: string, at: string}} d Drop, as the cache kept it.
+ * @returns {Object} line (ledger-drops.js)
+ */
+const dropLine = ({key, reason, at}) => ({
+  v: 1,
+  type: 'drop',
+  key,
+  fillId: null,
+  orderId: null,
+  symbol: null,
+  side: null,
+  reason: isText(reason) ? reason : 'not recorded',
+  at: isText(at) && !Number.isNaN(Date.parse(at)) ? at : new Date(0).toISOString(),
+});
+
+/**
  * @description Net signed quantity per symbol of the fills neither agent placed; null for a symbol that also has a fill
  *   that could not be attributed or read.
  * @param {Object} attributed {none, heldBack} from attributeFills.
@@ -713,8 +734,8 @@ const isRejection = err => err instanceof BrokerError
  * @param {Object} [p.deadlines] See deadline.js (lookupMs, lookupTotalMs).
  * @returns {Object} Frozen view. The broker's get* methods, with getPositions, getOpenOrders, getOrdersSince and
  *   getFillActivitiesSince narrowed to this agent; mode, patchAccountConfigurations, submitOrder and cancelOrder pass
- *   through; plus sync, book, lots, ledgerFills, ledgerSummary, lagging, unattributed, heldBackFills, inconsistentSymbols
- *   and dropHeldBack.
+ *   through; plus sync, book, lots, ledgerFills, ledgerSummary, lagging, laggingOrders, unattributed, heldBackFills,
+ *   droppedFills, inconsistentSymbols, dropHeldBack, checkRelease and releaseOrder.
  */
 function createAgentView(options) {
   const {broker, agent, stateDir, journal = NO_JOURNAL, now = () => new Date(), deadlines = deadlinesFor()} = options;
@@ -724,6 +745,11 @@ function createAgentView(options) {
   const orders = new Map();
   // Sells that may have reached Alpaca although no usable answer came back: client order id -> {symbol, units}.
   const unanswered = new Map();
+  // Order ids that Alpaca itself answered about in this instance (the others come from the cache), and that its last list of
+  // open orders had; and the orders the owner released (ledger-drops.js), by id.
+  const seen = new Set();
+  let listedOpen = new Set();
+  let released = new Map();
   // Result of the last completed sync; null before it, and after a failed one.
   let synced = null;
 
@@ -765,7 +791,16 @@ function createAgentView(options) {
     });
   };
 
-  const attribution = createAttribution({broker, journal, onOrder: trackOrder, deadlines});
+  /**
+   * @description Remembers an order as Alpaca answered it.
+   * @param {Object} o Order with both ids.
+   */
+  const sawOrder = (o) => {
+    seen.add(o.id);
+    trackOrder(o);
+  };
+
+  const attribution = createAttribution({broker, journal, onOrder: sawOrder, deadlines});
 
   /**
    * @description Keeps this agent's orders, remembering what they fill.
@@ -775,6 +810,26 @@ function createAgentView(options) {
   const ownOrders = list => attribution.note(list).filter(o => agentOfClientOrderId(o.client_order_id) === agent.id);
 
   /**
+   * @description Keeps this agent's orders of a list of the open ones.
+   * @param {*} list Open orders, untrusted.
+   * @returns {Object[]} this agent's
+   */
+  const ownOpenOrders = (list) => {
+    const own = ownOrders(list);
+    listedOpen = new Set(own.map(o => o.id));
+    return own;
+  };
+
+  /**
+   * @description Whether the owner's release of an order holds: until Alpaca says more about it (that it is open, or what a
+   *   finished one filled).
+   * @param {string} id Order id.
+   * @param {Object} o Tracked order.
+   * @returns {boolean} whether it reserves nothing and is missing nothing
+   */
+  const isReleased = (id, o) => released.has(id) && (!seen.has(id) || (o.isFinal && o.filled === null));
+
+  /**
    * @description Re-reads orders that were open when last seen and are no longer listed as open, and finished ones that
    *   could not be read properly. One that cannot be read stays as it was: a sell stays fully reserved.
    * @param {Object[]} open This agent's open orders.
@@ -782,7 +837,8 @@ function createAgentView(options) {
   const refreshOrders = async (open) => {
     const listed = new Set(open.map(o => o.id));
     const isUnclear = o => o.isFinal && (o.filled === null || o.symbol === null);
-    const stale = [...orders].filter(([id, o]) => (o.isFinal ? isUnclear(o) : !listed.has(id))).map(([id]) => id);
+    const stale = [...orders].filter(([id, o]) => (o.isFinal ? isUnclear(o) : !listed.has(id)))
+      .filter(([id, o]) => !isReleased(id, o)).map(([id]) => id);
     for(const id of stale) {
       // eslint-disable-next-line no-await-in-loop
       if(!await attribution.lookUp(id, 'refresh')) {
@@ -873,7 +929,7 @@ function createAgentView(options) {
    * @param {Date} floor Sleeve start.
    * @returns {Array[]} [order id, tracked order]
    */
-  const currentOrders = floor => [...orders].filter(([, o]) => !isOld(o, floor));
+  const currentOrders = floor => [...orders].filter(([id, o]) => !isOld(o, floor) && !isReleased(id, o));
 
   /**
    * @description Reads stretches of history that the routine lookback does not reach, in turn when there are too many for
@@ -927,7 +983,12 @@ function createAgentView(options) {
     const cache = readCache(stateDir, journal);
     cache.answers.forEach((owner, id) => attribution.answers.has(id) || attribution.answers.set(id, owner));
     cache.laggingOrders.filter(o => !orders.has(o.id) && attribution.learn(o) !== null).forEach(trackOrder);
-    const dropped = new Set(cache.dropped.map(d => d.key));
+    const decisions = readDecisions(stateDir, {journal});
+    released = decisions.settled;
+    // Drops that only the cache has, from before they had a file of their own.
+    const unmoved = cache.dropped.filter(d => !decisions.drops.has(d.key)).map(dropLine);
+    const drops = new Map([...decisions.drops, ...unmoved.map(d => [d.key, d])]);
+    const dropped = new Set(drops.keys());
     lines.filter(l => l.type === 'fill').forEach((l) => {
       attribution.answers.set(l.orderId, agent.id);
       if(l.clientOrderId) {
@@ -962,7 +1023,7 @@ function createAgentView(options) {
     }
 
     // Orders before fills: whatever a sell fills from here on, seen or not, is already known to be reserved.
-    const open = ownOrders(await broker.getOpenOrders());
+    const open = ownOpenOrders(await broker.getOpenOrders());
     const ordersSinceMs = sinceMs - ORDER_LEAD_MS;
     const readOrders = (after, until) => broker.getOrdersSince(after, until);
     const listed = await readWindows(readOrders, ordersSinceMs, startedMs);
@@ -1101,6 +1162,7 @@ function createAgentView(options) {
     if(persist) {
       // Created whole or not at all. An empty ledger says "nothing yet"; a missing one means every fill must be read again.
       saving(() => (hasLedger ? appendLines(stateDir, fresh, {journal}) : createLedger(stateDir, fresh)));
+      saving(() => appendDecisions(stateDir, unmoved, {journal}));
       // Kept until resolved. A row with neither id can never be, so it counts only while Alpaca returns it.
       const pending = heldBack.filter(f => (f.owner === null || f.owner === agent.id) && (f.fillId || f.orderId));
       const wasTried = f => attribution.tried.has(f.orderId);
@@ -1115,7 +1177,7 @@ function createAgentView(options) {
         heldBack: queue.map(f => ({row: f.raw, isConflict: !!f.isConflict, isNotOurs: f.isNotOurs})),
         // Until the ledger covers it. An open order may still fill.
         laggingOrders: current.filter(e => !e[1].isFinal || missing.includes(e)).map(([, o]) => o.raw),
-        dropped: cache.dropped,
+        dropped: [],
         oldCursor,
       }));
     }
@@ -1127,6 +1189,7 @@ function createAgentView(options) {
       isPersisted: persist,
       floor,
       applied,
+      drops,
       dropped,
       covered: new Set(covered.map(activityKey)),
       heldBack: new Map(heldBack.map(f => [activityKey(f), f])),
@@ -1220,7 +1283,7 @@ function createAgentView(options) {
   async function getPositions() {
     const state = requireSync();
     const [positions, openOrders] = await Promise.all([broker.getPositions(), broker.getOpenOrders()]);
-    ownOrders(openOrders);
+    ownOpenOrders(openOrders);
     const alpaca = alpacaPositionsBySymbol(positions, journal);
     return [...state.units.keys()].sort().map((symbol) => {
       const qty = state.units.get(symbol);
@@ -1305,7 +1368,7 @@ function createAgentView(options) {
      * @returns {Promise<Object[]>} orders
      */
     async getOpenOrders() {
-      return ownOrders(await broker.getOpenOrders());
+      return ownOpenOrders(await broker.getOpenOrders());
     },
 
     /**
@@ -1348,7 +1411,7 @@ function createAgentView(options) {
       const isThisOrder = attribution.learn(o) !== null && !!approved && o.client_order_id === approved.clientOrderId
         && o.side === approved.side;
       if(attribution.learn(o) !== null) {
-        trackOrder(o);
+        sawOrder(o);
       }
       if(!isThisOrder) {
         reserveUnanswered(approved);
@@ -1364,7 +1427,7 @@ function createAgentView(options) {
     async cancelOrder(...args) {
       const o = await broker.cancelOrder(...args);
       if(attribution.learn(o) !== null) {
-        trackOrder(o);
+        sawOrder(o);
       }
       return o;
     },
@@ -1446,6 +1509,39 @@ function createAgentView(options) {
     },
 
     /**
+     * @description This agent's orders that are not settled: some of what they filled is not in the ledger (or might not be), or
+     *   they are neither finished nor listed as open. Each is described by what is known of it.
+     * @returns {Object[]} {orderId, clientOrderId, symbol, side, qty, filledQty, status, missingQty (filled and not in the
+     *   ledger), isOpen}; a field is null where unknown
+     */
+    laggingOrders() {
+      const state = requireSync();
+      const text = units => (units === null ? null : formatQty(units));
+      return currentOrders(state.floor).map(([id, o]) => ({id, o, late: lateUnits(id, o, state.applied)}))
+        .filter(({id, o, late}) => late !== 0n || (!o.isFinal && !listedOpen.has(id)))
+        .map(({id, o, late}) => ({
+          orderId: id,
+          clientOrderId: o.raw.client_order_id,
+          symbol: o.symbol,
+          side: o.side,
+          qty: text(o.qty),
+          filledQty: text(o.filled),
+          status: isText(o.raw.status) ? clip(o.raw.status) : null,
+          missingQty: text(late),
+          isOpen: listedOpen.has(id),
+        }));
+    },
+
+    /**
+     * @description What the owner dropped, and whose order it turned out to be.
+     * @returns {Object[]} {key, fillId, orderId, symbol, side, owner}: null where unknown
+     */
+    droppedFills() {
+      return [...requireSync().drops.values()].map(({key, fillId, orderId, symbol, side}) => (
+        {key, fillId, orderId, symbol, side, owner: (orderId && attribution.answers.get(orderId)) || null}));
+    },
+
+    /**
      * @description Net of the fills neither agent placed, among those the last sync read (its lookback, not all history).
      *   Informational. A symbol not listed had none.
      * @returns {Object} {[symbol]: signed quantity string, or null when unknown}
@@ -1498,21 +1594,91 @@ function createAgentView(options) {
       if(!f) {
         throw new Error(`no fill ${clip(key)} is held back`);
       }
+      const line = {
+        ...dropLine({key, reason: clip(reason), at: now().toISOString()}),
+        fillId: f.fillId,
+        orderId: f.orderId,
+        symbol: f.symbol,
+        side: f.side,
+      };
+      // First: a crash after it loses nothing, and the next sync takes the row out of the cache.
+      appendDecisions(stateDir, [line], {journal});
+      state.heldBack.delete(key);
+      state.drops.set(key, line);
+      state.dropped.add(key);
       const cache = readCache(stateDir, journal);
       const isOther = h => activityKey(parseActivity(h.row)) !== key;
-      writeCache(stateDir, {
-        ...cache,
-        heldBack: cache.heldBack.filter(isOther),
-        dropped: [...cache.dropped, {key, reason: clip(reason), at: now().toISOString()}],
-      });
-      state.heldBack.delete(key);
-      state.dropped.add(key);
+      writeCache(stateDir, {...cache, heldBack: cache.heldBack.filter(isOther)});
       journal.write('fill_held_back_dropped', {
         fillId: clip(f.fillId),
         orderId: clip(f.orderId),
         symbol: f.symbol,
         reason: clip(reason),
       });
+    },
+
+    /**
+     * @description Asks Alpaca about one of laggingOrders(), and says whether the owner may release it: Alpaca no longer has it
+     *   (404), or it is finished and what it filled cannot be read. Throws, saying why, when it may not.
+     * @param {string} orderId Order id.
+     * @returns {Promise<Object>} {orderId, symbol, side, missingQty (known to have filled, and not in the ledger; null when
+     *   unknown), why}
+     */
+    async checkRelease(orderId) {
+      if(listedOpen.has(orderId)) {
+        throw new Error(`Alpaca lists it as open: ${clip(orderId)}`);
+      }
+      const order = own.laggingOrders().find(o => o.orderId === orderId);
+      if(!order) {
+        throw new Error(`no unsettled order ${clip(orderId)} of the ${agent.id} agent`);
+      }
+      const {symbol, side, missingQty} = order;
+      let o;
+      try {
+        o = await broker.getOrder(orderId);
+      } catch(err) {
+        if(err instanceof BrokerError && err.status === 404) {
+          return {orderId, symbol, side, missingQty, why: 'Alpaca no longer has it (404)'};
+        }
+        throw new Error(`order ${clip(orderId)} could not be read (${clip(String(err && err.message))}): try again later`);
+      }
+      if(!o || o.id !== orderId || agentOfClientOrderId(o.client_order_id) !== agent.id) {
+        throw new Error(`Alpaca gave no usable answer about order ${clip(orderId)}: try again later`);
+      }
+      if(!TERMINAL_ORDER_STATUSES.has(o.status)) {
+        throw new Error(`Alpaca still lists it as ${clip(o.status)}: ${clip(orderId)}`);
+      }
+      if(unitsOrNull(o.filled_qty) !== null || o.status === 'rejected') {
+        throw new Error(`what order ${clip(orderId)} filled can be read (${clip(o.filled_qty)}, ${clip(o.status)}): `
+          + 'if its fills never appear, use ledger adjust with its --order-id');
+      }
+      return {orderId, symbol, side, missingQty, why: `it is ${o.status} and its filled quantity cannot be read`};
+    },
+
+    /**
+     * @description Releases an order, for the owner: it reserves nothing and is missing nothing any more, for as long as Alpaca
+     *   says no more about it. Fills of it that appear after all are applied as usual. Throws unless the last sync was
+     *   persisted, there is a reason, and checkRelease allows it.
+     * @param {Object} p
+     * @param {string} p.orderId Order id.
+     * @param {string} p.reason Why.
+     * @returns {Promise<Object>} checkRelease's answer
+     */
+    async releaseOrder({orderId, reason} = {}) {
+      if(!requireSync().isPersisted) {
+        throw new Error('releaseOrder needs a sync with persist: true');
+      }
+      if(!isText(reason)) {
+        throw new Error('releaseOrder needs a reason');
+      }
+      const checked = await own.checkRelease(orderId);
+      const {symbol, side} = checked;
+      const line = {v: 1, type: 'settled', orderId, symbol, side, reason: clip(reason), at: now().toISOString()};
+      appendDecisions(stateDir, [line], {journal});
+      released = new Map([...released, [orderId, line]]);
+      const {missingQty} = checked;
+      journal.write('ledger_order_released', {orderId: clip(orderId), symbol, side, missingQty, reason: clip(reason)});
+      return checked;
     },
 
     /**
@@ -1574,15 +1740,21 @@ function migrationDiffs({book, sleeve, summary}) {
  * @description Builds swing's ledger.jsonl, once, from its own orders' fills since the sleeve started. Refuses, writing
  *   nothing, unless the result equals cost-basis.json: quantity (to 1e-9) and average cost (within 1e-6) of every symbol
  *   on either side, and realized P&L to the cent when the sleeve knows it. Also refuses when a ledger exists, the sleeve
- *   has not started, or any fill cannot be attributed. The ledger appears whole or not at all.
+ *   has not started, any fill cannot be attributed, or more was sold than bought (which the average cost would not show). The
+ *   ledger appears whole or not at all.
  * @param {Object} p
  * @param {Object} p.broker Broker.
  * @param {string} p.stateDir Swing's state directory.
  * @param {Function} [p.now] Clock, returns a Date.
  * @param {Object} [p.journal] Journal.
- * @returns {Promise<{fills: number, symbols: string[]}>} what was written
+ * @param {boolean} [p.isDry] Write nothing.
+ * @param {string|null} [p.expect] Write only if sha256 is this (what an earlier dry call returned).
+ * @returns {Promise<{fills: number, symbols: string[], sha256: string, proof: Object}>} what was (or, dry, would be) written:
+ *   the fingerprint of its lines, and both sides of the comparison: {symbols: [{symbol, qty, costBasisQty, avgCost,
+ *   costBasisAvgCost}], realizedPnlUsd, costBasisRealizedPnlUsd, isRealizedCompared}
  */
-async function migrateSwing({broker, stateDir, now = () => new Date(), journal = NO_JOURNAL}) {
+async function migrateSwing(options) {
+  const {broker, stateDir, now = () => new Date(), journal = NO_JOURNAL, isDry = false, expect = null} = options;
   const agent = getAgent('swing');
   const refuse = why => new Error(`ledger migration refused: ${why}`);
   if(fs.existsSync(path.join(stateDir, LEDGER_FILE))) {
@@ -1612,13 +1784,32 @@ async function migrateSwing({broker, stateDir, now = () => new Date(), journal =
   const lines = orderedLines(own.map(f => lineOf(f, agent.id, attribution)));
   const summary = summarize(lines);
   const diffs = migrationDiffs({book, sleeve, summary});
+  diffs.push(...summary.excess.map(e => `sold ${e.qty} more ${e.symbol} than was bought by then`));
   if(diffs.length) {
     throw refuse(diffs.join('; '));
   }
-  createLedger(stateDir, lines);
+  const {sha256} = fingerprint(lines.map(l => JSON.stringify(l)));
+  if(expect !== null && expect !== sha256) {
+    throw refuse('the fills have changed since they were shown');
+  }
   const symbols = [...summary.units.keys()].sort();
-  journal.write('ledger_migrated', {fills: lines.length, symbols});
-  return {fills: lines.length, symbols};
+  const proof = {
+    symbols: symbols.map(symbol => ({
+      symbol,
+      qty: formatQty(summary.units.get(symbol)),
+      costBasisQty: book[symbol].qty,
+      avgCost: summary.avgCost.get(symbol),
+      costBasisAvgCost: book[symbol].avgCost,
+    })),
+    realizedPnlUsd: summary.realizedPnlUsd,
+    costBasisRealizedPnlUsd: sleeve.realizedPnlUsd,
+    isRealizedCompared: !sleeve.realizedUnknown,
+  };
+  if(!isDry) {
+    createLedger(stateDir, lines);
+    journal.write('ledger_migrated', {fills: lines.length, symbols});
+  }
+  return {fills: lines.length, symbols, sha256, proof};
 }
 
 module.exports = {createAgentView, costBasisDiffs, migrateSwing, readWindows};

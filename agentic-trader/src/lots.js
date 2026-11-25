@@ -16,6 +16,7 @@
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const {appendText, fsyncDir, readRows} = require('./jsonl');
 const {applyFill} = require('./ledger');
 
 const LEDGER_FILE = 'ledger.jsonl';
@@ -27,7 +28,6 @@ const PRICE_RE = /^(\d{1,12})(?:\.(\d{1,18}))?$/;
 const TIME_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
 const SYMBOL_RE = /^[A-Z0-9][A-Z0-9./-]{0,31}$/;
 const NS_PER_MS = 1000000n;
-const NEWLINE = 10;
 
 /**
  * @description Short, safe text of an untrusted value for an error message.
@@ -338,19 +338,6 @@ function summarize(lines) {
 }
 
 /**
- * @description fsyncs a directory, so a file just created in it survives a crash.
- * @param {string} dir Directory.
- */
-function fsyncDir(dir) {
-  const fd = fs.openSync(dir, 'r');
-  try {
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-}
-
-/**
  * @description Whether text is one whole, valid ledger line.
  * @param {string} text Text.
  * @returns {boolean} whether it is
@@ -373,22 +360,7 @@ function isWholeLine(text) {
  *   fingerprint), and its unique entries, both in file order
  */
 function loadLedger(stateDir, {journal = null} = {}) {
-  let content;
-  try {
-    content = fs.readFileSync(path.join(stateDir, LEDGER_FILE), 'utf8');
-  } catch(err) {
-    if(err.code === 'ENOENT') {
-      return {exists: false, rows: [], lines: []};
-    }
-    throw err;
-  }
-  const rows = content.split('\n');
-  const torn = rows.pop();
-  if(torn && isWholeLine(torn)) {
-    rows.push(torn);
-  } else if(torn && journal) {
-    journal.write('ledger_truncated_line', {line: rows.length + 1, length: torn.length});
-  }
+  const {exists, rows} = readRows(path.join(stateDir, LEDGER_FILE), {isWhole: isWholeLine, journal});
   const lines = uniqueLines(rows.map((row, i) => {
     try {
       return validateLine(JSON.parse(row));
@@ -396,7 +368,7 @@ function loadLedger(stateDir, {journal = null} = {}) {
       throw new Error(`${LEDGER_FILE} line ${i + 1} is malformed: ${err.message}`);
     }
   }));
-  return {exists: true, rows, lines};
+  return {exists, rows, lines};
 }
 
 /**
@@ -421,44 +393,6 @@ function fingerprint(rows, count = rows.length) {
 }
 
 /**
- * @description Cuts a torn last line off an open ledger file, or ends a whole valid one that lacks its newline.
- * @param {number} fd Descriptor open for reading and writing.
- * @param {Object|null} journal Journal.
- */
-function repairTail(fd, journal) {
-  const {size} = fs.fstatSync(fd);
-  if(size === 0) {
-    return;
-  }
-  const last = Buffer.alloc(1);
-  fs.readSync(fd, last, 0, 1, size - 1);
-  if(last[0] === NEWLINE) {
-    return;
-  }
-  const all = Buffer.alloc(size);
-  let got = 0;
-  while(got < size) {
-    const n = fs.readSync(fd, all, got, size - got, got);
-    if(n === 0) {
-      throw new Error(`${LEDGER_FILE} changed while it was being repaired`);
-    }
-    got += n;
-  }
-  const keep = all.lastIndexOf(NEWLINE) + 1;
-  if(isWholeLine(all.subarray(keep).toString('utf8'))) {
-    fs.writeSync(fd, '\n');
-    if(journal) {
-      journal.write('ledger_line_repaired', {droppedBytes: 0});
-    }
-    return;
-  }
-  fs.ftruncateSync(fd, keep);
-  if(journal) {
-    journal.write('ledger_line_repaired', {droppedBytes: size - keep});
-  }
-}
-
-/**
  * @description Appends lines to an agent's ledger in one write and fsyncs it, after removing a torn last line. Validates
  *   every line first, so a bad one writes nothing.
  * @param {string} stateDir State directory (created if missing).
@@ -467,23 +401,7 @@ function repairTail(fd, journal) {
  */
 function appendLines(stateDir, lines, {journal = null} = {}) {
   const content = lines.map(line => `${JSON.stringify(validateLine(line))}\n`).join('');
-  if(!content) {
-    return;
-  }
-  fs.mkdirSync(stateDir, {recursive: true});
-  const file = path.join(stateDir, LEDGER_FILE);
-  const isNew = !fs.existsSync(file);
-  const fd = fs.openSync(file, 'a+');
-  try {
-    repairTail(fd, journal);
-    fs.writeFileSync(fd, content);
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  if(isNew) {
-    fsyncDir(stateDir);
-  }
+  appendText(path.join(stateDir, LEDGER_FILE), content, {isWhole: isWholeLine, journal});
 }
 
 /**
