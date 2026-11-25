@@ -10,8 +10,9 @@
  *   trend30mPct  over the last 30 minutes' bars, first open to last close; needs 3 of them
  *   range10dPct  high to low of the 10 trading days before today, of the previous close
  *
- * A suspected split (a price 40% or more under the previous close) has no gapPct and dayChangePct. Only bars of today's regular session count. Without one in the last 15 minutes (of the session, after its close) all
- * but range10dPct are null.
+ * A suspected split (a price 40% or more under the previous close) has no gapPct and dayChangePct. Only bars of today's
+ * regular session count. Without one in the last 15 minutes (of the session, after its close) all but range10dPct are
+ * null.
  */
 
 const {isSplitSized} = require('./executor');

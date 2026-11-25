@@ -583,16 +583,17 @@ test('asset lookups stop after 3 failures that are not a 404; held symbols stay,
   const held = names(7);
   const broker = stub({actives: names(50).slice(7), asset: throttled});
   const res = await build(broker, {heldSymbols: held, pinnedSymbols: ['ANT']});
-  assert.equal(countOf(broker, 'getAsset'), 5, 'one batch');
+  assert.equal(countOf(broker, 'getAsset'), 10, 'one batch of held ones, one of the others');
   assert.deepEqual(res.symbols, held);
   assert.ok(res.candidates.every(c => c.isHeld && !c.eligible && c.ineligibleReasons.length > 0));
   assert.match(res.candidates[6].ineligibleReasons[0], /lookups stopped/);
   assert.deepEqual(res.pinnedIneligible.map(p => p.symbol), ['ANT']);
   const stops = res.events.filter(e => e.event === 'candidate_skipped' && /lookups stopped/.test(e.reason));
-  assert.equal(stops.length, 1, 'journaled once');
-  assert.match(stops[0].reason, /too many requests/);
-  assert.deepEqual(stops[0].symbols.slice(0, 4), ['SAF', 'SAG', 'ANT', 'SAH']);
-  assert.ok(stops[0].symbols.includes('VTI'), 'core ETFs too');
+  assert.equal(stops.length, 2, 'journaled once for each');
+  assert.ok(stops.every(e => /too many requests/.test(e.reason)));
+  assert.deepEqual(stops[0].symbols, ['SAF', 'SAG']);
+  assert.deepEqual(stops[1].symbols.slice(0, 2), ['SAL', 'SAM']);
+  assert.ok(stops[1].symbols.includes('VTI'), 'core ETFs too');
   // Two failures, or any number of 404s, do not stop them.
   const some = stub({actives: names(45), asset: (symbol, n) => (n <= 2 ? throttled() : assetOf(symbol))});
   const ok = await build(some);
@@ -618,6 +619,22 @@ test('asset lookups stop after 3 failures that are not a 404; held symbols stay,
   });
   assert.equal((await build(odd)).symbols.length, 12);
   assert.equal(countOf(odd, 'getAsset'), 15);
+});
+
+test('failures of held lookups do not use up the 3 that stop the others', async () => {
+  const held = names(7);
+  const asset = symbol => (held.includes(symbol) ? throttled() : assetOf(symbol));
+  const broker = stub({actives: names(12).slice(7), asset});
+  const res = await build(broker, {heldSymbols: held, pinnedSymbols: ['ANT']});
+  assert.deepEqual(res.symbols, [...held, 'ANT', ...names(12).slice(7), ...CORE]);
+  assert.ok(res.candidates.slice(7).every(c => c.eligible));
+  const stops = res.events.filter(e => e.event === 'candidate_skipped' && /lookups stopped/.test(e.reason));
+  assert.deepEqual(stops.map(e => e.symbols), [['SAF', 'SAG']], 'held lookups stop by themselves: reads stay bounded');
+  // Two held failures and two others are not three of either.
+  const bad = [...held.slice(0, 2), 'SAI', 'SAJ'];
+  const few = stub({actives: names(12).slice(7), asset: s => (bad.includes(s) ? throttled() : assetOf(s))});
+  const some = await build(few, {heldSymbols: held});
+  assert.deepEqual(some.symbols, [...held, 'SAH', 'SAK', 'SAL', ...CORE]);
 });
 
 test('every asset answering 429: the number of requests, over the real client', async () => {

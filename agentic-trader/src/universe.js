@@ -435,7 +435,8 @@ async function withIntraday({broker, candidates, dailyBars, day, now, journal, s
  *   it. Failed and empty screeners are journaled; without any the list is held, pinned and core ETFs.
  *   Reads only, and a bounded number of them: 2 screeners, a request (and its pages) per 50 symbols for daily bars, an
  *   asset per held, pinned and core symbol and at most 60 for screened ones, and a request per 50 candidates for 5-minute
- *   bars. Asset lookups stop after 3 failures that are not a 404; nothing that was not looked up is eligible.
+ *   bars. Asset lookups stop after 3 failures that are not a 404 (held symbols' and the others' separately); nothing
+ *   that was not looked up is eligible.
  * @param {Object} args Inputs.
  * @param {Object} args.broker Broker with getAsset, getDailyBars, getIntradayBars, getMostActives, getMovers.
  * @param {string[]} args.heldSymbols The day agent's holdings.
@@ -467,6 +468,8 @@ async function buildDayCandidates(args) {
   const found = [];
   const pinnedIneligible = [];
   const lookups = new AssetLookups({broker, signal});
+  // Held symbols are listed whatever their lookups do: those failing must not cost the others theirs.
+  const heldLookups = new AssetLookups({broker, signal});
   const skip = (list, reason) => list.length && journal.write('candidate_skipped', {symbols: list, reason});
   const dropPinned = (symbol, reasons) => {
     pinnedIneligible.push({symbol, reasons});
@@ -491,11 +494,11 @@ async function buildDayCandidates(args) {
       dropPinned(symbol, reasons);
     }
   };
-  const addAll = async (list, roomOf) => {
+  const addAll = async (list, reader, roomOf) => {
     for(const rest = [...list]; rest.length && roomOf() > 0;) {
       const batch = rest.splice(0, Math.min(LOOKUP_BATCH, roomOf()));
       // eslint-disable-next-line no-await-in-loop
-      const results = await lookups.read(batch);
+      const results = await reader.read(batch);
       batch.forEach((s, i) => add(s, results[i]));
     }
   };
@@ -503,7 +506,7 @@ async function buildDayCandidates(args) {
   if(held.size >= maxCandidates) {
     journal.write('candidate_cap_exceeded_by_held', {held: held.size, maxCandidates});
   }
-  await addAll([...held], () => LOOKUP_BATCH);
+  await addAll([...held], heldLookups, () => LOOKUP_BATCH);
   const possible = symbols.filter(s => !held.has(s) && (pinned.has(s) || !isHopeless(s, dailyBars[s], limits)));
   const isDropped = s => !pinned.has(s) && isStale(s);
   skip(possible.filter(isDropped), staleNote);
@@ -511,9 +514,11 @@ async function buildDayCandidates(args) {
   const isScreened = s => !pinned.has(s) && !DAY_CORE_ETFS.includes(s);
   const unlooked = queue.filter(isScreened).slice(DAY_MAX_LOOKUPS);
   const room = () => maxCandidates - found.length;
-  await addAll(queue.filter(s => !unlooked.includes(s)), room);
+  await addAll(queue.filter(s => !unlooked.includes(s)), lookups, room);
+  const stopReason = l => `asset lookups stopped after ${l.failures.length} failures: ${l.failures[0]}`;
+  skip(heldLookups.skipped, stopReason(heldLookups));
   if(lookups.isStopped) {
-    const reason = `asset lookups stopped after ${lookups.failures.length} failures: ${lookups.failures[0]}`;
+    const reason = stopReason(lookups);
     journal.write('candidate_skipped', {symbols: [...lookups.skipped, ...unlooked], reason});
   } else if(room() > 0) {
     skip(unlooked, `asset lookup limit (${DAY_MAX_LOOKUPS}) reached`);
