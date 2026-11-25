@@ -3,10 +3,10 @@
  *
  * An exit that fails in a run (refused, withheld, blocked, not replaced, its answer lost, no time left) is said once per symbol
  * and day, all of a run's in one message; those still failing in the last 15 minutes before the close once more. The marks are
- * in exit-alerts-<date>.json; the messages are durable before they are marked.
+ * in exit-alerts-<date>.json, written once the message was sent; while it is pending it is not raised again (group-alerts.js).
  *
  * A run that cannot trade at all (no lock, no snapshot, ...) while something is due, or in the last half hour with anything
- * held, says so once per 30 minutes: what is held is read from the books on disk, without the network.
+ * held, says so once per 30 minutes (the same not again while it is pending): what is held is read from the books on disk, without the network.
  */
 
 const fs = require('fs');
@@ -18,7 +18,7 @@ const {holdingsOf} = require('./holdings');
 const {readOrderPlans} = require('./order-plan');
 const {closeOf, coversDay, etInstant, openOf} = require('./market-calendar');
 const {sellByOf} = require('./day-session');
-const {markAlertSent} = require('./notify');
+const {tellGroup, untold} = require('./group-alerts');
 const {readDayCalendar} = require('./schedule-window');
 const {etDate} = require('./time');
 
@@ -42,20 +42,6 @@ const REASONS = new Map([
 const LATEST = {open: '09:30', close: '16:00'};
 
 /**
- * @description The marks of today's failed exits.
- * @param {string} file Path.
- * @returns {Object} key -> when; {} when there are none, or they cannot be read (then it is said again)
- */
-function readMarks(file) {
-  try {
-    const marks = JSON.parse(fs.readFileSync(file, 'utf8'));
-    return marks && typeof marks === 'object' && !Array.isArray(marks) ? marks : {};
-  } catch(err) {
-    return {};
-  }
-}
-
-/**
  * @description Text for a list of failed exits.
  * @param {Map<string, string>} failed Symbol -> why.
  * @param {string[]} symbols Symbols.
@@ -76,7 +62,7 @@ function listText(failed, symbols) {
  * @param {number|null} minutesLeft To the close; null: not known.
  */
 function tellFailedExits(run, minutesLeft) {
-  const {failedExits, today, stateDir, journal, isDry, notify, summary} = run;
+  const {failedExits, today, stateDir, journal, isDry} = run;
   if(!failedExits.size) {
     return;
   }
@@ -86,20 +72,20 @@ function tellFailedExits(run, minutesLeft) {
     return;
   }
   const name = `exit-alerts-${today}.json`;
-  const marks = readMarks(path.join(stateDir, name));
-  const tell = (text, some, key, keys) => {
+  const tell = (text, some, keys) => {
     const message = `Trader: ${text}: ${listText(failedExits, some)}. The next run tries again.`;
-    notify(message, HIGH, {id: `${key}:${summary.runId}`, durable: true});
-    keys.forEach(k => markAlertSent(stateDir, name, k, journal));
+    tellGroup(run, {file: name, keys, message, opts: HIGH});
   };
-  const fresh = symbols.filter(s => !marks[`failed:${s}`]);
+  const keyOf = s => `failed:${s}`;
+  const keys = untold(stateDir, name, [...symbols.map(keyOf), 'follow_up']);
+  const fresh = symbols.filter(s => keys.includes(keyOf(s)));
+  const old = symbols.filter(s => !fresh.includes(s));
   if(fresh.length) {
-    tell('exits failing', fresh, 'exits_failing', fresh.map(s => `failed:${s}`));
+    tell('exits failing', fresh, fresh.map(keyOf));
   }
-  const old = symbols.filter(s => marks[`failed:${s}`]);
   const isLate = minutesLeft !== null && minutesLeft <= FOLLOW_UP_MINUTES;
-  if(isLate && old.length && !marks.follow_up) {
-    tell('exits still failing, 15 minutes before the close', old, 'exits_still_failing', ['follow_up']);
+  if(isLate && old.length && keys.includes('follow_up')) {
+    tell('exits still failing, 15 minutes before the close', old, ['follow_up']);
   }
 }
 
@@ -141,9 +127,9 @@ function lastRisk(file) {
 
 /**
  * @description Says that a run could send no exits, if something had to be sold.
- * @param {Object} p {stateDir, journal, isDry, notify, halted (the summary's), id (unique)}.
+ * @param {Object} p {stateDir, journal, isDry, notify, halted (the summary's)}.
  */
-function tellAtRisk({stateDir, journal, isDry, notify, halted, id}) {
+function tellAtRisk({stateDir, journal, isDry, notify, halted}) {
   const why = REASONS.get(halted);
   if(!why || isDry) {
     return;
@@ -162,7 +148,7 @@ function tellAtRisk({stateDir, journal, isDry, notify, halted, id}) {
   }
   journal.write('exits_at_risk', {symbols, reason: why});
   const message = `Trader: no exits could be sent for ${symbols.join(', ')}: ${why}. The next run tries again.`;
-  notify(message, HIGH, {id: `at_risk:${id}`, durable: true});
+  notify(message, HIGH, {id: `at_risk:${etDate(now)}:${halted}:${symbols.join(',')}`, durable: true});
   try {
     fs.mkdirSync(stateDir, {recursive: true});
     writeFileAtomic(file, `${JSON.stringify({at: now.toISOString()})}\n`);

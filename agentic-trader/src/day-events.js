@@ -5,8 +5,9 @@
 
 const fs = require('fs');
 const path = require('path');
+const {tellGroup, untold} = require('./group-alerts');
 const {readJournal} = require('./journal');
-const {markAlertSent, notifyOnce} = require('./notify');
+const {notifyOnce} = require('./notify');
 const {etDate} = require('./time');
 
 // Alerts about a holding are kept apart from the day's, so that they are not repeated the next day.
@@ -103,15 +104,10 @@ function failureOf({type, detail, alertKey}) {
  * @param {Object[]} events Events of that type.
  */
 function tellOverdue(run, events) {
-  const {journal, stateDir, isDry, notify, today = etDate(), summary} = run;
+  const {journal, stateDir, isDry, today = etDate()} = run;
   const name = `alerts-${today}.json`;
-  let marks = {};
-  try {
-    marks = JSON.parse(fs.readFileSync(path.join(stateDir, name), 'utf8')) || {};
-  } catch(err) {
-    // none yet, or unreadable: said again
-  }
-  const fresh = events.filter(e => !marks[e.alertKey] && !run.seenEvents.has(e.alertKey));
+  const keys = untold(stateDir, name, events.map(e => e.alertKey));
+  const fresh = events.filter(e => keys.includes(e.alertKey) && !run.seenEvents.has(e.alertKey));
   if(!fresh.length) {
     return;
   }
@@ -122,8 +118,7 @@ function tellOverdue(run, events) {
     return;
   }
   const opts = {title: 'Trader alert', ...HIGH};
-  notify(message, opts, {id: `overdue:${summary.runId}:${fresh[0].symbol}`, durable: true});
-  fresh.forEach(e => markAlertSent(stateDir, name, e.alertKey, journal));
+  tellGroup(run, {file: name, keys: fresh.map(e => e.alertKey), message, opts});
 }
 
 /**

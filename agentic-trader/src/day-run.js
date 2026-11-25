@@ -333,7 +333,7 @@ function couldNotStart({job, dirs, deps, dryRun}, err) {
     const ctx = {stateDir, journal: {write: () => {}}, isDry: false, notify: send};
     alertDaily(ctx, `day_run_start:${job}`, `Trader: the ${job} could not start: ${error}. No exits until it can.`, HIGH);
     try {
-      tellAtRisk({...ctx, halted: 'error', id: 'start'});
+      tellAtRisk({...ctx, halted: 'error'});
     } catch(e) {
       // said above
     }

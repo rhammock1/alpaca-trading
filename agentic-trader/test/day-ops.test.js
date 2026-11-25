@@ -10,7 +10,7 @@ const {BrokerError} = require('../src/broker');
 const {createAlertQueue} = require('../src/alert-queue');
 const {acquireLock} = require('../src/lock');
 const {NO_NOTIFY} = require('../src/notify');
-const {addPending, cutPending, failPending, readPending} = require('../src/pending-alerts');
+const {addPending, readPending} = require('../src/pending-alerts');
 const {createLossAlerts, readLosses} = require('../src/loss-alerts');
 const {createDayRun} = require('../src/day-run');
 const {sendNotification} = require('../src/notify');
@@ -232,7 +232,7 @@ test('M-4: the notify CLI is given no more than the time there is, its probe inc
   assert.ok(ms < 1500, `${ms}`);
 });
 
-test('N-3: a send that runs out of the little time it was given is no attempt: the alert stays until it had its time', async (t) => {
+test('N-3: sends that run out of the little time they were given: the alert stays until it had its time', async (t) => {
   const tried = [];
   let isHung = true;
   const notify = (message, opts) => {
@@ -248,11 +248,10 @@ test('N-3: a send that runs out of the little time it was given is no attempt: t
     // eslint-disable-next-line no-await-in-loop
     await d.runAt(MON, time);
   }
-  assert.ok(tried.length >= 5);
-  assert.equal(readPending(d.dirs.stateDir).length, 1, 'five hung drains of 5 s use up none of its three attempts');
-  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /"failed"/);
+  assert.equal(tried.length, 3, 'three at once; it may have arrived every time, so then it rests');
+  assert.equal(readPending(d.dirs.stateDir).length, 1, 'hung drains of 5 s in half an hour are one failure');
   isHung = false;
-  await d.runAt(MON, '10:30');
+  await d.runAt(MON, '10:45');
   assert.deepEqual(readPending(d.dirs.stateDir), []);
   const [message, opts] = tried.pop();
   assert.deepEqual([message, opts.priority, opts.thread], ['Day trader: left', 'high', 'ops']);
@@ -301,7 +300,7 @@ test('N-3: a loss alert that ran out of time keeps its distance, as it may have 
   assert.equal(readLosses(d.dirs.stateDir).pending.length, 1);
 });
 
-test('an alert whose sends keep running out of time is given up after 12 tries, and that is journaled', async (t) => {
+test('an alert whose sends keep running out of time is given up after 12 half hours, journaled, and not marked', async (t) => {
   const tried = [];
   const notify = (message, opts) => {
     tried.push(message);
@@ -312,18 +311,22 @@ test('an alert whose sends keep running out of time is given up after 12 tries, 
   const file = path.join(d.dirs.stateDir, 'pending-alerts.jsonl');
   addPending(d.dirs.stateDir, {id: 'x', message: 'left', opts: {}, mark: {file: 'marks.json', key: 'k'}});
   fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replaceAll(`"pid":${process.pid}`, '"pid":99999999'));
-  const of = () => tried.filter(m => /left/.test(m)).length;
-  for(let i = 0; i < 16; i += 1) {
-    const minutes = 5 + (5 * i);
+  const start = Date.now();
+  const isLeft = () => readPending(d.dirs.stateDir).some(p => p.id === 'x');
+  let minutes = 0;
+  while(isLeft() && minutes < 24 * 60) {
+    minutes += 5;
+    t.mock.timers.setTime(start + (minutes * 60e3));
     // eslint-disable-next-line no-await-in-loop
-    await d.runAt(MON, `1${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`);
-    assert.equal(of(), Math.min(i + 1, 12), `run ${i + 1}`);
-    assert.equal(readPending(d.dirs.stateDir).some(p => p.id === 'x'), i < 11);
+    await d.run();
   }
-  const given = d.events('alert_given_up');
-  assert.deepEqual(given.map(e => [e.id, e.tries]), [['x', 12]]);
+  assert.ok(minutes >= 11 * 30 && minutes < 9 * 60, `${minutes}`);
+  const of = tried.filter(m => /left/.test(m)).length;
+  assert.ok(of >= 12 && of <= 15, `${of} sends`);
+  const given = d.events('alert_given_up').filter(e => e.id === 'x');
+  assert.deepEqual(given.map(e => [e.id, e.failures]), [['x', 12]]);
   assert.match(given[0].message, /left/);
-  assert.ok(d.state('marks.json').k, 'so that a lasting condition does not raise it again today');
+  assert.equal(fs.existsSync(path.join(d.dirs.stateDir, 'marks.json')), false, 'nobody has seen it');
 });
 
 test('an alert that the drain has tried is not tried again by the same run', () => {
@@ -340,28 +343,6 @@ test('an alert that the drain has tried is not tried again by the same run', () 
   queue.notify('left', {}, {id: 'x', durable: true});
   queue.release();
   assert.equal(n, 1);
-});
-
-test('12 tries in all: those that failed outright count among them, but three of those alone are enough as ever', async () => {
-  const dir = tmp();
-  const left = () => readPending(dir).map(p => p.id);
-  addPending(dir, {id: 'a', message: 'a'});
-  addPending(dir, {id: 'b', message: 'b'});
-  for(let i = 0; i < 2; i += 1) {
-    failPending(dir, 'a');
-  }
-  for(let i = 0; i < 9; i += 1) {
-    cutPending(dir, 'a');
-    cutPending(dir, 'b');
-  }
-  assert.deepEqual(left(), ['a', 'b']);
-  cutPending(dir, 'a');
-  cutPending(dir, 'b');
-  assert.deepEqual(left(), ['b']);
-  failPending(dir, 'b');
-  assert.deepEqual(left(), ['b']);
-  failPending(dir, 'b');
-  assert.deepEqual(left(), []);
 });
 
 test('a loss alert whose sends keep running out of time is given up after 12 tries, too', async (t) => {

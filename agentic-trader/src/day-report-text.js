@@ -287,12 +287,16 @@ function alertLines({alerts, unsent}) {
  * @param {Object} f Facts.
  * @returns {string} text, without the agent's name
  */
-function phoneLine({sleeve, dayPnlUsd, positions, claude, ...f}) {
+function phoneLine({sleeve, dayPnlUsd, positions, claude, killSwitch, overdue, ...f}) {
   const trades = wholeTrades(f);
   const open = positions && f.gap === null ? positions.filter(p => !p.isDust).length : null;
   const cost = claude.monthUsd === null ? 'month unknown' : `${usd(claude.monthUsd)} of $${claude.capUsd} this month`;
   const sold = trades && trades.today.finished.length;
+  // Unknown only when the positions are, which is said.
+  const late = overdue && overdue.length ? [`${overdue.length} overdue (${overdue.join(', ')})`] : [];
   return [
+    ...killSwitch ? [`${killSwitch} is on`] : [],
+    ...late,
     sleeve.known ? `sleeve ${usd(sleeve.equityUsd)}` : `sleeve unknown (${clip(sleeve.reasons[0] || 'no reason given', 60)})`,
     `day ${signed(dayPnlUsd)}`,
     ...trades ? [`${trades.bought.length} bought`, `${sold} sold${sold ? ` (${trades.today.wins} won)` : ''}`] : ['trades unknown'],

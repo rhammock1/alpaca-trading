@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const {spawnSync} = require('child_process');
 const {createAlertQueue} = require('../src/alert-queue');
-const {addPending, donePending, failPending, readPending, PENDING_FILE, MAX_FAILURES} = require('../src/pending-alerts');
+const {addPending, donePending, readPending, PENDING_FILE, MAX_FAILURES} = require('../src/pending-alerts');
 const {notifyOnce} = require('../src/notify');
 const {reconcileFillsAndLedger, updateHighWaterMark} = require('../src/ledger');
 const {migrate, runMonitor, sessionFor} = require('./swing-fixture');
@@ -43,7 +43,18 @@ function leftBehind(dir, alert) {
   fs.writeFileSync(f, fs.readFileSync(f, 'utf8').replaceAll(`"pid":${process.pid}`, `"pid":${deadPid()}`));
 }
 
-test('pending file: add, done, three failures, old entries, torn lines', () => {
+/**
+ * @description Records failed sends of an alert, half an hour apart.
+ * @param {string} dir State directory.
+ * @param {string} id Alert id.
+ * @param {number} i Which of them.
+ */
+function failed(dir, id, i) {
+  const at = new Date(Date.now() - ((MAX_FAILURES - i) * 30 * 60e3)).toISOString();
+  fs.appendFileSync(path.join(dir, PENDING_FILE), `\n${JSON.stringify({failed: id, at})}\n`);
+}
+
+test('pending file: add, done, twelve failures, old entries, torn lines', () => {
   const dir = tmp();
   assert.deepEqual(readPending(dir), []);
   addPending(dir, {id: 'a', message: 'A', opts: {title: 't'}});
@@ -53,7 +64,7 @@ test('pending file: add, done, three failures, old entries, torn lines', () => {
   donePending(dir, 'a');
   for(let i = 0; i < MAX_FAILURES; i += 1) {
     assert.equal(readPending(dir).length, 1);
-    failPending(dir, 'b');
+    failed(dir, 'b', i);
   }
   assert.deepEqual(readPending(dir), [], 'dropped after its last failed attempt');
   addPending(dir, {id: 'c', message: 'C', opts: {}, at: new Date(Date.now() - (4 * 86400e3)).toISOString()});
@@ -134,7 +145,7 @@ test('durable alerts are on disk, redacted, before the queue holds them, and gon
   assert.deepEqual(readPending(stateDir), []);
 });
 
-test('a failed send stays pending for the next run, three attempts in all', () => {
+test('a failed send stays pending for the next run, however many fail at once', () => {
   const stateDir = tmp();
   const journal = journalStub();
   const sends = [];
@@ -143,10 +154,11 @@ test('a failed send stays pending for the next run, three attempts in all', () =
   q.hold();
   q.notify('m', {}, {id: 'loss:1', durable: true});
   q.release();
-  for(let i = 0; i < 5; i += 1) {
+  for(let i = 0; i < 20; i += 1) {
     createAlertQueue(bad, journal, {stateDir}).drain();
   }
-  assert.equal(sends.length, MAX_FAILURES);
+  assert.equal(sends.length, 21);
+  assert.equal(readPending(stateDir).length, 1, 'all of them count as one');
   assert.ok(journal.list.some(e => e.event === 'notify_failed'));
 });
 
@@ -171,10 +183,12 @@ test('drain sends what a dead process left, with its dedupe mark; leaves a live 
 
   const down = tmp();
   leftBehind(down, {id: 'a', message: 'a', opts: {}});
-  leftBehind(down, {id: 'b', message: 'b', opts: {}});
+  for(let i = 0; i < 5; i += 1) {
+    leftBehind(down, {id: `b${i}`, message: `b${i} ${'x'.repeat(300)}`, opts: {}}); // more than one message
+  }
   const tried = [];
   createAlertQueue(m => tried.push(m) && {sent: false}, journalStub(), {stateDir: down}).drain();
-  assert.deepEqual(tried, ['a']);
+  assert.equal(tried.length, 1);
 });
 
 test('dry runs neither write nor drain pending alerts', () => {

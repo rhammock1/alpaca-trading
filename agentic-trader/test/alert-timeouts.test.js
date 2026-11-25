@@ -1,5 +1,5 @@
 /*
- * A send that timed out: one of three attempts for a durable alert, sent for any other. No network or phone.
+ * A send that timed out: a failure for a durable alert (tried again), sent for any other. No network or phone.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -7,7 +7,7 @@ const fs = require('fs');
 const path = require('path');
 const {spawnSync} = require('child_process');
 const {createAlertQueue} = require('../src/alert-queue');
-const {addPending, readPending, PENDING_FILE, MAX_FAILURES} = require('../src/pending-alerts');
+const {addPending, readPending, PENDING_FILE} = require('../src/pending-alerts');
 const {notifyOnce, NO_NOTIFY} = require('../src/notify');
 const {TODAY, tmp} = require('./account-run-helpers');
 
@@ -46,7 +46,7 @@ function alertOnce(stateDir, {send, durable, journal = journalStub()}) {
   q.release();
 }
 
-test('F: a durable alert that timed out stays pending, unmarked, and is tried three times in all', () => {
+test('F: a durable alert that timed out stays pending, unmarked, and is tried three times before it rests', () => {
   const stateDir = tmp();
   const journal = journalStub();
   let n = 0;
@@ -60,9 +60,10 @@ test('F: a durable alert that timed out stays pending, unmarked, and is tried th
   for(let i = 0; i < 4; i += 1) {
     createAlertQueue(send, journal, {stateDir}).drain();
   }
-  assert.equal(n, MAX_FAILURES);
-  assert.deepEqual(readPending(stateDir), []);
-  assert.equal(journal.list.filter(e => e.event === 'notify_failed').length, MAX_FAILURES);
+  assert.equal(n, 3);
+  assert.equal(readPending(stateDir).length, 1, 'it is tried again later');
+  assert.deepEqual(marks(stateDir), []);
+  assert.equal(journal.list.filter(e => e.event === 'notify_failed').length, 3);
 });
 
 test('F: a durable alert that got through on a later try is done and marked', () => {
@@ -75,7 +76,7 @@ test('F: a durable alert that got through on a later try is done and marked', ()
   assert.deepEqual(marks(stateDir), ['k']);
 });
 
-test('F: after three attempts a once-a-day alert is marked, so a lasting condition does not raise it every run', () => {
+test('F: a once-a-day alert that nobody has seen is not marked, and is not sent every run either', () => {
   const stateDir = tmp();
   let n = 0;
   const send = () => {
@@ -86,16 +87,19 @@ test('F: after three attempts a once-a-day alert is marked, so a lasting conditi
     createAlertQueue(send, journalStub(), {stateDir}).drain();
     alertOnce(stateDir, {send, durable: true});
   }
-  assert.ok(n <= MAX_FAILURES, `${n} sends`);
-  assert.deepEqual(marks(stateDir), ['k']);
+  assert.equal(n, 3);
+  assert.deepEqual(marks(stateDir), []);
+  assert.equal(readPending(stateDir).length, 1);
 });
 
-test('F: an id that used up its attempts can be raised again later', () => {
+test('F: an id that is pending is not added twice, and can be raised again once it is done', () => {
   const stateDir = tmp();
-  for(let i = 0; i < MAX_FAILURES; i += 1) {
-    const q = createAlertQueue(() => TIMED_OUT, journalStub(), {stateDir});
-    q.notify('first', {}, {id: 'drawdown_halt:1000', durable: true});
+  for(let i = 0; i < 4; i += 1) {
+    const q = createAlertQueue(() => ({sent: false, reason: 'x'}), journalStub(), {stateDir});
+    q.notify(`n${i}`, {}, {id: 'drawdown_halt:1000', durable: true});
   }
+  assert.deepEqual(readPending(stateDir).map(p => p.message), ['n0']);
+  createAlertQueue(() => ({sent: true}), journalStub(), {stateDir}).drain();
   assert.deepEqual(readPending(stateDir), []);
   const q = createAlertQueue(() => TIMED_OUT, journalStub(), {stateDir});
   q.notify('second', {}, {id: 'drawdown_halt:1000', durable: true});

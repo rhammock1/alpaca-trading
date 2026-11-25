@@ -257,7 +257,7 @@ async function runDayPlanning({dryRun = false, offline = false, dirs = {}, deps 
     stop();
   }
   if(!dryRun) {
-    tellAtRisk({...run, halted: out.halted, id: summary.runId});
+    tellAtRisk({...run, halted: out.halted});
     run.losses.flush();
   }
   journal.write('day_run_end', {job: run.job, ...out});

@@ -498,6 +498,8 @@ const EVENT_TEXT = Object.freeze({
   plan_merge_failed: r => ({kind: 'alert', title: 'Check-in plan merge failed', body: detail(r, 'Unknown error')}),
   plan_mark_failed: r => ({kind: 'alert', title: 'Plan update failed', body: detail(r, 'Unknown error')}),
   notify_failed: r => ({kind: 'alert', title: 'Notification failed', body: detail(r, 'Unknown error')}),
+  // What it said may be about shares of the day agent's or the owner's.
+  alert_given_up: () => ({kind: 'alert', title: 'An alert was not delivered', body: 'It could not be sent for too long; see the journal'}),
   reconcile_error: r => ({kind: 'alert', title: 'Fill reconcile failed', body: detail(r, 'Unknown error')}),
   // These three are older than the ledger, when swing's runs booked every fill of the account.
   cost_basis_unknown: (r, ctx) => (isForeign(r, ctx) ? null : {
@@ -828,10 +830,10 @@ const FILTERED_EVENTS = Object.freeze({
   context: 'weekly review research bookkeeping',
   alpaca_clock_contradicted: 'which clock a run went by; nothing traded or halted',
   clock_offset: 'which clock a run went by; nothing traded or halted',
-  alert_given_up: 'the day agent\'s own runs; Activity shows swing only',
   at_risk_unknown: 'the day agent\'s own runs; Activity shows swing only',
   day_assets_not_kept: 'the day agent\'s own runs; Activity shows swing only',
   exits_at_risk: 'the day agent\'s own runs; Activity shows swing only',
+  held_past_deadline: 'the day agent\'s own runs; Activity shows swing only',
   exits_failed: 'the day agent\'s own runs; Activity shows swing only',
   sells_left_for_next_run: 'the day agent\'s own runs; Activity shows swing only',
   buys_left_for_next_run: 'the day agent\'s own runs; Activity shows swing only',

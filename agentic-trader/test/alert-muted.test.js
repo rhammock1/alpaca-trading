@@ -69,7 +69,9 @@ test('D: --no-notify runs neither send nor use up pending alerts (Q3), and store
   assert.equal(lines().filter(l => l.failed || l.done).length, 0, 'no attempt is counted');
   s.deps.notify = real;
   await runMonitor(s);
-  assert.equal(losses(s), 2);
+  const told = s.notes.filter(n => /2 alerts that could not be sent before/.test(n.message));
+  assert.equal(told.length, 1);
+  assert.match(told[0].message, /Loss: X; .*Loss: MSFT/);
   assert.deepEqual(readPending(s.dirs.stateDir), []);
 });
 

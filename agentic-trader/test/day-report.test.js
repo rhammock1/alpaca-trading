@@ -618,8 +618,8 @@ test('alerts of a report have all the time they need, however slow the phone', a
     addPending(d.dirs.stateDir, {id, message: id, opts: {}});
   }
   await d.reportAt(MON, '16:30');
-  assert.equal(tried.length, 3);
-  assert.deepEqual(tried[2].slice(1), [60e3]);
+  assert.equal(tried.length, 2, 'what was pending, in one message, and the report');
+  assert.deepEqual(tried[1].slice(1), [60e3]);
 });
 
 test('a cost basis that cannot be read, or disagrees, leaves the trades and makes the sleeve unknown', async (t) => {
@@ -682,7 +682,7 @@ test('what went wrong is listed once, with how often; unsent alerts are counted'
   const alerts = section(md, 'Alerts');
   assert.equal(alerts.match(/plan_unreadable/g).length, 1);
   assert.match(alerts, /plan_unreadable: .*\(x3, last 15:51 ET\)/);
-  assert.match(alerts, /Not sent yet: 1 alert\n/);
+  assert.match(alerts, /Not sent yet: 2 alerts\n/);
   const tries = fs.readFileSync(path.join(d.dirs.stateDir, 'pending-alerts.jsonl'), 'utf8').match(/"failed":"late"/g);
   assert.equal(tries.length, 1, 'one report is one attempt');
 });

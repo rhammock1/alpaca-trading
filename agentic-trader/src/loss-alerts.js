@@ -13,7 +13,7 @@ const path = require('path');
 const {redactClip} = require('./journal');
 const {acquireLock} = require('./lock');
 const {NO_NOTIFY} = require('./notify');
-const {appendLine, readLines, MAX_TRIES} = require('./pending-alerts');
+const {appendLine, readLines, MAX_FAILURES: MAX_TRIES} = require('./pending-alerts');
 
 const LOSS_FILE = 'loss-alerts.jsonl';
 const LOCK_FILE = 'loss-alerts.lock';

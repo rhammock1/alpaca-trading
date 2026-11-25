@@ -143,14 +143,15 @@ function readAlertState(file) {
 }
 
 /**
- * @description Records that a once-a-day alert was sent. A failed write is journaled (at worst it is sent twice).
+ * @description Records that alerts were sent. A failed write is journaled (at worst they are sent twice).
  * @param {string} stateDir State directory.
  * @param {string} fileName State file name.
- * @param {string} key Dedupe key.
+ * @param {string|string[]} keys Dedupe key or keys.
  * @param {Object} journal Journal.
+ * @param {string} [value] What is kept under each. Default: when.
  * @returns {void}
  */
-function markAlertSent(stateDir, fileName, key, journal) {
+function markAlertSent(stateDir, fileName, keys, journal, value = new Date().toISOString()) {
   const file = path.join(stateDir, fileName);
   let state;
   try {
@@ -161,11 +162,23 @@ function markAlertSent(stateDir, fileName, key, journal) {
   try {
     fs.mkdirSync(stateDir, {recursive: true});
     const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
-    fs.writeFileSync(tmp, `${JSON.stringify({...state, [key]: new Date().toISOString()})}\n`);
+    const added = Object.fromEntries([].concat(keys).map(key => [key, value]));
+    fs.writeFileSync(tmp, `${JSON.stringify({...state, ...added})}\n`);
     fs.renameSync(tmp, file);
   } catch(err) {
     journal.write('alert_state_write_failed', {file: fileName, error: err.message});
   }
+}
+
+/**
+ * @description Writes the marks of an alert that was sent.
+ * @param {string} stateDir State directory.
+ * @param {{file: string, key?: string, keys?: string[], value?: string}} mark Mark.
+ * @param {Object} journal Journal.
+ * @returns {void}
+ */
+function markDelivered(stateDir, {file, key, keys = [key], value}, journal) {
+  markAlertSent(stateDir, file, keys, journal, value);
 }
 
 /**
@@ -242,6 +255,7 @@ module.exports = {
   notifyOnce,
   alertDaily,
   markAlertSent,
+  markDelivered,
   resetFlagSupport,
   NO_NOTIFY,
   MAX_MESSAGE,

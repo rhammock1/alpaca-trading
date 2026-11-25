@@ -14,6 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const {activeKillSwitch, getAgent} = require('./agents');
 const {otherStateDirFor} = require('./account-session');
+const {overdueNow, tellPastDeadline} = require('./day-overdue');
 const {createDayRun} = require('./day-run');
 const {MIN_HOLDING_USD, defaultFacts} = require('./day-executor');
 const {buildDayReport, reportJson} = require('./day-report-text');
@@ -42,7 +43,7 @@ const ALERT_EVENTS = new Set([...HALT_EVENTS, 'alert_given_up', 'alert_state_wri
   'buys_left_for_next_run', 'cancel_refused', 'day_calendar_unread', 'day_config_unreadable', 'day_marks_unreadable',
   'day_run_error', 'day_run_expired', 'day_run_unreadable', 'day_run_write_failed', 'day_session_failed',
   'day_session_spawn_failed', 'exit_facts_unusable', 'exit_not_replaced', 'exits_at_risk', 'exits_blocked_by_lock',
-  'exits_failed', 'loss_alert_failed', 'order_plan_unreadable', 'order_plan_write_failed', 'resell_failed',
+  'exits_failed', 'held_past_deadline', 'loss_alert_failed', 'order_plan_unreadable', 'order_plan_write_failed', 'resell_failed',
   'sells_left_for_next_run', 'skip_locked', 'tighten_failed']);
 // A price under this share of the cost may be a split or a bad tick, and says nothing about dust.
 const MIN_PRICE_OF_COST = 0.6;
@@ -233,16 +234,40 @@ function swingSleeve(dir) {
 }
 
 /**
+ * @description The kill switch that is on.
+ * @param {Object} run Run state.
+ * @returns {string|null} its name, null when none is
+ */
+function activeName({killSwitchPath}) {
+  const killSwitch = activeKillSwitch(killSwitchPath);
+  return killSwitch && path.basename(killSwitch);
+}
+
+/**
+ * @description What is held past its deadline.
+ * @param {Object} run Run state.
+ * @returns {string[]|null} symbols; null: the books cannot be read
+ */
+function overdueSymbols(run) {
+  try {
+    return overdueNow(run).symbols;
+  } catch(err) {
+    run.journal.write('at_risk_unknown', {error: `holdings past their deadline: ${redactClip(err.message, 150)}`});
+    return null;
+  }
+}
+
+/**
  * @description What keeps the agent from trading now.
  * @param {Object} run Run state.
  * @param {string} day ET date.
  * @returns {string[]} lines
  */
-function haltLines({killSwitchPath, stateDir}, day) {
-  const isThere = name => fs.existsSync(path.join(stateDir, name));
-  const killSwitch = activeKillSwitch(killSwitchPath);
+function haltLines(run, day) {
+  const isThere = name => fs.existsSync(path.join(run.stateDir, name));
+  const killSwitch = activeName(run);
   return [
-    ...killSwitch ? [`${path.basename(killSwitch)} is on: nothing is bought or sold, open positions included`] : [],
+    ...killSwitch ? [`${killSwitch} is on: nothing is bought or sold, open positions included`] : [],
     ...isThere('drawdown-halt.json') ? ['Drawdown halt: no buys until `resume --agent day`'] : [],
     ...isThere(`halt-${day}.json`) ? ['Daily loss halt: no buys today'] : [],
   ];
@@ -296,6 +321,7 @@ async function readBooks(run) {
     // --no-notify: what is said once a day is only journaled, as by swing's.
     const alertCtx = {...run, isDry: run.isSilent};
     const own = await readAccount({...where, alertCtx, alerts, notify, lockOpts: deps.accountLock});
+    run.session = own.session;
     return {own, problem: null, lines: own.session.view.ledgerLines()};
   } catch(err) {
     if(err.code !== 'SYNC_FAILED') {
@@ -357,6 +383,8 @@ async function gatherFacts(run, {day, calendar}) {
     record: sleeveState,
     swing: swingSleeve(otherStateDir),
     halts: haltLines(run, day),
+    killSwitch: activeName(run),
+    overdue: overdueSymbols(run),
     alerts: alertFacts(records),
     unsent: {alerts: readPending(stateDir).length, losses: readLosses(stateDir).pending.length},
     records,
@@ -431,7 +459,7 @@ async function runDayReport({notify = true, scheduled = false, attempt = 1, dirs
   run.isSilent = !notify;
   run.budget.begin(ALERTS_MS);
   const outcome = {isHoliday: false, isDone: false, closeRecorded: false, why: null, isOver: false};
-  run.alerts.drain();
+  run.alerts.drain({isLast: true});
   try {
     if(ended) {
       throw new Error('Alpaca paper credentials not found; cannot build report');
@@ -448,6 +476,7 @@ async function runDayReport({notify = true, scheduled = false, attempt = 1, dirs
     if(scheduled) {
       alertNoClose({ctx: {...run, isDry: !notify}, outcome, attempt, now: deps.now ? deps.now() : new Date()});
     }
+    tellPastDeadline(run);
     run.losses.flush({isLast: outcome.isOver});
   }
 }

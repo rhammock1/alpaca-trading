@@ -17,6 +17,7 @@ const {acquireLock} = require('./lock');
 const {alertDaily} = require('./notify');
 const {HIGH, couldNotStart, createDayRun, drainAlerts} = require('./day-run');
 const {tellAtRisk} = require('./day-failures');
+const {tellPastDeadline} = require('./day-overdue');
 const {tradingPass} = require('./day-pass');
 const {startPlanning} = require('./day-planning');
 const {underLock} = require('./run-lock');
@@ -81,7 +82,8 @@ async function runLocked({dryRun, offline, inWindow, dirs, deps}) {
     stop();
   }
   if(!dryRun) {
-    tellAtRisk({...run, halted: out.halted, id: summary.runId});
+    tellAtRisk({...run, halted: out.halted});
+    tellPastDeadline(run);
     run.losses.flush();
   }
   journal.write('day_run_end', {job, ...out});
