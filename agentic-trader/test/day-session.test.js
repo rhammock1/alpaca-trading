@@ -492,7 +492,7 @@ test('the spend is the day agent\'s own file, and a call that would go over the 
   assert.equal(poor.of('day_session_skipped').length, 1);
   assert.match(poor.notes[0].message, /cap/);
   // Over it only with the context: nothing is sent, and it does not count as a call.
-  const close = setup(lastDay);
+  const close = setup({...lastDay, broker: new Market({news: [item(1)], lastDailyBar: '2026-11-30'})});
   let floor = 0;
   const canSpend = (usd) => {
     floor = usd;
@@ -624,14 +624,14 @@ test('over the deadline: the call is aborted, the old plan stays and it counts',
       resolve({output: output([buy('NVDA')])});
     });
   }));
-  const s = setup({...planned(), engine, deps: {deadlines: {daySessionMs: 250, daySaveMs: 10, graceMs: 20}}});
+  const deadlines = {daySessionMs: 250, daySaveMs: 10, graceMs: 20, dayMinCallMs: 0};
+  const s = setup({...planned(), engine, deps: {deadlines}});
   const before = s.planText();
   const res = await s.run();
   assert.deepEqual([res.status, aborted, s.planText()], ['failed', true, before]);
   assert.match(s.of('day_session_failed')[0].reason, /deadline/);
   assert.equal(s.marks().sessions['09:45'].outcome, 'failed');
   // One that never settles is left behind.
-  const deadlines = {daySessionMs: 250, daySaveMs: 10, graceMs: 20};
   const hung = setup({engine: fakeEngine(() => new Promise(() => {})), deps: {deadlines}});
   assert.equal((await hung.run()).status, 'failed');
 });
@@ -643,7 +643,7 @@ test('an aborted call is charged at its worst case, as swing\'s are', async () =
       init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), {name: 'AbortError'})));
     }),
   };
-  const deadlines = {daySessionMs: 400, daySaveMs: 10, graceMs: 100};
+  const deadlines = {daySessionMs: 400, daySaveMs: 10, graceMs: 100, dayMinCallMs: 0};
   const s = setup({engine: undefined, deps: {engine: undefined, clientOptions, deadlines}});
   const res = await s.run();
   assert.equal(res.status, 'failed');
@@ -1258,7 +1258,7 @@ test('at most 25 unheld candidates, in order, and all held ones; features at 2 d
   assert.equal(few.candidates.length, 3);
 });
 
-test('news: 2 per symbol and 20 in all, held symbols\' first, a headline and one sentence; what is cut is unknown', () => {
+test('news: 2 per symbol and 20 in all, held symbols\' first, a headline and 140 characters; what is cut is unknown', () => {
   const base = {
     now: at(AT_946),
     session: {id: '09:45'},
@@ -1280,15 +1280,60 @@ test('news: 2 per symbol and 20 in all, held symbols\' first, a headline and one
   const context = contextFor({...base, news});
   assert.equal(context.news.length, 20);
   assert.deepEqual(context.news.slice(0, 2).map(n => n.id), ['news:m1', 'news:m2']);
-  assert.ok(context.news.every(n => n.summary === 'One sentence.'));
+  assert.ok(context.news.every(n => n.summary === 'One sentence. Another one.'));
   assert.equal(context.newsUnknown.length, 1 + 12);
   assert.ok(context.newsUnknown.includes('ZZZ') && !context.newsUnknown.includes('MSFT'));
-  const long = contextFor({...base, news: {MSFT: [{...row(1, '2026-11-23T11:00:00Z'), summary: 'x'.repeat(400)}]}});
-  assert.ok(long.news[0].summary.length <= 140);
+  const summaryOf = summary => contextFor({...base, news: {MSFT: [{...row(1, '2026-11-23T11:00:00Z'), summary}]}}).news[0].summary;
+  assert.equal(summaryOf('x'.repeat(400)), 'x'.repeat(140));
+  // Not at the first period: a company's name has one, too.
+  assert.equal(summaryOf('Apple Inc. beats estimates. Shares rise.'), 'Apple Inc. beats estimates. Shares rise.');
+  const cut = summaryOf(`${'x'.repeat(139)}\u{1F600} more`);
+  assert.ok(cut.length <= 140 && cut.isWellFormed(), 'half a character is no character');
   assert.equal(contextFor({...base, news, caps: {newsPerSymbol: 1, maxNewsItems: 3}}).news.length, 3);
 });
 
-test('pacing: month-to-date is at most the cap\'s share of the trading days so far; else skipped, with one alert a day', async () => {
+test('nothing held and nothing that may be bought: no call, and it counts as none; with something held there is one', async () => {
+  class Dull extends Market {
+    /** @inheritdoc */
+    async getAsset(symbol) {
+      return {...await super.getAsset(symbol), tradable: false};
+    }
+  }
+  const market = () => new Dull({news: [item(1)]});
+  const none = setup({broker: market()});
+  const res = await none.run();
+  assert.deepEqual([res.status, res.reason, none.engine.calls.length], ['skipped', 'nothing_to_decide', 0]);
+  assert.deepEqual([none.notes, none.planText(), none.args.broker.asked], [[], null, []], 'no news is read, and nobody is told');
+  assert.equal(none.of('day_session_skipped').length, 1);
+  const {outcome} = none.marks().sessions['09:45'];
+  assert.deepEqual([(await none.run()).reason, none.engine.calls.length], ['done', 0], 'the data is not gathered again');
+  const four = Object.fromEntries(['1', '2', '3', '4'].map(id => [id, {startedAt: AT_946, outcome: 'failed'}]));
+  const marks = {date: MON, sessions: {...four, 5: {startedAt: AT_946, outcome}}};
+  assert.equal(due(AT_946, marks).reason, 'due', 'it was no call');
+  // Candidates that cannot be read can not be bought either.
+  const hung = new Market();
+  hung.getDailyBars = () => new Promise(() => {});
+  const unread = setup({broker: hung, deps: {deadlines: {dayCandidatesMs: 20}}});
+  assert.equal((await unread.run()).reason, 'nothing_to_decide');
+  // A candidate that is held is not bought; what is held is worth a call.
+  const holding = setup({...held(tmp()), broker: market()});
+  const own2 = setup({...held(holding.dir), stateDir: holding.dir, broker: market()});
+  assert.equal((await own2.run()).status, 'saved');
+  assert.equal(own2.engine.calls.length, 1);
+  assert.equal((await setup().run()).status, 'saved', 'one that may be bought');
+});
+
+test('under a minute left for the call: none is made, it counts as none and nobody is told', async () => {
+  const of = daySessionMs => setup({deps: {deadlines: {daySessionMs, daySaveMs: 20e3, graceMs: 5e3}}});
+  const late = of(84e3);
+  const res = await late.run();
+  assert.deepEqual([res.status, res.reason, late.engine.calls.length, late.notes], ['skipped', 'no_time', 0, []]);
+  assert.equal(late.of('day_session_skipped').length, 1);
+  assert.equal(due(AT_946, {date: MON, sessions: {1: {outcome: late.marks().sessions['09:45'].outcome}}}, {maxCalls: 1}).reason, 'due');
+  assert.equal((await of(90e3).run()).status, 'saved');
+});
+
+test('pacing: month-to-date is at most the cap\'s share of the trading days so far; else skipped, journaled only', async () => {
   assert.equal(pacedUsd({capUsd: 30, today: MON, calendar: rowsFor('2026-10-20', '2026-12-04')}), 30 * (16 / 20));
   assert.equal(pacedUsd({capUsd: 30, today: '2026-11-02', calendar: rowsFor('2026-10-20', '2026-12-04')}), 30 / 20);
   assert.equal(pacedUsd({capUsd: 30, today: '2026-11-30', calendar: rowsFor('2026-10-20', '2026-12-04')}), 30);
@@ -1306,8 +1351,8 @@ test('pacing: month-to-date is at most the cap\'s share of the trading days so f
   assert.equal(ok.first.status, 'saved');
   const over = await spent(24.01);
   assert.deepEqual([over.first.reason, over.second.reason], ['pacing', 'pacing']);
-  assert.deepEqual([over.s.engine.calls.length, over.s.of('day_session_skipped').length, over.s.notes.length], [0, 1, 1]);
-  assert.match(over.s.notes[0].message, /pace/);
+  assert.deepEqual([over.s.engine.calls.length, over.s.of('day_session_skipped').length, over.s.notes.length], [0, 1, 0]);
+  assert.match(over.s.of('day_session_skipped')[0].error, /pace/);
   assert.equal(over.s.args.broker.asked.length, 0);
 });
 

@@ -22,12 +22,13 @@ const DEADLINES = Object.freeze({
   lookupTotalMs: 20000,
   otherSyncMs: 20000,
   otherSlowMs: 5000,
-  // A planning session of the day agent: all of it; of that, its candidates, its news and filings, and what the
-  // call leaves for the save.
+  // A planning session of the day agent: all of it; of that, its candidates, its news and filings, what the call leaves
+  // for the save, and what must be left for it to be made.
   daySessionMs: 4 * 60e3,
   dayCandidatesMs: 45e3,
   dayNewsMs: 30e3,
   daySaveMs: 20e3,
+  dayMinCallMs: 60e3,
 });
 
 /**
