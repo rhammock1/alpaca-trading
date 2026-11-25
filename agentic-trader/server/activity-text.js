@@ -553,6 +553,11 @@ const EVENT_TEXT = Object.freeze({
     title: `Adjustment ignored for its order · ${sym(r)}`,
     body: 'It names an order of another symbol or side',
   }),
+  ledger_double_settled: r => ({
+    kind: 'info',
+    title: `Possible double count settled · ${sym(r)}`,
+    body: `${r.verdict === 'same' ? 'The same shares; not booked again' : 'Other shares; booked'}. ${detail(r, 'By the owner')}`,
+  }),
   possible_double_count: r => ({
     kind: 'alert',
     title: `Possible double count · ${sym(r)}`,

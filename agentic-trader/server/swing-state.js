@@ -14,6 +14,7 @@ const {redactClip} = require('../src/journal');
 const {costBasisDiffs} = require('../src/ledger-agreement');
 const {loadSleeve} = require('../src/ledger');
 const {readConflictCancels} = require('../src/conflict-log');
+const {readDecisions} = require('../src/ledger-drops');
 const {LEDGER_FILE, formatQty, loadLedger, matchLots, parsePrice, parseQty, summarize, valueOf} = require('../src/lots');
 const {computeSleeve, num} = require('../src/sleeve');
 const {etDate} = require('../src/time');
@@ -205,12 +206,15 @@ const submittedSince = (journals, logDir, from, today) => journalDaysSince(logDi
 /**
  * @description Symbols whose orders may have filled shares that are not in the ledger yet: until the next run books them,
  *   their cost and proceeds are in no figure. An order that was open at the last sync, or was sent after it, and is no
- *   longer listed as open counts, unless the ledger has all of it.
- * @param {Object} p {lines, open (swing's open orders), sync (order-agent.json, or null), submitted (order_submitted
+ *   longer listed as open counts, unless the ledger has all of it. One in doubt (a possible double count), or settled as an
+ *   adjustment's shares, does not.
+ * @param {Object} p {lines, doubles (the owner's decisions), open (swing's open orders), sync (order-agent.json, or null), submitted (order_submitted
  *   records), today}.
  * @returns {string[]} symbols
  */
-function unbookedSymbols({lines, open, sync, submitted, today}) {
+function unbookedSymbols({lines, doubles, open, sync, submitted, today}) {
+  const isOther = (id, l) => doubles.some(d => d.type === 'different' && d.orderId === id && d.adjustmentId === l.id);
+  const excused = new Set(lines.flatMap(l => (l.notFor || []).filter(id => !isOther(id, l))));
   const units = new Map();
   lines.filter(l => l.orderId).forEach(l => units.set(l.orderId, (units.get(l.orderId) || 0n) + parseQty(l.qty)));
   const has = id => units.get(id) || 0n;
@@ -236,7 +240,7 @@ function unbookedSymbols({lines, open, sync, submitted, today}) {
   const isLater = r => (Number.isNaN(lastSync) ? etDate(new Date(r.ts)) === today : Date.parse(r.ts) > lastSync);
   const sent = submitted.filter(r => isLater(r) && !listed.has(r.orderId) && !knownIds.has(r.orderId)
     && isShort(r.orderId, String(r.qty)));
-  const symbols = [...fromOpen, ...gone, ...sent].map(x => (typeof x.symbol === 'string' ? x.symbol : 'an unknown symbol'));
+  const symbols = [...fromOpen, ...gone, ...sent].filter(x => !excused.has(x.orderId || x.id)).map(x => (typeof x.symbol === 'string' ? x.symbol : 'an unknown symbol'));
   return [...new Set(symbols)].sort();
 }
 
@@ -299,6 +303,19 @@ function sleeveOf({books, positions, open, disputed, unbooked}) {
 }
 
 /**
+ * @description The owner's decisions about possible double counts; none when they cannot be read (runs stop then).
+ * @param {string} stateDir State directory.
+ * @returns {Object[]} lines (see ledger-drops.js)
+ */
+function readDoubles(stateDir) {
+  try {
+    return [...readDecisions(stateDir).doubles.values()];
+  } catch(err) {
+    return [];
+  }
+}
+
+/**
  * @description Swing's part of the account.
  * @param {Object} p
  * @param {Object} p.cache State cache.
@@ -318,7 +335,9 @@ function readSwing({cache, journals, stateDir, logDir, today, alpacaPositions, o
   const open = (Array.isArray(openOrders) ? openOrders : []).filter(isSwingOrder);
   const sync = readSyncState(cache, stateDir);
   const submitted = submittedSince(journals, logDir, lastDays(today, RUN_LOOKBACK_DAYS).pop(), today);
-  const unbooked = books.problem ? [] : unbookedSymbols({lines: books.lines, open, sync, submitted, today});
+  const doubles = readDoubles(stateDir);
+  const unbooked = books.problem ? []
+    : unbookedSymbols({lines: books.lines, doubles, open, sync, submitted, today});
   const all = lastDisputes(journals, logDir, today);
   const ours = swingSymbols(books, readPlan(cache, stateDir).plan);
   const disputed = all && Object.fromEntries(Object.entries(all).filter(([symbol]) => ours.has(symbol)));

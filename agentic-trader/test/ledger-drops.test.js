@@ -294,6 +294,7 @@ test('an order Alpaca no longer returns is listed, can be released, and then res
     missingQty: '0',
     isOpen: false,
     isFinal: false,
+    isDoubtful: false,
   }]);
   assert.deepEqual(await view.checkRelease('v1'), {orderId: 'v1', symbol: 'SPY', side: 'sell', missingQty: '0', why: 'Alpaca no longer has it (404)'});
   await view.releaseOrder({orderId: 'v1', reason: 'never reached the exchange'});
@@ -505,6 +506,50 @@ test('an order said not to be meant that is listed as filled, or a dropped row\'
   mine.state.orders.push(order('x1', 'swg-x-entry-0', {qty: '2', filled_qty: '2'}));
   const flagged = await run(mine, own, {date: '2026-11-25'});
   assert.deepEqual([flagged.view.possibleDoubleCounts(), flagged.view.book().SPY.qty], [['SPY'], '5']);
+});
+
+test('only an adjustment of the same symbol and side is in doubt; each that excluded the order counts', async () => {
+  // Another side, or another symbol: not the same shares, and the fill is booked.
+  for(const over of [{side: 'sell', qty: '1'}, {symbol: 'MSFT'}]) {
+    /* eslint-disable no-await-in-loop */
+    const {broker, dir, late} = await releasedOrder('buy');
+    appendFill(dir, adjustmentLine({...over, notFor: ['v1']}));
+    broker.state.fills.push(late);
+    const {view} = await run(broker, dir, {date: '2026-11-26'});
+    assert.deepEqual([view.possibleDoubleCounts(), view.heldBackFills()], [[], []], JSON.stringify(over));
+    assert.equal(view.book().SPY.qty, over.side === 'sell' ? '4' : '5');
+    /* eslint-enable no-await-in-loop */
+  }
+  const {broker, dir, late} = await releasedOrder('buy');
+  appendFill(dir, adjustmentLine({notFor: ['v1']}));
+  appendFill(dir, adjustmentLine({id: 'other', side: 'sell', qty: '1', notFor: ['v1']}));
+  broker.state.fills.push(late);
+  const both = await run(broker, dir, {date: '2026-11-26'});
+  assert.deepEqual(both.view.possibleDoubleCounts(), ['SPY'], 'a later one does not hide it');
+  assert.deepEqual(both.view.doubtfulOrders().map(d => [d.orderId, d.adjustments.map(a => a.id)]), [['v1', ['adj']]]);
+
+  // A dropped row without a readable symbol, excluded in two symbols.
+  const odd = brokerWith({fills: [activity('g1', 'x1', 'buy', '2', {symbol: null})]});
+  const where = stateDir();
+  (await run(odd, where)).view.dropHeldBack({key: 'id g1', reason: 'r'});
+  appendFill(where, adjustmentLine({notFor: ['x1']}));
+  appendFill(where, adjustmentLine({id: 'm', symbol: 'MSFT', notFor: ['x1']}));
+  odd.state.orders.push(order('x1', 'swg-x-entry-0', {symbol: null, qty: '2', filled_qty: '2'}));
+  assert.deepEqual((await run(odd, where, {date: '2026-11-25'})).view.possibleDoubleCounts(), ['MSFT', 'SPY']);
+  odd.state.orders = odd.state.orders.map(o => (o.id === 'x1' ? {...o, symbol: 'SPY'} : o));
+  assert.deepEqual((await run(odd, where, {date: '2026-11-25'})).view.possibleDoubleCounts(), ['SPY']);
+});
+
+test('a decision about an adjustment that the ledger no longer has means nothing: the fill is booked', async () => {
+  const {broker, dir, late} = await releasedOrder('buy');
+  const line = {v: 1, orderId: 'v1', adjustmentId: 'adj', symbol: 'SPY', side: 'buy', reason: 'r', at: '2026-11-25T18:00:00.000Z'};
+  appendDecisions(dir, [{...line, type: 'same', qty: '2', fillIds: ['late']}]);
+  broker.state.fills.push(late);
+  const {view} = await run(broker, dir, {date: '2026-11-26'});
+  assert.deepEqual([view.book().SPY.qty, view.releasedOrders().length], ['5', 1]);
+  for(const bad of [{qty: 2}, {qty: 'x'}, {fillIds: 'late'}, {adjustmentId: ''}, {orderId: ''}]) {
+    assert.throws(() => appendDecisions(dir, [{...line, type: 'same', qty: '2', fillIds: [], ...bad}]), /malformed/);
+  }
 });
 
 // ---------------------------------------------------------------- migration

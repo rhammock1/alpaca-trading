@@ -25,6 +25,7 @@ const {loadAlpacaPaperCredentials} = require('./credentials');
 const {Journal, readJournal, redact, redactClip} = require('./journal');
 const {loadSleeve, reconcileFillsAndLedger, unbookedAdjustments} = require('./ledger');
 const {costBasisDiffs} = require('./ledger-agreement');
+const {DROPS_FILE} = require('./ledger-drops');
 const {loadLimits} = require('./limits');
 const {LEDGER_FILE, appendLines, fingerprint, formatQty, isSymbol, loadLedger, parsePrice, parseQty, parseTime, summarize} = require('./lots');
 const {NO_NOTIFY, sendNotification, titleFor} = require('./notify');
@@ -38,6 +39,7 @@ const USAGE = `usage: ledger check [--agent swing|day --state-dir DIR]
                      [--agent swing|day]
        ledger drop-held-back --key KEY --reason TEXT [--agent swing|day]
        ledger release-order --order-id ID --reason TEXT [--agent swing|day]
+       ledger settle-double --order-id ID --adjustment ID [--not-double] --reason TEXT [--agent swing|day]
        ledger migrate [--apply] [--state-dir DIR]`;
 // Per action: options that take a value (true: required), and flags.
 const ACTIONS = Object.freeze({
@@ -45,10 +47,11 @@ const ACTIONS = Object.freeze({
   'adjust': {values: {'symbol': true, 'side': true, 'qty': true, 'price': true, 'order-id': false, 'reason': true}, flags: ['none-of-these']},
   'drop-held-back': {values: {key: true, reason: true}, flags: []},
   'release-order': {values: {'order-id': true, 'reason': true}, flags: []},
+  'settle-double': {values: {'order-id': true, 'adjustment': true, 'reason': true}, flags: ['not-double']},
   'migrate': {values: {'state-dir': false}, flags: ['apply']},
 });
 // View events that belong in the real journal; the rest are notes on what every run journals anyway.
-const JOURNALED = new Set(['ledger_line_repaired', 'fill_held_back_dropped', 'ledger_order_released', 'ledger_migrated']);
+const JOURNALED = new Set(['ledger_double_settled', 'ledger_line_repaired', 'fill_held_back_dropped', 'ledger_order_released', 'ledger_migrated']);
 const MAX_REASON = 300;
 const HOUR_MS = 3600e3;
 const MINUTE_MS = 60e3;
@@ -122,7 +125,7 @@ function parseLedgerArgs(args) {
     throw new Error('--order-id and --none-of-these say opposite things');
   }
   checkValues(found);
-  const {'state-dir': stateDir, 'order-id': orderId, symbol, side, qty, price, key, reason} = found;
+  const {'state-dir': stateDir, 'order-id': orderId, symbol, side, qty, price, key, reason, adjustment} = found;
   return {
     action,
     opts: {
@@ -135,6 +138,8 @@ function parseLedgerArgs(args) {
       key,
       reason: reason && redactClip(reason.trim(), MAX_REASON),
       apply: found.apply === true,
+      adjustment,
+      notDouble: found['not-double'] === true,
       noneOfThese: found['none-of-these'] === true,
     },
   };
@@ -335,7 +340,8 @@ const realJournal = ({action, logDir}) => new Journal({cycleId: `cli-ledger-${ac
 function orderText(o) {
   const missing = o.missingQty === null ? 'an unknown quantity not in the ledger' : `${o.missingQty} not in the ledger`;
   const what = `${o.symbol || 'unreadable symbol'} ${o.side} ${o.qty === null ? '?' : o.qty}`;
-  return `order ${o.orderId} (${o.clientOrderId}): ${what}, ${o.isOpen ? 'open' : `last seen ${o.status}`}, ${missing}`;
+  const doubt = o.isDoubtful ? '; possible double count: ledger settle-double' : '';
+  return `order ${o.orderId} (${o.clientOrderId}): ${what}, ${o.isOpen ? 'open' : `last seen ${o.status}`}, ${missing}${doubt}`;
 }
 
 /**
@@ -375,8 +381,9 @@ async function readAgent(run) {
     }
     view.heldBackFills().forEach(f => wrong(rowText(f)));
     view.laggingOrders().forEach(o => wrong(orderText(o)));
-    view.possibleDoubleCounts().forEach(s => wrong(`shares of ${s} may be counted twice: an order filled that an adjustment was said `
-      + 'not to be for'));
+    view.doubtfulOrders().forEach(d => d.adjustments.forEach(l => wrong(`shares of ${d.symbol || 'an unreadable symbol'} may be `
+      + `counted twice (${d.missingQty === null ? '?' : d.missingQty} of an order, ${l.qty} of an adjustment): `
+      + `ledger settle-double --order-id ${d.orderId} --adjustment ${l.id}`)));
     view.inconsistentSymbols().forEach(s => wrong(`${s} is inconsistent: it sold more than it bought, or Alpaca changed a fill`));
   } catch(err) {
     view = null;
@@ -486,9 +493,17 @@ function outstanding(view, agent, symbol, lines) {
     // What a finished order filled is known; one that vanished while it was open may have filled all it was for.
     most: o.isFinal ? o.missingQty : o.qty,
     isOpen: o.isOpen,
+    isOptional: o.isDoubtful,
   }));
   const rows = view.heldBackFills().filter(f => concerns(f.symbol) && mayBeOurs(f.owner))
-    .map(f => entry({id: f.orderId, side: f.side, text: rowText(f), time: f.time}));
+    .map(f => entry({
+      id: f.orderId,
+      side: f.side,
+      text: rowText(f),
+      time: f.time,
+      most: f.isDoubtful ? f.qty : null,
+      isOptional: f.isDoubtful,
+    }));
   const has = id => lines.filter(l => l.orderId === id).reduce((sum, l) => sum + parseQty(l.qty), 0n);
   const named = new Set(lines.filter(l => l.type === 'adjustment').map(l => l.orderId));
   const released = view.releasedOrders()
@@ -532,7 +547,7 @@ function namedOrder({list, opts, agentId}) {
       throw new Error(`${agentId}: there is nothing unsettled in ${symbol} for --none-of-these to be about`);
     }
     if(must.length) {
-      throw new Error(`${agentId}: --none-of-these is for dropped fills and released orders; the others of ${symbol} need `
+      throw new Error(`${agentId}: --none-of-these is for dropped fills, released orders and possible double counts; the others of ${symbol} need `
         + `--order-id (a row that is nobody's: drop-held-back first)${texts}`);
     }
     return {named: null, notFor: list};
@@ -762,8 +777,8 @@ async function dropHeldBack(run) {
   await confirmed(run, [
     `Drop a held-back fill of the ${agent.id} agent's, for good`,
     `  ${rowText(shown)}`,
-    '  It is never counted, and blocks nothing any more. If it was this agent\'s after all, its order shows as unsettled until',
-    '  ledger adjust --order-id settles it.',
+    '  It is never counted, and blocks nothing any more. If it was this agent\'s, book it with ledger adjust --order-id instead.',
+    '  Dropping one that was leaves the books wrong, and your own shares in the symbol can hide the gap from the account check.',
     `  reason: ${reason}`,
   ], `drop ${shown.symbol || 'row'}`);
   const journal = realJournal(run);
@@ -816,36 +831,95 @@ async function releaseOrder(run) {
   });
 }
 
+// ---------------------------------------------------------------- settle-double
+
+/**
+ * @description ledger settle-double.
+ * @param {Object} run Run.
+ * @returns {Promise<number>} exit code
+ */
+async function settleDouble(run) {
+  const {agent, stateDir, opts: {orderId, adjustment: adjustmentId, notDouble, reason}, onStep} = run;
+  const {limits} = run.loadLimits();
+  const choice = {orderId, adjustmentId, isSame: !notDouble};
+  const look = view => ({...view.checkDouble(choice), books: printOf(view.ledgerLines())});
+  const shown = await locked(run, null, async () => {
+    const view = await syncedView(run, noteJournal(), false);
+    return {...look(view), line: view.ledgerLines().find(l => l.id === adjustmentId)};
+  });
+  const {symbol, side, missingQty, adjustment, line} = shown;
+  const filled = missingQty === null ? 'an unknown quantity' : missingQty;
+  const spare = missingQty === null ? null : formatQty(parseQty(adjustment.leftQty) - parseQty(missingQty));
+  await confirmed(run, [
+    `A possible double count in the ${agent.id} agent's books (${stateDir})`,
+    `  order ${orderId}: ${side} ${filled} ${symbol}, not booked${shown.isListed ? '' : ' (Alpaca does not list it; its fill is held back)'}`,
+    `  adjustment ${adjustmentId}: ${line.side} ${line.qty} ${line.symbol} at $${line.price}, ${line.time} (${line.reason})`,
+    notDouble ? '  They are OTHER shares: the order is booked as well'
+      : '  They are the SAME shares: the order books nothing, and the adjustment stands for it',
+    ...!notDouble && spare !== null && spare !== '0' ? [`  NOTE: the adjustment has ${spare} more than the order filled`] : [],
+    `  reason: ${reason}`,
+  ], `${notDouble ? 'other' : 'same'} ${symbol} ${filled}`);
+  const journal = realJournal(run);
+  return locked(run, journal, async (alerts) => {
+    const changed = new Error('the books changed while you were typing: nothing was settled. Run the command again');
+    const asShown = JSON.stringify({...shown, line: undefined});
+    const isSame = view => JSON.stringify(look(view)) === asShown;
+    if(!isSame(await syncedView(run, noteJournal(), false))) {
+      throw changed;
+    }
+    backUp(stateDir, [LEDGER_FILE, 'cost-basis.json', DROPS_FILE], '', `.${stamp(run.now())}`)
+      .forEach(file => run.print(`backup: ${file}`));
+    onStep('backup');
+    const notes = noteJournal(journal);
+    const view = await syncedView(run, notes, true);
+    if(!isSame(view)) {
+      throw changed;
+    }
+    view.settleDouble({...choice, reason});
+    let left;
+    try {
+      onStep('append');
+      const after = await syncedView(run, notes, true);
+      await reconcileFillsAndLedger({broker: after, journal, stateDir, notify: alerts.notify, limits, now: run.now});
+      left = costBasisDiffs(stateDir, after.ledgerSummary());
+    } catch(err) {
+      throw new Error(`the decision is recorded, but the books were not updated (${err.message}): the next run does it`);
+    }
+    run.print(`${agent.id}: settled`);
+    if(left.length) {
+      run.print(`${agent.id}: cost-basis.json and ${LEDGER_FILE} disagree: ${left.join('; ')}`);
+    }
+    return left.length ? 1 : 0;
+  });
+}
+
 // ---------------------------------------------------------------- migrate
 
 /**
- * @description The newest daily report's recorded sleeve equity.
+ * @description The daily reports' recorded sleeve equity, newest first.
  * @param {string} reportDir Reports directory.
  * @param {string} today ET date.
- * @returns {{day: string, file: string, equityUsd: (number|null)}|null} null when there is no report
+ * @returns {Object[]} {day, file, equityUsd (null when it has none)}
  */
-function newestReport(reportDir, today) {
+function dailyReports(reportDir, today) {
   let names = [];
   try {
     names = fs.readdirSync(reportDir);
   } catch(err) {
-    return null;
+    return [];
   }
-  const days = names.map(n => REPORT_FILE_RE.exec(n)).filter(Boolean).map(m => m[1]).filter(d => d <= today)
-    .sort();
-  if(!days.length) {
-    return null;
-  }
-  const day = days.pop();
-  const file = path.join(reportDir, `${day}.json`);
-  let report = null;
-  try {
-    report = JSON.parse(fs.readFileSync(file, 'utf8'));
-  } catch(err) {
-    // it says nothing then
-  }
-  const equity = report && report.day === day ? report.sleeveEquityUsd : null;
-  return {day, file, equityUsd: typeof equity === 'number' && Number.isFinite(equity) && equity > 0 ? equity : null};
+  const days = names.map(n => REPORT_FILE_RE.exec(n)).filter(Boolean).map(m => m[1]).filter(d => d <= today);
+  return days.sort().reverse().map((day) => {
+    const file = path.join(reportDir, `${day}.json`);
+    let report = null;
+    try {
+      report = JSON.parse(fs.readFileSync(file, 'utf8'));
+    } catch(err) {
+      // it says nothing then
+    }
+    const equity = report && report.day === day ? report.sleeveEquityUsd : null;
+    return {day, file, equityUsd: typeof equity === 'number' && Number.isFinite(equity) && equity > 0 ? equity : null};
+  });
 }
 
 /**
@@ -864,15 +938,19 @@ function reportMadeAt({day, file}, logDir) {
  * @description When a day's session closes, from Alpaca's calendar.
  * @param {Object} broker Broker.
  * @param {string} day ET date.
- * @returns {Promise<number|null>} ms; null without a session, or when it cannot be known
+ * @returns {Promise<{isSession: (boolean|null), closesAt: (number|null)}>} closesAt in ms; null where it cannot be known
  */
 async function closeTime(broker, day) {
   try {
-    const row = (await broker.getCalendar(day, day)).find(r => r && r.date === day);
-    const m = CLOCK_RE.exec(row.close);
-    return etMidnight(new Date(`${day}T12:00:00Z`)).getTime() + (Number(m[1]) * HOUR_MS) + (Number(m[2]) * MINUTE_MS);
+    const rows = await broker.getCalendar(day, day);
+    if(Array.isArray(rows) && !rows.length) {
+      return {isSession: false, closesAt: null};
+    }
+    const m = CLOCK_RE.exec(rows.find(r => r && r.date === day).close);
+    const midnight = etMidnight(new Date(`${day}T12:00:00Z`)).getTime();
+    return {isSession: true, closesAt: midnight + (Number(m[1]) * HOUR_MS) + (Number(m[2]) * MINUTE_MS)};
   } catch(err) {
-    return null;
+    return {isSession: null, closesAt: null};
   }
 }
 
@@ -895,18 +973,29 @@ async function closeSeed(run) {
   if(closes.length) {
     return {close: null, text: `${CLOSE_FILE}: left as it is (${closes[0].date}, $${closes[0].equityUsd})`};
   }
-  const report = newestReport(reportDir, today);
-  if(!report) {
+  const oldest = etDate(new Date(Date.parse(`${today}T12:00:00Z`) - (MAX_AGE_DAYS * 24 * HOUR_MS)));
+  const reports = dailyReports(reportDir, today);
+  if(!reports.length) {
     return wait(`there is no daily report in ${reportDir}`);
   }
-  const name = `the newest daily report (${report.day})`;
+  // A report made on a day without a session is not of a close: the one before it counts, if it is not too old.
+  let report = reports.shift();
+  let session = await closeTime(broker, report.day);
+  let skipped = '';
+  while(session.isSession === false && reports.length && reports[0].day >= oldest) {
+    skipped = `${skipped} (the report of ${report.day} is of a day with no session)`;
+    report = reports.shift();
+    // eslint-disable-next-line no-await-in-loop
+    session = await closeTime(broker, report.day);
+  }
+  const name = `the newest daily report (${report.day})${skipped}`;
   if(report.equityUsd === null) {
     return wait(`${name} has no sleeve equity`);
   }
   if(report.day < loadSleeve(stateDir).sleeve.startDate) {
     return wait(`${name} is from before the sleeve started`);
   }
-  const closesAt = await closeTime(broker, report.day);
+  const {closesAt} = session;
   if(closesAt === null) {
     return wait(`${name}: the close of that day cannot be told (no session, or Alpaca's calendar cannot be read)`);
   }
@@ -916,7 +1005,6 @@ async function closeSeed(run) {
     return wait(`${name}, ${made}, is from before the close of its day (${new Date(closesAt).toISOString()})`);
   }
   const close = {date: report.day, equityUsd: report.equityUsd};
-  const oldest = etDate(new Date(Date.parse(`${today}T12:00:00Z`) - (MAX_AGE_DAYS * 24 * HOUR_MS)));
   const note = report.day < oldest ? `, but that is more than ${MAX_AGE_DAYS} days ago: buys will wait for the next daily report` : '';
   return {close, text: `${CLOSE_FILE}: seeded with $${close.equityUsd}, the sleeve's equity in ${name}, ${made}${note}`};
 }
@@ -980,7 +1068,7 @@ async function migrate(run) {
 
 // ---------------------------------------------------------------- entry
 
-const COMMANDS = Object.freeze({check, adjust, 'drop-held-back': dropHeldBack, 'release-order': releaseOrder, migrate});
+const COMMANDS = Object.freeze({check, adjust, 'drop-held-back': dropHeldBack, 'release-order': releaseOrder, 'settle-double': settleDouble, migrate});
 
 /**
  * @description Runs one ledger command.

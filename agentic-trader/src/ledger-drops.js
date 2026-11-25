@@ -8,6 +8,10 @@
  *     again (key: its fill id, or its text; the others null where the row was unreadable)
  *   {v: 1, type: 'settled', orderId, symbol, side, qty, submittedAt, reason, at}: an order that reserves nothing and is missing
  *     nothing, for as long as Alpaca says no more about it (what it was for, null where unknown)
+ *   {v: 1, type: 'same', orderId, adjustmentId, symbol, side, qty, fillIds, fillQty, reason, at}: an order in doubt (the
+ *     adjustment was said not to be for it, notFor) whose shares are the adjustment's after all: qty of it is covered, fillIds
+ *     (fillQty together) among it. Means nothing while the ledger lacks the adjustment
+ *   {v: 1, type: 'different', orderId, adjustmentId, symbol, side, reason, at}: they were other shares
  */
 
 const path = require('path');
@@ -23,6 +27,13 @@ const DROPS_FILE = 'ledger-drops.jsonl';
 const isText = v => typeof v === 'string' && v !== '';
 
 /**
+ * @description True for a quantity.
+ * @param {*} v Candidate.
+ * @returns {boolean} whether it is one
+ */
+const isQty = v => typeof v === 'string' && /^\d{1,15}(\.\d{1,9})?$/.test(v);
+
+/**
  * @description Validates one line. Throws when it is malformed.
  * @param {*} line Candidate.
  * @returns {Object} the line with exactly the documented keys
@@ -35,7 +46,7 @@ function validateDecision(line) {
   };
   check(!!line && typeof line === 'object' && !Array.isArray(line) && line.v === 1, 'line (not version 1)');
   const {v, type, reason, at} = line;
-  check(type === 'drop' || type === 'settled', 'type');
+  check(['drop', 'settled', 'same', 'different'].includes(type), 'type');
   check(isText(reason), 'reason');
   check(isText(at) && !Number.isNaN(Date.parse(at)), 'time');
   const optional = (name) => {
@@ -47,6 +58,18 @@ function validateDecision(line) {
     check(isText(line.orderId), 'orderId');
     const [qty, submittedAt] = ['qty', 'submittedAt'].map(optional);
     return {v, type, orderId: line.orderId, symbol, side, qty, submittedAt, reason, at};
+  }
+  if(type === 'same' || type === 'different') {
+    check(isText(line.orderId), 'orderId');
+    check(isText(line.adjustmentId), 'adjustmentId');
+    const pair = {v, type, orderId: line.orderId, adjustmentId: line.adjustmentId, symbol, side};
+    if(type === 'different') {
+      return {...pair, reason, at};
+    }
+    const {qty, fillIds, fillQty = '0'} = line;
+    check(isQty(qty) && isQty(fillQty), 'qty');
+    check(Array.isArray(fillIds) && fillIds.every(isText), 'fillIds');
+    return {...pair, qty, fillIds, fillQty, reason, at};
   }
   check(isText(line.key), 'key');
   return {v, type, key: line.key, fillId: optional('fillId'), orderId: optional('orderId'), symbol, side, reason, at};
@@ -70,12 +93,12 @@ function isWhole(text) {
  * @description Reads the decisions. Never writes. A torn last line is ignored and journaled; any other malformed one throws.
  * @param {string} stateDir State directory.
  * @param {{journal?: Object}} [opts] Journal.
- * @returns {{drops: Map<string, Object>, settled: Map<string, Object>, lines: number}} lines by key, and by order id (the first
- *   of each), and how many lines there are
+ * @returns {{drops: Map<string, Object>, settled: Map<string, Object>, doubles: Map<string, Object>, lines: number}} lines by
+ *   key, by order id, and by order and adjustment id (the first of each), and how many lines there are
  */
 function readDecisions(stateDir, {journal = null} = {}) {
   const {rows} = readRows(path.join(stateDir, DROPS_FILE), {isWhole, journal});
-  const out = {drops: new Map(), settled: new Map(), lines: rows.length};
+  const out = {drops: new Map(), settled: new Map(), doubles: new Map(), lines: rows.length};
   rows.forEach((row, i) => {
     let line;
     try {
@@ -83,7 +106,12 @@ function readDecisions(stateDir, {journal = null} = {}) {
     } catch(err) {
       throw new Error(`${DROPS_FILE} line ${i + 1} is malformed: ${err.message}`);
     }
-    const [map, key] = line.type === 'drop' ? [out.drops, line.key] : [out.settled, line.orderId];
+    const [map, key] = {
+      drop: [out.drops, line.key],
+      settled: [out.settled, line.orderId],
+      same: [out.doubles, `${line.orderId} ${line.adjustmentId}`],
+      different: [out.doubles, `${line.orderId} ${line.adjustmentId}`],
+    }[line.type];
     if(!map.has(key)) {
       map.set(key, line);
     }

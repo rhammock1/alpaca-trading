@@ -564,6 +564,37 @@ test('filled but not booked yet: the sleeve waits for the next run instead of sh
   }
 });
 
+test('an order in doubt (a possible double count) does not make the sleeve unknown, nor does one settled as the same', async () => {
+  const order = {id: 'o-x', client_order_id: 'swg-mon1-entry-1', symbol: 'MSFT', side: 'buy', qty: '1', filled_qty: '1', status: 'filled'};
+  const adjustment = {
+    v: 1,
+    type: 'adjustment',
+    id: 'a1',
+    agent: 'swing',
+    symbol: 'MSFT',
+    side: 'buy',
+    qty: '1',
+    price: '420.05',
+    time: '2026-11-20T15:00:00Z',
+    reason: 'r',
+    notFor: ['o-x'],
+  };
+  const state = (over, decision) => (dirs) => {
+    fs.appendFileSync(ledgerFile(dirs), `${JSON.stringify({...adjustment, ...over})}\n`);
+    editState(dirs, 'cost-basis.json', c => ({...c, book: {...c.book, MSFT: {qty: 1.4012, avgCost: 420.05}}}));
+    editState(dirs, 'order-agent.json', c => ({...c, laggingOrders: [order]}));
+    if(decision) {
+      const line = {v: 1, type: decision, orderId: 'o-x', adjustmentId: 'a1', symbol: 'MSFT', side: 'buy', qty: '1', fillIds: [], reason: 'r', at: '2026-11-30T15:00:00Z'};
+      fs.writeFileSync(path.join(dirs.stateDir, 'ledger-drops.jsonl'), `${JSON.stringify(line)}\n`);
+    }
+  };
+  const known = async prepare => (await overviewOf({prepare})).sleeve.state;
+  assert.equal(await known(state({})), 'ok');
+  assert.equal(await known(state({}, 'same')), 'ok');
+  assert.equal(await known(state({}, 'different')), 'unknown');
+  assert.equal(await known(state({notFor: undefined})), 'unknown');
+});
+
 // ---------------------------------------------------------------- new fields
 
 test('disputed symbols, held-back fills and each agent\'s kill switch', async () => {

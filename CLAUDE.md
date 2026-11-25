@@ -12,7 +12,7 @@ The active program is the swing trader in `agentic-trader/` (paper only). See `a
 - **Monitor**: `npm run agent:monitor` (dry run: `npm run agent:monitor:dry`)
 - **Daily report**: `npm run agent:report`
 - **Limits / resume**: `npm run agent:limits -- <conservative|standard|aggressive>` (TTY only), `npm run agent:resume`
-- **Ledger**: `node agentic-trader/cli.js ledger check` (read-only); `adjust`, `drop-held-back`, `release-order` and
+- **Ledger**: `node agentic-trader/cli.js ledger check` (read-only); `adjust`, `drop-held-back`, `release-order`, `settle-double` and
   `migrate --apply` are the owner's, at a terminal
 - **CLI help**: `node agentic-trader/cli.js --help`
 - **Linting**: `npx eslint .` (uses Airbnb style guide)

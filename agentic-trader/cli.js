@@ -8,7 +8,7 @@
  *   node agentic-trader/cli.js check [--agent swing|day]
  *   node agentic-trader/cli.js limits use <conservative|standard|aggressive> [--agent swing|day]
  *   node agentic-trader/cli.js resume [--agent swing|day]
- *   node agentic-trader/cli.js ledger check|adjust|drop-held-back|release-order|migrate ... [--agent swing|day]
+ *   node agentic-trader/cli.js ledger check|adjust|drop-held-back|release-order|settle-double|migrate ... [--agent swing|day]
  *   node agentic-trader/cli.js serve [--allow-loopback-for-test]
  *
  * --agent          which agent (default swing); for monitor, review, report, check, limits, resume and ledger. The day agent
@@ -281,7 +281,7 @@ async function main(argv) {
     console.log('usage: node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify] '
       + '| review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify] | report [--scheduled] [--no-notify] | check [--agent swing|day] '
       + '| limits use <preset> [--agent swing|day] | resume [--agent swing|day] '
-      + '| ledger check|adjust|drop-held-back|release-order|migrate | enforce-account | serve [--allow-loopback-for-test]');
+      + '| ledger check|adjust|drop-held-back|release-order|settle-double|migrate | enforce-account | serve [--allow-loopback-for-test]');
     process.exitCode = 2;
   }
 }

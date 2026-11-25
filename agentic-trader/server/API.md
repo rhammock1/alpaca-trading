@@ -294,6 +294,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `ledger_order_released` | info | Order released · SYM (body: the owner's reason) |
 | `fill_covered_by_adjustment` | info | Late fill already adjusted · SYM |
 | `adjustment_mismatch` | alert | Adjustment ignored for its order · SYM |
+| `ledger_double_settled` | info | Possible double count settled · SYM |
 | `possible_double_count` | alert | Possible double count · SYM (a late fill is held back) |
 | `fills_missing` | alert | Fills missing · SYM |
 | `history_unread` | info | Older history could not be read |

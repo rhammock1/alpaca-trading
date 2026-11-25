@@ -650,14 +650,33 @@ const dropLine = ({key, reason, at}) => ({
 });
 
 /**
- * @description Orders that the owner said an adjustment does not stand for, and that no adjustment names.
+ * @description What is in doubt: orders that the owner said an adjustment does not stand for (notFor), and what the owner has
+ *   decided about them since (ledger-drops.js 'same' and 'different').
  * @param {Object[]} lines Ledger lines.
- * @returns {Map<string, Object>} the (last) such adjustment by order id
+ * @param {Map<string, Object>} doubles Decisions, by order and adjustment id.
+ * @returns {{has: Function, open: Function, same: Function, mapped: Object[], leftOf: Function}} has(order id): it was ever
+ *   excluded; open(order id, {symbol, side}): the undecided adjustments that could be about the same shares (a null symbol or
+ *   side is any); same(order id): the decisions that its shares are an adjustment's; mapped: adjustment lines that stand for an
+ *   order by such a decision; leftOf(adjustment): units of it no order has taken
  */
-function disclaimedOrders(lines) {
-  const adjustments = lines.filter(l => l.type === 'adjustment');
-  const named = new Set(adjustments.map(l => l.orderId));
-  return new Map(adjustments.flatMap(l => (l.notFor || []).map(id => [id, l])).filter(([id]) => !named.has(id)));
+function doubtsOf(lines, doubles) {
+  const adjustments = new Map(lines.filter(l => l.type === 'adjustment').map(l => [l.id, l]));
+  const excluded = new Map();
+  adjustments.forEach(l => (l.notFor || []).forEach(id => excluded.set(id, [...excluded.get(id) || [], l])));
+  const decided = [...doubles.values()].filter(d => adjustments.has(d.adjustmentId));
+  const same = id => decided.filter(d => d.type === 'same' && d.orderId === id);
+  const isDecided = (id, l) => decided.some(d => d.orderId === id && d.adjustmentId === l.id);
+  return {
+    has: id => excluded.has(id),
+    same,
+    open: (id, {symbol, side}) => (excluded.get(id) || [])
+      .filter(l => (symbol === null || l.symbol === symbol) && (side === null || l.side === side))
+      .filter(l => !isDecided(id, l)),
+    mapped: decided.filter(d => d.type === 'same').map(({orderId, adjustmentId, qty}) => (
+      {...adjustments.get(adjustmentId), orderId, qty})),
+    leftOf: l => parseQty(l.qty) - decided.filter(d => d.type === 'same' && d.adjustmentId === l.id)
+      .reduce((sum, d) => sum + parseQty(d.qty), 0n),
+  };
 }
 
 /**
@@ -746,7 +765,7 @@ const isRejection = err => err instanceof BrokerError
  * @returns {Object} Frozen view. The broker's get* methods, with getPositions, getOpenOrders, getOrdersSince and
  *   getFillActivitiesSince narrowed to this agent; mode, patchAccountConfigurations, submitOrder and cancelOrder pass
  *   through; plus sync, book, lots, ledgerFills, ledgerLines, ledgerSummary, lagging, laggingOrders, unattributed, heldBackFills,
- *   droppedFills, releasedOrders, possibleDoubleCounts, inconsistentSymbols, dropHeldBack, checkRelease and releaseOrder.
+ *   droppedFills, releasedOrders, possibleDoubleCounts, doubtfulOrders, checkDouble, settleDouble, inconsistentSymbols, dropHeldBack, checkRelease and releaseOrder.
  */
 function createAgentView(options) {
   const {broker, agent, stateDir, journal = NO_JOURNAL, now = () => new Date(), deadlines = deadlinesFor()} = options;
@@ -761,6 +780,7 @@ function createAgentView(options) {
   const seen = new Set();
   let listedOpen = new Set();
   let released = new Map();
+  let doubts = doubtsOf([], new Map());
   // Result of the last completed sync; null before it, and after a failed one.
   let synced = null;
 
@@ -936,6 +956,26 @@ function createAgentView(options) {
   };
 
   /**
+   * @description Whether an order may be an adjustment's shares, for the owner to say. Until then it is no discrepancy (the
+   *   account adds up or it doesn't, whichever is right): it lags nowhere, but what a sell may have taken stays reserved.
+   * @param {string} id Order id.
+   * @param {Object} o Tracked order.
+   * @returns {boolean} whether it is in doubt
+   */
+  const isInDoubt = (id, o) => doubts.open(id, o).length > 0;
+
+  /**
+   * @description Units that the adjustments for an order (named, or by the owner's decision) cover beyond the fills those
+   *   decisions were made about.
+   * @param {string} id Order id.
+   * @param {Object} o Tracked order, or a fill of one.
+   * @param {Map<string, Object>} applied From unitsByOrder.
+   * @returns {bigint} units
+   */
+  const coverLeft = (id, o, applied) => adjustmentsOf(id, o, applied).reduce((sum, l) => sum + parseQty(l.qty), 0n)
+    - doubts.same(id).reduce((sum, d) => sum + parseQty(d.fillQty), 0n);
+
+  /**
    * @description This agent's orders that matter to the ledger.
    * @param {Date} floor Sleeve start.
    * @returns {Array[]} [order id, tracked order]
@@ -996,6 +1036,9 @@ function createAgentView(options) {
     cache.laggingOrders.filter(o => !orders.has(o.id) && attribution.learn(o) !== null).forEach(trackOrder);
     const decisions = readDecisions(stateDir, {journal});
     released = decisions.settled;
+    doubts = doubtsOf(lines, decisions.doubles);
+    // The ledger as orders are measured against it: with the adjustments that stand for one by the owner's decision.
+    const measured = [...lines, ...doubts.mapped];
     // Drops that only the cache has, from before they had a file of their own.
     const unmoved = cache.dropped.filter(d => !decisions.drops.has(d.key)).map(dropLine);
     const drops = new Map([...decisions.drops, ...unmoved.map(d => [d.key, d])]);
@@ -1045,7 +1088,7 @@ function createAgentView(options) {
     const readFills = (after, until) => broker.getFillActivitiesSince(after, until);
     const latest = await readWindows(readFills, sinceMs, startedMs);
     // A late activity carries the time of its fill, so orders that still lag are looked for where they were filled.
-    const before = unitsByOrder(lines);
+    const before = unitsByOrder(measured);
     const {oldCursor} = cache;
     // An order with no readable time counts as old: its fills could be anywhere.
     const lagged = currentOrders(floor)
@@ -1124,25 +1167,30 @@ function createAgentView(options) {
     const conflictIds = new Set(conflicts.map(f => f.fillId));
     // An adjustment that names an order stands for fills of it that never appeared. One that does appear counts only if
     // the order filled more than the ledger already has.
-    const applied = unitsByOrder(lines);
+    const applied = unitsByOrder(measured);
     const covered = [];
-    const disclaimed = disclaimedOrders(lines);
     const doubtful = [];
+    const taken = new Map(); // order in doubt -> units of its adjustments that this sync's fills have taken
     const fresh = attributed.own.filter(isNew).filter((f) => {
       const o = orders.get(f.orderId);
-      if(disclaimed.has(f.orderId)) {
-        // Booking it might count the shares of that adjustment a second time: for the owner to say.
-        doubtful.push({
-          ...f,
-          owner: agent.id,
-          reason: `possible double count: adjustment ${disclaimed.get(f.orderId).id} was `
-          + 'made without its order',
-        });
-        return false;
-      }
       const sum = applied.get(f.orderId) || {fills: 0n, adjustments: []};
       const fits = !!o && o.filled !== null && appliedUnits(f.orderId, o, applied) + f.units <= o.filled;
-      if(adjustmentsOf(f.orderId, o || f, applied).length && !fits) {
+      if(doubts.has(f.orderId)) {
+        // Adjustments of such an order cover what they are for and no more: the rest is for the owner to say.
+        const left = coverLeft(f.orderId, o || f, applied) - (taken.get(f.orderId) || 0n);
+        const isDecided = doubts.same(f.orderId).some(d => d.fillIds.includes(f.fillId));
+        const undecided = doubts.open(f.orderId, f);
+        if(isDecided || (!fits && f.units <= left)) {
+          taken.set(f.orderId, (taken.get(f.orderId) || 0n) + (isDecided ? 0n : f.units));
+          covered.push(f);
+          return false;
+        }
+        if(undecided.length || (!fits && adjustmentsOf(f.orderId, o || f, applied).length)) {
+          const why = undecided.length ? `adjustment ${undecided[0].id} was made without its order` : 'more than its adjustments cover';
+          doubtful.push({...f, owner: agent.id, isDoubtful: true, reason: `possible double count: ${why}`});
+          return false;
+        }
+      } else if(adjustmentsOf(f.orderId, o || f, applied).length && !fits) {
         covered.push(f);
         return false;
       }
@@ -1170,17 +1218,19 @@ function createAgentView(options) {
     const heldBack = [...attributed.heldBack.filter(f => isNew(f) && !isAccounted(f)), ...doubtful];
     journalHeldBack(heldBack);
     const current = currentOrders(floor);
-    // Both are of this agent's own orders only.
-    const doubles = [...disclaimed]
-      .filter(([id]) => doubtful.some(f => f.orderId === id)
-        || current.some(([other, o]) => other === id && lateUnits(id, o, applied) !== 0n));
+    const isLate = ([id, o]) => lateUnits(id, o, applied) !== 0n;
+    const doubles = [
+      ...doubtful.flatMap(f => doubts.open(f.orderId, f).map(l => [f.orderId, l])),
+      ...current.filter(isLate).flatMap(([id, o]) => doubts.open(id, o).map(l => [id, l])),
+    ].filter(([id, l], i, pairs) => pairs.findIndex(([x, m]) => x === id && m.id === l.id) === i);
     doubles.forEach(([id, l]) => journal.write('possible_double_count', {
       symbol: l.symbol,
       orderId: clip(id),
       adjustmentId: clip(l.id),
     }));
-    const missing = current.filter(([id, o]) => lateUnits(id, o, applied) !== 0n);
-    missing.filter(([, o]) => !(o.submittedAt >= startedMs - GRACE_MS)).forEach(([id, o]) => {
+    const missing = current.filter(isLate);
+    const isOverdue = ([id, o]) => !isInDoubt(id, o) && !(o.submittedAt >= startedMs - GRACE_MS);
+    missing.filter(isOverdue).forEach(([id, o]) => {
       const late = lateUnits(id, o, applied);
       journal.write('fills_missing', {
         orderId: clip(id),
@@ -1299,7 +1349,7 @@ function createAgentView(options) {
    * @returns {bigint} units (unknown ones count as none)
    */
   const laggingSold = (symbol, state) => currentOrders(state.floor)
-    .filter(([, o]) => o.side === 'sell' && o.symbol === symbol)
+    .filter(([id, o]) => o.side === 'sell' && o.symbol === symbol && !isInDoubt(id, o))
     .reduce((sum, [id, o]) => sum + (lateUnits(id, o, state.applied) || 0n), 0n);
 
   /**
@@ -1532,7 +1582,7 @@ function createAgentView(options) {
     lagging() {
       const state = requireSync();
       const out = new Map();
-      const entries = currentOrders(state.floor)
+      const entries = currentOrders(state.floor).filter(([id, o]) => !isInDoubt(id, o))
         .map(([id, o]) => ({...o, units: lateUnits(id, o, state.applied)})).filter(o => o.units !== 0n);
       if(entries.some(o => o.symbol === null)) {
         return null;
@@ -1555,7 +1605,7 @@ function createAgentView(options) {
      * @description This agent's orders that are not settled: some of what they filled is not in the ledger (or might not be), or
      *   they are neither finished nor listed as open. Each is described by what is known of it.
      * @returns {Object[]} {orderId, clientOrderId, symbol, side, qty, filledQty, status, submittedAt, missingQty (filled and
-     *   not in the ledger), isOpen, isFinal}; a field is null where unknown
+     *   not in the ledger), isOpen, isFinal, isDoubtful (see doubtfulOrders)}; a field is null where unknown
      */
     laggingOrders() {
       const state = requireSync();
@@ -1574,15 +1624,17 @@ function createAgentView(options) {
           missingQty: text(late),
           isOpen: listedOpen.has(id),
           isFinal: o.isFinal,
+          isDoubtful: isInDoubt(id, o),
         }));
     },
 
     /**
-     * @description What the owner dropped, and whose order it turned out to be.
+     * @description What the owner dropped, and whose order it turned out to be (not those whose order a decision settled).
      * @returns {Object[]} {key, fillId, orderId, symbol, side, owner}: null where unknown
      */
     droppedFills() {
-      return [...requireSync().drops.values()].map(({key, fillId, orderId, symbol, side}) => (
+      const drops = [...requireSync().drops.values()].filter(d => !doubts.same(d.orderId).length);
+      return drops.map(({key, fillId, orderId, symbol, side}) => (
         {key, fillId, orderId, symbol, side, owner: (orderId && attribution.answers.get(orderId)) || null}));
     },
 
@@ -1596,7 +1648,7 @@ function createAgentView(options) {
         const o = orders.get(id);
         return !!o && seen.has(id) && o.isFinal && lateUnits(id, o, state.applied) === 0n;
       };
-      return [...released.values()].filter(r => !isOver(r.orderId))
+      return [...released.values()].filter(r => !isOver(r.orderId) && !doubts.same(r.orderId).length)
         .map(({orderId, symbol, side, qty, submittedAt}) => ({orderId, symbol, side, qty, submittedAt}));
     },
 
@@ -1639,6 +1691,7 @@ function createAgentView(options) {
         reason: f.reason,
         stopsAllBuys: f.symbol === null,
         isNotOurs: !!f.isNotOurs,
+        isDoubtful: !!f.isDoubtful,
       }));
     },
 
@@ -1748,6 +1801,115 @@ function createAgentView(options) {
       released = new Map([...released, [orderId, line]]);
       const {missingQty} = checked;
       journal.write('ledger_order_released', {orderId: clip(orderId), symbol, side, missingQty, reason: clip(reason)});
+      return checked;
+    },
+
+    /**
+     * @description Orders in doubt that have filled something: shares that may stand in the books as an adjustment already.
+     * @returns {Object[]} {orderId, symbol, side, missingQty (filled, and neither booked nor covered; null when unknown), isOpen,
+     *   isListed (Alpaca lists it), fillIds and fillQty (its fills held back), adjustments: [{id, qty, leftQty}] undecided}
+     */
+    doubtfulOrders() {
+      const state = requireSync();
+      const held = [...state.heldBack.values()].filter(f => f.isDoubtful);
+      const current = new Map(currentOrders(state.floor));
+      const ids = new Set([...held.map(f => f.orderId), ...current.keys()]);
+      const entries = [...ids].map((id) => {
+        const fills = held.filter(f => f.orderId === id);
+        const tracked = current.get(id);
+        const about = tracked || fills[0];
+        const isKnown = !!tracked; // a released order that Alpaca says nothing about is not
+        const fillUnits = fills.reduce((sum, f) => sum + f.units, 0n);
+        const rest = fillUnits - coverLeft(id, about, state.applied);
+        const missing = isKnown ? lateUnits(id, tracked, state.applied) : rest;
+        return {
+          orderId: id,
+          symbol: about.symbol,
+          side: about.side,
+          missingQty: missing === null || missing < 0n ? null : formatQty(missing),
+          isOpen: listedOpen.has(id) || (isKnown && !tracked.isFinal),
+          isListed: isKnown,
+          fillIds: fills.map(f => f.fillId),
+          fillQty: formatQty(fillUnits),
+          adjustments: doubts.open(id, about).map(l => ({id: l.id, qty: l.qty, leftQty: formatQty(doubts.leftOf(l))})),
+        };
+      });
+      return entries.filter(d => d.adjustments.length && d.missingQty !== '0');
+    },
+
+    /**
+     * @description Checks a decision about an order in doubt. Throws, saying why, when it must not be made.
+     * @param {Object} p {orderId, adjustmentId, isSame}.
+     * @returns {Object} the entry of doubtfulOrders(), with `adjustment` (the one meant)
+     */
+    checkDouble({orderId, adjustmentId, isSame}) {
+      const state = requireSync();
+      const entry = own.doubtfulOrders().find(d => d.orderId === orderId);
+      if(!entry) {
+        throw new Error(`order ${clip(orderId)} is not in doubt: nothing to settle`);
+      }
+      const adjustment = entry.adjustments.find(l => l.id === adjustmentId);
+      if(!adjustment) {
+        const ids = entry.adjustments.map(l => `${l.id} (${l.qty})`).join(', ');
+        throw new Error(`no adjustment ${clip(adjustmentId)} was made without order ${clip(orderId)}: ${ids}`);
+      }
+      if(entry.isOpen) {
+        throw new Error(`order ${clip(orderId)} is still open: wait until it is finished, or cancel it in the dashboard`);
+      }
+      const {missingQty, symbol, side} = entry;
+      if(isSame && missingQty !== null && parseQty(missingQty) > parseQty(adjustment.leftQty)) {
+        const more = formatQty(parseQty(missingQty) - parseQty(adjustment.leftQty));
+        throw new Error(`order ${clip(orderId)} filled ${missingQty}, and adjustment ${adjustmentId} covers ${adjustment.leftQty}: `
+          + `first book the rest with ledger adjust --symbol ${symbol} --side ${side} --qty ${more} --order-id ${orderId}`);
+      }
+      if(!isSame && missingQty !== null && side === 'sell') {
+        const [was, is] = [[], [{...state.lines[0], type: 'adjustment', id: 'x', symbol, side, qty: missingQty, time: now().toISOString()}]]
+          .map(more => summarize([...state.lines, ...more]).excess.filter(e => e.symbol === symbol)
+            .reduce((sum, e) => sum + parseQty(e.qty), 0n));
+        if(is > was) {
+          throw new Error(`booking order ${clip(orderId)} as well would make the quantity of ${symbol} negative: it can only be the `
+            + 'same shares');
+        }
+      }
+      return {...entry, adjustment};
+    },
+
+    /**
+     * @description Records the owner's decision about an order in doubt: its shares are the adjustment's (it books nothing, and
+     *   its fills are covered), or they are others (its fills are booked as usual). Takes effect with the next sync. Throws
+     *   unless the last sync was persisted, there is a reason, and checkDouble allows it.
+     * @param {Object} p {orderId, adjustmentId, isSame, reason}.
+     * @returns {Object} checkDouble's answer
+     */
+    settleDouble({orderId, adjustmentId, isSame, reason}) {
+      if(!requireSync().isPersisted) {
+        throw new Error('settleDouble needs a sync with persist: true');
+      }
+      if(!isText(reason)) {
+        throw new Error('settleDouble needs a reason');
+      }
+      const checked = own.checkDouble({orderId, adjustmentId, isSame});
+      const {symbol, side, missingQty, fillIds, fillQty, adjustment} = checked;
+      appendDecisions(stateDir, [{
+        v: 1,
+        type: isSame ? 'same' : 'different',
+        orderId,
+        adjustmentId,
+        symbol,
+        side,
+        ...isSame ? {qty: missingQty === null ? adjustment.leftQty : missingQty, fillIds, fillQty} : {},
+        reason: clip(reason),
+        at: now().toISOString(),
+      }], {journal});
+      journal.write('ledger_double_settled', {
+        symbol,
+        side,
+        orderId: clip(orderId),
+        adjustmentId: clip(adjustmentId),
+        verdict: isSame ? 'same' : 'different',
+        qty: missingQty,
+        reason: clip(reason),
+      });
       return checked;
     },
 
