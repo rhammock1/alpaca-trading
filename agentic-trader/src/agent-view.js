@@ -544,7 +544,7 @@ function syncFloor({stateDir, hasLedger, lines, now}) {
   }
   if(!hasLedger && loaded && Object.keys(loaded.book).length) {
     throw new Error(`${LEDGER_FILE} is missing although cost-basis.json has positions: `
-      + 'run the ledger migration (migrateSwing in src/agent-view.js) first');
+      + 'run the ledger migration (cli.js ledger migrate) first');
   }
   if(loaded && loaded.sleeve) {
     return sleeveFloor(loaded.sleeve.startDate);

@@ -4,6 +4,9 @@ Claude writes a weekly plan. Plain code executes it. A deterministic risk gate d
 gate-approved limit orders reach Alpaca's **paper** API. Live trading is not implemented (see
 [Path to live](#path-to-live)).
 
+The account is shared with a second agent, `day`, a paper sandbox that is still being built (see
+[Two agents, one account](#two-agents-one-account)). Unless it says otherwise, this file is about the swing trader.
+
 The trader acts on a **$1,000 sleeve** of the paper account (see [The sleeve](#the-sleeve)), holding a handful of
 positions for days to weeks. Claude is called once a week, plus a few capped check-ins when a trigger fires.
 
@@ -100,15 +103,16 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
   Claude call until its result is saved. A second review, or a check-in, is skipped (`review_skipped_busy`,
   `checkin_skipped_busy`). Same dead-process rule; a hung planning process blocks planning (not trading) until it
   is stopped. Calls are abandoned after 5 minutes (check-in) or 15 (review), counted at their worst-case cost.
-- `PaperBroker` can make two writes only: `POST /v2/orders` with a gate-approved object, and a PATCH to the
-  account configuration that can only tighten it. The trading URL is the constant
+- `PaperBroker` can make three writes only: `POST /v2/orders` with a gate-approved object, `DELETE /v2/orders/<id>` with a
+  cancel that `approveCancel` in the gate issued (for `swg-` and `day-` orders only), and a PATCH to the account
+  configuration that can only tighten it. The trading URL is the constant
   `https://paper-api.alpaca.markets`, and keys starting with `AK` (live) are refused.
 
 ## Files
 
 | Path | Purpose |
 |---|---|
-| `cli.js` | `monitor`, `review`, `report`, `check`, `limits use`, `resume`, `enforce-account`, `serve` (`cycle` is retired and exits 2) |
+| `cli.js` | `monitor`, `review`, `report`, `check`, `limits use`, `resume`, `ledger`, `enforce-account`, `serve` (`cycle` is retired and exits 2) |
 | `risk-limits.json` | all risk limits (chmod 444) |
 | `limit-presets/` | `conservative`, `standard`, `aggressive`; applied with `limits use` |
 | `sources.json` | approved domains Claude may cite and search (chmod 444) |
@@ -120,6 +124,7 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/review.js`, `src/plan.js`, `src/grounding.js`, `src/universe.js`, `src/features.js` | weekly review, plan validation and storage, source grounding, candidate selection, indicators |
 | `src/ledger.js` | fills to cost basis, realized P&L, loss alerts, cooldowns, high-water mark |
 | `src/agent-view.js`, `src/lots.js`, `src/order-plan.js` | one agent's orders, fills and positions on the shared account; its fill ledger and lots; which plan entry an order is for |
+| `src/ledger-cli.js`, `src/ledger-drops.js`, `src/ledger-agreement.js`, `src/jsonl.js` | the ledger commands; what the owner dropped or released; whether ledger and cost basis agree; append-only files |
 | `src/account-session.js`, `src/account-check.js`, `src/conflicts.js` | a run's synced view and what the account check means for it; the check; wash-trade conflicts between agents |
 | `src/sleeve.js`, `src/sleeve-close.js` | sleeve cash and equity; the day P&L from the last close |
 | `src/cycle.js`, `src/lock.js` | snapshot building and order submission helpers; exclusive lock |
@@ -130,7 +135,7 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/spend.js` | Anthropic usage to USD (tokens and web-search fees), monthly cap |
 | `src/report.js`, `src/notify.js` | daily report and phone summary |
 | `src/journal.js` | JSONL journal with secret redaction |
-| `server/` | read-only app server for the Swing Trader iPhone app (`cli.js serve`); contract in `server/API.md` |
+| `server/` | read-only app server (swing's figures only, `swing-state.js`) for the Swing Trader iPhone app (`cli.js serve`); contract in `server/API.md` |
 | `launchd/*.plist` | `review`, `monitor` and `report` schedules, and the `app-server` job (never auto-loaded) |
 | `legacy-original/` | pre-change copies of every existing file this work rewrote or edited |
 | `test/` | `npm run agent:test` |
@@ -160,8 +165,9 @@ and SPY's price then, for the benchmark).
    (new keys, a fresh balance of your choosing), and the old paper history goes with it. A $1,000 sleeve
    avoids that churn and keeps the history; the cost is that the trader must never see or use the rest of the
    account's money, which the code enforces (see [The sleeve](#the-sleeve)). If you do recreate the account
-   later, delete `state/equity-hwm.json`, `state/baseline.json`, `state/drawdown-halt.json` and
-   `state/cost-basis.json` (whichever exist), update the keys in `.env`, and run `npm run agent:resume`.
+   later, delete `state/equity-hwm.json`, `state/baseline.json`, `state/drawdown-halt.json`,
+   `state/cost-basis.json`, `state/ledger.jsonl`, `state/ledger-drops.jsonl`, `state/order-agent.json` and
+   `state/sleeve-close.json` (whichever exist), update the keys in `.env`, and run `npm run agent:resume`.
 3. **Lower the paper account's options level to 0** in the dashboard. The configurations API has no field for
    it, and the gate rejects options regardless.
 4. Alpaca **paper** keys go in the project `.env` as `APCA_API_KEY_ID` and `APCA_API_SECRET_KEY`.
@@ -241,28 +247,91 @@ is computed from the cost-basis ledger and the broker's positions and open order
 ### Repairing an unknown sleeve
 
 1. **Read the reason.** The daily report shows `Sleeve: unknown (<reason>)` under Halts and alerts and in
-   Performance. The journal (`logs/<date>.jsonl`) has the matching event: `cost_basis_unknown` (a sell with no
-   cost basis), `sell_exceeds_book` (a sell larger than the ledger's quantity), or the reason names a position
-   with no or a mismatched cost-basis entry.
-2. **Stop everything that writes state.** `touch agentic-trader/KILL_SWITCH` stops the monitor and the review,
-   but not the daily report, which also reconciles the ledger. Unload all three schedules with
-   `launchctl bootout` (see Setup) and make sure no `state/cycle.lock` is present before editing.
-3. **Back up the file** before editing:
-   `cp agentic-trader/state/cost-basis.json agentic-trader/state/cost-basis.json.bak-$(date +%Y%m%d-%H%M%S)`.
-4. **Edit `state/cost-basis.json`** (valid JSON; leave `applied`, `invalid` and `pendingCooldowns` alone):
-   - `book`: one entry per held symbol, `{"SYMBOL": {"qty": <number>, "avgCost": <number>}}`, with `qty` equal to
-     the broker position's qty. Remove entries for symbols no longer held.
-   - `sleeve.realizedPnlUsd`: add the realized P&L the ledger missed (a number, dollars).
-   - `sleeve.realizedUnknown`: set to `false` once the P&L above is right. It never clears by itself.
-5. **Check and restart**: run `npm run agent:report` (the sleeve should read as known), then remove
-   `KILL_SWITCH` and bootstrap the schedules again.
+   Performance. `node agentic-trader/cli.js ledger check` compares the books with each other and with Alpaca, writes
+   nothing, and lists what is wrong with the keys and order ids the repair commands take.
+2. **Fills missing, shares gone, rows held back:** use the [ledger commands](#ledger-repair).
+3. **`realized P&L is unknown`** (a sale with no cost basis, `cost_basis_unknown` or `sell_exceeds_book` in the journal)
+   never clears by itself, also after the ledger was adjusted. Unload the monitor, review and report with
+   `launchctl bootout` (see Setup; `KILL_SWITCH` doesn't stop the report), make sure no `state/cycle.lock` is present,
+   copy `state/cost-basis.json` aside, and set in it `sleeve.realizedPnlUsd` to the ledger's realized P&L (`ledger check`
+   prints both) and `sleeve.realizedUnknown` to `false`. Leave the rest alone: the ledger is the record,
+   and a run halts buys while the two files disagree. Then `ledger check`, and bootstrap the schedules again.
+
+## Two agents, one account
+
+The paper account is shared by the **swing** trader, the **day** agent (a paper sandbox that never goes live) and the owner.
+Both agents may hold the same stock.
+
+- **Who owns what.** An order belongs to the agent whose prefix its client order id has (`swg-`, `day-`); anything else is
+  the owner's and is never sold, adopted or cancelled. Each agent keeps every fill of its own orders in its
+  `state/ledger.jsonl` (append-only), and its positions come from that ledger. Alpaca supplies prices, and a cap on what can
+  be sold. `cost-basis.json` is the state a run works with; every run checks that the two agree, and buys halt while they
+  don't.
+- **Account check, every run.** Per symbol, swing + day must equal what Alpaca holds. *Extra* shares at Alpaca: no buys of
+  that symbol, sells go on. *Fewer* than the agents own: neither agent buys or sells it, and an urgent alert goes out, until
+  the owner settles it with `ledger adjust`. Fills that Alpaca has not published yet are neither. A fill whose order can't be
+  read is held back: not counted, and its symbol isn't bought.
+- **One lock** (`state/cycle.lock`) for both agents, never held during a Claude call or while a command waits for typing.
+- **Exits come first.** Sells are gated and sent at the start of a run, before Claude is asked anything. Only buys wait for a
+  check-in.
+- **Stops and resting buys.** Alpaca can refuse a sell while a buy of the same stock is open. Before a sell, an open buy of it
+  by either agent (its own too) is cancelled, and the sell goes out once that is certain.
+- **Cancelling** is the broker's third write: `DELETE /v2/orders/<id>` with a cancel issued by `approveCancel` in
+  `src/risk-gate.js`, for orders tagged `swg-` or `day-` only, for three reasons only: a buy in the way of a sell (either
+  agent's), and the day agent's expired entries and exits to reprice. A cancelled order is always read again before anything
+  acts on it. The swing trader never cancels a sell.
+- **Same-day rule.** With `blockSameDaySells`, only shares bought today stay (adjustments dated today count as bought):
+  older shares of the symbol may be sold, unless what is older is worth less than Alpaca's $1 minimum (journaled once a day as
+  `older_remainder_too_small`).
+- **Day P&L** is the agent's sleeve equity less its equity at the last close (`state/sleeve-close.json`, written by the daily
+  report). Without a close of the last 5 days it is unknown and buys halt.
+- **Holidays** come from Alpaca's calendar. A weekday is one only if the calendar lacks it and SPY has no bar of that day.
+
+### Ledger repair
+
+`node agentic-trader/cli.js ledger <command> [--agent swing|day]` (default swing). None of these places or cancels an order.
+Everything but `check` and a dry `migrate` needs a terminal and asks you to type what you are about to change; nothing is
+written when the books changed while you were typing. The account lock isn't held meanwhile.
+
+| Command | What it does |
+|---|---|
+| `ledger check` | Read-only. Per symbol: swing, day, lagging, Alpaca, status. Held-back rows with their keys, unsettled orders with their ids, and whether each `ledger.jsonl` agrees with its `cost-basis.json`. Exits 1 when anything is wrong. (An order that filled seconds ago also shows as unsettled: run it again.) |
+| `ledger adjust --symbol S --side buy\|sell --qty Q --price P [--order-id ID] --reason "..."` | Records shares the books miss or have too many of, at a price (0 to write off), as a line in `ledger.jsonl`, and books it into `cost-basis.json` like a fill (P&L, cooldown and loss alert included). Copies both files to `state/backups/` first. `--order-id` is required while an order or row of that symbol is unsettled (they are listed): the adjustment then stands for that order's missing shares, is dated when it filled, and a late fill of it isn't counted again. Refused when a quantity would become negative. |
+| `ledger drop-held-back --key KEY --reason "..."` | Drops one held-back fill for good (`state/ledger-drops.jsonl`): it is never counted and blocks nothing any more. If it was the agent's after all, its order shows as unsettled until `adjust --order-id`. |
+| `ledger release-order --order-id ID --reason "..."` | For an own order that Alpaca no longer has (404), or that is finished with an unreadable filled quantity: it no longer reserves shares. Refused for anything Alpaca still lists as open, or can say the filled quantity of. |
+| `ledger migrate [--apply]` | Swing only, once: see [Migration](#migration). |
+
+When a share is missing (status `short`): find out whose it was (the owner sold by hand, a reverse split), then
+`ledger adjust --agent <whose> --symbol S --side sell ...` for each agent that lost some. After a crash between the two
+files, `adjust` says so: the next run books the line, so don't repeat the command.
+
+### Migration
+
+Swing's `ledger.jsonl` is built once from Alpaca's own fills since the sleeve started, before the first run of this version
+(without it a run halts, sells included, with an alert).
+
+1. Rehearse on a copy:
+   ```sh
+   cp -Rp agentic-trader/state /tmp/ledger-rehearsal && rm -f /tmp/ledger-rehearsal/cycle.lock
+   node agentic-trader/cli.js ledger migrate --state-dir /tmp/ledger-rehearsal            # dry: prints the proof
+   node agentic-trader/cli.js ledger migrate --state-dir /tmp/ledger-rehearsal --apply    # writes only inside the copy
+   node agentic-trader/cli.js ledger check --state-dir /tmp/ledger-rehearsal
+   ```
+2. With the schedules unloaded, the same without `--state-dir`: `ledger migrate`, then `ledger migrate --apply`, then
+   `ledger check`.
+
+It refuses unless the fills give exactly what `cost-basis.json` has (quantities to 1e-9, average costs to 1e-6, realized P&L to
+the cent) and never more was sold than bought. `--apply` copies the state directory's files to `state/backups/` first and
+seeds `sleeve-close.json` from the newest daily report, if that is from an earlier day or was made after today's close; if
+not, it says so, and buys wait for the next daily report.
 
 ## Operating
 
 - **Kill switch**: `touch agentic-trader/KILL_SWITCH` stops the monitor and the review before any network call.
   Remove the file to resume. Open orders are left alone; cancel them in the Alpaca dashboard if needed.
+  (The other agent may still cancel a stopped agent's open buy that is in the way of its own sell: that only reduces risk.)
   `KILL_SWITCH` stops both agents; `KILL_SWITCH_swing` and `KILL_SWITCH_day` each stop one.
-- **Agents**: `check`, `limits` and `resume` take `--agent swing|day` (default swing). The day agent
+- **Agents**: `check`, `limits`, `resume` and `ledger` take `--agent swing|day` (default swing). The day agent
   (`agents/day/`, a paper sandbox) has no monitor, review or report yet.
 - **Changing limits**: `npm run agent:limits -- <conservative|standard|aggressive>` (same as
   `node agentic-trader/cli.js limits use <preset>`). It works only at an interactive terminal, asks you to type
@@ -298,7 +367,7 @@ is computed from the cost-basis ledger and the broker's positions and open order
   and suspected bad ticks go to the phone immediately. The weekly review sends 3 lines, and the daily report
   sends 3 lines (day P&L and losses first). The full text is in `reports/`. Every alert is redacted (keys,
   tokens and the SEC User-Agent never reach the phone or the journal). Also:
-  - Sent every time: a failed sell order (`Trader: stop sell of MSFT failed: ...`, also for target, exit and
+  - Titles name the agent (`Swing trader alert`). Sent every time: a failed sell order (`Trader: stop sell of MSFT failed: ...`, also for target, exit and
     trim), and each sale whose cost basis is unknown (`Trader: sold MSFT with unknown cost basis — check the
     dashboard for P&L`, once per fill).
   - Once per ET day (deduped in `state/alerts-<date>.json`): a monitor or review run that stopped trading
@@ -308,8 +377,8 @@ is computed from the cost-basis ledger and the broker's positions and open order
     a failed fill reconcile (monitor, review or report), a failed check-in, an unreadable equity high-water mark
     (`Trader: equity high-water mark unreadable — buys halted; run resume after checking`), a held symbol with
     no stop or target in the plan (`Trader: MSFT has no stop/target in the plan`), and a stop or target that
-    could not be sent because an order is already resting on the symbol (the trader never cancels orders;
-    cancel it in the dashboard).
+    could not be sent because a sell of the symbol is already resting (the swing trader never cancels a sell;
+    cancel it in the dashboard. An open buy in the way is cancelled).
   - A failed daily report sends `Daily report failed: ...` and the command exits non-zero.
   Dry runs journal these as `alert_dry_run` instead of sending them.
 - **Exit pricing and order cap**: stop and target sells are both limit orders at the quote less
@@ -334,7 +403,8 @@ is computed from the cost-basis ledger and the broker's positions and open order
 ## App server
 
 `node agentic-trader/cli.js serve` is a read-only JSON API for the Swing Trader iPhone app (`ios/SwingTrader/`). It
-shows the sleeve, holdings, plan and activity, plus bars and quotes from Alpaca market data. The contract is
+shows the swing trader's sleeve, holdings, plan and activity (never the day agent's or the owner's shares), plus bars and
+quotes from Alpaca market data. The contract is
 [`server/API.md`](server/API.md); the full phone and Apple-side setup is in
 [`ios/SwingTrader/README.md`](../ios/SwingTrader/README.md).
 

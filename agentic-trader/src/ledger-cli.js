@@ -364,7 +364,14 @@ async function readAgent(run) {
   }
   try {
     const saved = loadLedger(stateDir);
-    const diffs = costBasisDiffs(stateDir, summarize(saved.lines));
+    const summary = summarize(saved.lines);
+    const diffs = costBasisDiffs(stateDir, summary);
+    const {sleeve} = loadSleeve(stateDir) || {sleeve: null};
+    if(saved.exists && sleeve && sleeve.realizedUnknown) {
+      // Which costBasisDiffs leaves out.
+      const both = `it has ${sleeve.realizedPnlUsd}, the ledger ${summary.realizedPnlUsd}`;
+      wrong(`cost-basis.json does not know its realized P&L (realizedUnknown; ${both})`);
+    }
     if(!saved.exists) {
       wrong(`there is no ${LEDGER_FILE} (see ledger migrate)`);
     } else if(diffs.length) {

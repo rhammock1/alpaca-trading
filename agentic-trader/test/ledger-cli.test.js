@@ -212,6 +212,12 @@ test('check: says what is wrong, with the keys and ids the other commands take, 
       const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
       fs.writeFileSync(file, JSON.stringify({...saved, book: {SPY: {qty: 4, avgCost: 600}}}));
     }, /swing: cost-basis\.json and ledger\.jsonl disagree: SPY quantity: cost-basis 4, ledger 3/],
+    'P&L unknown': [(s) => {
+      const file = path.join(s.dirs.stateDir, 'cost-basis.json');
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      const sleeve = {...saved.sleeve, realizedPnlUsd: 7, realizedUnknown: true};
+      fs.writeFileSync(file, JSON.stringify({...saved, sleeve}));
+    }, /swing: cost-basis\.json does not know its realized P&L \(realizedUnknown; it has 7, the ledger 0\)/],
     'not migrated': [s => fs.rmSync(path.join(s.dirs.stateDir, 'ledger.jsonl')), /swing: .*ledger migrat/],
     'damaged': [s => fs.appendFileSync(path.join(s.dirs.otherStateDir, 'ledger.jsonl'), '{}\n'), /day: .*line 2 is malformed/],
     'oversold': [s => appendLines(s.dirs.stateDir, [{...readLedger(s.dirs.stateDir)[0], fillId: 'x', side: 'sell', qty: '9', time: new Date().toISOString()}]), /SPY.*inconsistent/],
