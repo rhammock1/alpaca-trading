@@ -729,6 +729,13 @@ test('migrate --state-dir: a rehearsal writes only inside the copy', async () =>
     // eslint-disable-next-line no-await-in-loop
     await assert.rejects(s.ledger(['migrate', '--state-dir', dir]), /copy|does not exist/);
   }
+  // Nor is the state directory of another checkout: limits lie beside it.
+  const elsewhere = path.join(tmp(), 'state');
+  fs.cpSync(s.dirs.stateDir, elsewhere, {recursive: true});
+  fs.writeFileSync(path.join(elsewhere, '..', 'risk-limits.json'), '{}');
+  const asItWas = contents(elsewhere);
+  await assert.rejects(s.ledger(['migrate', '--state-dir', elsewhere, '--apply']), /copy/);
+  assert.deepEqual(contents(elsewhere), asItWas);
   const link = path.join(tmp(), 'link');
   fs.symlinkSync(path.join(__dirname, '..', 'src'), link);
   await assert.rejects(s.ledger(['migrate', '--state-dir', link]), /copy/);

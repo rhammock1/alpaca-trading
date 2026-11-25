@@ -28,7 +28,7 @@ const {costBasisDiffs} = require('./ledger-agreement');
 const {loadLimits} = require('./limits');
 const {LEDGER_FILE, appendLines, fingerprint, formatQty, isSymbol, loadLedger, parsePrice, parseQty, parseTime, summarize} = require('./lots');
 const {NO_NOTIFY, sendNotification, titleFor} = require('./notify');
-const {AGENT_CONFIG_PATH, AGENT_DIR} = require('./paths');
+const {AGENT_CONFIG_PATH, AGENT_DIR, RISK_LIMITS_PATH} = require('./paths');
 const {CLOSE_FILE, MAX_AGE_DAYS, readCloses, writeSleeveClose} = require('./sleeve-close');
 const {etDate, etMidnight} = require('./time');
 
@@ -137,7 +137,7 @@ function parseLedgerArgs(args) {
 
 /**
  * @description The directory of a copy of an agent's state. Throws for this program's own directories (and anything in them or
- *   around them), and where a name inside it leads elsewhere.
+ *   around them), for a state directory of another checkout, and where a name inside it leads elsewhere.
  * @param {string} dir As given.
  * @returns {string} real path
  */
@@ -151,7 +151,9 @@ function copyDir(dir) {
     return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
   };
   const home = fs.realpathSync(AGENT_DIR);
-  if(isWithin(real, home) || isWithin(home, real)) {
+  // An agent's state directory, of any checkout, lies beside its limits.
+  const isLive = fs.existsSync(path.join(real, '..', path.basename(RISK_LIMITS_PATH)));
+  if(isLive || isWithin(real, home) || isWithin(home, real)) {
     throw new Error('--state-dir is for a copy, outside agentic-trader');
   }
   for(const name of ['backups', 'logs', CLOSE_FILE, LEDGER_FILE, 'cycle.lock']) {
