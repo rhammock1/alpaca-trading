@@ -13,6 +13,7 @@ agentic-trader/agents/day/config.json
 agentic-trader/agents/day/state/
 agentic-trader/agents/day/logs/
 agentic-trader/agents/day/reports/
+agentic-trader/history-state/
 
 # Swing Trader iOS app: release credentials and build output (never commit .release.env or a .p8)
 ios/SwingTrader/scripts/.release.env

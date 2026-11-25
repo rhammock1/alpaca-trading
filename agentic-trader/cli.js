@@ -13,6 +13,9 @@
  *   node agentic-trader/cli.js limits show [--agent swing|day]
  *   node agentic-trader/cli.js resume [--agent swing|day]
  *   node agentic-trader/cli.js ledger check|adjust|drop-held-back|release-order|settle-double|migrate ... [--agent swing|day]
+ *   node agentic-trader/cli.js history sync
+ *   node agentic-trader/cli.js history trades [--agent swing|day] [--since YYYY-MM-DD] [--symbol S]
+ *   node agentic-trader/cli.js history summary [--agent swing|day] [--since YYYY-MM-DD]
  *   node agentic-trader/cli.js serve [--allow-loopback-for-test]
  *
  * --agent          which agent (default swing); for monitor, review, report, check, limits, resume and ledger. The day agent
@@ -217,6 +220,12 @@ async function dayCommand(cmd, flags) {
  */
 async function main(argv) {
   const [cmd, ...args] = argv;
+  if(cmd === 'history') {
+    // Its own arguments. The one place that loads history/ (test/history-guard.test.js): nothing that trades may need it.
+    const {runHistory} = require('./history/cli'); // eslint-disable-line global-require
+    process.exitCode = await runHistory({args});
+    return;
+  }
   // First, so that nothing (not even a schedule gate's journal entry) runs for the wrong agent.
   const {agent, rest} = takeAgent(cmd, args);
   if(cmd === 'ledger') {
@@ -379,7 +388,7 @@ async function main(argv) {
       + '| day-run [--in-window] [--dry-run [--offline]] [--no-notify] | day-session [--dry-run [--offline]] [--no-notify] | day-session --rehearse [--off-hours] '
       + '| review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify] | report [--agent swing|day] [--scheduled] [--no-notify] | check [--agent swing|day] '
       + '| limits use <preset> | limits show [--agent swing|day] | resume [--agent swing|day] '
-      + '| ledger check|adjust|drop-held-back|release-order|settle-double|migrate | enforce-account | serve [--allow-loopback-for-test]');
+      + '| ledger check|adjust|drop-held-back|release-order|settle-double|migrate | history sync|trades|summary | enforce-account | serve [--allow-loopback-for-test]');
     process.exitCode = 2;
   }
 }

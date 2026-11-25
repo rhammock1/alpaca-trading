@@ -124,7 +124,7 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 
 | Path | Purpose |
 |---|---|
-| `cli.js` | `monitor`, `review`, `report`, `day-run`, `day-session`, `check`, `limits use`, `limits show`, `resume`, `ledger`, `enforce-account`, `serve` (`cycle` is retired and exits 2) |
+| `cli.js` | `monitor`, `review`, `report`, `day-run`, `day-session`, `check`, `limits use`, `limits show`, `resume`, `ledger`, `history`, `enforce-account`, `serve` (`cycle` is retired and exits 2) |
 | `risk-limits.json` | all risk limits (chmod 444) |
 | `agents/day/risk-limits.json` | the day agent's risk limits (chmod 444) |
 | `agents/day/config.json` | its non-safety settings (gitignored; copy `config.example.json`) |
@@ -157,7 +157,9 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/day-state.js`, `src/day-dirs.js`, `src/day-events.js`, `src/day-failures.js`, `src/loss-alerts.js` | what it keeps between runs, its directories, its alerts |
 | `src/day-report.js`, `src/day-report-text.js`, `src/day-trades.js` | its daily report; the trades in its ledger |
 | `server/` | read-only app server (swing's figures only, `swing-state.js`) for the Swing Trader iPhone app (`cli.js serve`); contract in `server/API.md` |
-| `launchd/*.plist` | `review`, `monitor` and `report` schedules, the `app-server` job, and the day agent's `runner` and `report` (never auto-loaded) |
+| `history/` | the trade history in Postgres (`cli.js history`, see [Trade history](#trade-history)); nothing that trades loads it |
+| `history-state/` | when the history last told the phone something (gitignored) |
+| `launchd/*.plist` | `review`, `monitor` and `report` schedules, the `app-server` job, the day agent's `runner` and `report`, and `history-sync` (never auto-loaded) |
 | `legacy-original/` | pre-change copies of every existing file this work rewrote or edited |
 | `test/` | `npm run agent:test` |
 | `logs/`, `state/`, `reports/` | runtime output (gitignored) |
@@ -669,6 +671,87 @@ quotes from Alpaca market data. The contract is
 - **Push.** The trader's alerts reach the phone through `notify`'s `apns` channel, first in
   `NOTIFY_CHANNELS="apns imessage ntfy"` with `NOTIFY_MODE=fallback`, so iMessage fires only if push fails. The
   APNs key lives in the Keychain service `apns-auth-key`. `npm run agent:test` covers the server.
+
+## Trade history
+
+`history sync` copies what both agents did into a Postgres database on this Mac (`trader_history`), and `history trades` and
+`history summary` print common answers from it. **Trading never needs it**: no module that trades, plans, reports or serves loads
+`history/` or `pg` (a test walks every one of them), and the sync only reads the agents' files and takes none of their locks.
+The files stay the record; the database can be deleted and filled again from them.
+
+### Setting it up (owner, once)
+
+1. Postgres.app running. `npm install` in the project (it adds `pg`, the standard Node client).
+2. Create the database, and allow it on the Mac's screen when Postgres.app asks (it asks once for each program, here for
+   `createdb`; choose that the Terminal may connect without a password):
+   ```sh
+   /Applications/Postgres.app/Contents/Versions/latest/bin/createdb -h 127.0.0.1 -p 5432 trader_history
+   ```
+3. `node agentic-trader/cli.js history sync` by hand. Postgres.app asks again, for `node`: allow it, and run it once more (the first
+   try gives up after 3 seconds). It prints `history: N files changed, N rows, ...`. The first sync reads everything there is.
+   Ask `psql` something once, too, so that its prompt is out of the way:
+   `/Applications/Postgres.app/Contents/Versions/latest/bin/psql -h 127.0.0.1 trader_history -c 'SELECT count(*) FROM fills'`.
+4. Load the job, every 15 minutes (it isn't loaded for you):
+   ```sh
+   cp agentic-trader/launchd/com.alpaca-trading.history-sync.plist ~/Library/LaunchAgents/
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.history-sync.plist
+   ```
+   Started by launchd it may be asked about once more. Its log: `logs/launchd-history-sync.out.log` (and `.err.log`).
+
+It connects to `127.0.0.1:5432` as the user it runs as and stores no password; host, port and database are constants in
+`history/db.js`, and nothing in the environment (`PG*`), `~/.pgpass` or a config file changes them.
+
+### What it stores
+
+| Table | Rows | Key |
+|---|---|---|
+| `agents` | swing and day, and their sleeve's start | agent |
+| `reviews` | weekly reviews, check-ins, day sessions, rehearsals (one row a day): model, cost, market view, what was offered | `<agent>:<file>:<offset>` |
+| `recommendations` | what Claude proposed: size, prices, confidence, thesis, sources; accepted, or rejected and why; `plan_status` | `<agent>:<file>:<offset>` |
+| `orders` | every order and its newest status; `plan_entry_id` is its recommendation's `entry_id` | Alpaca's order id |
+| `fills` | the ledgers' lines. `line_type` is `fill` or `adjustment` (the owner's correction of the books, with its reason) | agent, fill id, type |
+| `lots` | which buy each sale closed, first in first out: cost, proceeds, P&L, time held, why; `trade_id` is the holding | agent, buy fill id, sell fill id |
+| `sleeve_daily` | the daily reports' figures; what a report doesn't have is null (today: cash and unrealized P&L) | agent, day |
+| `events` | halts, errors, alerts, check-ins, rejections, what the owner decided; not what every run says | `<agent>:<file>:<offset>` |
+| `sync_state` | how far each file was read | agent, file |
+
+- Money and quantities are `numeric` (exact), times `timestamptz`. Nothing is about the Alpaca account: no equity, cash or
+  buying power of it.
+- **Every string is redacted as the journal does it.** For that, `history sync` reads the same keys as the trader (`.env` and the
+  Keychain), so that it knows what to leave out; it stores and sends none of them. Payloads are cut at 20 kB.
+- It may run any number of times: rows have natural keys and are upserted. It goes on where it stopped, a half-written last line
+  waits for the next run, and a file that was cut or replaced is read again from its start (rows of lines that are gone stay). A line
+  that can't be read is counted and kept as a `sync_malformed_line` event without its text. A ledger with such a line makes no new
+  lots until it is mended; `summary` says so.
+- One transaction per file, one sync at a time. Without a database it exits 0 with a line in its log and at most one
+  notification a day, and catches up by itself. A file that the database refuses exits 1 (also at most one notification a day).
+
+### Asking it
+
+```sh
+node agentic-trader/cli.js history trades  [--agent swing|day] [--since 2026-11-24] [--symbol AAPL]
+node agentic-trader/cli.js history summary [--agent swing|day] [--since 2026-11-24]
+```
+
+`trades`: one line per holding (from its first fill until nothing is left), then the adjustments, which are no trades. `summary`,
+by agent: trades, win rate, average hold, best and worst, P&L by why it was sold, and what Claude cost against it (the cost of the
+calls that were journaled; one whose answer never came isn't in it). `--since` counts sales from that day on, New York time. Both
+read in a read-only transaction. For anything else use `psql`; for example, what came of the recommendations by confidence:
+
+```sql
+SELECT round(r.confidence, 1) AS confidence, count(*), sum(l.pnl_usd)
+FROM recommendations r JOIN lots l ON l.agent = r.agent AND l.plan_entry_id = r.entry_id
+WHERE r.is_accepted AND NOT r.is_dry AND NOT l.is_adjustment GROUP BY 1 ORDER BY 1;
+```
+
+### Deleting it all
+
+```sh
+launchctl bootout gui/$(id -u)/com.alpaca-trading.history-sync
+rm ~/Library/LaunchAgents/com.alpaca-trading.history-sync.plist
+/Applications/Postgres.app/Contents/Versions/latest/bin/dropdb -h 127.0.0.1 -p 5432 trader_history
+rm -r agentic-trader/history-state
+```
 
 ## Path to live
 

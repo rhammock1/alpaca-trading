@@ -15,6 +15,7 @@ The active program is `agentic-trader/` (paper only): the swing trader and the d
 - **Limits / resume**: `npm run agent:limits -- <conservative|standard|aggressive>` (TTY only), `npm run agent:resume`
 - **Ledger**: `node agentic-trader/cli.js ledger check` (read-only); `adjust`, `drop-held-back`, `release-order`, `settle-double` and
   `migrate --apply` are the owner's, at a terminal
+- **Trade history**: `node agentic-trader/cli.js history sync|trades|summary` (Postgres on this Mac; optional)
 - **CLI help**: `node agentic-trader/cli.js --help`
 - **Linting**: `npx eslint .` (uses Airbnb style guide)
 - Legacy `node index.js 1`-`4` are retired and exit with an error; `node index.js 5` starts the agentic trader module.
@@ -90,6 +91,10 @@ See `agentic-trader/README.md`. Invariants to preserve when editing:
 - Live trading is intentionally unimplemented. Run `npm run agent:test` after any change to the gate, limits, broker or account guard.
 - How old prices are and how long there is to the close go by Alpaca's clock (`src/alpaca-clock.js`), for both agents; how long a run
   may go on by the Mac's. No trade's time ever moves either. Never loosen the age limits to work around a clock.
+
+- Trading never needs Postgres: only `agentic-trader/history/` may use a database, only `history/db.js` names `pg`, and nothing that
+  trades, plans, reports or serves may load either (`test/history-guard.test.js`). The history only reads the agents' files, takes
+  no lock of theirs, redacts every string, and stores nothing of the account's equity or cash. Where it connects is constant.
 
 ### The day agent (`agentic-trader/agents/day/`, paper sandbox)
 
