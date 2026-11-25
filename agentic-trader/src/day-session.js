@@ -25,7 +25,6 @@ const {loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credenti
 const {DUST, isTooSmall} = require('./day-executor');
 const {deadlinesFor, withDeadline} = require('./deadline');
 const {holdingsOf} = require('./holdings');
-const {isDenied} = require('./eligibility');
 const {redactClip} = require('./journal');
 const {writeFileAtomic} = require('./ledger');
 const {assertLimitsOf} = require('./limits');
@@ -34,7 +33,7 @@ const {closeOf, coversDay, deadlineOf, isHorizon} = require('./market-calendar')
 const {nextSessionStart, sessionStarts, tradingDays} = require('./market-calendar');
 const {alertDaily} = require('./notify');
 const {loadPlan, saveDayPlan, validatePlanOutput} = require('./plan');
-const {collectIds, gatherEdgar, gatherNews, lookupNames, positionRows, proposedSymbols} = require('./review');
+const {collectIds, gatherEdgar, gatherNews, positionRows} = require('./review');
 const {acquireReviewLock} = require('./review-lock');
 const {buyHaltReasonsFor} = require('./risk-gate');
 const {sleeveContext} = require('./sleeve');
@@ -58,7 +57,6 @@ const NOTES_FILE = 'day-session-notes.json';
 const NEWS_CHUNK = 10;
 const SUMMARY_MAX = 140;
 const EDGAR_LANES = 4;
-const MAX_NAME_LOOKUPS = 30;
 const MIN_LOCK_WAIT_MS = 5000;
 // An answer that is saved may be this much later than the deadline.
 const SAVE_SLACK_MS = 10000;
@@ -772,12 +770,12 @@ const heldNow = stateDir => holdingsOf(readLedger(stateDir), new Map()).map(({sy
  * @description Validates Claude's answer against what is held now and saves it. Called under the account lock; no
  *   network.
  * @param {Object} run Run state.
- * @param {Object} p {session, context, decision, names, before ({disk, positions} when the call began), lastPrices
- *   (symbol -> last price), answeredAt, endAt (the session's deadline)}.
+ * @param {Object} p {session, context, decision, offered (the candidates that may be bought), before ({disk, positions}
+ *   when the call began), answeredAt, endAt (the session's deadline)}.
  * @returns {Object} result: {status: saved, dry_run, failed (with reason) or skipped (a kill switch), accepted,
  *   rejected}
  */
-function saveAnswer(run, {session, context, decision, names, before, lastPrices, answeredAt: at, endAt}) {
+function saveAnswer(run, {session, context, decision, offered, before, answeredAt: at, endAt}) {
   const {stateDir, journal, limits, domains, calendar, now, isDry} = run;
   const following = nextSessionStart(session.at, calendar);
   const atSave = now();
@@ -811,11 +809,17 @@ function saveAnswer(run, {session, context, decision, names, before, lastPrices,
     limits,
     today: run.today,
     heldSymbols,
-    assetNames: names,
+    assetNames: new Map(offered.map(c => [c.symbol, c.name])),
     reviewId,
     origin: 'review',
     now: at.toISOString(),
-    day: {validUntil: new Date(validMs).toISOString(), maxBuys: MAX_NEW_BUYS, lastPrices, staleOf},
+    day: {
+      validUntil: new Date(validMs).toISOString(),
+      maxBuys: MAX_NEW_BUYS,
+      offered: new Set(offered.map(c => c.symbol)),
+      lastPrices: new Map(offered.map(c => [c.symbol, c.features.last])),
+      staleOf,
+    },
   });
   const malformed = result.rejected.find(r => r.action === null);
   if(malformed) {
@@ -834,22 +838,6 @@ function saveAnswer(run, {session, context, decision, names, before, lastPrices,
   const saved = saveDayPlan(plan, stateDir, {heldSymbols, previousPlan: disk.plan});
   journal.write('plan_saved', {reviewId, entries: saved.entries.length});
   return {status: 'saved', ...counts};
-}
-
-/**
- * @description The asset names of what Claude wants to buy, as far as they can be read in time.
- * @param {Object} run Run state.
- * @param {Object[]} candidates Candidates.
- * @param {*} output Claude's output, untrusted.
- * @returns {Promise<Map<string, string>>} symbol -> name
- */
-async function namesFor({market, limits, deadlines, snapshot}, candidates, output) {
-  const names = new Map(Object.entries(snapshot.assets || {}).map(([s, a]) => [s, (a || {}).name]));
-  candidates.forEach(c => names.set(c.symbol, c.name));
-  const unlisted = proposedSymbols(output).filter(s => !names.has(s) && !isDenied({symbol: s}, limits));
-  const look = () => lookupNames(market, unlisted.slice(0, MAX_NAME_LOOKUPS), limits);
-  const {value} = await withDeadline(deadlines.dayNamesMs, 0, look);
-  return new Map([...names, ...value || []]);
 }
 
 /**
@@ -910,11 +898,11 @@ async function conduct(run, session, engine) {
   if(meta.model === 'stub' && !isDry) {
     return {failure: 'stub output in a paper run'};
   }
-  const names = await namesFor(run, candidates || [], decision.output);
   const opts = {waitMs: Math.max(endMs - Date.now(), MIN_LOCK_WAIT_MS), ...deps.accountLock};
   const label = 'day planning session (save)';
-  const lastPrices = new Map((candidates || []).map(c => [c.symbol, c.features.last]));
-  const p = {session, context, decision, names, before, lastPrices, answeredAt, endAt};
+  // Only these may be bought, so their names are all the exclusions need.
+  const offered = (candidates || []).filter(c => !c.isHeld);
+  const p = {session, context, decision, offered, before, answeredAt, endAt};
   const save = () => saveAnswer(run, p);
   return accountPhase({label, stateDir, journal, alerts, isDry, opts}, save);
 }

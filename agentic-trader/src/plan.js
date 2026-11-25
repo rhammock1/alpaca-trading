@@ -233,6 +233,9 @@ function dayReasons(a, held, {day}) {
     return [`"${action}" is not allowed for the day agent (only ${DAY_ACTIONS.join(', ')})`];
   }
   const reasons = [];
+  if(action === 'buy' && !(day.offered && day.offered.has(a.symbol))) {
+    reasons.push('not among the candidates offered in this session');
+  }
   if(action === 'buy' && held) {
     reasons.push('already held: the day agent does not add to a position');
   }
@@ -384,12 +387,13 @@ function dropExtraBuys({result, actions}, max) {
  * @description Validates Claude's plan output. Untrusted: every action is checked independently. A buy or add of an
  *   excluded symbol or name is rejected and excluded symbols are dropped from researchNext; hold, trim and exit are not
  *   affected. assetNames (symbol -> asset name) is optional: for a symbol missing from it only the symbol is checked.
- *   day ({validUntil: instant, maxBuys, lastPrices (symbol -> last price; optional), staleOf (entry => why it is out of
- *   date, or null; optional)}): the day agent's rules apply, and every entry has a horizon (null: none said).
+ *   day ({validUntil: instant, maxBuys, offered (symbols that may be bought; none without it), lastPrices (symbol ->
+ *   last price; optional), staleOf (entry => why it is out of date, or null; optional)}): the day agent's rules apply, and every entry has a horizon (null: none said).
  * @param {*} output
  * @param {{contextIds: Set<string>, retrievedUrls: Set<string>, domains: string[], limits: Object, today: string,
  *   heldSymbols: Set<string>, assetNames?: Map<string, string>, reviewId?: string, origin?: string, now?: string,
- *   day?: {validUntil: string, maxBuys: number, lastPrices?: Map<string, number>, staleOf?: Function}}} c
+ *   day?: {validUntil: string, maxBuys: number, offered: Set<string>, lastPrices?: Map<string, number>,
+ *   staleOf?: Function}}} c
  * @returns {{accepted: Object[], rejected: Array<{action: *, reasons: string[]}>, researchNext: string[],
  *   notes: string, marketView: string}}
  */

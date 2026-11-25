@@ -776,13 +776,29 @@ test('saving waits for the account lock, and gives up at the deadline', async ()
   lock.release();
 });
 
-test('what is not listed is looked up by name before it is accepted; a denied name is rejected', async () => {
+test('only what was offered in the session is bought: not other symbols, nor what is held', async () => {
   const broker = new Market({news: [item(1)]});
-  broker.getAsset = async symbol => ({symbol, name: symbol === 'ZZZQ' ? 'Great Drone Company' : symbol, class: 'us_equity', status: 'active', tradable: true, exchange: 'NASDAQ'});
-  const s = setup({broker, engine: fakeEngine([buy('ZZZQ'), buy('ZZZR'), buy('TSLA')])});
+  let lookups = null;
+  const read = broker.getAsset.bind(broker);
+  broker.getAsset = async (symbol) => {
+    assert.ok(lookups === null, 'nothing is looked up after the call');
+    return read(symbol);
+  };
+  const engine = fakeEngine(() => {
+    lookups = 0;
+    return [buy('ZZZQ'), buy('NVDA'), buy('TSLA'), buy('MSFT')];
+  });
+  const s = setup({...planned(), broker, engine});
   const res = await s.run();
-  assert.deepEqual([res.accepted, res.rejected], [1, 2]);
-  assert.deepEqual(loadPlan(s.dir).entries.map(e => e.symbol), ['ZZZR']);
+  assert.deepEqual([res.accepted, res.rejected], [1, 3]);
+  assert.deepEqual(loadPlan(s.dir).entries.map(e => e.symbol), ['NVDA', 'MSFT']);
+  const reasons = s.of('plan_rejected').map(e => e.reasons.join());
+  assert.ok(reasons.every(r => /not among the candidates offered/.test(r)), reasons.join('\n'));
+  // Without candidates nothing is.
+  const hung = new Market({news: [item(1)]});
+  hung.getMostActives = () => new Promise(() => {});
+  const none = setup({...planned(), broker: hung, deps: {deadlines: {dayCandidatesMs: 50}}});
+  assert.equal((await none.run()).accepted, 0);
 });
 
 test('ungrounded and adding actions are rejected on the way, with reasons in the journal', async () => {
@@ -1208,10 +1224,14 @@ test('dust is not a holding: halted with nothing but dust there is no call', asy
 test('stale buys do not take the place of others', async () => {
   const symbols = Array.from({length: 12}, (_, i) => `SY${String.fromCharCode(65 + i)}`);
   const stateDir = tmp();
-  const first = setup({stateDir, engine: fakeEngine(symbols.slice(0, 2).map(s => buy(s)))});
+  const broker = new Market({news: [item(1)]});
+  Object.assign(broker.state.prices, Object.fromEntries(symbols.map(x => [x, 180])));
+  broker.getMostActives = async () => ({most_actives: symbols.map(symbol => ({symbol}))});
+  const first = setup({stateDir, broker, engine: fakeEngine(symbols.slice(0, 2).map(x => buy(x)))});
   await first.run();
   const s = setup({
     stateDir,
+    broker,
     now: '2026-11-23T16:01:00.000Z',
     engine: fakeEngine(() => {
       const file = path.join(stateDir, 'plan.json');

@@ -1041,7 +1041,6 @@ module.exports = {
   gatherNews,
   lookupNames,
   positionRows,
-  proposedSymbols,
   alertUnprotected,
   fallbackNotify,
   loadLimitsAndSources,

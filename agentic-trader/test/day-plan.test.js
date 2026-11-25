@@ -20,6 +20,8 @@ const TODAY = '2026-11-23';
 const NOW = '2026-11-23T14:50:00.000Z';
 const UNTIL = '2026-11-23T16:00:00.000Z';
 const limits = makeDayLimits();
+// Whatever is asked about was offered.
+const ANY = {has: () => true};
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'day-plan-'));
 
 /**
@@ -38,7 +40,7 @@ const ctx = (over = {}) => ({
   reviewId: 'dy20261123-0945',
   origin: 'review',
   now: NOW,
-  day: {validUntil: UNTIL, maxBuys: 10},
+  day: {validUntil: UNTIL, maxBuys: 10, offered: ANY},
   ...over,
 });
 
@@ -161,7 +163,7 @@ test('review_by is ignored: the day agent has no use for it', () => {
 });
 
 test('a buy whose limit is more than 3% above the candidate\'s last price is rejected', () => {
-  const day = last => ({day: {validUntil: UNTIL, maxBuys: 10, lastPrices: new Map([['NVDA', last]])}});
+  const day = last => ({day: {validUntil: UNTIL, maxBuys: 10, offered: ANY, lastPrices: new Map([['NVDA', last]])}});
   assert.equal(reasonsOf(buy(), day(100)), '');
   assert.equal(reasonsOf(buy(), day(100 / 1.03)), '');
   assert.match(reasonsOf(buy(), day(97)), /3% above the last price 97/);
@@ -169,10 +171,20 @@ test('a buy whose limit is more than 3% above the candidate\'s last price is rej
   assert.equal(reasonsOf(buy({symbol: 'AMD'}), day(1)), '');
 });
 
+test('a buy of what was not offered in the session is rejected; without a list nothing is', () => {
+  const day = {validUntil: UNTIL, maxBuys: 10, offered: new Set(['NVDA'])};
+  assert.equal(reasonsOf(buy(), {day}), '');
+  assert.match(reasonsOf(buy({symbol: 'AMD'}), {day}), /not among the candidates offered/);
+  assert.match(reasonsOf(buy(), {day: {validUntil: UNTIL, maxBuys: 10}}), /not among the candidates offered/);
+  assert.deepEqual(judge([simple('hold'), simple('exit', {symbol: 'MSFT'})].slice(0, 1), {day}).rejected, []);
+  assert.deepEqual(judge([simple('exit')], {day}).rejected, []);
+  assert.match(DAY_SYSTEM_PROMPT.replace(/\s+/g, ' '), /one of the candidates of the context that are not held: only those/);
+});
+
 test('stale buys are left out before the 10 are counted', () => {
   const symbols = Array.from({length: 12}, (_, i) => `SY${String.fromCharCode(65 + i)}`);
   const staleOf = e => (e.symbol < 'SYC' ? 'changed meanwhile' : null);
-  const day = {validUntil: UNTIL, maxBuys: 10, staleOf};
+  const day = {validUntil: UNTIL, maxBuys: 10, offered: ANY, staleOf};
   const {accepted, rejected} = judge(symbols.map(symbol => buy({symbol})), {day});
   assert.deepEqual(accepted.map(e => e.symbol), symbols.slice(2));
   assert.deepEqual(rejected.map(r => r.reasons), [['changed meanwhile'], ['changed meanwhile']]);
@@ -461,28 +473,77 @@ test('an answer whose usage is missing, or leaves out a fallback, stays charged 
   }
 });
 
-test('a paused turn: at most one continuation, with the searches and output that are left', async () => {
-  const paused = (searches, output_tokens) => ({
-    content: [{type: 'server_tool_use', id: 's1', name: 'web_search', input: {query: 'q'}}],
-    stop_reason: 'pause_turn',
-    usage: {...USAGE, output_tokens, server_tool_use: {web_search_requests: searches, web_fetch_requests: 0}},
-  });
-  const one = dayEngine({replies: [paused(1, 4000), answer]});
-  assert.deepEqual((await one.engine.planDay(CTX)).output, DAY_OUTPUT);
-  assert.deepEqual([one.bodies[1].tools[0].max_uses, one.bodies[1].max_tokens], [1, 6000]);
-  const none = dayEngine({replies: [paused(2, 4000), answer]});
-  await none.engine.planDay(CTX);
-  assert.equal(none.bodies[1].tools, undefined, 'no searches left: no tool');
+const paused = (searches, output_tokens = 4000) => ({
+  content: [{type: 'server_tool_use', id: 's1', name: 'web_search', input: {query: 'q'}}],
+  stop_reason: 'pause_turn',
+  usage: {...USAGE, output_tokens, server_tool_use: {web_search_requests: searches, web_fetch_requests: 0}},
+});
+
+test('a paused turn: at most one continuation, with the same tools and what is left of the output', async () => {
+  const one = dayEngine({replies: [paused(1), answer]});
+  const res = await one.engine.planDay(CTX);
+  assert.deepEqual(res.output, DAY_OUTPUT);
+  const [first, second] = one.bodies;
+  assert.equal(JSON.stringify(second.tools), JSON.stringify(first.tools));
+  assert.equal(JSON.stringify(second.system), JSON.stringify(first.system));
+  assert.deepEqual([second.max_tokens, second.tool_choice], [6000, undefined]);
+  assert.ok(Math.abs(one.spend.read().totalUsd - (0.012 + 0.08 + 0.01 + 0.032)) < 1e-9, 'what both cost');
+  assert.deepEqual([one.spend.read().calls, one.spend.read().pending], [1, undefined]);
   const twice = dayEngine({replies: [paused(1, 1000)]});
   assert.match((await twice.engine.planDay(CTX)).error, /pause_turn/);
   assert.equal(twice.bodies.length, 2);
-  const spent = dayEngine({replies: [paused(1, 9900), answer]});
-  assert.match((await spent.engine.planDay(CTX)).error, /output/);
-  assert.equal(spent.bodies.length, 1);
-  // A search that usage does not report is counted by its block.
-  const unreported = dayEngine({replies: [{...paused(0, 100)}, answer]});
-  await unreported.engine.planDay(CTX);
-  assert.equal(unreported.bodies[1].tools[0].max_uses, 1);
+  // With the strict tool too.
+  const tool = dayEngine({replies: [{status: 400, message: 'output_config.format: citations'}, paused(1), answer]});
+  await tool.engine.planDay(CTX);
+  assert.equal(JSON.stringify(tool.bodies[2].tools), JSON.stringify(tool.bodies[1].tools));
+});
+
+test('no continuation when the searches are used up, or hardly any output is left; what was used is charged', async () => {
+  for(const [reply, error] of [[paused(2), /searches/], [paused(3), /searches/], [paused(1, 9900), /output/]]) {
+    const {engine, bodies, spend} = dayEngine({replies: [reply, answer]});
+    // eslint-disable-next-line no-await-in-loop
+    const res = await engine.planDay(CTX);
+    assert.match(res.error, error);
+    assert.deepEqual([res.output, res.skipped, bodies.length], [null, undefined, 1]);
+    const {totalUsd, calls, pending} = spend.read();
+    assert.ok(totalUsd >= 0.092 && Math.abs(totalUsd - res.meta.costUsd) < 1e-4, String(totalUsd));
+    assert.deepEqual([calls, pending], [1, undefined]);
+  }
+  // Searches that usage does not report are counted by their blocks.
+  const search = {type: 'server_tool_use', id: 's2', name: 'web_search', input: {query: 'r'}};
+  const quiet = {...paused(0), content: [...paused(0).content, search]};
+  const {engine, bodies} = dayEngine({replies: [quiet, answer]});
+  assert.match((await engine.planDay(CTX)).error, /searches/);
+  assert.equal(bodies.length, 1);
+});
+
+test('the reservation covers both requests at 2 searches each, and is made once', async () => {
+  const pending = [];
+  const made = dayEngine({
+    replies: [paused(1), answer],
+    onRequest: () => pending.push(Object.values(made.spend.read().pending)),
+  });
+  await made.engine.planDay(CTX);
+  assert.equal(pending.length, 2);
+  assert.deepEqual(pending[0], pending[1]);
+  const floor = worstCaseCost(MODEL, 0, 10000, {searches: 2, searchTokens: 8000})
+    + worstCaseCost(MODEL, 16000 + 10000, 0, {searches: 2, searchTokens: 8000});
+  assert.ok(pending[0].length === 1 && pending[0][0] > floor, `${pending[0]} > ${floor}`);
+  // A continuation within it is not stopped by the cap that the reservation itself has used up.
+  const tight = dayEngine({replies: [paused(1), answer], cap: pending[0][0] + 0.001});
+  assert.deepEqual((await tight.engine.planDay(CTX)).output, DAY_OUTPUT);
+});
+
+test('a continuation that fails is charged at its worst case on top of the first request; one that is refused is not', async () => {
+  const first = 0.102;
+  const broke = dayEngine({replies: [paused(1), {content: [], broken: [apiError]}]});
+  const res = await broke.engine.planDay(CTX);
+  const {totalUsd} = broke.spend.read();
+  assert.ok(totalUsd > first + 0.2 && Math.abs(totalUsd - res.meta.costUsd) < 1e-4, String(totalUsd));
+  const refused = dayEngine({replies: [paused(1), {status: 400, message: 'x'}]});
+  assert.match((await refused.engine.planDay(CTX)).error, /bad_request/);
+  assert.ok(Math.abs(refused.spend.read().totalUsd - first) < 1e-9, String(refused.spend.read().totalUsd));
+  assert.equal(refused.spend.read().calls, 1);
 });
 
 test('swing\'s continuations and charges are what they were', async () => {
@@ -510,7 +571,7 @@ test('the reservation of a day call: 2.5 characters a token, the context twice, 
   const small = worst;
   engine.budgetFor('day', {text: 'x'.repeat(25000)});
   const tokens = 2 * ((25000 + '"text":""'.length) / 2.5);
-  assert.ok(Math.abs((worst - small) - ((tokens * 5) / 1e6)) < 2e-5, `${worst - small}`);
+  assert.ok(Math.abs((worst - small) - ((2 * tokens * 5) / 1e6)) < 4e-5, `${worst - small}: in both requests`);
   assert.ok(small > worstCaseCost(MODEL, 0, 10000, {searches: 2, searchTokens: 8000}));
 });
 

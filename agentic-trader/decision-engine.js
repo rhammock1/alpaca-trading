@@ -198,7 +198,8 @@ rejects what breaks them.
 
 What you produce: a short market_view and actions, at most one per symbol. Leave research_next and
 notes_for_next_review empty.
-- buy: opens a position. target_usd is its size; entry.limit_price_max the most code pays; exit_plan a stop_price below
+- buy: opens a position in one of the candidates of the context that are not held: only those, anything else is
+  rejected. target_usd is its size; entry.limit_price_max the most code pays; exit_plan a stop_price below
   that price (at most 8% below) and a target_price above it; horizon same_day or two_day. Entries end when the next
   session starts, or after 90 minutes. Code does not chase a price above limit_price_max. Size is scaled by confidence
   (0 to 1): under the minimum in the limits nothing is bought. At most 10 buys per session.
@@ -438,8 +439,8 @@ class DecisionEngine {
    * @description Request settings for one call type.
    * @param {'review'|'checkIn'|'day'} kind
    * @returns {Object} {effort, maxTokens, searches, fetches, prompt, schema, estimate, continuations (most after a
-   *   pause_turn), isReserved (worst case charged before each request, which is sent once, and what is left of the
-   *   searches and the output shared by its continuations)}
+   *   pause_turn), isReserved (the worst case of the whole call is charged before it, each request is sent once,
+   *   and the output is shared by its requests)}
    */
   settings(kind) {
     const swing = {
@@ -596,7 +597,7 @@ class DecisionEngine {
   }
 
   /**
-   * @description Whether a call's first request fits under the cap. Nothing is sent.
+   * @description Whether a call's first request (both of a reserved one) fits under the cap. Nothing is sent.
    * @param {'review'|'checkIn'|'day'} kind
    * @param {Object} context
    * @returns {{allowed: boolean, error?: string}} what budgetCheck says
@@ -605,7 +606,7 @@ class DecisionEngine {
     const s = this.settings(kind);
     const userMessage = buildPlanUserMessage(kind, context);
     const estInput = DecisionEngine.inputEstimate(s, this.buildParams(s, userMessage, this.outputPath), userMessage);
-    return this.budgetCheck(kind, this.worstOf(s, estInput), estInput);
+    return this.budgetCheck(kind, this.worstOfCall(s, estInput), estInput);
   }
 
   /**
@@ -641,67 +642,73 @@ class DecisionEngine {
   }
 
   /**
-   * @description Sends one request. A reserved one is charged at its worst case first, and that is replaced by its cost:
-   *   it stays when the request fails, unless the API refused it (an HTTP status, before any stream began), and when its
-   *   answer does not say what it used.
-   * @param {Object} s - settings(), or what is left of them
-   * @param {Object} params - the request
-   * @param {number} worst - its worst-case cost
-   * @param {AbortSignal} [signal]
-   * @returns {Promise<{response?: Object, err?: Error, costUsd: number}>} costUsd: what was charged (0 for an error
-   *   of a call that is not reserved)
+   * @description Worst-case cost of a call: of a reserved one, of both its requests, each with all its searches; the
+   *   output is shared, and the second one reads what the first one wrote and found.
+   * @param {Object} s - settings()
+   * @param {number} estInput - estimated input tokens
+   * @returns {number} USD
    */
-  async send(s, params, worst, signal) {
-    const models = response => [this.cfg.model, response.model];
-    let response;
+  worstOfCall(s, estInput) {
+    const first = this.worstOf(s, estInput);
     if(!s.isReserved) {
-      try {
-        response = await this.client.beta.messages.stream(params, {signal}).finalMessage();
-      } catch(err) {
-        return {err, costUsd: 0};
-      }
-      return {response, costUsd: this.spend.record(response.usage || {}, models(response))};
+      return first;
     }
-    const held = this.spend.reserve(worst);
-    if(!held) {
-      return {err: new Error('the usage file is unreadable: nothing sent'), costUsd: 0};
-    }
-    let hasBegun = false;
-    try {
-      const stream = this.client.beta.messages.stream(params, {signal, maxRetries: 0});
-      stream.on('connect', () => {
-        hasBegun = true;
-      });
-      response = await stream.finalMessage();
-    } catch(err) {
-      const isRefused = !hasBegun && err instanceof Anthropic.APIError && Number.isInteger(err.status);
-      if(isRefused) {
-        this.spend.release(held);
-      } else {
-        this.spend.settle(held, worst, {});
-      }
-      return {err, costUsd: isRefused ? 0 : worst};
-    }
-    const usage = response.usage || {};
-    // After a fallback the usage is that of the last model alone.
-    const isKnown = Number.isFinite(usage.input_tokens) && usage.output_tokens > 0 && !didFallBack(usage);
-    const costUsd = isKnown ? costOf(usage, models(response)) : Math.max(worst, costOf(usage, models(response)));
-    this.spend.settle(held, costUsd, usage);
-    return {response, costUsd};
+    const added = s.maxTokens + (s.searches * s.estimate.searchTokens);
+    return first + (s.continuations * this.worstOf({...s, maxTokens: 0}, estInput + added));
   }
 
   /**
-   * @description What is left of a reserved call's searches and output after a response.
-   * @param {Object} s - settings(), or what was left before
-   * @param {Object} response
-   * @returns {Object} settings
+   * @description Sends one request.
+   * @param {Object} s - settings(): a reserved one is sent once, without retries
+   * @param {Object} params - the request
+   * @param {AbortSignal} [signal]
+   * @returns {Promise<{response?: Object, err?: Error, isRefused?: boolean}>} isRefused: the API refused it, with an
+   *   HTTP status, before any stream began
    */
-  static leftOf(s, response) {
+  async send(s, params, signal) {
+    let hasBegun = false;
+    try {
+      const stream = this.client.beta.messages.stream(params, {signal, ...s.isReserved ? {maxRetries: 0} : {}});
+      stream.on('connect', () => {
+        hasBegun = true;
+      });
+      return {response: await stream.finalMessage()};
+    } catch(err) {
+      return {err, isRefused: !hasBegun && err instanceof Anthropic.APIError && Number.isInteger(err.status)};
+    }
+  }
+
+  /**
+   * @description What a response to a reserved call cost: its worst case when it does not say. After a fallback the
+   *   usage is that of the last model alone.
+   * @param {Object} response
+   * @param {number} worst - its worst-case cost
+   * @returns {number} USD
+   */
+  costOfReserved(response, worst) {
     const usage = response.usage || {};
-    const isSearch = b => b && b.type === 'server_tool_use' && b.name === 'web_search';
-    const reported = (usage.server_tool_use || {}).web_search_requests || 0;
-    const used = Math.max(reported, (response.content || []).filter(isSearch).length);
-    return {...s, searches: Math.max(s.searches - used, 0), maxTokens: s.maxTokens - (usage.output_tokens || 0)};
+    const cost = costOf(usage, [this.cfg.model, response.model]);
+    const isKnown = Number.isFinite(usage.input_tokens) && usage.output_tokens > 0 && !didFallBack(usage);
+    return isKnown ? cost : Math.max(worst, cost);
+  }
+
+  /**
+   * @description Why a reserved call is not continued after a pause, if it is not.
+   * @param {Object} s - settings()
+   * @param {Object} meta - the call's, with all its usage
+   * @param {Object[]} content - what the assistant has written
+   * @returns {string|null} reason
+   */
+  static noContinuation(s, meta, content) {
+    if(!s.isReserved) {
+      return null;
+    }
+    const blocks = content.filter(b => b && b.type === 'server_tool_use' && b.name === 'web_search').length;
+    if(Math.max(meta.webSearchRequests, blocks) >= s.searches) {
+      return 'paused (pause_turn) with its searches used up';
+    }
+    const isWrittenOut = s.maxTokens - meta.usage.output_tokens < MIN_OUTPUT_TOKENS;
+    return isWrittenOut ? 'the output budget was used up before the plan' : null;
   }
 
   /**
@@ -730,36 +737,60 @@ class DecisionEngine {
       outputPath,
       requests: 0,
     };
-    const finish = extra => ({output: null, retrievedUrls: [...new Set(urls)], ...extra, meta});
+    let held = null;
+    let isBilled = false;
+    let billedUsd = 0;
+    const charge = (usd) => {
+      billedUsd += usd;
+      meta.costUsd = Number(billedUsd.toFixed(5));
+    };
+    // Replaces a reservation by what the call has cost; a process that dies before leaves it charged.
+    const finish = (extra) => {
+      if(held && isBilled) {
+        this.spend.settle(held, billedUsd, meta.usage);
+      } else if(held) {
+        this.spend.release(held);
+      }
+      return {output: null, retrievedUrls: [...new Set(urls)], ...extra, meta};
+    };
     let assistantContent = [];
 
     const expired = () => !!signal && signal.aborted;
-    let left = s;
     for(let attempt = 0; attempt <= s.continuations; attempt++) {
       if(expired()) {
         return finish({error: 'planning deadline reached'});
       }
-      if(left.maxTokens < MIN_OUTPUT_TOKENS && attempt > 0) {
-        return finish({error: 'the output budget was used up before the plan'});
-      }
       const said = JSON.stringify(assistantContent).length;
       const estThisRequest = estInput + DecisionEngine.tokensOf(s, said);
-      const worst = this.worstOf(left, estThisRequest);
-      const budget = this.budgetCheck(kind, worst, estThisRequest);
+      const maxTokens = s.isReserved ? s.maxTokens - meta.usage.output_tokens : s.maxTokens;
+      const worst = this.worstOf({...s, maxTokens}, estThisRequest);
+      // A reserved call's continuation is in its reservation.
+      const toCheck = attempt === 0 ? this.worstOfCall(s, estInput) : worst;
+      const budget = held ? {allowed: true} : this.budgetCheck(kind, toCheck, estThisRequest);
       if(!budget.allowed) {
         return finish({skipped: true, error: budget.error});
+      }
+      if(s.isReserved && !held) {
+        held = this.spend.reserve(toCheck);
+        if(!held) {
+          return finish({error: 'the usage file is unreadable: nothing sent'});
+        }
       }
       const messages = [{role: 'user', content: userMessage}];
       if(assistantContent.length) {
         messages.push({role: 'assistant', content: assistantContent});
       }
 
-      const request = left === s ? params : this.buildParams(left, userMessage, outputPath);
+      // The tools stay as they were: thinking is tied to them.
       // eslint-disable-next-line no-await-in-loop
-      const {response, err, costUsd: cost} = await this.send(left, {...request, messages}, worst, signal);
+      const {response, err, isRefused} = await this.send(s, {...params, max_tokens: maxTokens, messages}, signal);
       if(err) {
-        const charged = !s.isReserved && expired() ? this.spend.recordWorstCase(worst) : cost;
-        meta.costUsd = Number((meta.costUsd + charged).toFixed(5));
+        if(s.isReserved && !isRefused) {
+          isBilled = true;
+          charge(worst);
+        } else if(!s.isReserved && expired()) {
+          charge(this.spend.recordWorstCase(worst));
+        }
         if(expired()) {
           return finish({error: 'planning deadline reached'});
         }
@@ -773,7 +804,8 @@ class DecisionEngine {
       meta.model = response.model;
       meta.stopReason = response.stop_reason;
       meta.usage = addUsage(meta.usage, usage);
-      meta.costUsd = Number((meta.costUsd + cost).toFixed(5));
+      isBilled = true;
+      charge(s.isReserved ? this.costOfReserved(response, worst) : this.spend.record(usage, [model, response.model]));
       meta.webSearchRequests = meta.usage.server_tool_use.web_search_requests;
       meta.webFetchRequests = meta.usage.server_tool_use.web_fetch_requests;
       meta.fallbackRan = meta.fallbackRan || didFallBack(usage);
@@ -783,7 +815,10 @@ class DecisionEngine {
         return finish(this.readOutput(response, outputPath));
       }
       assistantContent = [...assistantContent, ...response.content];
-      left = s.isReserved ? DecisionEngine.leftOf(left, response) : s;
+      const why = DecisionEngine.noContinuation(s, meta, assistantContent);
+      if(why) {
+        return finish({error: why});
+      }
     }
     return finish({error: `server tools still paused (pause_turn) after ${s.continuations} continuations`});
   }
