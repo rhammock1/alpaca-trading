@@ -4,7 +4,7 @@
  */
 const fs = require('fs');
 const path = require('path');
-const {runMonitor} = require('../../src/monitor');
+const {runMonitor} = require('../swing-fixture');
 const {position, LiveBroker, hold, writePlan, writeLedger, setup} = require('../account-run-helpers');
 
 const [how, dirsJson] = process.argv.slice(2);

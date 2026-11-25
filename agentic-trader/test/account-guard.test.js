@@ -10,6 +10,7 @@ const {FixtureBroker} = require('../src/fixture-broker');
 const {Journal, readJournal} = require('../src/journal');
 const {etDate} = require('../src/time');
 const {makeLimits} = require('./helpers');
+const {sessionFor} = require('./swing-fixture');
 
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'guard-'));
 
@@ -106,7 +107,7 @@ test('a flagged paper account still trades, and the warning is journaled once a 
   const snap = async (acct) => {
     const broker = new FixtureBroker({account: acct});
     const opts = {symbols: [], accountGuard: {reasons: []}, journal, stateDir, logDir, killSwitchPath: path.join(stateDir, 'KS')};
-    return buildSnapshot(broker, limits, opts);
+    return buildSnapshot(await sessionFor(broker, {stateDir, logDir}), limits, opts);
   };
   const first = await snap({pattern_day_trader: true, daytrade_count: 3});
   assert.equal(first.accountGuard.ok, true, JSON.stringify(first.accountGuard));
@@ -144,14 +145,15 @@ test('takenAt is set before the first account read, so slow reads make the snaps
       return inner(...a);
     };
   };
-  ['getClock', 'getAccount', 'getPositions', 'getOpenOrders', 'getOrdersSince', 'getFillActivitiesSince'].forEach(slow);
+  ['getClock', 'getAccount', 'getPositions'].forEach(slow); // orders and fills are also read before, by the sync
   global.Date = SlowDate;
   let snapshot;
   let result;
   try {
     const journal = {write: () => {}};
     const dirs = {stateDir: tmp(), logDir: tmp()};
-    snapshot = await buildSnapshot(broker, limits, {symbols: [], accountGuard: {reasons: []}, journal, ...dirs, killSwitchPath: path.join(dirs.stateDir, 'KS')});
+    const opts = {symbols: [], accountGuard: {reasons: []}, journal, ...dirs, killSwitchPath: path.join(dirs.stateDir, 'KS')};
+    snapshot = await buildSnapshot(await sessionFor(broker, dirs), limits, opts);
     result = evaluate({intents: []}, snapshot, limits, {now: new Date()});
   } finally {
     global.Date = real;

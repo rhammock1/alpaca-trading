@@ -10,7 +10,7 @@ const {createAlertQueue} = require('../src/alert-queue');
 const {addPending, donePending, failPending, readPending, PENDING_FILE, MAX_FAILURES} = require('../src/pending-alerts');
 const {notifyOnce} = require('../src/notify');
 const {reconcileFillsAndLedger, updateHighWaterMark} = require('../src/ledger');
-const {runMonitor} = require('../src/monitor');
+const {migrate, runMonitor, sessionFor} = require('./swing-fixture');
 const {registerSecret} = require('../src/journal');
 const {makeLimits} = require('./helpers');
 const h = require('./account-run-helpers');
@@ -205,7 +205,9 @@ test('a realized loss is pending before the ledger says it was applied', async (
   };
   try {
     const common = {journal: journalStub(), stateDir, notify: q.notify, limits: makeLimits()};
-    await reconcileFillsAndLedger({broker: s.deps.broker, ...common});
+    migrate(s.dirs, s.deps.broker);
+    const {view} = await sessionFor(s.deps.broker, s.dirs);
+    await reconcileFillsAndLedger({broker: view, ...common});
   } finally {
     fs.renameSync = inner;
   }
@@ -227,6 +229,7 @@ test('a drawdown halt and a daily loss halt are pending before their halt files 
   assert.match(readPending(stateDir)[0].id, /^drawdown_halt/);
 
   const s = setup({broker: new LiveBroker({account: {equity: '9000', last_equity: '10000'}})});
+  writeLedger(s.dirs, {});
   writePlan(s.dirs, []);
   const inner = fs.writeFileSync;
   let atHalt = null;

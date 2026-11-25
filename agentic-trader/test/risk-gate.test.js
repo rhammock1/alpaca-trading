@@ -8,6 +8,7 @@ const {evaluate, isGateApproved, maxPositionUsdFor} = require('../src/risk-gate'
 const {buildSnapshot} = require('../src/cycle');
 const {FixtureBroker} = require('../src/fixture-broker');
 const {NOW, makeLimits, makeSnapshot} = require('./helpers');
+const {sessionFor} = require('./swing-fixture');
 
 const limits = makeLimits();
 
@@ -780,12 +781,16 @@ test('buildSnapshot + gate: ANT is bought with 3+ bars, a non-listed new symbol 
     broker.getAsset = async s => ({symbol: s, name: `${s} Corp`, class: 'us_equity', status: 'active', tradable: true, exchange: 'NASDAQ', fractionable: true});
     broker.getDailyBars = async syms => Object.fromEntries(syms.map(s => [s, bars(n)]));
     // eslint-disable-next-line no-await-in-loop
-    const built = await buildSnapshot(broker, limits, {
+    const dirs = {
+      stateDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gate-')),
+      logDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gate-')),
+    };
+    // eslint-disable-next-line no-await-in-loop
+    const built = await buildSnapshot(await sessionFor(broker, dirs), limits, {
       symbols: ['ANT', 'NEWCO'],
       accountGuard: {reasons: []},
       journal: {write: () => {}},
-      stateDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gate-')),
-      logDir: fs.mkdtempSync(path.join(os.tmpdir(), 'gate-')),
+      ...dirs,
       persistHalt: false,
       killSwitchPath: path.join(os.tmpdir(), 'no-such-kill-switch'),
     });

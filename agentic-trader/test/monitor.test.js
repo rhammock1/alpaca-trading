@@ -4,7 +4,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {spawnSync} = require('child_process');
-const {runMonitor} = require('../src/monitor');
+const {runMonitor, sessionFor} = require('./swing-fixture');
 const {detectTriggers} = require('../src/triggers');
 const {FixtureBroker} = require('../src/fixture-broker');
 const {isGateApproved} = require('../src/risk-gate');
@@ -564,15 +564,16 @@ test('buildSnapshot attaches the sleeve; unreadable ledger state makes it unknow
   const broker = new TestBroker({positions: [position('MSFT', 3, 400, 420)], prices: {MSFT: 420}});
   const journal = {write: () => {}};
   const opts = {symbols: [], accountGuard: {reasons: []}, journal, stateDir, logDir, persistHalt: false};
-  let snap = await buildSnapshot(broker, limits, opts);
+  const session = () => sessionFor(broker, {stateDir, logDir});
+  let snap = await buildSnapshot(await session(), limits, opts);
   assert.equal(snap.sleeve.known, false);
   assert.match(snap.sleeve.reasons.join(' '), /sleeve not started/);
   writeLedger(stateDir, {MSFT: {qty: 3, avgCost: 400}}, {realizedPnlUsd: 25});
-  snap = await buildSnapshot(broker, limits, opts);
+  snap = await buildSnapshot(await session(), limits, opts);
   assert.deepEqual(snap.sleeve, {known: true, reasons: [], cashUsd: -175, equityUsd: 1085});
   assert.equal(snap.drawdownHaltActive, false);
   fs.writeFileSync(path.join(stateDir, 'cost-basis.json'), '{not json');
-  snap = await buildSnapshot(broker, limits, opts);
+  snap = await buildSnapshot(await session(), limits, opts);
   assert.deepEqual(snap.sleeve, {known: false, reasons: ['sleeve state unreadable'], cashUsd: null, equityUsd: null});
 });
 
@@ -779,7 +780,8 @@ test('a check-in hold with a null exit_plan inherits the stop, so no alert fires
 test('a stop blocked by a resting sell alerts once per day per symbol', async () => {
   const mk = () => {
     const b = new TestBroker({positions: [position('MSFT', 3, 400, 390)], prices: {MSFT: 390}});
-    b.getOpenOrders = async () => [{id: 'r1', symbol: 'MSFT', side: 'sell', qty: '3', filled_qty: '0', limit_price: '480', status: 'new'}];
+    const own = {id: 'r1', client_order_id: 'swg-x-target-0'};
+    b.getOpenOrders = async () => [{...own, symbol: 'MSFT', side: 'sell', qty: '3', filled_qty: '0', limit_price: '480', status: 'new'}];
     return b;
   };
   const {dirs, deps, notes} = setup({broker: mk()});

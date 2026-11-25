@@ -10,8 +10,9 @@
  *   what is sellable.
  *
  * sync({persist}) reads the new fills. Every read that depends on them throws until it has completed in this instance, and
- * again after it fails. Only sync({persist: true}) writes: the ledger and state/order-agent.json. Reads never write, and
- * persist false writes nothing. The journal belongs to the caller and is written either way.
+ * again after it fails. Only sync({persist: true}) writes (the ledger and state/order-agent.json), and submitOrder, which
+ * records the order's plan entry in state/order-plan.json before it is sent. Reads never write, and persist false writes
+ * nothing. The journal belongs to the caller and is written either way.
  *
  * Attribution: an order's agent comes from its client_order_id, from the order lists (which sync reads first), else from
  * getOrder, at most 20 lookups per sync and none after 3 failures in a row. Only a definitive answer is remembered
@@ -35,8 +36,10 @@ const fs = require('fs');
 const path = require('path');
 const {agentOfClientOrderId, assertKnownAgent, getAgent} = require('./agents');
 const {BrokerError, NotSentError} = require('./broker');
+const {isGateApproved} = require('./risk-gate');
 const {redactClip} = require('./journal');
-const {loadSleeve, writeFileAtomic} = require('./ledger');
+const {loadSleeve, QTY_EPSILON, writeFileAtomic} = require('./ledger');
+const {recordOrderPlan, readOrderPlans} = require('./order-plan');
 const {etMidnight} = require('./time');
 const {
   LEDGER_FILE, appendLines, createLedger, fingerprint, formatQty, isSymbol, loadLedger, orderedLines, parsePrice,
@@ -462,10 +465,13 @@ async function lookUpOrders({fills, attribution, agentId, isSettled = () => true
  * @param {Object} f Parsed activity.
  * @param {string} agentId Agent id.
  * @param {Object} attribution From createAttribution.
- * @returns {Object} ledger line. planEntryId is null: neither the fill nor the order carries it.
+ * @param {Map<string, Object>} [plans] Order-plan records (order-plan.js): neither the fill nor the order carries its plan
+ *   entry. planEntryId is null without one.
+ * @returns {Object} ledger line
  */
-function lineOf(f, agentId, attribution) {
+function lineOf(f, agentId, attribution, plans = new Map()) {
   const clientOrderId = attribution.clientOrderIds.get(f.orderId) || null;
+  const record = plans.get(clientOrderId);
   return {
     v: 1,
     type: 'fill',
@@ -478,8 +484,8 @@ function lineOf(f, agentId, attribution) {
     qty: f.raw.qty,
     price: f.price,
     time: f.time,
-    planEntryId: null,
-    kind: kindOf(clientOrderId),
+    planEntryId: record ? record.planEntryId : null,
+    kind: record ? record.kind : kindOf(clientOrderId),
   };
 }
 
@@ -489,6 +495,38 @@ function lineOf(f, agentId, attribution) {
  * @returns {Date} instant
  */
 const sleeveFloor = startDate => etMidnight(new Date(`${startDate}T12:00:00.000Z`));
+
+/**
+ * @description The instant a sync reads back to at most: the sleeve's start; today when it has not started. Without a
+ *   readable cost-basis.json, the day of the ledger's first line. Throws when there is no ledger but there may be positions.
+ * @param {Object} p
+ * @param {string} p.stateDir State directory.
+ * @param {boolean} p.hasLedger Whether ledger.jsonl exists.
+ * @param {Object[]} p.lines Its lines.
+ * @param {Date} p.now Clock reading.
+ * @returns {Date} instant
+ */
+function syncFloor({stateDir, hasLedger, lines, now}) {
+  let loaded = null;
+  let error = null;
+  try {
+    loaded = loadSleeve(stateDir);
+  } catch(err) {
+    error = err;
+  }
+  if(!hasLedger && error) {
+    throw new Error(`${LEDGER_FILE} is missing and ${clip(error.message)}`);
+  }
+  if(!hasLedger && loaded && Object.keys(loaded.book).length) {
+    throw new Error(`${LEDGER_FILE} is missing although cost-basis.json has positions: `
+      + 'run the ledger migration (migrateSwing in src/agent-view.js) first');
+  }
+  if(loaded && loaded.sleeve) {
+    return sleeveFloor(loaded.sleeve.startDate);
+  }
+  const first = error ? orderedLines(lines)[0] : null;
+  return etMidnight(first ? new Date(Number(parseTime(first.time) / NS_PER_MS)) : now);
+}
 
 /**
  * @description True unless a parsed activity is from before an instant (an unreadable time never is).
@@ -621,6 +659,21 @@ function alpacaPositionsBySymbol(rows, journal) {
 }
 
 /**
+ * @description A position's cost and unrealized P&L, in Alpaca's string formats.
+ * @param {bigint} units Own units.
+ * @param {number} avg Average cost.
+ * @param {string|null} value Market value, null without a price.
+ * @returns {{cost_basis: (string|null), unrealized_pl: (string|null), unrealized_plpc: (string|null)}} unrealized figures
+ *   are null without a price
+ */
+function unrealizedFields(units, avg, value) {
+  const text = n => (Number.isFinite(n) ? decimalText(Number(n.toFixed(10))) : null);
+  const cost = Number(formatQty(units)) * avg;
+  const gain = value === null ? NaN : Number(value) - cost;
+  return {cost_basis: text(cost), unrealized_pl: text(gain), unrealized_plpc: text(gain / cost)};
+}
+
+/**
  * @description True for an error that says Alpaca refused a request: any 4xx but 408 (timeout) and 429 (too many).
  * @param {*} err Error.
  * @returns {boolean} whether the request certainly did nothing
@@ -638,7 +691,8 @@ const isRejection = err => err instanceof BrokerError
  * @param {Function} [p.now] Clock, returns a Date.
  * @returns {Object} Frozen view. The broker's get* methods, with getPositions, getOpenOrders, getOrdersSince and
  *   getFillActivitiesSince narrowed to this agent; mode, patchAccountConfigurations, submitOrder and cancelOrder pass
- *   through; plus sync, book, lots, lagging, unattributed, heldBackFills, inconsistentSymbols and dropHeldBack.
+ *   through; plus sync, book, lots, ledgerFills, ledgerSummary, lagging, unattributed, heldBackFills, inconsistentSymbols
+ *   and dropHeldBack.
  */
 function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = () => new Date()}) {
   assertKnownAgent(agent);
@@ -827,7 +881,9 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
    * @description Reads orders and new fills, attributes the fills, and (persist true) appends this agent's to its ledger.
    *   Looks back to min(now - 5 days, last successful sync - 1 day), never before the sleeve start; all the way to it when
    *   there is no known last sync, or the ledger is missing or has lost or changed lines since. Held-back fills are
-   *   tried again however old they are. Throws on a malformed ledger or a failed read of orders or fills.
+   *   tried again however old they are. Throws on a malformed ledger or a failed read of orders or fills, and when there is
+   *   no ledger although cost-basis.json has positions (or cannot be read): that state was never migrated, or lost its
+   *   ledger, and an empty one must not take its place. With a ledger, an unreadable cost-basis.json does not stop a sync.
    * @param {Object} opts
    * @param {boolean} opts.persist Required. False (dry runs) keeps everything in memory and writes nothing.
    * @returns {Promise<{newFills: number, heldBack: number}>} counts
@@ -843,8 +899,8 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     if(lines.some(l => l.agent !== agent.id)) {
       throw new Error(`the ledger in the ${agent.id} agent's state belongs to another agent`);
     }
-    const loaded = loadSleeve(stateDir);
-    const floor = loaded && loaded.sleeve ? sleeveFloor(loaded.sleeve.startDate) : etMidnight(new Date(startedMs));
+    const floor = syncFloor({stateDir, hasLedger, lines, now: new Date(startedMs)});
+    const plans = readOrderPlans(stateDir, journal);
     const cache = readCache(stateDir, journal);
     cache.answers.forEach((owner, id) => attribution.answers.has(id) || attribution.answers.set(id, owner));
     cache.laggingOrders.filter(o => !orders.has(o.id) && attribution.learn(o) !== null).forEach(trackOrder);
@@ -985,7 +1041,7 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
       }
       applied.set(f.orderId, {...sum, fills: sum.fills + f.units});
       return true;
-    }).map(f => lineOf(f, agent.id, attribution));
+    }).map(f => lineOf(f, agent.id, attribution, plans));
     covered.forEach(f => journal.write('fill_covered_by_adjustment', {
       fillId: clip(f.fillId),
       orderId: clip(f.orderId),
@@ -1048,6 +1104,7 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     const conflictSymbols = lines.filter(l => conflictIds.has(l.fillId)).map(l => l.symbol);
     synced = {
       ...summary,
+      lines: orderedLines(all),
       isPersisted: persist,
       floor,
       applied,
@@ -1121,14 +1178,25 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
   };
 
   /**
+   * @description Units of a symbol that this agent's sells have filled and the ledger does not have yet.
+   * @param {string} symbol Symbol.
+   * @param {Object} state Last sync's result.
+   * @returns {bigint} units (unknown ones count as none)
+   */
+  const laggingSold = (symbol, state) => currentOrders(state.floor)
+    .filter(([, o]) => o.side === 'sell' && o.symbol === symbol)
+    .reduce((sum, [id, o]) => sum + (lateUnits(id, o, state.applied) || 0n), 0n);
+
+  /**
    * @description This agent's positions, from its ledger. qty is the exact sum of its open FIFO lots. avg_entry_price is
    *   the moving average of ledger.js applyFill over the same lines, so it agrees with cost-basis.json; FIFO figures are
    *   in lots(). current_price is Alpaca's for the symbol, and market_value is qty at that price; both are null when
-   *   Alpaca has no position or no usable price (journaled as position_price_missing), never invented. qty_available is
+   *   Alpaca has no position or no usable price (journaled as position_price_missing), never invented; unrealized_pl and
+   *   unrealized_plpc follow from them, and cost_basis is qty at avg_entry_price. qty_available is
    *   own qty less own sells not yet in the ledger (reservedUnits), at most Alpaca's qty_available, and 0 while that
    *   cannot be known or the symbol is inconsistent.
    * @returns {Promise<Object[]>} positions, sorted by symbol: {symbol, qty, avg_entry_price, current_price, market_value,
-   *   qty_available, side, asset_class}
+   *   cost_basis, unrealized_pl, unrealized_plpc, qty_available, side, asset_class}
    */
   async function getPositions() {
     const state = requireSync();
@@ -1137,7 +1205,10 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     const alpaca = alpacaPositionsBySymbol(positions, journal);
     return [...state.units.keys()].sort().map((symbol) => {
       const qty = state.units.get(symbol);
-      const theirs = alpaca.get(symbol) || {};
+      // All of it has been sold, though the ledger does not have the fills yet: a row of Alpaca's is the other agent's.
+      const isSoldOut = laggingSold(symbol, state) >= qty;
+      const isAtAlpaca = alpaca.has(symbol) && !isSoldOut;
+      const theirs = isAtAlpaca ? alpaca.get(symbol) : {};
       let price = null;
       try {
         price = parsePrice(theirs.current_price) > 0n ? theirs.current_price : null;
@@ -1145,17 +1216,20 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
         // stays null
       }
       if(price === null) {
-        journal.write('position_price_missing', {symbol, atAlpaca: alpaca.has(symbol)});
+        journal.write('position_price_missing', {symbol, atAlpaca: isAtAlpaca});
       }
       const reserved = state.inconsistent.includes(symbol) ? null : reservedUnits(symbol, state);
       const own = reserved === null || reserved > qty ? 0n : qty - reserved;
       const available = unitsOrNull(theirs.qty_available) || 0n;
+      const avg = state.avgCost.get(symbol);
+      const value = price === null ? null : valueOf(qty, price);
       return {
         symbol,
         qty: formatQty(qty),
-        avg_entry_price: decimalText(state.avgCost.get(symbol)),
+        avg_entry_price: decimalText(avg),
         current_price: price,
-        market_value: price === null ? null : valueOf(qty, price),
+        market_value: value,
+        ...unrealizedFields(qty, avg, value),
         qty_available: formatQty(own < available ? own : available),
         side: 'long',
         asset_class: isText(theirs.asset_class) ? theirs.asset_class : 'us_equity',
@@ -1225,13 +1299,24 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     },
 
     /**
-     * @description Passes through, and reserves the shares of a sell at once. When the answer is an error that may have
-     *   reached Alpaca, or is not this order, the whole approved quantity stays reserved until the order is seen.
+     * @description Records which plan entry the order is for, then passes it through, and reserves the shares of a sell at
+     *   once. When the answer is an error that may have reached Alpaca, or is not this order, the whole approved quantity
+     *   stays reserved until the order is seen. A record that cannot be written stops a buy (NotSentError), never a sell.
      * @param {Object} approved Gate-approved order.
      * @returns {Promise<Object>} Alpaca order
      */
     async submitOrder(...args) {
       const [approved] = args;
+      if(isGateApproved(approved)) {
+        try {
+          recordOrderPlan(stateDir, approved, {now: now(), journal});
+        } catch(err) {
+          journal.write('order_plan_write_failed', {clientOrderId: approved.clientOrderId, error: clip(err.message)});
+          if(approved.side !== 'sell') {
+            throw new NotSentError('refusing to submit: the order could not be recorded (order-plan.json)');
+          }
+        }
+      }
       let o;
       try {
         o = await broker.submitOrder(...args);
@@ -1272,6 +1357,35 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     book() {
       const {units, avgCost} = requireSync();
       return Object.fromEntries([...units].map(([s, u]) => [s, {qty: formatQty(u), avgCost: avgCost.get(s)}]));
+    },
+
+    /**
+     * @description Every line of this agent's ledger (with a sync's own new ones, persisted or not), in (time, id) order,
+     *   in the shape of Alpaca's FILL activities. For ledger.js reconcileFillsAndLedger.
+     * @returns {Object[]} {id, type ('fill' or 'adjustment'), order_id (null for an adjustment that names none), symbol,
+     *   side, qty, price, transaction_time, kind}
+     */
+    ledgerFills() {
+      return requireSync().lines.map(l => ({
+        id: l.type === 'adjustment' ? l.id : l.fillId,
+        type: l.type,
+        order_id: l.orderId || null,
+        symbol: l.symbol,
+        side: l.side,
+        qty: l.qty,
+        price: l.price,
+        transaction_time: l.time,
+        kind: l.type === 'adjustment' ? 'adjustment' : l.kind,
+      }));
+    },
+
+    /**
+     * @description What the ledger adds up to, for costBasisDiffs.
+     * @returns {{units: Map<string, bigint>, avgCost: Map<string, number>, realizedPnlUsd: number}} summary
+     */
+    ledgerSummary() {
+      const {units, avgCost, realizedPnlUsd} = requireSync();
+      return {units, avgCost, realizedPnlUsd};
     },
 
     /**
@@ -1438,6 +1552,36 @@ function migrationDiffs({book, sleeve, summary}) {
 }
 
 /**
+ * @description Differences between cost-basis.json and a synced view's ledger, after a reconcile. Quantities within 1e-6
+ *   agree (applyFill drops such a remainder), average costs within 1e-6, realized P&L to the cent unless the sleeve does
+ *   not know its own.
+ * @param {string} stateDir State directory.
+ * @param {{units: Map<string, bigint>, avgCost: Map<string, number>, realizedPnlUsd: number}} summary view.ledgerSummary().
+ * @returns {string[]} differences. Throws when cost-basis.json cannot be read.
+ */
+function costBasisDiffs(stateDir, summary) {
+  const {sleeve, book} = loadSleeve(stateDir) || {sleeve: null, book: {}};
+  const diffs = [];
+  for(const symbol of [...new Set([...Object.keys(book), ...summary.units.keys()])].sort()) {
+    const entry = Object.prototype.hasOwnProperty.call(book, symbol) ? book[symbol] : {qty: 0, avgCost: null};
+    const qty = entry ? entry.qty : null;
+    const ledgerQty = formatQty(summary.units.get(symbol) || 0n);
+    const avg = summary.avgCost.get(symbol);
+    if(!(typeof qty === 'number' && Math.abs(qty - Number(ledgerQty)) <= QTY_EPSILON)) {
+      diffs.push(`${symbol} quantity: cost-basis ${qty}, ledger ${ledgerQty}`);
+    } else if(qty > QTY_EPSILON && avg !== undefined
+      && !(typeof entry.avgCost === 'number' && Math.abs(entry.avgCost - avg) <= AVG_COST_TOLERANCE)) {
+      diffs.push(`${symbol} average cost: cost-basis ${entry.avgCost}, ledger ${avg}`);
+    }
+  }
+  const cents = n => Math.round(n * 100);
+  if(sleeve && !sleeve.realizedUnknown && cents(sleeve.realizedPnlUsd) !== cents(summary.realizedPnlUsd)) {
+    diffs.push(`realized P&L: sleeve ${sleeve.realizedPnlUsd}, ledger ${summary.realizedPnlUsd}`);
+  }
+  return diffs;
+}
+
+/**
  * @description Builds swing's ledger.jsonl, once, from its own orders' fills since the sleeve started. Refuses, writing
  *   nothing, unless the result equals cost-basis.json: quantity (to 1e-9) and average cost (within 1e-6) of every symbol
  *   on either side, and realized P&L to the cent when the sleeve knows it. Also refuses when a ledger exists, the sleeve
@@ -1488,4 +1632,4 @@ async function migrateSwing({broker, stateDir, now = () => new Date(), journal =
   return {fills: lines.length, symbols};
 }
 
-module.exports = {createAgentView, migrateSwing};
+module.exports = {createAgentView, costBasisDiffs, migrateSwing};

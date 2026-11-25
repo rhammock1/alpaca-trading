@@ -9,7 +9,8 @@
  *   The two give different P&L per sale and the same total once everything is sold.
  * - Order is always (time, id), never arrival order, and an id counts once.
  * - ledger.jsonl is append-only, one JSON object per line, fsynced. Text after the last newline is a torn write: readers
- *   ignore it and the next append removes it. Any other bad line throws.
+ *   ignore it and the next append removes it, unless it is a whole valid line that only lost its newline: that one counts,
+ *   and the next append ends it. Any other bad line throws.
  */
 
 const crypto = require('crypto');
@@ -350,8 +351,22 @@ function fsyncDir(dir) {
 }
 
 /**
- * @description Reads an agent's ledger. Never writes. Text after the last newline is ignored and journaled; any other
- *   malformed line throws. Duplicate ids are read once (the first line wins).
+ * @description Whether text is one whole, valid ledger line.
+ * @param {string} text Text.
+ * @returns {boolean} whether it is
+ */
+function isWholeLine(text) {
+  try {
+    validateLine(JSON.parse(text));
+    return true;
+  } catch(err) {
+    return false;
+  }
+}
+
+/**
+ * @description Reads an agent's ledger. Never writes. Text after the last newline that is not a whole valid line is ignored
+ *   and journaled; any other malformed line throws. Duplicate ids are read once (the first line wins).
  * @param {string} stateDir State directory.
  * @param {{journal?: Object}} [opts] Journal.
  * @returns {{exists: boolean, rows: string[], lines: Object[]}} whether there is a file, its whole lines as text (for
@@ -369,7 +384,9 @@ function loadLedger(stateDir, {journal = null} = {}) {
   }
   const rows = content.split('\n');
   const torn = rows.pop();
-  if(torn && journal) {
+  if(torn && isWholeLine(torn)) {
+    rows.push(torn);
+  } else if(torn && journal) {
     journal.write('ledger_truncated_line', {line: rows.length + 1, length: torn.length});
   }
   const lines = uniqueLines(rows.map((row, i) => {
@@ -404,7 +421,7 @@ function fingerprint(rows, count = rows.length) {
 }
 
 /**
- * @description Cuts a torn last line off an open ledger file.
+ * @description Cuts a torn last line off an open ledger file, or ends a whole valid one that lacks its newline.
  * @param {number} fd Descriptor open for reading and writing.
  * @param {Object|null} journal Journal.
  */
@@ -428,6 +445,13 @@ function repairTail(fd, journal) {
     got += n;
   }
   const keep = all.lastIndexOf(NEWLINE) + 1;
+  if(isWholeLine(all.subarray(keep).toString('utf8'))) {
+    fs.writeSync(fd, '\n');
+    if(journal) {
+      journal.write('ledger_line_repaired', {droppedBytes: 0});
+    }
+    return;
+  }
   fs.ftruncateSync(fd, keep);
   if(journal) {
     journal.write('ledger_line_repaired', {droppedBytes: size - keep});

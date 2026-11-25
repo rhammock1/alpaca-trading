@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {buildDailyReport, runReport} = require('../src/report');
+const {buildDailyReport} = require('../src/report');
+const {runReport} = require('./swing-fixture');
 const {FixtureBroker} = require('../src/fixture-broker');
 const {acquireLock} = require('../src/lock');
 const {readJournal} = require('../src/journal');
@@ -196,7 +197,7 @@ test('runReport skips the reconcile when the lock is held, notes it, and still r
 });
 
 test('runReport failure is journaled and notified, then rethrown', async () => {
-  const {dirs, deps, notes} = reportSetup();
+  const {dirs, deps, notes} = reportSetup({broker: new FixtureBroker({positions: []})});
   deps.broker.getAccount = async () => {
     throw new Error('account endpoint down');
   };

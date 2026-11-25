@@ -6,8 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const {runMonitor} = require('../src/monitor');
-const {runWeeklyReview} = require('../src/review');
+const {runMonitor, runWeeklyReview} = require('./swing-fixture');
 const {acquireLock} = require('../src/lock');
 const {PaperBroker} = require('../src/broker');
 const {readPending} = require('../src/pending-alerts');
@@ -502,10 +501,14 @@ function otherRunOrdered(dirs, o) {
 
 test('minor 1: a sell is held back after a just-placed sell that filled or is unlisted, not after a listed buy', async () => {
   const at = new Date().toISOString();
-  const listed = (side, status, filled) => [{id: 'o1', symbol: 'MSFT', side, status, filled_qty: filled, submitted_at: at, created_at: at}];
+  const own = {id: 'o1', client_order_id: 'swg-other-stop-0', symbol: 'MSFT', qty: '1'};
+  const dated = {...own, submitted_at: at, created_at: at};
+  const listed = (side, status, filled) => [{...dated, side, status, filled_qty: filled}];
   const run = async (side, orders) => {
     const broker = held(360);
     broker.state.orders = orders;
+    const fillOf = o => ({id: 'f1', order_id: o.id, symbol: 'MSFT', side: o.side, qty: o.filled_qty, price: '360', transaction_time: at});
+    broker.state.fills = orders.filter(o => o.filled_qty !== '0').map(fillOf);
     const s = quietRun(broker, [hold('MSFT', 370, 500)]);
     otherRunOrdered(s.dirs, {symbol: 'MSFT', side, orderId: 'o1'});
     s.deps.limits = {limits: makeLimits({blockSameDaySells: false}), sha256: 'x'};
@@ -524,13 +527,7 @@ test('minor 1: a sell is held back after a just-placed sell that filled or is un
 test('minor 2: what halted buys is in monitor_end', async () => {
   const s = quietRun(held(400), [hold('MSFT', 370, 500), buy('NVDA', 185, 60)]);
   writeLedger(s.dirs, BOOK);
-  const inner = s.deps.broker.getFillActivitiesSince.bind(s.deps.broker);
-  s.deps.broker.getFillActivitiesSince = async (since) => {
-    if(Date.now() - since.getTime() > 4.5 * 86400e3) {
-      throw new Error('activities down');
-    }
-    return inner(since);
-  };
+  fs.writeFileSync(path.join(s.dirs.stateDir, 'fills-seen.json'), '{garbage'); // the reconcile fails
   const res = await runMonitor(s);
   assert.ok(res.buyHaltReasons.includes('fill reconcile failed'), JSON.stringify(res));
   assert.deepEqual(events(s.dirs, 'monitor_end')[0].buyHaltReasons, res.buyHaltReasons);

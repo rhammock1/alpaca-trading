@@ -4,7 +4,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {runMonitor} = require('../src/monitor');
+const {runMonitor} = require('./swing-fixture');
 const {ceilCents} = require('../src/executor');
 const {PaperBroker, BrokerError} = require('../src/broker');
 const {buildDailyReport} = require('../src/report');
@@ -307,7 +307,7 @@ test('M2: a stop held back by a resting sell far from the market gets its check-
 
 test('M2: without a stop being held back, a resting sell of everything still means no check-in', async () => {
   const broker = new LiveBroker({positions: [position('MSFT', 3, 400, 340)], prices: {MSFT: 340}});
-  broker.state.openOrders = [{id: 'r1', symbol: 'MSFT', side: 'sell', qty: '3', filled_qty: '0', limit_price: '500'}];
+  broker.state.openOrders = [{id: 'r1', client_order_id: 'swg-x-target-0', symbol: 'MSFT', side: 'sell', qty: '3', filled_qty: '0', limit_price: '500'}];
   const s = checkInSetup(() => [], {broker, entries: [hold('MSFT', 300, 900)]});
   await runMonitor(s);
   assert.equal(s.calls.length, 0);

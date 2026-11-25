@@ -6,9 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const {runMonitor} = require('../src/monitor');
-const {runWeeklyReview} = require('../src/review');
-const {runReport} = require('../src/report');
+const {migrate, runMonitor, runReport, runWeeklyReview} = require('./swing-fixture');
 const {acquireLock} = require('../src/lock');
 const {SpendTracker} = require('../src/spend');
 const {WATCHDOG_EXIT_CODE} = require('../src/watchdog');
@@ -228,6 +226,7 @@ test('daily loss during a check-in halts buys; exits still go', async () => {
   const s = checkInSetup(() => {
     broker.state.account.equity = String(Number(broker.state.account.last_equity) - 1000);
     broker.setPrice('MSFT', 340);
+    migrate(s.dirs, broker);
   }, {broker, entries: [hold('MSFT', 350, 500), XOM_HOLD, buy('NVDA', 185, 60)]});
   writeLedger(s.dirs, XOM_BOOK);
   await runMonitor(s);
@@ -262,8 +261,9 @@ test('a plan event seen in both stages is journaled once', async () => {
 });
 
 test('position sold during a check-in: no second sell, and the hold for it is not merged', async () => {
-  const s = checkInSetup((ctx, {deps}) => {
+  const s = checkInSetup((ctx, {dirs, deps}) => {
     deps.broker.state.positions = [];
+    migrate(dirs, deps.broker);
     return [act({symbol: 'MSFT', action: 'hold', exit_plan: {stop_price: 200, target_price: 600, review_by: addDays(TODAY, 9)}})];
   });
   await runMonitor(s);
@@ -273,8 +273,9 @@ test('position sold during a check-in: no second sell, and the hold for it is no
 });
 
 test('position sold during a check-in: a buy decided while it was held is dropped', async () => {
-  const s = checkInSetup((ctx, {deps}) => {
+  const s = checkInSetup((ctx, {dirs, deps}) => {
     deps.broker.state.positions = [];
+    migrate(dirs, deps.broker);
     return [act({
       symbol: 'MSFT',
       action: 'buy',
@@ -303,6 +304,7 @@ test('a fill during a check-in is in the books before the gate, and its loss ale
   const s = checkInSetup(() => {
     broker.state.fills = [{id: 'f1', symbol: 'MSFT', side: 'sell', qty: '1', price: '360', order_id: 'x', transaction_time: new Date().toISOString()}];
     broker.state.positions = [position('MSFT', 2, 400, 360)];
+    migrate(s.dirs, broker);
   }, {broker, entries: [hold('MSFT', 300, 500), buy('NVDA', 185, 60)]});
   writeLedger(s.dirs, {MSFT: {qty: 3, avgCost: 400}});
   await runMonitor(s);
@@ -345,6 +347,7 @@ test('an entry filled during a check-in is not bought again by its result', asyn
   const broker = withNews(new LiveBroker({prices: {NVDA: 180}}));
   const s = checkInSetup((ctx) => {
     broker.state.positions = [position('NVDA', 1.6, 180, 180)]; // 288 of 300: filled
+    migrate(s.dirs, broker);
     return [nvdaBuy(ctx, 340)];
   }, {broker, entries: [{...buy('NVDA', 185, 300), createdAt: new Date(Date.now() - (3 * 86400e3)).toISOString()}]});
   await runMonitor(s);
@@ -390,6 +393,7 @@ test('a check-in exit still applies when the entry was only marked filled meanwh
   const broker = withNews(new LiveBroker({prices: {NVDA: 180}}));
   const s = checkInSetup(() => {
     broker.state.positions = [position('NVDA', 1.6, 180, 180)];
+    migrate(s.dirs, broker);
     return [act({symbol: 'NVDA', action: 'exit'})];
   }, {broker, entries: [{...buy('NVDA', 185, 300), createdAt: new Date(Date.now() - (3 * 86400e3)).toISOString()}]});
   await runMonitor(s);
@@ -577,7 +581,7 @@ test('dry run takes the same locks, calls outside the lock, and leaves no state 
   assert.deepEqual(seen, {accountFree: true, reviewHeld: true, snapshotLocked: true});
   assert.equal(res.approved, 1, 'the merged exit reached the gate');
   assert.equal(s.deps.broker.submitted.length, 0);
-  assert.deepEqual(fs.readdirSync(s.dirs.stateDir), ['plan.json']);
+  assert.deepEqual(fs.readdirSync(s.dirs.stateDir), ['ledger.jsonl', 'plan.json']);
   assert.equal(fs.readFileSync(path.join(s.dirs.stateDir, 'plan.json'), 'utf8'), before);
   assert.equal(events(s.dirs, 'plan_entry_mark_dry_run').length, 1, 'the expired entry is reported once');
 });
@@ -679,8 +683,9 @@ test('a review never overwrites a plan saved while it was running', async () => 
 });
 
 test('position sold during a review: a hold for it is rejected against the fresh positions', async () => {
-  const s = reviewSetup((ctx, {deps}) => {
+  const s = reviewSetup((ctx, {dirs, deps}) => {
     deps.broker.state.positions = [];
+    migrate(dirs, deps.broker);
     return [act({symbol: 'MSFT', action: 'hold'})];
   });
   writePlan(s.dirs, [hold('MSFT', 300, 500)]);
@@ -772,7 +777,7 @@ test('dry review takes the same locks and leaves no state behind', async () => {
   });
   await runWeeklyReview({dryRun: true, ...s});
   assert.deepEqual(held, [false, true]);
-  assert.deepEqual(fs.readdirSync(s.dirs.stateDir), []);
+  assert.deepEqual(fs.readdirSync(s.dirs.stateDir), ['ledger.jsonl']);
 });
 
 // ---------------------------------------------------------------- spend cap with two planners

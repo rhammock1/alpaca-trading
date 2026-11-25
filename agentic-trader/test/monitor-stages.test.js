@@ -6,8 +6,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
-const {runMonitor} = require('../src/monitor');
-const {runWeeklyReview} = require('../src/review');
+const {runMonitor, runWeeklyReview} = require('./swing-fixture');
 const {GATE_LOCK_WAIT_MS} = require('../src/monitor-stages');
 const {WATCHDOG_MS, HARD_EXIT_MS} = require('../src/watchdog');
 const {acquireLock} = require('../src/lock');
@@ -310,15 +309,7 @@ test('account configuration reasons from before the call stand when it cannot be
 test('reconcile or high-water mark failing after a check-in halts buys only', async () => {
   let restore = () => {};
   const cases = {
-    'fill reconcile': ({deps}) => {
-      const inner = deps.broker.getFillActivitiesSince.bind(deps.broker);
-      deps.broker.getFillActivitiesSince = async (since) => {
-        if(Date.now() - since.getTime() > 4.5 * 86400e3) { // the reconcile's 5-day read, not the snapshot's 4-day one
-          throw new Error('activities down');
-        }
-        return inner(since);
-      };
-    },
+    'fill reconcile': ({dirs}) => fs.writeFileSync(path.join(dirs.stateDir, 'fills-seen.json'), '{garbage'),
     'high-water mark': ({dirs}) => {
       restore = breakHwmWrites(dirs);
     },
@@ -515,7 +506,8 @@ test('a just-placed order of another run holds back a buy always, a sell only wh
   const run = async ({listed, ageMs}) => {
     const broker = held(390);
     const at = new Date().toISOString();
-    const order = (id, symbol, side) => ({id, symbol, side, filled_qty: '0', submitted_at: at, created_at: at});
+    const own = {client_order_id: 'swg-other-entry-0', qty: '1', status: 'canceled', filled_qty: '0'};
+    const order = (id, symbol, side) => ({...own, id, symbol, side, submitted_at: at, created_at: at});
     broker.state.orders = listed ? [order('o-msft', 'MSFT', 'sell'), order('o-nvda', 'NVDA', 'buy')] : [];
     const {dirs, deps} = setup({broker});
     writeLedger(dirs, BOOK);
@@ -537,10 +529,8 @@ test('a review save retries a failed snapshot three times, releasing the lock in
     const lockedWhileWaiting = [];
     const s = reviewSetup((ctx, {deps}) => {
       const inner = deps.broker.getPositions.bind(deps.broker);
-      let left = failures;
       deps.broker.getPositions = async () => {
-        left -= 1;
-        if(left >= 0) {
+        if(waits.length < failures) { // every read of that many tries
           throw new Error('positions down');
         }
         return inner();

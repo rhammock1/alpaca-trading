@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {createAgentView, migrateSwing} = require('../src/agent-view');
+const {createAgentView, costBasisDiffs, migrateSwing} = require('../src/agent-view');
 const {getAgent} = require('../src/agents');
 const {checkAccount} = require('../src/account-check');
 const {computeSleeve} = require('../src/sleeve');
@@ -11,7 +11,8 @@ const {reconcileFillsAndLedger} = require('../src/ledger');
 const {appendFill, fingerprint, loadLedger, readLedger, parseQty, formatQty} = require('../src/lots');
 const {BrokerError, NotSentError, PaperBroker} = require('../src/broker');
 const {FixtureBroker} = require('../src/fixture-broker');
-const {makeLimits} = require('./helpers');
+const {evaluate} = require('../src/risk-gate');
+const {NOW: GATE_NOW, makeLimits, makeSnapshot} = require('./helpers');
 
 const NOW = new Date('2026-11-24T16:00:00.000Z');
 const START = '2026-11-19';
@@ -186,6 +187,9 @@ test('both agents hold SPY with separate quantity, cost and P&L', async () => {
     avg_entry_price: '610',
     current_price: '610',
     market_value: '1830',
+    cost_basis: '1830',
+    unrealized_pl: '0',
+    unrealized_plpc: '0',
     qty_available: '3',
     side: 'long',
     asset_class: 'us_equity',
@@ -2155,7 +2159,6 @@ test('a ledger that lost whole lines is rebuilt from the sleeve start', async ()
     'last line lost': t => `${t.split('\n')[0]}\n`,
     'first line lost': t => `${t.split('\n')[1]}\n`,
     'emptied': () => '',
-    'last newline lost': t => t.slice(0, -1),
     'deleted': () => null,
   };
   for(const [name, change] of Object.entries(damage)) {
@@ -2180,6 +2183,16 @@ test('a ledger that lost whole lines is rebuilt from the sleeve start', async ()
       /* eslint-enable no-await-in-loop */
     }
   }
+});
+
+test('a ledger that only lost its last newline has lost nothing', async () => {
+  const {file, run} = october();
+  await run();
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').slice(0, -1));
+  const res = await run();
+  assert.equal(res.now, null);
+  assert.deepEqual(res.journal.events.filter(e => /^ledger_/.test(e.event)), []);
+  assert.equal(readLedger(path.dirname(file)).length, 2);
 });
 
 test('a ledger line that says something else than Alpaca stays a conflict, however old it is', async () => {
@@ -2575,4 +2588,140 @@ test('property: two agents and the owner, at random, never share a share', async
   }
   const counts = JSON.stringify({compared, heldBack, lagged, checked, released});
   assert.ok(compared > 500 && heldBack > 20 && lagged > 100 && checked > 50 && released > 0, counts);
+});
+
+// ---------------------------------------------------------------- swing runs through the view
+
+/**
+ * @description A real gate approval.
+ * @param {Object} intent Intent fields.
+ * @returns {Object} approved order
+ */
+function gateApproved(intent) {
+  const full = {symbol: 'SPY', qty: 0.5, limit_price: 600, plan_entry_id: 'rv1-SPY', rationale: 'r', ...intent};
+  const positions = [{symbol: 'SPY', qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '600'}];
+  const snapshot = makeSnapshot({positions: full.side === 'sell' ? positions : []});
+  const {approved, rejected} = evaluate({intents: [full]}, snapshot, makeLimits(), {now: GATE_NOW, cycleId: 'c9'});
+  assert.equal(approved.length, 1, JSON.stringify(rejected));
+  return approved[0];
+}
+const approvedBuy = () => gateApproved({side: 'buy', kind: 'entry', confidence: 0.9});
+const gateApprovedSell = () => gateApproved({side: 'sell', kind: 'exit'});
+
+test('unrealized figures and cost basis come from own shares at Alpaca\'s price, as Alpaca formats them', async () => {
+  const broker = shared({positions: [position('SPY', '6', {current_price: '549', unrealized_pl: '1', cost_basis: '2'})]});
+  const {view} = viewOf(broker);
+  await view.sync({persist: true});
+  const [p] = await view.getPositions();
+  assert.deepEqual([p.cost_basis, p.unrealized_pl, p.unrealized_plpc], ['1830', '-183', '-0.1']);
+  for(const positions of [[], [position('SPY', '6', {current_price: null})]]) {
+    broker.state.positions = positions;
+    // eslint-disable-next-line no-await-in-loop
+    const [q] = await view.getPositions();
+    assert.deepEqual([q.market_value, q.cost_basis, q.unrealized_pl, q.unrealized_plpc], [null, '1830', null, null]);
+  }
+});
+
+test('sync refuses while cost-basis.json has positions and there is no ledger: migrate first', async () => {
+  for(const persist of [true, false]) {
+    const {view, dir} = viewOf(shared(), 'swing', {stateDir: stateDir({book: {SPY: {qty: 3, avgCost: 610}}})});
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(view.sync({persist}), /ledger\.jsonl is missing.*migrat/);
+    assert.deepEqual(Object.keys(contents(dir)), ['cost-basis.json']);
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(view.getPositions(), /not completed a sync/);
+  }
+  const empty = viewOf(shared());
+  await empty.view.sync({persist: true});
+  assert.equal(readLedger(empty.dir).length, 2);
+});
+
+test('with a ledger, an unreadable cost-basis.json does not stop a sync, and old fills are still read', async () => {
+  const {view, dir} = viewOf(shared());
+  await view.sync({persist: true});
+  fs.rmSync(path.join(dir, 'order-agent.json'));
+  fs.writeFileSync(path.join(dir, 'cost-basis.json'), '{garbage');
+  const again = viewOf(shared(), 'swing', {stateDir: dir});
+  await again.view.sync({persist: true});
+  assert.deepEqual(await held(again.view), ['3', '3']);
+  assert.deepEqual(again.view.inconsistentSymbols(), []);
+});
+
+test('a held-back row without an id, first seen by a read after the sync, is exposed', async () => {
+  const broker = shared();
+  const {view} = viewOf(broker);
+  await view.sync({persist: true});
+  broker.state.fills.push(activity(undefined, 'zz', 'sell', '1', '600'), {nonsense: true});
+  await view.getFillActivitiesSince(new Date('2026-11-20T00:00:00Z'));
+  assert.deepEqual(view.heldBackFills().map(f => [f.fillId, f.symbol, f.stopsAllBuys]), [[null, null, true], [null, 'SPY', false]]);
+});
+
+test('the plan entry and kind recorded before the POST reach the ledger line', async () => {
+  const broker = new FixtureBroker({positions: [position('SPY', '1')]});
+  const dir = stateDir();
+  let onDisk = null;
+  broker.submitOrder = async (a) => {
+    onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'order-plan.json'), 'utf8'))[a.clientOrderId];
+    return order('n1', a.clientOrderId, {status: 'new'});
+  };
+  const a = approvedBuy();
+  await viewOf(broker, 'swing', {stateDir: dir}).view.submitOrder(a);
+  assert.deepEqual(onDisk, {planEntryId: 'rv1-SPY', kind: 'entry', at: NOW.toISOString()});
+  broker.state.orders = [order('n1', a.clientOrderId, {filled_qty: '1'}), order('n2', 'swg-old-add-0', {filled_qty: '1'})];
+  broker.state.fills = [activity('f1', 'n1', 'buy', '1', '600'), activity('f2', 'n2', 'buy', '1', '600')];
+  const {view} = viewOf(broker, 'swing', {stateDir: dir});
+  await view.sync({persist: true});
+  assert.deepEqual(readLedger(dir).map(l => [l.planEntryId, l.kind]), [['rv1-SPY', 'entry'], [null, 'add']]);
+  assert.deepEqual(view.lots().open.map(l => l.planEntryId), ['rv1-SPY', null]);
+});
+
+test('order-plan.json: old records go, a corrupt file is journaled and replaced, a failed write stops buys and not sells', async () => {
+  const dir = stateDir();
+  const file = path.join(dir, 'order-plan.json');
+  const ago = days => new Date(NOW.getTime() - (days * DAY_MS)).toISOString();
+  const record = days => ({planEntryId: 'p', kind: 'entry', at: ago(days)});
+  fs.writeFileSync(file, JSON.stringify({'swg-a': record(401), 'swg-b': record(399), 'swg-c': {planEntryId: 5}}));
+  const broker = new FixtureBroker();
+  const sent = [];
+  broker.submitOrder = async (a) => {
+    sent.push(a.side);
+    return order('n1', a.clientOrderId, {status: 'new', side: a.side});
+  };
+  const {view, journal} = viewOf(broker, 'swing', {stateDir: dir});
+  const buy = approvedBuy();
+  await view.submitOrder(buy);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))), ['swg-b', buy.clientOrderId]);
+  fs.writeFileSync(file, '{garbage');
+  await view.submitOrder(buy);
+  assert.equal(journal.of('order_plan_unreadable').length, 1);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))), [buy.clientOrderId]);
+  fs.rmSync(file);
+  fs.mkdirSync(path.join(file, 'x'), {recursive: true}); // a rename onto it fails
+  sent.length = 0;
+  await assert.rejects(view.submitOrder(buy), NotSentError);
+  await view.submitOrder(gateApprovedSell());
+  assert.deepEqual(sent, ['sell']);
+  assert.equal(journal.of('order_plan_write_failed').length, 2);
+});
+
+test('costBasisDiffs: quantity, average cost and realized P&L, within their tolerances', async () => {
+  const {view, dir} = viewOf(shared());
+  await view.sync({persist: true});
+  const diffs = (book, sleeve = {}) => {
+    const file = path.join(dir, 'cost-basis.json');
+    const base = JSON.parse(fs.readFileSync(file, 'utf8'));
+    const next = {...base.sleeve, realizedPnlUsd: 0, realizedUnknown: false, ...sleeve};
+    fs.writeFileSync(file, JSON.stringify({...base, book, sleeve: next}));
+    return costBasisDiffs(dir, view.ledgerSummary());
+  };
+  assert.deepEqual(diffs({SPY: {qty: 3, avgCost: 610}}), []);
+  assert.deepEqual(diffs({SPY: {qty: 3.0000009, avgCost: 610.0000009}}), []);
+  assert.deepEqual(diffs({SPY: {qty: 3, avgCost: 610}, QQQ: {qty: 9e-7, avgCost: 1}}), []);
+  assert.match(diffs({SPY: {qty: 3.0001, avgCost: 610}}).join(), /^SPY quantity/);
+  assert.match(diffs({}).join(), /^SPY quantity: cost-basis 0, ledger 3$/);
+  assert.match(diffs({SPY: {qty: 3, avgCost: 609}}).join(), /^SPY average cost/);
+  assert.match(diffs({SPY: {qty: 3, avgCost: 610}, QQQ: {qty: 1, avgCost: 1}}).join(), /^QQQ quantity/);
+  assert.match(diffs({SPY: null}).join(), /^SPY quantity/);
+  assert.match(diffs({SPY: {qty: 3, avgCost: 610}}, {realizedPnlUsd: 0.01}).join(), /^realized P&L/);
+  assert.deepEqual(diffs({SPY: {qty: 3, avgCost: 610}}, {realizedPnlUsd: 5, realizedUnknown: true}), []);
 });

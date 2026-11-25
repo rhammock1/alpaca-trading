@@ -533,7 +533,11 @@ const EVENT_TEXT = Object.freeze({
     title: 'Ledger lost lines',
     body: `${text(r.lines, '?')} lines, expected ${text(r.expectedLines, '?')}; every fill is read again`,
   }),
-  ledger_line_repaired: () => ({kind: 'info', title: 'Ledger repaired', body: 'An unfinished last line was removed'}),
+  ledger_line_repaired: r => ({
+    kind: 'info',
+    title: 'Ledger repaired',
+    body: r.droppedBytes === 0 ? 'Its last line was ended' : 'An unfinished last line was removed',
+  }),
   ledger_migrated: r => ({kind: 'info', title: 'Ledger created', body: `${text(r.fills, '?')} fills matched the cost basis`}),
   order_agent_cache_unreadable: () => ({
     kind: 'info',
@@ -547,6 +551,61 @@ const EVENT_TEXT = Object.freeze({
     title: 'Unusable position from Alpaca',
     body: r.symbol ? `${sym(r)}: ${detail(r, 'left out')}` : 'Left out',
   }),
+  attribution_sync_failed: r => ({
+    kind: 'alert',
+    title: 'Fills could not be attributed',
+    body: `${detail(r, 'Unknown error')}. No buys; sells: ${text(r.sells, 'unknown')}`,
+  }),
+  account_disputed: r => ({
+    kind: 'alert',
+    title: `Disputed shares · ${sym(r)}`,
+    body: `${text(r.status, 'disputed')}: swing ${text(r.swing, '?')}, day ${text(r.day, '?')}, Alpaca ${text(r.alpaca, '?')}. `
+      + `${r.status === 'short' ? 'Neither bought nor sold' : 'Not bought'} until it adds up`,
+  }),
+  other_agent_unreadable: r => ({
+    kind: 'alert',
+    title: 'The other agent\'s ledger is unreadable',
+    body: `${detail(r, 'Unknown error')}. No buys`,
+  }),
+  cost_basis_disagrees: r => ({
+    kind: 'alert',
+    title: 'Cost basis and ledger disagree',
+    body: `${detail(r, 'They differ')}. No buys`,
+  }),
+  day_pnl_unknown: r => ({kind: 'alert', title: 'Day P&L unknown', body: `${detail(r, 'No earlier close')}. No buys`}),
+  sleeve_close_failed: r => ({kind: 'alert', title: 'Sleeve close not saved', body: detail(r, 'Unknown error')}),
+  realized_restated: r => ({
+    kind: 'alert',
+    title: `Realized P&L restated · ${sym(r)}`,
+    body: `${signedUsd(r.wasUsd)} is now ${signedUsd(r.pnlUsd)}: a late fill changed its cost`,
+  }),
+  order_cancelled: r => ({
+    kind: 'order',
+    title: `Buy cancelled · ${sym(r)}`,
+    body: `The ${text(r.agent, '?')} agent's open buy stood in the way of a sell`,
+  }),
+  order_cancel_failed: r => ({
+    kind: 'alert',
+    title: `Buy not cancelled · ${sym(r)}`,
+    body: text(r.error) || `Status ${text(r.status, 'unknown')} after the cancel`,
+  }),
+  conflict_cancel_dry_run: r => ({
+    kind: 'info',
+    title: `Dry run · would cancel a buy of ${sym(r)}`,
+    body: `The ${text(r.agent, '?')} agent's open buy stands in the way of a sell`,
+  }),
+  sell_withheld_conflict: r => ({
+    kind: 'alert',
+    title: `Sell held back · ${sym(r)}`,
+    body: `${detail(r, 'An open buy could not be cancelled')}. The next run tries again`,
+  }),
+  skipped_other_agent_sell: r => ({
+    kind: 'info',
+    title: `Buy skipped · ${sym(r)}`,
+    body: `The ${text(r.agent, 'other')} agent is selling it`,
+  }),
+  order_plan_unreadable: r => ({kind: 'info', title: 'Order notes unreadable', body: detail(r, 'Started again')}),
+  order_plan_write_failed: r => ({kind: 'info', title: 'Order note not saved', body: detail(r, 'Unknown error')}),
   position_price_missing: r => ({kind: 'info', title: `No Alpaca price · ${sym(r)}`, body: 'Its market value is unknown'}),
   hwm_unreadable: () => ({
     kind: 'alert',
@@ -678,6 +737,7 @@ const FILTERED_EVENTS = Object.freeze({
   account_lock_reacquired: 'run bookkeeping (account lock taken again after a Claude call)',
   account_config: 'account configuration check; a failing check surfaces as `abort`',
   account_snapshot: 'per-run raw account snapshot (raw account figures are never shown)',
+  attribution: 'per-run note: counts by agent, held back, lagging and disputed',
   alert_dry_run: 'dry-run alert that was not sent',
   candidates: 'weekly review research bookkeeping',
   candidate_skipped: 'weekly review research bookkeeping',

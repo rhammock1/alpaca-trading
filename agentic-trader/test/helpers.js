@@ -46,6 +46,9 @@ function makeSnapshot(overrides = {}) {
     avgDollarVolume20d: {},
     todayEtDate: '2026-11-16',
     sleeve: {known: true, reasons: [], cashUsd: 10000, equityUsd: 10535},
+    disputed: {},
+    buyBlocks: {},
+    buyHalts: [],
   };
   const prices = {SPY: 600, QQQ: 520, MSFT: 420, AAPL: 230, NVDA: 180, JPM: 250, XOM: 110, COST: 900, ZZZZ: 10};
   prices.PENNY = 2;

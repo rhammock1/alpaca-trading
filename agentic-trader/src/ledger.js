@@ -12,7 +12,6 @@ const {agentOfClientOrderId} = require('./agents');
 
 const QTY_EPSILON = 1e-6;
 const DAY_MS = 24 * 60 * 60 * 1000;
-const FILL_LOOKBACK_DAYS = 5;
 
 /**
  * @description Reads a JSON state file. Missing file => fallback; unreadable/corrupt => throws.
@@ -66,9 +65,11 @@ function writeJsonState(file, value) {
  */
 function isValidFill(fill) {
   const num = v => (typeof v === 'string' && v.trim() === '' ? NaN : Number(v));
+  const price = fill ? num(fill.price) : NaN;
   return !!fill && !!fill.symbol && (fill.side === 'buy' || fill.side === 'sell')
     && Number.isFinite(num(fill.qty)) && num(fill.qty) > 0
-    && Number.isFinite(num(fill.price)) && num(fill.price) > 0;
+    // Shares written off by an adjustment have no price.
+    && Number.isFinite(price) && (price > 0 || (price === 0 && fill.type === 'adjustment'));
 }
 
 /**
@@ -282,11 +283,68 @@ async function journalOrderFills(broker, journal, seen) {
 }
 
 /**
+ * @description A ledger line's key among the applied ones.
+ * @param {Object} f Ledger line (see agent-view.js ledgerFills).
+ * @returns {string} key
+ */
+const appliedKey = f => `${f.type === 'adjustment' ? 'adj' : 'act'}:${f.id}`;
+
+/**
+ * @description Applies one symbol's lines to an empty book, in order.
+ * @param {Object[]} lines Ledger lines of one symbol, all valid.
+ * @returns {{entry: (Object|undefined), steps: Map<string, Object>, realizedUsd: number}} the book entry left, what each
+ *   line did ({realized, known: the entry before it}) by applied key, and the total realized P&L
+ */
+function replaySymbol(lines) {
+  let book = {};
+  let realizedUsd = 0;
+  const steps = new Map();
+  for(const f of lines) {
+    const known = book[f.symbol];
+    const res = applyFill(book, f);
+    ({book} = res);
+    steps.set(appliedKey(f), {realized: res.realized, known});
+    realizedUsd += res.realized ? res.realized.pnlUsd : 0;
+  }
+  const entry = lines.length ? book[lines[0].symbol] : undefined;
+  return {entry, steps, realizedUsd: Math.round(realizedUsd * 100) / 100};
+}
+
+/**
+ * @description Symbols with a new line that belongs before one already applied (an activity Alpaca published late), and
+ *   whose book entry is what the applied lines give. Their moving average has to be worked out again from the start, or
+ *   the book would never agree with the ledger.
+ * @param {Object[]} lines Every ledger line, in order.
+ * @param {Object} applied Applied keys.
+ * @param {Object} book Cost-basis book.
+ * @returns {Set<string>} symbols
+ */
+function lateSymbols(lines, applied, book) {
+  const pending = new Set();
+  const late = new Set();
+  for(const f of lines) {
+    if(!applied[appliedKey(f)]) {
+      pending.add(f.symbol);
+    } else if(pending.has(f.symbol)) {
+      late.add(f.symbol);
+    }
+  }
+  return new Set([...late].filter((symbol) => {
+    const {entry} = replaySymbol(lines.filter(f => f.symbol === symbol && applied[appliedKey(f)]));
+    const [was, is] = [entry, book[symbol]].map(e => (e ? e.qty : 0));
+    return Math.abs(was - is) <= QTY_EPSILON;
+  }));
+}
+
+/**
  * @description Records new fills, updates cost basis, journals realized P&L, alerts on losses, writes cooldowns, and
  *   keeps the sleeve's realized P&L. Paper (non-dry) runs only: the first call starts the sleeve, and on that call fills
  *   dated before the start date are marked applied and journaled (fill_pre_sleeve_ignored) but otherwise ignored.
+ *   The fills are the agent's whole ledger (a synced AgentView's): every line not applied yet is applied exactly once, in
+ *   (time, id) order, however old it is. A line that belongs before applied ones of its symbol makes that symbol's average
+ *   cost be worked out again; sales whose P&L that changes are journaled (realized_restated).
  * @param {Object} p
- * @param {Object} p.broker
+ * @param {Object} p.broker A synced AgentView.
  * @param {Object} p.journal
  * @param {string} p.stateDir
  * @param {Function} p.notify - (message, {title})
@@ -295,6 +353,9 @@ async function journalOrderFills(broker, journal, seen) {
  * @returns {Promise<{newFills: number, losses: Object[]}>}
  */
 async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limits, now = () => new Date()}) {
+  if(typeof broker.ledgerFills !== 'function') {
+    throw new Error('reconcile needs an agent view');
+  }
   const seenFile = path.join(stateDir, 'fills-seen.json');
   const seen = readJsonState(seenFile, {});
   // cost-basis.json holds the book AND the applied activity ids as one atomic unit, so a crash can never
@@ -318,14 +379,108 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
   const cooldowns = loadCooldowns(stateDir);
   let newFills = await journalOrderFills(broker, journal, seen);
   const losses = [];
+  const ledger = broker.ledgerFills().filter(f => f && f.id !== undefined);
+  const valid = ledger.filter(isValidFill);
+  const late = sleeveStartsNow ? new Set() : lateSymbols(valid, applied, book);
 
-  const since = new Date(now().getTime() - (FILL_LOOKBACK_DAYS * DAY_MS));
-  const fills = (await broker.getFillActivitiesSince(since))
-    .filter(f => f && f.id !== undefined && !applied[`act:${f.id}`])
-    .sort((a, b) => String(a.transaction_time).localeCompare(String(b.transaction_time)));
+  /**
+   * @description Adds to the sleeve's realized P&L.
+   * @param {number} usd Amount.
+   */
+  const addRealized = (usd) => {
+    sleeve.realizedPnlUsd = Math.round((sleeve.realizedPnlUsd + usd) * 100) / 100;
+  };
 
-  for(const f of fills) {
-    const key = `act:${f.id}`;
+  /**
+   * @description Journals and alerts on one realized loss, and starts its cooldown.
+   * @param {Object} f Ledger line.
+   * @param {Object} r Realized P&L (see applyFill).
+   * @param {string} kind Order kind.
+   * @param {string} alertId Alert id.
+   */
+  const recordLoss = (f, r, kind, alertId) => {
+    journal.write('realized_loss', {...r, kind, orderId: f.order_id});
+    const until = addDays(etDate(new Date(f.transaction_time)), limits.lossRebuyCooldownDays);
+    pendingCooldowns[f.symbol] = laterDate(pendingCooldowns[f.symbol], until);
+    losses.push({...r, kind, cooldownUntil: until});
+    // Notifications are at-least-once: a crash before the state write below replays the fill and re-alerts.
+    notify(
+      `Loss: ${r.symbol} −$${Math.abs(r.pnlUsd).toFixed(2)} (−${Math.abs(r.pnlPct).toFixed(1)}%) — ${kind}`,
+      {title: 'Trader loss', thread: 'loss', priority: 'high'},
+      {id: alertId, durable: true},
+    );
+  };
+
+  /**
+   * @description Records what a newly applied line did. Adds nothing to the sleeve.
+   * @param {Object} f Ledger line.
+   * @param {Object|null} realized From applyFill.
+   * @param {Object|undefined} known The symbol's book entry before it.
+   */
+  const recordNew = async (f, realized, known) => {
+    if(f.side === 'sell' && !known) {
+      journal.write('cost_basis_unknown', {symbol: f.symbol, qty: f.qty, price: f.price, orderId: f.order_id});
+      // The realized amount is unknown, so sleeve cash can't be trusted until the owner repairs the ledger.
+      sleeve.realizedUnknown = true;
+      // Once per fill: the fill joins `applied` above and is never reprocessed (at-least-once across a crash, like
+      // loss alerts). A sale with no known cost could be a loss that would otherwise go unreported.
+      notify(
+        `Trader: sold ${f.symbol} with unknown cost basis — check the dashboard for P&L`,
+        {title: 'Trader', thread: 'loss', priority: 'high'},
+        {id: `unknown_cost:${f.id}`, durable: true},
+      );
+    }
+    if(f.side === 'sell' && known && Number(f.qty) - known.qty > QTY_EPSILON) {
+      // The excess had no known cost, so its P&L is missing from the sleeve. The book update stays clamped.
+      journal.write('sell_exceeds_book', {symbol: f.symbol, excessQty: Number(f.qty) - known.qty, orderId: f.order_id});
+      sleeve.realizedUnknown = true;
+    }
+    if(realized) {
+      const kind = f.kind || await orderKind(broker, f.order_id);
+      journal.write('realized_pnl', {...realized, kind, orderId: f.order_id});
+      if(realized.pnlUsd < 0) {
+        recordLoss(f, realized, kind, `loss:${f.id}`);
+      }
+    }
+  };
+
+  /**
+   * @description Works one symbol out again from the start of its ledger, with its late lines in their places.
+   * @param {string} symbol Symbol.
+   * @param {Object[]} fresh Its lines just applied.
+   */
+  const restate = async (symbol, fresh) => {
+    const lines = valid.filter(f => f.symbol === symbol && applied[appliedKey(f)]);
+    const isFresh = new Set(fresh.map(appliedKey));
+    const before = replaySymbol(lines.filter(f => !isFresh.has(appliedKey(f))));
+    const after = replaySymbol(lines);
+    book = {...book};
+    delete book[symbol];
+    if(after.entry) {
+      book[symbol] = after.entry;
+    }
+    addRealized(after.realizedUsd - before.realizedUsd);
+    for(const f of lines) {
+      const {realized, known} = after.steps.get(appliedKey(f));
+      if(isFresh.has(appliedKey(f))) {
+        // eslint-disable-next-line no-await-in-loop
+        await recordNew(f, realized, known);
+      } else {
+        const was = before.steps.get(appliedKey(f)).realized;
+        const wasUsd = was ? was.pnlUsd : 0;
+        if(realized && realized.pnlUsd !== wasUsd) {
+          journal.write('realized_restated', {symbol, orderId: f.order_id, qty: f.qty, wasUsd, pnlUsd: realized.pnlUsd});
+          if(realized.pnlUsd < 0 && realized.pnlUsd < wasUsd) {
+            recordLoss(f, realized, f.kind || 'unknown', `loss:${f.id}:restated`);
+          }
+        }
+      }
+    }
+  };
+
+  const postponed = new Map(); // late symbol -> its lines applied now
+  for(const f of ledger.filter(x => !applied[appliedKey(x)])) {
+    const key = appliedKey(f);
     if(!isValidFill(f)) {
       journal.write('fill_invalid', {symbol: f.symbol, side: f.side, qty: f.qty, price: f.price, id: f.id});
       if(!invalid[key]) {
@@ -341,47 +496,22 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
     const day = fillEtDate(f);
     if(sleeveStartsNow && day && day < sleeve.startDate) {
       journal.write('fill_pre_sleeve_ignored', {symbol: f.symbol, side: f.side, qty: f.qty, time: f.transaction_time});
-      continue; // eslint-disable-line no-continue
-    }
-    const known = book[f.symbol];
-    const res = applyFill(book, f);
-    ({book} = res);
-    if(f.side === 'sell' && !known) {
-      journal.write('cost_basis_unknown', {symbol: f.symbol, qty: f.qty, price: f.price, orderId: f.order_id});
-      // The realized amount is unknown, so sleeve cash can't be trusted until the owner repairs the ledger.
-      sleeve.realizedUnknown = true;
-      // Once per fill: the fill joins `applied` above and is never reprocessed (at-least-once across a crash, like
-      // loss alerts). A sale with no known cost could be a loss that would otherwise go unreported.
-      notify(
-        `Trader: sold ${f.symbol} with unknown cost basis \u2014 check the dashboard for P&L`,
-        {title: 'Trader', thread: 'loss', priority: 'high'},
-        {id: `unknown_cost:${f.id}`, durable: true},
-      );
-    }
-    if(f.side === 'sell' && known && Number(f.qty) - known.qty > QTY_EPSILON) {
-      // The excess had no known cost, so its P&L is missing from the sleeve. The book update stays clamped.
-      journal.write('sell_exceeds_book', {symbol: f.symbol, excessQty: Number(f.qty) - known.qty, orderId: f.order_id});
-      sleeve.realizedUnknown = true;
-    }
-    if(res.realized) {
-      const r = res.realized;
-      sleeve.realizedPnlUsd = Math.round((sleeve.realizedPnlUsd + r.pnlUsd) * 100) / 100;
-      // eslint-disable-next-line no-await-in-loop
-      const kind = await orderKind(broker, f.order_id);
-      journal.write('realized_pnl', {...r, kind, orderId: f.order_id});
-      if(r.pnlUsd < 0) {
-        journal.write('realized_loss', {...r, kind, orderId: f.order_id});
-        const until = addDays(etDate(new Date(f.transaction_time)), limits.lossRebuyCooldownDays);
-        pendingCooldowns[f.symbol] = laterDate(pendingCooldowns[f.symbol], until);
-        losses.push({...r, kind, cooldownUntil: until});
-        // Notifications are at-least-once: a crash before the state write below replays the fill and re-alerts.
-        notify(
-          `Loss: ${r.symbol} \u2212$${Math.abs(r.pnlUsd).toFixed(2)} (\u2212${Math.abs(r.pnlPct).toFixed(1)}%) \u2014 ${kind}`,
-          {title: 'Trader loss', thread: 'loss', priority: 'high'},
-          {id: `loss:${f.id}`, durable: true},
-        );
+    } else if(late.has(f.symbol)) {
+      postponed.set(f.symbol, [...postponed.get(f.symbol) || [], f]);
+    } else {
+      const known = book[f.symbol];
+      const res = applyFill(book, f);
+      ({book} = res);
+      if(res.realized) {
+        addRealized(res.realized.pnlUsd);
       }
+      // eslint-disable-next-line no-await-in-loop
+      await recordNew(f, res.realized, known);
     }
+  }
+  for(const [symbol, fresh] of postponed) {
+    // eslint-disable-next-line no-await-in-loop
+    await restate(symbol, fresh);
   }
 
   // Cooldowns ride inside the atomic cost-basis write as pendingCooldowns, then are merged into loss-sales.json

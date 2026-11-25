@@ -60,10 +60,12 @@ function openBuyNotional(openOrders) {
  * @param {Object} p.book - {[symbol]: {qty, avgCost}}
  * @param {Object[]} p.positions - broker positions
  * @param {Object[]} p.openOrders - broker open orders
+ * @param {Object} [p.disputed] - snapshot.disputed: a 'short' symbol that the positions or the book have makes the sleeve
+ *   unknown (nobody can say whose shares are gone)
  * @returns {{known: boolean, reasons: string[], cashUsd: (number|null), equityUsd: (number|null),
  *   investedCostUsd: number, openBuyUsd: number, marketValueUsd: number}}
  */
-function computeSleeve({sleeve, book, positions, openOrders}) {
+function computeSleeve({sleeve, book, positions, openOrders, disputed = {}}) {
   const reasons = [];
   const ledger = book || {};
   let investedCostUsd = 0;
@@ -92,6 +94,11 @@ function computeSleeve({sleeve, book, positions, openOrders}) {
   for(const [symbol, entry] of Object.entries(ledger)) {
     if(!held.has(symbol) && !(entry && Math.abs(entry.qty) <= QTY_EPSILON)) {
       reasons.push(`book holds ${symbol} but no position`);
+    }
+  }
+  for(const [symbol, status] of Object.entries(disputed || {})) {
+    if(status === 'short' && (held.has(symbol) || Object.prototype.hasOwnProperty.call(ledger, symbol))) {
+      reasons.push(`account check: ${symbol} short`);
     }
   }
   const openBuyUsd = openBuyNotional(openOrders);

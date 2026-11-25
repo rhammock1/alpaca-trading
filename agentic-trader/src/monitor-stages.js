@@ -5,19 +5,23 @@
  *  - Reconcile and the account configuration come BEFORE the snapshot; after it the only network read until the gate has
  *    decided is the short second look at the prices of stops and targets, so slow reads age nothing the gate looks at.
  *  - What fails along the way (reconcile, high-water mark, a later account configuration read) halts buys, never sells.
+ *  - Swing sees only itself: each stage opens one account session (account-session.js) and reads its orders, fills and
+ *    positions through it.
  */
 
 const {redactClip, readJournal} = require('./journal');
 const {notifyOnce, alertDaily} = require('./notify');
 const {enforceAccountConfig} = require('./account-guard');
 const {buildSnapshot, readDrawdownState, submitApproved, sleeveEquity} = require('./cycle');
-const {reconcileFillsAndLedger, updateHighWaterMark} = require('./ledger');
+const {openAccountSession} = require('./account-session');
+const {resolveConflicts, blockingBuys} = require('./conflicts');
+const {updateHighWaterMark} = require('./ledger');
 const {updateEntries} = require('./plan');
 const {planIntents, ceilCents} = require('./executor');
 const {evaluate, maxPositionUsdFor} = require('./risk-gate');
 const {withDeadline} = require('./deadline');
 const {alertUnprotected, loadLimitsAndSources} = require('./review');
-const {activeKillSwitch} = require('./agents');
+const {getAgent, activeKillSwitch} = require('./agents');
 const {etDate} = require('./time');
 const {planText, readPlan, planCheckIn, commitCheckIn, checkInFailed} = require('./check-in');
 
@@ -32,6 +36,8 @@ const PRICE_KINDS = new Set(['stop', 'target']);
 const MAX_QUOTE_SPREAD = 0.02;
 // Another run of this agent may have submitted an order moments ago that Alpaca's lists don't show yet.
 const RECENT_ORDER_MS = 60e3;
+// Cancelling an order can take 47 s. After this long no further one is started, so the watchdog leaves the run alone.
+const CONFLICT_BUDGET_MS = 60e3;
 
 /**
  * @description Journals an abort, alerts once per ET day (keyed by the reason) and returns the halted summary.
@@ -167,6 +173,25 @@ async function checkAccountConfig(run) {
 }
 
 /**
+ * @description Opens this stage's account session (run.session): fills attributed, account checked. Nothing is written in dry
+ *   runs.
+ * @param {Object} run Run state.
+ * @returns {Promise<Object|null>} a summary when the run ends here: the sync cannot complete, so it has no positions to
+ *   trade (the session has alerted)
+ */
+async function openSession(run) {
+  const {broker, stateDir, logDir, journal, isDry, deps, summary} = run;
+  const {otherStateDir} = deps;
+  const where = {broker, agent: getAgent('swing'), stateDir, otherStateDir, logDir};
+  run.session = await openAccountSession({...where, journal, alertCtx: run, persist: !isDry});
+  if(!run.session.failed) {
+    return null;
+  }
+  journal.write('abort', {reason: 'attribution sync failed', error: redactClip(run.session.syncError.message, 300)});
+  return {...summary, halted: 'attribution sync failed'};
+}
+
+/**
  * @description A snapshot of the account, held symbols and the given symbols. Alerts (before it is written) when it starts a daily loss
  *   halt.
  * @param {Object} run Run state.
@@ -174,7 +199,7 @@ async function checkAccountConfig(run) {
  * @returns {Promise<Object>} snapshot
  */
 async function takeSnapshot(run, symbols) {
-  const {broker, limits, accountGuard, journal, stateDir, logDir, killSwitchPath, isDry, simulateOpen, notify} = run;
+  const {session, limits, accountGuard, journal, stateDir, logDir, killSwitchPath, isDry, simulateOpen, notify} = run;
   const opts = {symbols: [...new Set(symbols)], accountGuard, journal, stateDir, logDir, killSwitchPath};
   const beforeDailyHalt = pnl => notify(
     `Daily loss halt: day P&L $${pnl.toFixed(2)} (limit -$${limits.dailyLossLimitUsd}). `
@@ -182,7 +207,8 @@ async function takeSnapshot(run, symbols) {
     {title: 'Trader halt', thread: 'halt', priority: 'high'},
     {id: `daily_halt:${etDate()}`, durable: true},
   );
-  const snap = await buildSnapshot(broker, limits, {...opts, persistHalt: !isDry, beforeDailyHalt});
+  const snap = await buildSnapshot(session, limits, {...opts, persistHalt: !isDry, beforeDailyHalt});
+  session.raiseAlerts(); // its reads may have held back more fills
   if(simulateOpen) {
     const nowIso = new Date().toISOString();
     const nextClose = new Date(Date.now() + (3 * 3600e3)).toISOString();
@@ -202,18 +228,22 @@ async function takeSnapshot(run, symbols) {
 const planSymbols = plan => (plan ? plan.entries.filter(e => e.status !== 'superseded').map(e => e.symbol) : []);
 
 /**
- * @description Reconciles fills into the ledger (paper runs). A failure halts buys for this stage: losses and cooldowns may
- *   be missing.
+ * @description Reconciles the fill ledger into cost-basis.json (paper runs). A failure halts buys for this stage, as losses
+ *   and cooldowns may be missing. A difference between the two that remains halts buys through the session, as does a sync
+ *   that was not saved, which is not booked.
  * @param {Object} run Run state (buyHalts is added to).
  * @returns {Promise<void>}
  */
 async function reconcile(run) {
-  const {broker, journal, stateDir, notify, limits, fixtureFallback, isDry} = run;
+  const {session, journal, notify, limits, fixtureFallback, isDry} = run;
   if(isDry || fixtureFallback) {
     return;
   }
+  if(!session.saved) {
+    return; // the session halts buys
+  }
   try {
-    await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits});
+    await session.reconcile({notify, limits});
   } catch(err) {
     run.buyHalts.push('fill reconcile failed');
     journal.write('reconcile_error', {error: redactClip(err.message, 300)});
@@ -523,6 +553,64 @@ async function secondLook(run, intents, snapshot, plan) {
 }
 
 /**
+ * @description Submits gate-approved orders. Those without a conflict go first; then, one at a time, sells that an open buy
+ *   of either agent stands in the way of, once that buy is cancelled. A sell whose conflict cannot be cleared is withheld
+ *   (alerted) until the next run; a buy is skipped while the other agent sells its symbol.
+ * @param {Object} run Run state.
+ * @param {Object[]} approved Gate-approved orders.
+ * @param {Object[]} allOpenOrders Everyone's open orders.
+ * @param {number} startedAt When this stage began.
+ * @returns {Promise<void>}
+ */
+async function submitWithoutConflicts(run, approved, allOpenOrders, startedAt) {
+  const {journal, summary, isDry, session, killSwitchPath, notify} = run;
+  const {agent, view} = session;
+  const onSent = a => a.side === 'sell' && run.soldQty.set(a.symbol, a.qty);
+  const until = Date.now() + CONFLICT_BUDGET_MS;
+  const submit = async (list) => {
+    const {errors} = summary;
+    const shared = {broker: view, journal, cycleStartedAt: startedAt, errors, killSwitchPath, notify, onSent};
+    summary.submitted += (await submitApproved({...shared, approved: list})).length;
+  };
+  const resolve = async (intents) => {
+    const res = await resolveConflicts({intents, allOpenOrders, broker: view, agent, journal, isDry, until});
+    res.skipped.forEach(a => run.unsent.add(a.symbol));
+    for(const {intent, reason} of res.withheld) {
+      run.unsent.add(intent.symbol);
+      notifyOnce(
+        run,
+        `exit-alerts-${run.today}.json`,
+        `conflict:${intent.symbol}`,
+        `Trader: ${intent.symbol} ${intent.kind} not sent: an open buy of it could not be cancelled (${redactClip(reason, 100)}). `
+          + 'The next run tries again.',
+        'Trader alert',
+        {thread: 'ops', priority: 'high'},
+        true,
+      );
+    }
+    return res.send;
+  };
+  if(isDry) {
+    for(const a of await resolve(approved)) {
+      onSent(a);
+      journal.write('dry_run_not_submitted', {symbol: a.symbol, side: a.side, qty: a.qty, limitPrice: a.limitPrice, kind: a.kind});
+    }
+    return;
+  }
+  const isBlocked = a => blockingBuys(a, allOpenOrders).length > 0;
+  await submit(await resolve(approved.filter(a => !isBlocked(a))));
+  for(const a of approved.filter(isBlocked)) {
+    if(activeKillSwitch(killSwitchPath)) {
+      // eslint-disable-next-line no-await-in-loop
+      await submit([a]); // journals the halt, sends nothing
+      break;
+    }
+    // eslint-disable-next-line no-await-in-loop
+    await submit(await resolve([a]));
+  }
+}
+
+/**
  * @description Gates the intents (stops and targets after a second look) and submits what was approved (or, dry, journals
  *   it).
  * @param {Object} run Run state.
@@ -533,7 +621,7 @@ async function secondLook(run, intents, snapshot, plan) {
  * @returns {Promise<Object>} gate result
  */
 async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
-  const {journal, summary, limits, isDry, broker, killSwitchPath, notify} = run;
+  const {journal, summary, limits} = run;
   const {intents, snapshot} = await secondLook(run, wanted, taken, plan);
   const result = evaluate({intents}, snapshot, limits, {now: new Date(), cycleId});
   for(const r of result.rejected) {
@@ -546,28 +634,8 @@ async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
   run.gated += intents.length;
   // Counted as sent even if the submit fails: it may have reached Alpaca all the same.
   result.approved.forEach(a => run.ordered.add(a.symbol));
-  const onSent = a => a.side === 'sell' && run.soldQty.set(a.symbol, a.qty);
-
-  if(isDry) {
-    result.approved.forEach(onSent);
-    for(const a of result.approved) {
-      journal.write('dry_run_not_submitted', {symbol: a.symbol, side: a.side, qty: a.qty, limitPrice: a.limitPrice, kind: a.kind});
-    }
-  } else {
-    const {approved} = result;
-    const {errors} = summary;
-    const cycleStartedAt = startedAt;
-    const submitted = await submitApproved({
-      approved,
-      broker,
-      journal,
-      cycleStartedAt,
-      errors,
-      killSwitchPath,
-      notify,
-      onSent,
-    });
-    summary.submitted += submitted.length;
+  if(result.approved.length) {
+    await submitWithoutConflicts(run, result.approved, snapshot.allOpenOrders, startedAt);
   }
   return result;
 }
@@ -633,6 +701,10 @@ async function firstStage(run, data) {
   if(isDry) {
     journal.write('reconcile_skipped', {reason: 'dry run writes no ledger state'});
   }
+  const unattributed = await openSession(run);
+  if(unattributed) {
+    return {done: unattributed};
+  }
   await reconcile(run);
   const read = readPlan(stateDir);
   let snapshot;
@@ -686,7 +758,8 @@ async function firstStage(run, data) {
   }
   if(!request) {
     // The sells just sent count toward the day's orders, as they do when the gate sees them in one batch with the buys.
-    const after = {...snapshot, ordersSubmittedToday: snapshot.ordersSubmittedToday + run.ordered.size};
+    const sent = run.ordered.size - run.unsent.size;
+    const after = {...snapshot, ordersSubmittedToday: snapshot.ordersSubmittedToday + sent};
     const buys = allowedIntents(run, intents.filter(i => i.side === 'buy'), after);
     return {done: endRun(run, await gateAndSubmit(run, buys, after, opts))};
   }
@@ -726,6 +799,10 @@ async function lastStage(run, pending, {waitedMs}) {
     // The last known answer stands: an account found unsafe stays unsafe (sells too); otherwise only buys pay for this.
     run.buyHalts.push('account configuration could not be re-read');
     journal.write('context_error', {source: 'account_config', error: redactClip(err.message, 200)});
+  }
+  const unattributed = await openSession(run);
+  if(unattributed) {
+    return unattributed;
   }
   await reconcile(run);
   const read = readPlan(stateDir);

@@ -1,8 +1,9 @@
 /*
  * End-of-day report for the swing trader: positions (losers first, with stop/target/thesis), realized P&L,
  * orders, plan status, check-ins, halts, Claude spend and the SPY benchmark.
- * Read-only against the broker. Reconciles fills into the ledger under state/cycle.lock, writes reports/<date>.md +
- * .json and sends a 3-line phone summary.
+ * Read-only against the broker. Under state/cycle.lock it syncs swing's view of the shared account, reconciles fills into
+ * the ledger and reads swing's positions; then it writes reports/<date>.md + .json and today's sleeve close
+ * (sleeve-close.js), and sends a 3-line phone summary.
  * buildDailyReport() is pure (journal records, plan, positions, cost basis, spend in; text out).
  */
 
@@ -16,8 +17,11 @@ const {SpendTracker} = require('./spend');
 const {etDate} = require('./time');
 const {STATE_DIR, LOG_DIR, REPORT_DIR} = require('./paths');
 const {loadAgentConfig} = require('./cycle');
-const {reconcileFillsAndLedger, loadSleeve, writeFileAtomic} = require('./ledger');
+const {loadSleeve, writeFileAtomic} = require('./ledger');
 const {computeSleeve, num} = require('./sleeve');
+const {sleeveDayPnl, writeSleeveClose} = require('./sleeve-close');
+const {openAccountSession} = require('./account-session');
+const {getAgent} = require('./agents');
 const {accountPhase} = require('./account-phase');
 const {createAlertQueue} = require('./alert-queue');
 const {loadLimits} = require('./limits');
@@ -71,9 +75,8 @@ const fmt = x => (Number.isFinite(x) ? `${x >= 0 ? '+' : '-'}$${Math.abs(x).toFi
 const pct = x => (Number.isFinite(x) ? `${x >= 0 ? '+' : ''}${(x * 100).toFixed(2)}%` : 'n/a');
 
 /**
- * @description Pure P&L comparison against SPY buy-and-hold. `equity` is the sleeve's equity; the day figures are
- *   `dayChangeUsd` is the paper account's day change in dollars (only the trader trades the account, so it is the
- *   sleeve's day change); the day figures are omitted when it isn't finite.
+ * @description Pure P&L comparison against SPY buy-and-hold. `equity` is the sleeve's equity and `dayChangeUsd` its change
+ *   since the previous close (sleeve-close.js); the day figures are omitted when that isn't finite.
  * @param {Object} p
  * @returns {Object}
  */
@@ -106,7 +109,10 @@ const HALT_EVENTS = ['halt', 'daily_halt', 'drawdown_halt', 'plan_unreadable', '
   'hwm_unreadable', 'loss_sales_unreadable', 'reconcile_error', 'deadline_exceeded', 'plan_save_failed',
   'plan_mark_failed', 'plan_merge_failed', 'review_error', 'review_no_output', 'position_unprotected',
   'spend_file_unreadable', 'report_error', 'reconcile_skipped_locked', 'notify_failed', 'watchdog_expired',
-  'hwm_update_failed', 'review_not_saved', 'review_skipped_busy', 'checkin_skipped_busy', 'checkin_discarded'];
+  'hwm_update_failed', 'review_not_saved', 'review_skipped_busy', 'checkin_skipped_busy', 'checkin_discarded',
+  'attribution_sync_failed', 'account_disputed', 'other_agent_unreadable', 'cost_basis_disagrees', 'day_pnl_unknown',
+  'sell_withheld_conflict', 'order_cancel_failed', 'fill_held_back', 'fills_missing', 'ledger_oversell', 'ledger_incomplete',
+  'adjustment_mismatch', 'realized_restated', 'sleeve_close_failed'];
 // plan_event types (executor) shown under "Halts and alerts".
 const HALT_PLAN_EVENTS = ['stop_suppressed_open_order', 'suspected_split_or_bad_tick'];
 
@@ -282,19 +288,22 @@ function planEntryFor(plan, symbol) {
  */
 function positionLines({positions, plan, costBasis, unknownBasis}) {
   const book = costBasis && costBasis.book;
-  const rows = [...positions].sort((a, b) => Number(a.unrealized_pl) - Number(b.unrealized_pl));
+  const pnlOf = p => (p.unrealized_pl === null ? NaN : Number(p.unrealized_pl));
+  const rows = [...positions].sort((a, b) => (pnlOf(a) || 0) - (pnlOf(b) || 0));
   return rows.map((p) => {
     const bookRow = book && book[p.symbol];
     const unknown = unknownBasis.includes(p.symbol) || (!!book && !bookRow);
     const avg = bookRow ? bookRow.avgCost : p.avg_entry_price;
-    const pl = Number(p.unrealized_pl);
+    const pl = pnlOf(p);
+    const isPriced = p.current_price !== null;
     const e = planEntryFor(plan, p.symbol);
     const ep = e && e.exitPlan;
     const parts = [
       `${p.symbol}: ${p.qty} sh`,
       `avg ${unknown ? 'unknown' : usd(avg)}`,
-      `price ${usd(p.current_price)}`,
-      `unrealized ${pl >= 0 ? '+' : '-'}${usd(Math.abs(pl))} (${pctUnits(Number(p.unrealized_plpc) * 100)})`,
+      isPriced ? `price ${usd(p.current_price)}` : 'price unknown',
+      isPriced ? `unrealized ${pl >= 0 ? '+' : '-'}${usd(Math.abs(pl))} (${pctUnits(Number(p.unrealized_plpc) * 100)})`
+        : 'unrealized unknown',
       ep ? `stop ${ep.stopPrice}, target ${ep.targetPrice}, review by ${ep.reviewBy}` : 'no stop/target in plan',
     ];
     const thesis = e ? ` | ${clip(e.thesis, MAX_THESIS_CHARS)}` : '';
@@ -340,7 +349,8 @@ function performanceLines({perf, sleeve, equity}) {
  * @param {Object} input
  * @param {Object[]} input.records - today's journal records
  * @param {Object|null} input.plan - state/plan.json contents
- * @param {Object[]} input.positions - Alpaca position rows
+ * @param {Object[]} input.positions - the trader's own position rows (Alpaca's shape)
+ * @param {string|null} [input.positionsError] - why the positions are unknown, when they are
  * @param {Object|null} input.costBasis - state/cost-basis.json contents ({book, ...})
  * @param {Object|null} input.spend - month spend ({totalUsd, calls})
  * @param {string} input.date - ET date
@@ -354,12 +364,13 @@ function performanceLines({perf, sleeve, equity}) {
  * @returns {{md: string, phoneSummary: string}}
  */
 function buildDailyReport({
-  records, plan, positions, costBasis, spend, date, perf = null, equity = null, sleeve = null,
+  records, plan, positions, costBasis, spend, date, perf = null, equity = null, sleeve = null, positionsError = null,
   spendCapUsd = SPEND_CAP_DEFAULT_USD,
   lockLines = [], lockPhone = '', reviewFile = null,
 }) {
   const j = summariseJournal(records || []);
   const book = costBasis && costBasis.book;
+  const noPositions = positionsError ? `- unknown (${clip(positionsError, 200)})` : '- none';
   const heldUnknown = (positions || []).map(p => p.symbol).filter(s => !!book && !book[s]);
   const unknownBasis = uniq([...j.unknownBasis, ...heldUnknown]);
   const realizedTotal = j.realized.reduce((a, r) => a + (Number(r.pnlUsd) || 0), 0);
@@ -376,7 +387,7 @@ function buildDailyReport({
     `# Swing trader report ${date} (PAPER)`,
     '',
     '## Positions (losers first)',
-    ...positions && positions.length ? positionLines({positions, plan, costBasis, unknownBasis}) : ['- none'],
+    ...positions && positions.length ? positionLines({positions, plan, costBasis, unknownBasis}) : [noPositions],
     unknownBasis.length ? `- Unknown cost basis: ${unknownBasis.join(', ')} (sells of these realize no P&L)` : null,
     '',
     '## Realized today',
@@ -474,41 +485,71 @@ function readJsonOrNull(file) {
 }
 
 /**
- * @description Reconciles fills into the ledger while holding the account lock (the ledger files are shared with the
- *   monitor and review), waiting for it first. If another run still holds it, the reconcile is skipped with a journal
- *   note; the report is still rendered from the current state. A reconcile failure is journaled and alerted once per ET day.
- * @param {Object} p {broker, journal, stateDir, limits, alertCtx, lockOpts}.
- * @returns {Promise<void>}
+ * @description What the report needs of swing's side of the account. Under the account lock (waited for): attribution sync,
+ *   ledger reconcile, then swing's positions and open orders. If another run still holds the lock, nothing is synced to
+ *   disk or reconciled (journaled), and the report is rendered from a sync in memory. A failure is journaled and alerted
+ *   once per ET day; the report is then rendered without positions.
+ * @param {Object} p {broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts}.
+ * @returns {Promise<{positions: Object[], openOrders: (Object[]|null), disputed: (Object|null), lagging: (string[]|null),
+ *   error: (string|null)}>}
+ *   positions [] and error set when they are unknown
  */
-async function reconcileLocked({broker, journal, stateDir, limits, alertCtx, lockOpts}) {
+async function readAccount({broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts}) {
   const {isDry} = alertCtx;
   // --no-notify (isDry): durable alerts are stored for a later run.
   const alerts = createAlertQueue(isDry ? () => NO_NOTIFY : alertCtx.notify, journal, {stateDir});
   const {notify} = alerts;
+  const where = {broker, agent: getAgent('swing'), stateDir, otherStateDir, logDir, journal};
+
+  /**
+   * @description Opens a session and reads through it.
+   * @param {boolean} isLocked Whether the lock is held: sync to disk and reconcile.
+   * @returns {Promise<Object>} see readAccount
+   */
+  const read = async (isLocked) => {
+    const session = await openAccountSession({...where, alertCtx: {...alertCtx, notify}, persist: isLocked});
+    if(session.failed) {
+      return {positions: [], openOrders: null, disputed: null, lagging: null, error: session.syncError.message};
+    }
+    if(isLocked && session.saved) {
+      try {
+        await session.reconcile({notify, limits});
+      } catch(err) {
+        journal.write('reconcile_error', {error: redactClip(err.message, 300)});
+        alertDaily(alertCtx, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
+          + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
+      }
+    }
+    const positions = await session.view.getPositions();
+    let openOrders = null;
+    try {
+      openOrders = await session.view.getOpenOrders();
+    } catch(err) {
+      // the sleeve says so
+    }
+    const {disputed, lagging} = session.status();
+    return {positions, openOrders, disputed, lagging, error: null};
+  };
   alerts.drain();
   try {
-    await accountPhase({label: 'swing report', stateDir, journal, alerts, isDry, opts: lockOpts}, async () => {
-      await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits});
-    });
+    return await accountPhase({label: 'swing report', stateDir, journal, alerts, isDry, opts: lockOpts}, () => read(true));
   } catch(err) {
-    if(err.code === 'LOCK_TIMEOUT') {
-      journal.write('reconcile_skipped_locked', {reason: err.message, holder: err.holder});
-      return;
+    if(err.code !== 'LOCK_TIMEOUT') {
+      throw err;
     }
-    journal.write('reconcile_error', {error: redactClip(err.message, 300)});
-    alertDaily(alertCtx, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
-      + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
+    journal.write('reconcile_skipped_locked', {reason: err.message, holder: err.holder});
+    return read(false);
   }
 }
 
 /**
  * @description The sleeve's figures for the report, from the ledger plus the positions and open orders. A corrupt or
- *   missing ledger makes the sleeve unknown.
- * @param {Object} p {broker, stateDir, positions}
- * @returns {Promise<{sleeve: Object, sleeveState: (Object|null)}>} sleeve ({known, reasons, equityUsd, cashUsd}) and
+ *   missing ledger makes the sleeve unknown, and so do unknown positions.
+ * @param {Object} p {stateDir, account} (account from readAccount)
+ * @returns {{sleeve: Object, sleeveState: (Object|null)}} sleeve ({known, reasons, equityUsd, cashUsd}) and
  *   the ledger's sleeve record (startDate, startingCapitalUsd, ...) or null
  */
-async function sleeveFigures({broker, stateDir, positions}) {
+function sleeveFigures({stateDir, account}) {
   const unknown = reason => ({known: false, reasons: [reason], cashUsd: null, equityUsd: null});
   let loaded = null;
   try {
@@ -517,17 +558,21 @@ async function sleeveFigures({broker, stateDir, positions}) {
     return {sleeve: unknown('sleeve state unreadable'), sleeveState: null};
   }
   const sleeveState = loaded && loaded.sleeve;
-  let openOrders;
-  try {
-    openOrders = await broker.getOpenOrders();
-  } catch(err) {
+  if(account.error) {
+    return {sleeve: unknown('positions unknown (attribution sync failed)'), sleeveState};
+  }
+  if(!account.openOrders) {
     return {sleeve: unknown('open orders unreadable'), sleeveState};
+  }
+  if(account.lagging === null || account.lagging.length) {
+    return {sleeve: unknown(`fills not in the ledger yet: ${account.lagging ? account.lagging.join(', ') : 'unknown symbols'}`), sleeveState};
   }
   const {known, reasons, cashUsd, equityUsd} = computeSleeve({
     sleeve: sleeveState || null,
     book: loaded ? loaded.book : {},
-    positions,
-    openOrders,
+    positions: account.positions,
+    openOrders: account.openOrders,
+    disputed: account.disputed,
   });
   return {sleeve: {known, reasons, cashUsd, equityUsd}, sleeveState};
 }
@@ -628,11 +673,10 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   const config = deps.config || loadAgentConfig();
   const alertCtx = {stateDir, journal, isDry: !notify, notify: send, today: day};
 
-  await reconcileLocked({broker, journal, stateDir, limits, alertCtx, lockOpts: deps.accountLock});
-
-  const [account, positions, snaps] = await Promise.all([
-    broker.getAccount(), broker.getPositions(), broker.getSnapshots(['SPY']),
-  ]);
+  const {otherStateDir, accountLock: lockOpts} = deps;
+  const own = await readAccount({broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts});
+  const {positions} = own;
+  const [account, snaps] = await Promise.all([broker.getAccount(), broker.getSnapshots(['SPY'])]);
   const spy = snaps.SPY || {};
   // Latest session's close (or the live price while that session is open) vs the prior session's close.
   const sameSession = spy.latestTrade && spy.dailyBar
@@ -641,11 +685,20 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   const spyPrevClose = (spy.prevDailyBar || {}).c;
 
   fs.mkdirSync(stateDir, {recursive: true});
-  const {sleeve, sleeveState} = await sleeveFigures({broker, stateDir, positions});
+  const {sleeve, sleeveState} = sleeveFigures({stateDir, account: own});
+  const dayPnl = sleeveDayPnl(stateDir, sleeve, day);
+  if(sleeve.known) {
+    try {
+      writeSleeveClose(stateDir, {date: day, equityUsd: sleeve.equityUsd});
+    } catch(err) {
+      // Tomorrow's day P&L is then unknown, or measured from an older close.
+      journal.write('sleeve_close_failed', {error: redactClip(err.message, 200)});
+    }
+  }
   const baseline = await ensureSleeveBaseline({broker, stateDir, sleeveState, spyLast, journal, day});
   const perf = sleeve.known && Number.isFinite(spyLast) && Number.isFinite(spyPrevClose) ? computePerformance({
     equity: sleeve.equityUsd,
-    dayChangeUsd: num(account.equity) - num(account.last_equity),
+    dayChangeUsd: dayPnl.pnlUsd,
     spyLast,
     spyPrevClose,
     baseline,
@@ -664,6 +717,7 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
     records,
     plan,
     positions,
+    positionsError: own.error,
     costBasis: readJsonOrNull(path.join(stateDir, 'cost-basis.json')),
     spend: new SpendTracker({monthlyCapUsd: cap, dir: stateDir, journal}).read(),
     date: day,
@@ -708,7 +762,7 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
  * @param {Object} [opts]
  * @param {boolean} [opts.notify] Send the phone summary and alerts (false: --no-notify).
  * @param {Object} [opts.dirs] {stateDir, logDir, reportDir}; tests only.
- * @param {Object} [opts.deps] Injection for tests: broker, limits ({limits}), config, notify, accountLock.
+ * @param {Object} [opts.deps] Injection for tests: broker, limits ({limits}), config, notify, accountLock, otherStateDir.
  * @returns {Promise<Object>} {md, lines, notified}
  */
 async function runReport({notify = true, dirs = {}, deps = {}} = {}) {

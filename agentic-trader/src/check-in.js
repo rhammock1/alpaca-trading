@@ -19,6 +19,7 @@ const {alertDaily} = require('./notify');
 const {acquireReviewLock} = require('./review-lock');
 const {withDeadline} = require('./deadline');
 const {sleeveContext} = require('./sleeve');
+const {readLedger, summarize} = require('./lots');
 const {loadPlan, validatePlanOutput, mergeCheckIn, withInheritedExitPlans} = require('./plan');
 const {detectTriggers} = require('./triggers');
 const {featuresForSymbol} = require('./features');
@@ -416,7 +417,10 @@ async function gatherTriggerData(run) {
       journal.write('edgar_skipped', {reason: 'SEC_USER_AGENT not set'});
       return;
     }
-    const held = (await broker.getPositions()).map(p => p.symbol);
+    // Before the lock there is no synced view, and the account's positions include the other agent's: what the ledger holds.
+    const lines = readLedger(stateDir);
+    const {units} = summarize(lines);
+    const held = [...new Set(lines.map(l => l.symbol))].filter(s => units.has(s));
     const cacheDir = path.join(stateDir, 'cache');
     const {fetchImpl} = deps;
     const edgar = deps.edgar || new EdgarClient({userAgent: dataCfg.secUserAgent, fetchImpl, cacheDir});

@@ -15,6 +15,7 @@ const {readHalts} = require('../server/state-read');
 const {orderKind} = require('../server/activity-text');
 const {main} = require('../cli');
 const {NOW, makeLimits, makeSnapshot} = require('./helpers');
+const {sessionFor} = require('./swing-fixture');
 
 const AGENT_DIR = path.join(__dirname, '..');
 const PRESETS_DIR = path.join(AGENT_DIR, 'limit-presets');
@@ -230,12 +231,16 @@ test('snapshot and submit honor any of several kill switch files', async () => {
   const order = {approved: [{symbol: 'SPY'}], broker, journal, killSwitchPath};
   const submit = () => submitApproved({...order, cycleStartedAt: Date.now()});
 
-  assert.equal((await buildSnapshot(new FixtureBroker(), makeLimits(), opts)).killSwitchActive, false);
+  const snapshot = async () => {
+    const session = await sessionFor(new FixtureBroker(), {stateDir: dir, logDir: dir});
+    return buildSnapshot(session, makeLimits(), opts);
+  };
+  assert.equal((await snapshot()).killSwitchActive, false);
   assert.equal((await submit()).length, 1);
   for(const file of killSwitchPath) {
     fs.writeFileSync(file, '');
     // eslint-disable-next-line no-await-in-loop
-    assert.equal((await buildSnapshot(new FixtureBroker(), makeLimits(), opts)).killSwitchActive, true);
+    assert.equal((await snapshot()).killSwitchActive, true);
     // eslint-disable-next-line no-await-in-loop
     assert.equal((await submit()).length, 0);
     fs.rmSync(file);
@@ -265,6 +270,8 @@ test('by default swing honors KILL_SWITCH and KILL_SWITCH_swing but not KILL_SWI
     const {runMonitor} = require('./src/monitor');
     const {runWeeklyReview} = require('./src/review');
     const {buildSnapshot, submitApproved} = require('./src/cycle');
+    const {openAccountSession} = require('./src/account-session');
+    const {getAgent} = require('./src/agents');
     const {FixtureBroker} = require('./src/fixture-broker');
     const {loadLimits} = require('./src/limits');
     const {createStateRoutes} = require('./server/routes');
@@ -273,7 +280,9 @@ test('by default swing honors KILL_SWITCH and KILL_SWITCH_swing but not KILL_SWI
       get: () => () => { throw new Error('network'); },
     })};
     (async () => {
-      const snap = await buildSnapshot(new FixtureBroker(), loadLimits().limits, {
+      const session = await openAccountSession({broker: new FixtureBroker(), agent: getAgent('swing'), stateDir: 'state',
+        logDir: 'logs', journal, alertCtx: {stateDir: 'state', journal, isDry: true}, persist: false});
+      const snap = await buildSnapshot(session, loadLimits().limits, {
         symbols: ['SPY'], accountGuard: {reasons: []}, journal});
       const broker = {submitOrder: async () => ({})};
       const sent = await submitApproved({approved: [{symbol: 'SPY'}], broker, journal, cycleStartedAt: Date.now()});

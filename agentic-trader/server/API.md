@@ -286,6 +286,20 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `order_refresh_failed` | info | Order could not be re-read |
 | `position_malformed` | info | Unusable position from Alpaca |
 | `position_price_missing` | info | No Alpaca price · SYM |
+| `attribution_sync_failed` | alert | Fills could not be attributed (once a day; body: whether sells can go on) |
+| `account_disputed` | alert | Disputed shares · SYM (once a day per status; body: short, extra or error, and the quantities) |
+| `other_agent_unreadable` | alert | The other agent's ledger is unreadable |
+| `cost_basis_disagrees` | alert | Cost basis and ledger disagree |
+| `day_pnl_unknown` | alert | Day P&L unknown (once a day) |
+| `sleeve_close_failed` | alert | Sleeve close not saved |
+| `realized_restated` | alert | Realized P&L restated · SYM |
+| `order_cancelled` | order | Buy cancelled · SYM (by either agent, before a sell) |
+| `order_cancel_failed` | alert | Buy not cancelled · SYM |
+| `conflict_cancel_dry_run` | info | Dry run · would cancel a buy of SYM |
+| `sell_withheld_conflict` | alert | Sell held back · SYM |
+| `skipped_other_agent_sell` | info | Buy skipped · SYM |
+| `order_plan_unreadable` | info | Order notes unreadable |
+| `order_plan_write_failed` | info | Order note not saved |
 | `hwm_unreadable` | alert | High-water mark unreadable |
 | `spend_file_unreadable` | alert | Claude spend file unreadable |
 | `loss_sales_unreadable` | alert | Loss cooldowns unreadable |
@@ -351,6 +365,7 @@ event name and its body is `Journal event <name>`. A test greps every producer (
 | `account_lock_reacquired` | Run bookkeeping (account lock taken again after a Claude call). |
 | `account_config` | Account configuration check. A failing check surfaces as `abort`. |
 | `account_snapshot` | Per-run raw account snapshot. Raw account figures are never shown. |
+| `attribution` | Per-run note: counts by agent, held back, lagging and disputed. |
 | `alert_dry_run` | A dry-run alert that wasn't sent. |
 | `candidates`, `candidate_skipped`, `candidate_cap_exceeded_by_held`, `context` | Weekly review research bookkeeping. |
 | `edgar_seeded`, `edgar_skipped`, `fred_skipped` | Data-source bookkeeping. |

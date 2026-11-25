@@ -206,7 +206,7 @@ function runSetup(over = {}) {
 }
 
 test('monitor_error: a secret straddling the 150-character cut leaks into neither phone nor journal', async () => {
-  const {runMonitor} = require('../src/monitor'); // eslint-disable-line global-require
+  const {runMonitor} = require('./swing-fixture'); // eslint-disable-line global-require
   const secret = 'MONSECRET-straddle-0000004';
   registerSecret(secret);
   const {dirs, deps, notes} = runSetup();
@@ -226,7 +226,7 @@ test('monitor_error: a secret straddling the 150-character cut leaks into neithe
 });
 
 test('review alerts are redacted', async () => {
-  const {runWeeklyReview} = require('../src/review'); // eslint-disable-line global-require
+  const {runWeeklyReview} = require('./swing-fixture'); // eslint-disable-line global-require
   const secret = 'REVSECRET-0000000000005';
   registerSecret(secret);
   const {dirs, deps, notes} = runSetup();

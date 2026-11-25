@@ -9,8 +9,7 @@ const {spawnSync} = require('child_process');
 const {createAlertQueue} = require('../src/alert-queue');
 const {addPending, readPending, clearIfEmpty, donePending, PENDING_FILE} = require('../src/pending-alerts');
 const {notifyOnce, sendNotification, resetFlagSupport} = require('../src/notify');
-const {runMonitor} = require('../src/monitor');
-const {runReport} = require('../src/report');
+const {runMonitor, runReport} = require('./swing-fixture');
 const h = require('./account-run-helpers');
 
 const {TODAY, tmp, position, LiveBroker, writePlan, writeLedger, setup} = h;

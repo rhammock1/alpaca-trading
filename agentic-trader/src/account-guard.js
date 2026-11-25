@@ -188,7 +188,9 @@ function estimateSettledCash(account, fillActivities, openOrders) {
   }
   let unsettledSales = 0;
   for(const a of fillActivities || []) {
-    if(a.side === 'sell' || a.side === 'sell_short') {
+    if(!a || typeof a !== 'object') {
+      unsettledSales = Infinity; // an unreadable row: fail closed for buys
+    } else if(a.side === 'sell' || a.side === 'sell_short') {
       const v = num(a.qty) * num(a.price);
       unsettledSales += Number.isFinite(v) ? v : Infinity;
     }

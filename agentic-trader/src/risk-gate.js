@@ -22,7 +22,11 @@
  *   - haltReasons: everything stops (kill switch, account guard, stale snapshot, market closed/near close,
  *     settled cash unknown, positions/orders unknown, disallowed positions).
  *   - buyHaltReasons: buys are rejected, sells continue (daily loss, sticky daily halt, drawdown halt,
- *     day P&L unknown, orders-today unknown, sleeve unknown, or any buy-only snapshot field missing).
+ *     day P&L unknown, orders-today unknown, sleeve unknown, account check unknown, snapshot.buyHalts, or any buy-only
+ *     snapshot field missing).
+ * - Per symbol (the account is shared, see account-session.js): no buys in a disputed symbol (snapshot.disputed) or one in
+ *     snapshot.buyBlocks; no sells in a symbol disputed as `short`. The symbol's own open orders block a second order;
+ *     the other agent's are conflicts.js's business.
  *
  * Approved orders are frozen objects registered in a private WeakSet. The broker refuses any order
  * object that isGateApproved() does not recognise, so the only path to the order API goes through here.
@@ -283,6 +287,16 @@ function buyHaltReasonsFor(snapshot, limits) {
   if(why) {
     reasons.push(`sleeve unknown: ${why}`);
   }
+  if(!isPlainObject(snapshot.disputed)) {
+    reasons.push('account check unknown');
+  }
+  if(Array.isArray(snapshot.buyHalts)) {
+    reasons.push(...snapshot.buyHalts.map(String));
+  }
+  const unpriced = snapshot.positions.filter(p => p && p.market_value === null).map(p => p.symbol);
+  if(unpriced.length && !why) { // an unknown sleeve already says so
+    reasons.push(`no market value for ${unpriced.join(', ')}`);
+  }
   return reasons;
 }
 
@@ -392,7 +406,8 @@ function initialState(snapshot) {
   const badPositions = [];
   for(const pos of snapshot.positions) {
     const qty = pos ? num(pos.qty) : NaN;
-    const mv = pos ? num(pos.market_value) : NaN;
+    // null: an agent's own shares that Alpaca has no price for. Unlike garbage it stops buys only (buyHaltReasonsFor).
+    const mv = pos && pos.market_value === null ? 0 : num(pos && pos.market_value);
     if(!pos || typeof pos.symbol !== 'string' || !Number.isFinite(qty) || !Number.isFinite(mv)) {
       badPositions.push('unparseable position');
     } else {
@@ -639,6 +654,14 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
       return;
     }
 
+    const dispute = own(snapshot.disputed, symbol);
+    if(dispute !== undefined && (side === 'buy' || dispute === 'short')) {
+      reasons.push(`account check: symbol ${dispute}`);
+    }
+    const buyBlock = side === 'buy' ? own(snapshot.buyBlocks, symbol) : undefined;
+    if(buyBlock !== undefined) {
+      reasons.push(`not bought: ${buyBlock}`);
+    }
     if(state.symbolsInBatch.has(symbol)) {
       reasons.push('duplicate symbol in this cycle');
     }

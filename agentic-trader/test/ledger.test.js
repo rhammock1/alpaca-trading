@@ -24,13 +24,13 @@ const makeJournal = () => ({
   },
 });
 /**
- * @description Fake broker returning fixed fills.
+ * @description Fake agent view with a fixed ledger.
  * @param {Object[]} fills
  * @param {Object} [orders] map order_id -> client_order_id
  * @returns {Object}
  */
 const makeBroker = (fills, orders = {}) => ({
-  getFillActivitiesSince: async () => fills,
+  ledgerFills: () => [...fills].sort((a, b) => String(a.transaction_time).localeCompare(String(b.transaction_time))),
   getOrdersSince: async () => [],
   getOrder: async (id) => {
     if(!orders[id]) {
@@ -516,4 +516,94 @@ test('a sell larger than the book qty marks the sleeve unknown and journals the 
   const dir2 = tmpDir();
   await paperRun(dir2, [buyFill(), fill({qty: '1.0000000001'})]);
   assert.equal(saved(dir2).sleeve.realizedUnknown, false);
+});
+
+// ---------------------------------------------------------------- the whole ledger, whatever its age
+
+test('reconcile refuses anything but an agent view: a raw broker knows only the whole account', async () => {
+  const raw = {getFillActivitiesSince: async () => [], getOrdersSince: async () => []};
+  const p = {broker: raw, journal: makeJournal(), stateDir: tmpDir(), limits: makeLimits(), notify: () => {}};
+  await assert.rejects(reconcileFillsAndLedger(p), /agent view/);
+});
+
+test('a fill far older than 5 days is applied, once', async () => {
+  const dir = tmpDir();
+  const much = () => new Date('2026-12-20T15:00:00Z');
+  await paperRun(dir, [], () => new Date('2026-11-16T14:00:00Z'));
+  const fills = [buyFill(), fill({price: '90'})];
+  assert.equal((await paperRun(dir, fills, much)).newFills, 2);
+  assert.equal((await paperRun(dir, fills, much)).newFills, 0);
+  assert.equal(saved(dir).sleeve.realizedPnlUsd, -10);
+  assert.deepEqual(loadCooldowns(dir), {NVDA: '2026-12-17'}, 'counted from the sale, not from today');
+});
+
+/**
+ * @description A buy and a sale applied, then a second buy that belongs between them.
+ * @param {Object} [o] {late: price of the late buy, notes: receives alerts}.
+ * @returns {Promise<Object>} {dir, journal, fills, res}
+ */
+async function lateBuy({late = '110', notes = []} = {}) {
+  const dir = tmpDir();
+  const at = t => `2026-11-16T${t}:00Z`;
+  const first = buyFill({id: 'b1', qty: '1', transaction_time: at('15:00')});
+  const sale = fill({id: 's1', price: '104', transaction_time: at('16:00')});
+  const other = buyFill({id: 'x1', symbol: 'SPY', price: '600', transaction_time: at('15:10')});
+  await paperRun(dir, [first, sale, other]);
+  assert.equal(saved(dir).sleeve.realizedPnlUsd, 4);
+  const fills = [first, sale, other, buyFill({id: 'b2', qty: '1', price: late, transaction_time: at('15:30')})];
+  const journal = makeJournal();
+  const res = await reconcileFillsAndLedger({
+    broker: makeBroker(fills),
+    journal,
+    stateDir: dir,
+    limits: makeLimits(),
+    notify: (m, o, meta) => notes.push([m, meta && meta.id]),
+    now: FILL_DAY,
+  });
+  return {dir, journal, fills, res, at};
+}
+
+test('a late fill that belongs before applied ones: the book becomes what the ledger says, in (time, id) order', async () => {
+  const {dir, journal, fills, res} = await lateBuy();
+  const s = saved(dir);
+  assert.equal(res.newFills, 1);
+  assert.deepEqual(s.book, {NVDA: {qty: 1, avgCost: 105}, SPY: {qty: 1, avgCost: 600}});
+  assert.equal(s.sleeve.realizedPnlUsd, -1);
+  const restated = journal.events.filter(e => e.event === 'realized_restated').map(e => e.data);
+  assert.deepEqual(restated, [{symbol: 'NVDA', orderId: 'o1', qty: '1', wasUsd: 4, pnlUsd: -1}]);
+  await paperRun(dir, fills);
+  assert.deepEqual(saved(dir), s, 'once');
+});
+
+test('a sale that a late fill turns into a loss is alerted and starts its cooldown; one that does not is not', async () => {
+  const notes = [];
+  const {dir} = await lateBuy({notes});
+  assert.deepEqual(notes.map(n => n[1]), ['loss:s1:restated']);
+  assert.match(notes[0][0], /^Loss: NVDA −\$1\.00/);
+  assert.deepEqual(loadCooldowns(dir), {NVDA: '2026-12-17'});
+  const none = [];
+  const gain = await lateBuy({late: '90', notes: none});
+  assert.deepEqual(none, []);
+  assert.equal(saved(gain.dir).sleeve.realizedPnlUsd, 9);
+});
+
+test('a book that did not agree with the ledger before is not silently replaced by a late fill', async () => {
+  const {dir, fills, at} = await lateBuy();
+  const file = path.join(dir, 'cost-basis.json');
+  const s = saved(dir);
+  fs.writeFileSync(file, JSON.stringify({...s, book: {...s.book, NVDA: {qty: 7, avgCost: 1}}}));
+  await paperRun(dir, [...fills, buyFill({id: 'b3', price: '100', transaction_time: at('15:40')})]);
+  assert.equal(saved(dir).book.NVDA.qty, 8);
+});
+
+test('ledger adjustments are applied like fills, once; shares written off are a loss', async () => {
+  const dir = tmpDir();
+  const adjustment = {type: 'adjustment', id: 'adj1', symbol: 'NVDA', side: 'sell', qty: '1', price: '0', kind: 'adjustment', transaction_time: '2026-11-16T17:00:00Z'};
+  const lines = [buyFill({qty: '2'}), adjustment];
+  const r = await paperRun(dir, lines);
+  await paperRun(dir, lines);
+  assert.deepEqual(saved(dir).book, {NVDA: {qty: 1, avgCost: 100}});
+  assert.equal(saved(dir).sleeve.realizedPnlUsd, -100);
+  assert.equal(saved(dir).applied['adj:adj1'], true);
+  assert.deepEqual(r.losses.map(l => l.kind), ['adjustment']);
 });

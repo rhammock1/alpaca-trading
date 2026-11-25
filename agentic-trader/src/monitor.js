@@ -5,8 +5,8 @@
  *
  * Flow: limits + sources (hashes journaled) -> kill switch (before any network) -> config / credentials -> alerts left
  * by an earlier run -> EDGAR and news for the triggers (bounded), then
- *   1. ACCOUNT LOCK (firstStage): kill switch -> account guard (read-only in dry-run, tighten otherwise) -> ledger
- *      reconcile -> plan file -> snapshot -> high-water mark -> mark expired / filled entries -> planIntents.
+ *   1. ACCOUNT LOCK (firstStage): kill switch -> account guard (read-only in dry-run, tighten otherwise) -> account session
+ *      (fills attributed to agents, both agents' books compared with Alpaca) -> ledger reconcile -> plan file -> snapshot -> high-water mark -> mark expired / filled entries -> planIntents.
  *      SELLS go through the gate and are submitted now, before Claude is ever asked; stops and targets first get a second
  *      look at the price. Then the triggers are judged (not for positions that are being sold completely). With nothing to
  *      ask Claude, buys go too, and the run is over without releasing the lock in between.
@@ -256,6 +256,7 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
     deadlines: deadlinesFor(deps.deadlines),
     buyHalts: [],
     ordered: new Set(),
+    unsent: new Set(),
     soldQty: new Map(),
     newsKnown: new Set(),
     gated: 0,
@@ -289,7 +290,7 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
  * @param {Object} [opts.dirs] {stateDir, logDir}; tests only.
  * @param {Object} [opts.deps] Injection for tests: broker, engine, edgar, fetchImpl, now, notify, anthropicKey,
  *   dataSourceConfig, limits ({limits, sha256}), sources ({domains, sha256}), config, killSwitchPath (one path or a list),
- *   accountLock ({waitMs, now, sleep, watchdogMs, exit}), deadlines (see deadline.js), mergeCheckIn.
+ *   otherStateDir (the other agent's state directory), accountLock ({waitMs, now, sleep, watchdogMs, exit}), deadlines (see deadline.js), mergeCheckIn.
  * @returns {Promise<{runId: string|null, submitted: number, approved: number, rejected: number, checkIns: number,
  *   halted?: string}>} summary
  */

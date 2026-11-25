@@ -3,7 +3,8 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {runWeeklyReview, collectIds, lookupNames} = require('../src/review');
+const {collectIds, lookupNames} = require('../src/review');
+const {runWeeklyReview} = require('./swing-fixture');
 const {FixtureBroker} = require('../src/fixture-broker');
 const {StubDecisionEngine} = require('../decision-engine');
 const {EdgarClient} = require('../data-sources/edgar');
@@ -624,7 +625,7 @@ test('the review context hides denied symbols and names everywhere unless held',
       return {...await real(s), name: s === 'NEWD' ? 'T3 Defense Inc. Common Stock' : `${s.toLowerCase()} co`};
     };
     broker.getOpenOrders = async () => ['TSLA', 'NEWD', 'AAPL'].map(symbol => (
-      {symbol, side: 'buy', qty: '1', filled_qty: '0', limit_price: '10', type: 'limit'}));
+      {id: `o-${symbol}`, client_order_id: 'swg-c1-entry-0', symbol, side: 'buy', qty: '1', filled_qty: '0', limit_price: '10', type: 'limit'}));
     const {dirs, deps} = setup({broker});
     let seen = null;
     const inner = new StubDecisionEngine();
@@ -656,7 +657,7 @@ test('the review context hides denied symbols and names everywhere unless held',
     unrealized_plpc: '0',
   });
   const held = await run([position('TSLA'), position('NEWD')]);
-  assert.deepEqual(held.positions.map(p => p.symbol), ['TSLA', 'NEWD']);
+  assert.deepEqual(held.positions.map(p => p.symbol).sort(), ['NEWD', 'TSLA']);
   assert.deepEqual(held.openOrders.map(o => o.symbol), ['TSLA', 'NEWD', 'AAPL']);
   assert.equal(held.candidates.find(c => c.symbol === 'NEWD').eligible, false);
 });

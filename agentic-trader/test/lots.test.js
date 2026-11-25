@@ -261,9 +261,8 @@ test('a truncated last line is ignored and journaled, and reading never writes',
   const file = path.join(dir, 'ledger.jsonl');
   const f = fill('buy', '1', '100', '14:30');
   appendFill(dir, f);
-  // Torn anywhere, even when what is left happens to parse (only the newline is missing).
   const next = JSON.stringify(fill('buy', '2', '100', '14:31'));
-  for(const torn of ['{', next.slice(0, 40), next]) {
+  for(const torn of ['{', '{}', next.slice(0, 40), next.slice(0, -1), next.replace('"qty":"2"', '"qty":"x"')]) {
     fs.appendFileSync(file, torn);
     const before = fs.readFileSync(file, 'utf8');
     const journal = makeJournal();
@@ -272,6 +271,22 @@ test('a truncated last line is ignored and journaled, and reading never writes',
     assert.equal(fs.readFileSync(file, 'utf8'), before);
     fs.writeFileSync(file, `${JSON.stringify(f)}\n`);
   }
+});
+
+test('a whole valid last line that lacks its newline counts, and the next append ends it', () => {
+  const dir = tmp();
+  const file = path.join(dir, 'ledger.jsonl');
+  const [a, b, c] = ['14:30', '14:31', '14:32'].map(at => fill('buy', '1', '100', at));
+  fs.writeFileSync(file, `${JSON.stringify(a)}\n${JSON.stringify(b)}`);
+  const journal = makeJournal();
+  assert.deepEqual(readLedger(dir, {journal}), [a, b]);
+  assert.equal(loadLedger(dir).rows.length, 2);
+  assert.deepEqual(journal.events, []);
+  const before = fingerprint(loadLedger(dir).rows);
+  appendFill(dir, c, {journal});
+  assert.deepEqual(journal.events, [{event: 'ledger_line_repaired', droppedBytes: 0}]);
+  assert.equal(fs.readFileSync(file, 'utf8'), [a, b, c].map(l => `${JSON.stringify(l)}\n`).join(''));
+  assert.deepEqual(fingerprint(loadLedger(dir).rows, 2), before);
 });
 
 test('appendFill repairs a truncated last line first', () => {
@@ -335,7 +350,7 @@ test('fingerprint: a longer file keeps the print of its start, and any other cha
   assert.notDeepEqual(fingerprint([rows[1], rows[0]]), print);
   assert.notDeepEqual(fingerprint(rows.slice(0, 1)), print);
   // A torn last line is not a row.
-  fs.appendFileSync(path.join(dir, 'ledger.jsonl'), JSON.stringify(lines[0]));
+  fs.appendFileSync(path.join(dir, 'ledger.jsonl'), JSON.stringify(lines[0]).slice(0, -1));
   assert.deepEqual(fingerprint(loadLedger(dir).rows), fingerprint(longer));
 });
 

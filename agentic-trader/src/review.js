@@ -4,7 +4,8 @@
  * lock only while it reads the account and while it saves, so trading runs go on during the Claude call.
  *
  * Flow: review.lock -> limits + sources (hashes journaled) -> kill switch -> credentials ->
- *   ACCOUNT LOCK: account (read-only) -> snapshot -> ledger reconcile -> previous plan; lock released ->
+ *   ACCOUNT LOCK: account (read-only) -> account session (swing's own orders, fills and positions) -> ledger reconcile ->
+ *     snapshot -> previous plan; lock released ->
  *   candidates -> news / EDGAR / FRED -> context -> engine.review ->
  *   ACCOUNT LOCK: kill switch -> limits + sources reloaded -> fresh snapshot -> plan re-read -> validatePlanOutput
  *   (against what is held now) -> savePlan (or plan_dry_run); lock released ->
@@ -29,9 +30,10 @@ const {sendNotification, notifyOnce, alertDaily} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
 const {enforceAccountConfig} = require('./account-guard');
+const {openAccountSession} = require('./account-session');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credentials');
-const {buildSnapshot, loadAgentConfig, snapshotSleeve} = require('./cycle');
-const {reconcileFillsAndLedger, loadCooldowns} = require('./ledger');
+const {buildSnapshot, loadAgentConfig} = require('./cycle');
+const {loadCooldowns} = require('./ledger');
 const {sleeveContext} = require('./sleeve');
 const {buildCandidates} = require('./universe');
 const {isDenied} = require('./eligibility');
@@ -123,13 +125,16 @@ function withDefaults(raw) {
  * @returns {Object[]} rows
  */
 function positionRows(positions) {
+  // A missing price is null, never 0.
+  const numberOrNull = v => (v === null || v === undefined ? null : Number(v));
+  const percent = v => (v === null || v === undefined ? null : Number((Number(v) * 100).toFixed(2)));
   return positions.map(p => ({
     symbol: p.symbol,
     qty: Number(p.qty),
     avgEntryPrice: Number(p.avg_entry_price),
-    currentPrice: Number(p.current_price),
-    marketValue: Number(p.market_value),
-    unrealizedPlPct: Number((Number(p.unrealized_plpc) * 100).toFixed(2)),
+    currentPrice: numberOrNull(p.current_price),
+    marketValue: numberOrNull(p.market_value),
+    unrealizedPlPct: percent(p.unrealized_plpc),
   }));
 }
 
@@ -447,7 +452,41 @@ async function underLock(run, label, fn) {
 }
 
 /**
- * @description First stage, under the account lock: account check, snapshot, reconcile, previous plan.
+ * @description Opens an account session for this run.
+ * @param {Object} run Run state.
+ * @returns {Promise<Object>} session
+ */
+function openSession({broker, stateDir, logDir, journal, alertCtx, deps}) {
+  const {otherStateDir} = deps;
+  const where = {broker, agent: getAgent('swing'), stateDir, otherStateDir, logDir};
+  return openAccountSession({...where, journal, alertCtx, persist: !alertCtx.isDry});
+}
+
+/**
+ * @description Reconciles the fill ledger (paper runs), journaling and alerting a failure.
+ * @param {Object} run Run state.
+ * @param {Object} session Account session.
+ * @returns {Promise<void>}
+ */
+async function reconcile({broker, journal, alertCtx, notify, limits}, session) {
+  if(alertCtx.isDry) {
+    journal.write('reconcile_skipped', {reason: 'dry run writes no ledger state'});
+    return;
+  }
+  if(broker instanceof FixtureBroker || !session.saved) {
+    return;
+  }
+  try {
+    await session.reconcile({notify, limits});
+  } catch(err) {
+    journal.write('reconcile_error', {error: redactClip(err.message, 300)});
+    alertDaily(alertCtx, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
+      + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
+  }
+}
+
+/**
+ * @description First stage, under the account lock: account check, session, reconcile, snapshot, previous plan.
  * @param {Object} run Run state.
  * @returns {Promise<{done: Object}|{snapshot: Object, previousPlan: Object, planReadable: boolean}>} {done: summary} when
  *   the run ends here. planReadable is false when plan.json exists but can't be read.
@@ -464,6 +503,12 @@ async function accountStage(run) {
     return {done: abortReview(alertCtx, 'account configuration check failed', 'account config check failed', err)};
   }
 
+  const session = await openSession(run);
+  if(session.failed) {
+    const text = 'fills could not be attributed';
+    return {done: abortReview(alertCtx, text, 'attribution sync failed', session.syncError)};
+  }
+  await reconcile(run, session);
   let snapshot;
   try {
     const beforeDailyHalt = pnl => notify(
@@ -473,7 +518,8 @@ async function accountStage(run) {
       {id: `daily_halt:${etDate()}`, durable: true},
     );
     const opts = {symbols: [], accountGuard, journal, stateDir, logDir, killSwitchPath, beforeDailyHalt};
-    snapshot = await buildSnapshot(broker, limits, opts);
+    snapshot = await buildSnapshot(session, limits, {...opts, persistHalt: !isDry});
+    session.raiseAlerts(); // its reads may have held back more fills
   } catch(err) {
     return {done: abortReview(alertCtx, 'snapshot failed', 'snapshot failed', err)};
   }
@@ -485,18 +531,6 @@ async function accountStage(run) {
     settledCashUsd: snapshot.settledCashUsd,
     positions: snapshot.positions.map(p => ({symbol: p.symbol, qty: p.qty, marketValue: p.market_value})),
   });
-
-  if(isDry) {
-    journal.write('reconcile_skipped', {reason: 'dry run writes no ledger state'});
-  } else if(!(broker instanceof FixtureBroker)) {
-    await reconcileFillsAndLedger({broker, journal, stateDir, notify, limits}).catch((err) => {
-      journal.write('reconcile_error', {error: redactClip(err.message, 300)});
-      alertDaily(alertCtx, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
-        + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
-    });
-    // Recompute after the reconcile (as the monitor does) so a sleeve started or updated just now reaches Claude.
-    snapshot.sleeve = snapshotSleeve(stateDir, snapshot.positions, snapshot.openOrders);
-  }
 
   try {
     return {snapshot, previousPlan: loadPlan(stateDir), planReadable: true};
@@ -538,7 +572,7 @@ function planToReplace({stateDir, journal, startedAt}, {previousPlan, planReadab
  *   {result, planStatus, saveError, saved, heldSymbols}
  */
 async function saveStage(run, {first, context, decision, names}, {waitedMs}) {
-  const {stateDir, logDir, deps, now, journal, summary, broker, alertCtx, killSwitchPath, notify, reviewId} = run;
+  const {stateDir, logDir, deps, now, journal, summary, alertCtx, killSwitchPath, notify, reviewId} = run;
   const {isDry} = alertCtx;
   const keep = (reason, halted) => ({keep: {event: 'review_not_saved', reason, ...halted ? {halted} : {}}});
   const killSwitch = activeKillSwitch(killSwitchPath);
@@ -557,9 +591,14 @@ async function saveStage(run, {first, context, decision, names}, {waitedMs}) {
   journal.write('account_lock_reacquired', {waitedMs, limitsSha256, sourcesSha256});
   let snapshot;
   try {
+    const session = await openSession(run);
+    if(session.failed) {
+      throw session.syncError;
+    }
     const opts = {symbols: [], accountGuard: {reasons: []}, journal, stateDir, logDir, killSwitchPath};
     // Only positions are used, and nothing is traded: a daily loss halt is left for the monitor to write and announce.
-    snapshot = await buildSnapshot(broker, limits, {...opts, persistHalt: false});
+    snapshot = await buildSnapshot(session, limits, {...opts, persistHalt: false});
+    session.raiseAlerts();
   } catch(err) {
     return {retry: true, ...keep(`snapshot after the model call failed: ${redactClip(err.message, 100)}`, 'snapshot failed')};
   }
@@ -951,7 +990,7 @@ async function reviewUnlocked({dryRun, offline, useLlm}, {stateDir, logDir, repo
  * @param {Object} [opts.dirs] {stateDir, logDir, reportDir}; tests only.
  * @param {Object} [opts.deps] Injection for tests: broker, engine, edgar, fetchImpl, now, notify, anthropicKey,
  *   dataSourceConfig, limits ({limits, sha256}), sources ({domains, sha256}), config, killSwitchPath (one path or a list),
- *   accountLock ({waitMs, now, sleep, watchdogMs, exit}), deadlines (see deadline.js), retryWait (ms).
+ *   otherStateDir (the other agent's state directory), accountLock ({waitMs, now, sleep, watchdogMs, exit}), deadlines (see deadline.js), retryWait (ms).
  * @returns {Promise<{reviewId: string|null, accepted: number, rejected: number, costUsd: number, halted?: string}>}
  */
 async function runWeeklyReview(opts = {}) {

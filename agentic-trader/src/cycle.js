@@ -6,12 +6,11 @@
 
 const fs = require('fs');
 const path = require('path');
-const {loadLimits} = require('./limits');
 const {checkAccount, estimateSettledCash, isPaperMode} = require('./account-guard');
-const {reconcileFillsAndLedger, loadCooldowns, loadSleeve} = require('./ledger');
+const {loadCooldowns, loadSleeve} = require('./ledger');
 const {computeSleeve} = require('./sleeve');
+const {sleeveDayPnl} = require('./sleeve-close');
 const {featuresForSymbol} = require('./features');
-const {sendNotification} = require('./notify');
 const {readJournal, redactClip} = require('./journal');
 const {etDate, etMidnight} = require('./time');
 const {getAgent, activeKillSwitch} = require('./agents');
@@ -64,11 +63,18 @@ function etWeekStart(now) {
  * @description Sleeve figures for a snapshot, from the ledger state and the snapshot's own positions and open orders.
  *   Unreadable ledger state makes the sleeve unknown (buys then fail closed in the gate).
  * @param {string} stateDir State directory.
- * @param {Object[]} positions Broker positions.
- * @param {Object[]} openOrders Broker open orders.
+ * @param {Object[]} positions The agent's positions.
+ * @param {Object[]} openOrders The agent's open orders.
+ * @param {Object|null} [disputed] snapshot.disputed (see computeSleeve).
+ * @param {string[]|null} [lagging] Symbols with fills that are not in the ledger yet; null: unknown. Their cost and proceeds
+ *   are in no figure, so the sleeve is unknown.
  * @returns {{known: boolean, reasons: string[], cashUsd: (number|null), equityUsd: (number|null)}} sleeve
  */
-function snapshotSleeve(stateDir, positions, openOrders) {
+function snapshotSleeve(stateDir, positions, openOrders, disputed = {}, lagging = []) {
+  if(lagging === null || lagging.length) {
+    const what = lagging ? lagging.join(', ') : 'unknown symbols';
+    return {known: false, reasons: [`fills not in the ledger yet: ${what}`], cashUsd: null, equityUsd: null};
+  }
   let loaded;
   try {
     loaded = loadSleeve(stateDir);
@@ -80,8 +86,20 @@ function snapshotSleeve(stateDir, positions, openOrders) {
     book: loaded ? loaded.book : {},
     positions,
     openOrders,
+    disputed,
   });
   return {known, reasons, cashUsd, equityUsd};
+}
+
+/**
+ * @description Buy orders that were cancelled without filling anything (a conflict with the other agent's sell, or the
+ *   owner). They count toward no limit. One whose filled quantity cannot be read counts.
+ * @param {Object[]} orders The agent's orders.
+ * @returns {Set<string>} order ids
+ */
+function cancelledUnfilledBuys(orders) {
+  const isUnfilled = o => o.filled_qty !== null && o.filled_qty !== undefined && o.filled_qty !== '' && Number(o.filled_qty) === 0;
+  return new Set(orders.filter(o => o.side === 'buy' && o.status === 'canceled' && isUnfilled(o)).map(o => o.id));
 }
 
 /**
@@ -181,12 +199,17 @@ function journalWarningsOnce(warnings, today, logDir, journal) {
  * @description Builds the broker snapshot the risk gate evaluates against. Code only, no LLM input.
  *   takenAt is the time BEFORE the first account read: retried reads can take a minute each, and the gate's age check
  *   must see that.
+ *   Positions, orders and fills are the agent's own (a session's view). Cash, margin, account status and settled cash are
+ *   facts of the whole account, so those come from the raw account, all its orders and all its fills; allOpenOrders are
+ *   everyone's (for conflicts.js). dayPnlUsd is the sleeve's (sleeve-close.js), NaN when unknown.
+ *   disputed, buyBlocks and buyHalts are the account check's (account-session.js status); without a session they are
+ *   unknown, and the gate stops buys.
  *   Adds the swing-trader fields: sleeve ({known, reasons, cashUsd, equityUsd}, see snapshotSleeve),
  *   drawdownHaltActive (read-only from stored state against sleeve equity; the monitor replaces it with
  *   updateHighWaterMark's result in paper mode), buySymbolsThisWeek (buy orders created since Monday 00:00 ET),
  *   lossCooldownUntil (loadCooldowns; null passes through so buys fail closed), avgDollarVolume20d, assets[s].name,
  *   todayEtDate, and dailyHaltNew (true only when this call wrote today's daily-loss halt file).
- * @param {Object} broker Broker.
+ * @param {Object} session From openAccountSession.
  * @param {Object} limits Frozen limits.
  * @param {Object} opts Options.
  * @param {string[]} opts.symbols Extra symbols to quote (plan symbols); held symbols are always included.
@@ -199,25 +222,29 @@ function journalWarningsOnce(warnings, today, logDir, journal) {
  * @param {string|string[]} [opts.killSwitchPath] Kill switch path(s); any that exists is on. Default swing's.
  * @returns {Promise<Object>} snapshot
  */
-async function buildSnapshot(broker, limits, {
+async function buildSnapshot(session, limits, {
   symbols, accountGuard, journal, stateDir = STATE_DIR, logDir = LOG_DIR, persistHalt = true,
   killSwitchPath = getAgent('swing').killSwitchPaths, beforeDailyHalt = null,
 }) {
+  const {view, raw: broker} = session;
   const now = new Date();
   const today = etDate(now);
-  const [clock, account, positions, openOrders, ordersThisWeek, fills] = await Promise.all([
+  const lookback = new Date(now.getTime() - (limits.unsettledLookbackDays * DAY_MS));
+  const [clock, account, positions, openOrders, ordersThisWeek, ownFills, allOpenOrders, allFills] = await Promise.all([
     broker.getClock(),
     broker.getAccount(),
-    broker.getPositions(),
+    view.getPositions(),
+    view.getOpenOrders(),
+    view.getOrdersSince(etWeekStart(now)),
+    view.getFillActivitiesSince(lookback),
     broker.getOpenOrders(),
-    broker.getOrdersSince(etWeekStart(now)),
-    broker.getFillActivitiesSince(new Date(now.getTime() - (limits.unsettledLookbackDays * DAY_MS))),
+    broker.getFillActivitiesSince(lookback),
   ]);
 
   const acct = checkAccount(account, {blockSameDaySells: limits.blockSameDaySells, paper: isPaperMode(limits)});
   journalWarningsOnce(acct.warnings, today, logDir, journal);
   const guardReasons = [...accountGuard.reasons, ...acct.reasons];
-  const {settledCashUsd, detail: cashDetail} = estimateSettledCash(account, fills, openOrders);
+  const {settledCashUsd, detail: cashDetail} = estimateSettledCash(account, allFills, allOpenOrders);
 
   const heldSymbols = positions.map(p => p.symbol);
   const allSymbols = [...new Set([...symbols, ...heldSymbols])];
@@ -247,11 +274,17 @@ async function buildSnapshot(broker, limits, {
   }
   const avgDollarVolume20d = await avgDollarVolumes(broker, Object.keys(quotes), limits, now, journal);
 
-  const journalSubmitted = readJournal(today, logDir).filter(r => r.event === 'order_submitted').length;
-  const todayOrders = ordersThisWeek.filter(o => etDate(new Date(o.created_at)) === today);
-  const equity = Number(account.equity);
-  const lastEquity = Number(account.last_equity);
-  const dayPnlUsd = equity - lastEquity;
+  const cancelled = cancelledUnfilledBuys(ordersThisWeek);
+  const countedOrders = ordersThisWeek.filter(o => !cancelled.has(o.id));
+  const todays = readJournal(today, logDir);
+  const journalSubmitted = todays.filter(r => r.event === 'order_submitted' && !cancelled.has(r.orderId)).length;
+  const todayOrders = countedOrders.filter(o => etDate(new Date(o.created_at)) === today);
+  const {disputed, buyBlocks, buyHalts, lagging} = session.status();
+  const sleeve = snapshotSleeve(stateDir, positions, openOrders, disputed, lagging);
+  const {pnlUsd: dayPnlUsd, reason: dayPnlUnknown} = sleeveDayPnl(stateDir, sleeve, today);
+  if(dayPnlUnknown && sleeve.known && !todays.some(r => r.event === 'day_pnl_unknown')) {
+    journal.write('day_pnl_unknown', {reason: dayPnlUnknown});
+  }
 
   let dailyHaltActive = fs.existsSync(haltFile(today, stateDir));
   let dailyHaltNew = false;
@@ -267,10 +300,8 @@ async function buildSnapshot(broker, limits, {
     dailyHaltActive = true;
   }
 
-  const sleeve = snapshotSleeve(stateDir, positions, openOrders);
-
   return {
-    takenAt: now.toISOString(),
+    takenAt: session.takenAt.toISOString(),
     killSwitchActive: activeKillSwitch(killSwitchPath) !== null,
     dailyHaltActive,
     dailyHaltNew,
@@ -281,16 +312,20 @@ async function buildSnapshot(broker, limits, {
     account,
     positions,
     openOrders,
-    // Every order Alpaca listed (created this week in any state, or open), by id.
+    allOpenOrders,
+    disputed,
+    buyBlocks,
+    buyHalts,
+    // Every order of this agent that Alpaca listed (created this week in any state, or open), by id.
     orderStates: Object.fromEntries([...ordersThisWeek, ...openOrders]
       .map(o => [o.id, {status: o.status, filledQty: Number(o.filled_qty) || 0}])),
     ordersSubmittedToday: Math.max(todayOrders.length, journalSubmitted),
     // Union of today's buy FILL activities (authoritative) and today's orders with any filled quantity.
     symbolsBoughtToday: [...new Set([
-      ...fills.filter(a => a.side === 'buy' && etDate(new Date(a.transaction_time)) === today).map(a => a.symbol),
+      ...ownFills.filter(a => a.side === 'buy' && etDate(new Date(a.transaction_time)) === today).map(a => a.symbol),
       ...todayOrders.filter(o => o.side === 'buy' && Number(o.filled_qty) > 0).map(o => o.symbol),
     ])],
-    buySymbolsThisWeek: [...new Set(ordersThisWeek.filter(o => o.side === 'buy').map(o => o.symbol))],
+    buySymbolsThisWeek: [...new Set(countedOrders.filter(o => o.side === 'buy').map(o => o.symbol))],
     lossCooldownUntil: loadCooldowns(stateDir),
     avgDollarVolume20d,
     todayEtDate: today,
@@ -301,19 +336,6 @@ async function buildSnapshot(broker, limits, {
     snapshots,
     dayPnlUsd,
   };
-}
-
-/**
- * @description Reconciles fills into the journal and the cost-basis ledger (thin wrapper over the ledger).
- * @param {Object} broker
- * @param {Journal} journal
- * @param {string} [stateDir]
- * @param {Object} [limits] - defaults to the loaded risk limits
- * @returns {Promise<number>} number of new fills
- */
-async function reconcileFills(broker, journal, stateDir = STATE_DIR, limits = loadLimits().limits) {
-  const {newFills} = await reconcileFillsAndLedger({broker, journal, stateDir, notify: sendNotification, limits});
-  return newFills;
 }
 
 /**
@@ -404,7 +426,6 @@ module.exports = {
   readDrawdownState,
   snapshotSleeve,
   sleeveEquity,
-  reconcileFills,
   loadAgentConfig,
   submitApproved,
   CYCLE_DEADLINE_MS,

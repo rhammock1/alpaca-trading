@@ -11,6 +11,7 @@ const {SpendTracker} = require('../src/spend');
 const {redact, registerSecret} = require('../src/journal');
 const {evaluate} = require('../src/risk-gate');
 const {NOW, makeLimits, makeSnapshot} = require('./helpers');
+const {sessionFor} = require('./swing-fixture');
 
 const rawLimits = () => JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'limit-presets', 'standard.json'), 'utf8'));
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'agt-'));
@@ -280,13 +281,12 @@ test('fill activities are paginated, and an unbounded list halts instead of trun
 
 test('symbolsBoughtToday comes from today\'s buy fill activities', async () => {
   const {buildSnapshot} = require('../src/cycle');
-  const b = new FixtureBroker();
-  b.getFillActivitiesSince = async () => [
-    {side: 'buy', symbol: 'MSFT', qty: '1', price: '420', transaction_time: new Date().toISOString()},
-    {side: 'buy', symbol: 'NVDA', qty: '1', price: '180', transaction_time: new Date(Date.now() - (3 * 86400e3)).toISOString()},
-  ];
+  const fill = (id, symbol, price, at) => ({id, order_id: `o-${id}`, side: 'buy', symbol, qty: '1', price, transaction_time: at.toISOString()});
+  const fills = [fill('f1', 'MSFT', '420', new Date()), fill('f2', 'NVDA', '180', new Date(Date.now() - (3 * 86400e3)))];
+  const b = new FixtureBroker({fills});
   const journal = {write: () => {}};
-  const snap = await buildSnapshot(b, makeLimits(), {symbols: ['SPY'], accountGuard: {reasons: []}, journal, stateDir: tmp(), logDir: tmp()});
+  const dirs = {stateDir: tmp(), logDir: tmp()};
+  const snap = await buildSnapshot(await sessionFor(b, dirs), makeLimits(), {symbols: ['SPY'], accountGuard: {reasons: []}, journal, ...dirs});
   assert.deepEqual(snap.symbolsBoughtToday, ['MSFT']);
 });
 
