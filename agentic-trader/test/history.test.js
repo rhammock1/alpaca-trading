@@ -768,7 +768,9 @@ test('when an agent\'s journal could not be stored, its plan waits', async () =>
 
 test('a connection that is lost ends the run at once', async () => {
   for(const err of [pgError('57P01', 'terminating connection'), pgError('ECONNRESET', 'reset'), new Error('Connection terminated'),
-    pgError('08006', 'x'), pgError('57014', 'statement timeout')]) {
+    pgError('08006', 'x'), pgError('57P03', 'the database system is starting up'), pgError('53300', 'too many connections'),
+    pgError('25P03', 'idle-in-transaction timeout'), Object.assign(pgError('EPIPE', 'write EPIPE'), {syscall: 'write'}),
+    new Error('Query read timeout')]) {
     const world = makeWorld();
     const server = new MemoryServer();
     server.failOn = sql => (/^INSERT INTO events/.test(sql) ? err : null);
@@ -777,6 +779,110 @@ test('a connection that is lost ends the run at once', async () => {
     assert.equal(result.status, 'unreachable', err.code);
     assert.equal(server.statements.filter(s => /^INSERT INTO events/.test(s.sql)).length, 1);
   }
+});
+
+test('an error that says nothing of the connection is that file\'s: the others are stored', async () => {
+  const fs5 = Object.assign(new Error('ETIMEDOUT: connection timed out, open'), {code: 'ETIMEDOUT', syscall: 'open', path: '/x'});
+  for(const err of [pgError('57014', 'canceling statement due to statement timeout'), pgError('53100', 'disk full'), pgError('XX001', 'bad page'),
+    pgError('58030', 'I/O error'), pgError('EACCES', 'permission denied'), fs5, new TypeError('connection is undefined'),
+    new RangeError('timeout out of range'), pgError('42703', 'column "x" of relation "events" does not exist')]) {
+    const world = makeWorld();
+    const server = new MemoryServer();
+    server.failOn = sql => (/^INSERT INTO events/.test(sql) ? err : null);
+    // eslint-disable-next-line no-await-in-loop
+    const result = await sync(world, server);
+    assert.equal(result.status, 'ok', err.message);
+    assert.ok(result.errors.some(e => e.agent === 'swing' && e.file === `${DAY}.jsonl`), err.message);
+    assert.equal(result.errors[0].code, err.code);
+    assert.equal(server.all('SELECT * FROM lots').length, 6, 'the ledgers');
+    assert.equal(server.all('SELECT * FROM sleeve_daily').length, 2, 'the reports');
+  }
+});
+
+test('an error before any file: lost only when the connection is; its code is kept', async () => {
+  const of = async (err) => {
+    const server = new MemoryServer();
+    server.failOn = sql => (/^INSERT INTO agents/.test(sql) ? err : null);
+    return sync(makeWorld(), server);
+  };
+  const {status, error, code} = await of(pgError('57P03', 'starting up'));
+  assert.deepEqual([status, error, code], ['unreachable', 'starting up', '57P03']);
+  const failed = await of(pgError('42501', 'permission denied for table agents'));
+  assert.deepEqual([failed.status, failed.error, failed.code], ['failed', 'permission denied for table agents', '42501']);
+  assert.equal((await of(new TypeError('connection is undefined'))).status, 'failed');
+});
+
+// ---------------------------------------------------------------- minors of round 1
+
+test('a fill id that is in the ledger again is stored as it first was, as the lots take it; also in a later sync', async () => {
+  const world = makeAgents();
+  const server = new MemoryServer();
+  const first = fill('day', 'a', 'buy', 'AAA', '1', '10', `${DAY}T15:00:00Z`);
+  const again = {...first, qty: '7', price: '99', orderId: 'other'};
+  const file = put(world.day, 'stateDir', 'ledger.jsonl', jsonl([first, again]));
+  await sync(world, server);
+  fs.appendFileSync(file, jsonl([again, adjustment('day', 'a', 'sell', 'AAA', '1', '0', `${DAY}T16:00:00Z`)]));
+  await sync(world, server);
+  assert.deepEqual(server.all('SELECT line_type, qty, price, order_id FROM fills ORDER BY 1'), [
+    {line_type: 'adjustment', qty: '1', price: '0', order_id: null}, {line_type: 'fill', qty: '1', price: '10', order_id: 'o-a'}]);
+  assert.deepEqual(server.all('SELECT order_id FROM orders'), [{order_id: 'o-a'}]);
+});
+
+test('a run that goes on after midnight: the next file knows what the last one said of it, whenever each is read', async () => {
+  const before = [
+    rec('04:50', 'rvm', 'review_start', {mode: 'dry-run'}),
+    rec('04:51', 'rvm', 'candidates', {count: 7}),
+    rec('04:52', 'rvn', 'llm_decision', {meta: {costUsd: 1}}),
+  ];
+  const after = [
+    rec('05:01', 'rvm', 'llm_decision', {meta: {costUsd: 2}}),
+    rec('05:02', 'rvm', 'plan_accepted', {entry: {id: 'rvm-1', symbol: 'SPY', action: 'buy', sources: []}}),
+    rec('05:03', 'rvn', 'plan_rejected', {action: {symbol: 'QQQ'}, reasons: ['no']}),
+    rec('05:04', 'rvm', 'halt'),
+  ];
+  const dumps = [];
+  for(const isInSteps of [false, true]) {
+    const world = makeAgents();
+    const server = new MemoryServer();
+    journal(world.swing, before, '2026-11-23');
+    if(isInSteps) {
+      await sync(world, server); // eslint-disable-line no-await-in-loop
+    }
+    journal(world.swing, after, DAY);
+    await sync(world, server); // eslint-disable-line no-await-in-loop
+    const [two] = server.all('SELECT candidates, is_dry FROM reviews WHERE cost_usd = \'2\'');
+    assert.deepEqual(two, {candidates: 7, is_dry: 1});
+    assert.deepEqual(server.all('SELECT is_dry FROM events'), [{is_dry: 1}]);
+    const [one1] = server.all('SELECT review, review_id FROM recommendations WHERE is_accepted = 0');
+    assert.deepEqual(one1, {review: server.all('SELECT id FROM reviews WHERE cost_usd = \'1\'')[0].id, review_id: 'rvn'});
+    dumps.push(server.dump(['sync_state']));
+  }
+  assert.deepEqual(dumps[1], dumps[0]);
+});
+
+test('what did not change is not counted', async () => {
+  const {world, server} = await synced();
+  const file = path.join(world.swing.logDir, `${DAY}.jsonl`);
+  fs.appendFileSync(file, '{"half');
+  for(const agent of [world.swing, world.day]) {
+    const p = path.join(agent.stateDir, 'ledger.jsonl');
+    fs.utimesSync(p, new Date(), new Date(Date.now() + 5000));
+  }
+  const plan = path.join(world.swing.stateDir, 'plan.json');
+  fs.utimesSync(plan, new Date(), new Date(Date.now() + 5000));
+  const result = await sync(world, server);
+  assert.deepEqual([result.changed, result.rows], [0, 0]);
+  fs.appendFileSync(path.join(world.day.stateDir, 'ledger.jsonl'), jsonl([fill('day', 'f9', 'sell', 'DDD', '2', '30', `${DAY}T19:00:00Z`)]));
+  const more = await sync(world, server);
+  assert.deepEqual([more.changed, more.rows], [1, 3], 'the fill, its order and its lot');
+});
+
+test('a plan that waits for its review is not counted each time', async () => {
+  const world = makeAgents();
+  const server = new MemoryServer();
+  put(world.swing, 'stateDir', 'plan.json', {version: 1, reviewId: 'rv5', createdAt: NOW.toISOString(), marketView: 'x', entries: []});
+  await sync(world, server);
+  assert.deepEqual((await sync(world, server)).changed, 0);
 });
 
 test('two syncs at once: the second does nothing; the lock is let go, also after an error', async () => {
@@ -928,6 +1034,33 @@ const PLANTED = [
   ['User-Agent: Some Person some.person+sec@planted.co.uk', ['Some Person', 'some.person', 'planted.co']],
   ['mail some.person@example.com now', ['some.person@example.com']],
   [`-----BEGIN PRIVATE KEY-----\n${BASE64}\n-----END PRIVATE KEY-----`, [BASE64]],
+  // As they stand in JSON inside of JSON, and in URLs.
+  [`{\\"a\\":\\"x\\n${KEY_ID}\\n${SECRET}\\"}`, [KEY_ID, SECRET]],
+  [`x\\t${LIVE_ID}\\r${SECRET}`, [LIVE_ID, SECRET]],
+  [`x\\u0022${KEY_ID}\\u0022:\\u0022${SECRET}`, [KEY_ID, SECRET]],
+  [`?id%3D${KEY_ID}%26s%3D${SECRET}`, [KEY_ID, SECRET]],
+  [`%22${LIVE_ID}%22%3A%22${SECRET}%22`, [LIVE_ID, SECRET]],
+  [`xsk-ant-api03-${hex(10).slice(0, 30)}`, [hex(10).slice(0, 30)]],
+  [`9sk-ant-${hex(11).slice(0, 12)}`, [hex(11).slice(0, 12)]],
+  [`key%3Dsk-ant-${hex(12).slice(0, 30)}`, [hex(12).slice(0, 30)]],
+  [`x\\nsk-proj-${hex(13).slice(0, 30)}`, [hex(13).slice(0, 30)]],
+  [`x%22sk-${hex(14).slice(0, 30)}`, [hex(14).slice(0, 30)]],
+  // Names with spaces, and the bare "key".
+  [`api key: ${SECRET}`, [SECRET]],
+  [`secret key is ${SECRET}`, [SECRET]],
+  [`private key: ${SECRET}`, [SECRET]],
+  [`access key = ${SECRET}`, [SECRET]],
+  [`key=${SECRET}`, [SECRET]],
+  [`alpaca_key: "${SECRET}"`, [SECRET]],
+  [`%22secret%22%3A%22${SECRET}%22`, [SECRET]],
+  // Short ones.
+  ['password=hunter2', ['hunter2']],
+  ['passwd: s3cr!t', ['s3cr!t']],
+  ['?apikey=abcdefghijk&x=1', ['abcdefghijk']],
+  ['api key = qwertyui', ['qwertyui']],
+  ['secret: "tr0ub4"', ['tr0ub4']],
+  ['{\\"password\\":\\"opensesame\\"}', ['opensesame']],
+  ['password%3Dletmein1', ['letmein1']],
 ];
 
 test('what looks like a secret is in no table, though nobody registered it', async () => {
@@ -958,7 +1091,8 @@ test('what looks like a secret is in no table, though nobody registered it', asy
 });
 
 test('what only resembles a secret stays as it is', async () => {
-  const kept = ['The token economy grew; the secret sauce is management of working capital.', 'secret: margins', 'tokens: 123456',
+  const kept = ['The token economy grew; the secret sauce is management of working capital.', 'tokens: 123456', 'key: margins',
+    'the key is what management says', 'KEY takeaways: 20 growth drivers',
     'o-61e69015-8549-4bfd-b9c3-01e75843f47d', '20261124093500123::61e69015-8549-4bfd-b9c3-01e75843f47d', 'day-20261124T1445-entry-0',
     'rv20261122230000ab12-1', 'dy20261124-0945-1', 'PKG', 'AKAM', 'news:123456789', 'bought @ 12.50, sold @ 13', 'Basic Materials',
     'https://www.sec.gov/Archives/edgar/data/320193/000032019326000123/0000320193-26-000123-index.htm', 'a bearer market', 'bearer instruments are rare', 'Basic Industries', hex(9)];
@@ -973,7 +1107,8 @@ test('looking for secrets takes no long time, whatever the text', () => {
   const long = 200000;
   for(const s of ['a'.repeat(long), 'a.'.repeat(long / 2), '@'.repeat(long), 'PK'.repeat(long / 2), 'token '.repeat(long / 6), 'sk-'.repeat(long / 3),
     ' '.repeat(long), '-----BEGIN PRIVATE KEY-----'.repeat(long / 27), `token ${'a'.repeat(long)}`, 'a@a.'.repeat(long / 4), 'eyJ'.repeat(long / 3),
-    'user-agent:'.repeat(long / 11), 'key_id= '.repeat(long / 8)]) {
+    'user-agent:'.repeat(long / 11), 'key_id= '.repeat(long / 8), 'cash '.repeat(long / 5), 'cash'.repeat(long / 4),
+    'password='.repeat(long / 9), '%22'.repeat(long / 3), '\\\\'.repeat(long / 2), 'secret '.repeat(long / 7), 'equity('.repeat(long / 7), '1'.repeat(long)]) {
     const before = performance.now();
     hide(s);
     assert.ok(performance.now() - before < 2000, s.slice(0, 20));
@@ -1022,6 +1157,76 @@ test('nothing of the Alpaca account: no equity or cash in any row', async () => 
   journal(world.swing, [rec('17:00', 'c', 'halt', {equity: '98765.43', account: {cash: '87654.32'}, deep: [{last_equity: 98765.43, buying_power: '87654.32', settledCashUsd: 87654.32}]})]);
   await sync(world, server);
   assert.doesNotMatch(JSON.stringify(server.dump()), /98765\.43|87654\.32/);
+});
+
+// Statements that make a reason, warning or message in which the account's figures can be: every template with a value in it.
+const reasonTexts = file => [...fs.readFileSync(path.join(__dirname, '..', 'src', file), 'utf8').matchAll(/`([^`]*\$\{[^`]*)`/g)].map(m => m[1])
+  .filter(t => /cash|buying.?power|equity|market.?value|settled|\bnum\(account/i.test(t.replace(/us_equity|non-equity/g, '')));
+// What is in such a text and is not the account's: an order's own size, and words.
+const OWN = [[/^notional/, '11.11'], [/^which$/, 'settled'], [/^(unpriced|symbol)\b/, 'AAA']];
+
+test('the account\'s amounts are masked in every reason that account-guard.js and risk-gate.js can give', async () => {
+  const texts = [...reasonTexts('account-guard.js'), ...reasonTexts('risk-gate.js')];
+  assert.ok(texts.length >= 4, texts.join('\n'));
+  const AMOUNTS = ['98765.43', '-98765.43', '98,765.43', '$98765.43', '9876543', '9.876543e+21', '98765'];
+  const fillIn = (t, a) => t.replace(/\$\{([^}]*(?:\{[^}]*\}[^}]*)*)\}/g, (all, expression) => {
+    const own = OWN.find(([re]) => re.test(expression.trim()));
+    return own ? own[1] : a;
+  });
+  const reasons = texts.flatMap(t => AMOUNTS.map(a => fillIn(t, a)));
+  const world = makeAgents();
+  const server = new MemoryServer();
+  journal(world.swing, reasons.flatMap((r, i) => [
+    rec('15:00', `c${i}`, 'account_guard_warning', {warnings: [r], text: JSON.stringify({deep: r})}),
+    rec('15:00', `c${i}`, 'gate_rejected', {intent: {symbol: 'SPY', side: 'buy'}, reasons: [r]}),
+    rec('15:00', `c${i}`, 'plan_rejected', {action: {symbol: 'SPY', action: r, thesis: r, sources: [r]}, reasons: [r]}),
+    rec('15:00', `c${i}`, 'plan_accepted', {entry: {id: `e-${i}`, symbol: 'SPY', action: 'buy', thesis: r, sources: [{type: 'x', value: r}]}}),
+    rec('15:00', `c${i}`, 'llm_decision', {error: r, skipped: r, meta: {note: r}}),
+  ]));
+  put(world.swing, 'reportDir', `${DAY}.json`, {day: DAY, notes: reasons});
+  await sync(world, server);
+  const dump = JSON.stringify(server.dump());
+  assert.doesNotMatch(dump, /98,?765|876543/);
+  assert.match(dump, /\[AMOUNT\]/);
+  assert.match(dump, /11\.11/, 'an order\'s own size stays');
+});
+
+test('the account\'s amounts, as account-guard.js really says them, as Alpaca does, and in other words', async () => {
+  const {checkAccount} = require('../src/account-guard'); // eslint-disable-line global-require
+  const account = {multiplier: '1', shorting_enabled: false, status: 'ACTIVE', currency: 'USD', pattern_day_trader: false};
+  const said = [
+    ...checkAccount({...account, cash: '-98765.43', buying_power: '1'}).reasons,
+    ...checkAccount({...account, cash: '87654.32', buying_power: '98765.43', short_market_value: '-76543.21'}).reasons,
+  ];
+  assert.ok(said.length >= 4);
+  const others = ['Drawdown halt: equity $98765.43 is 5.0% below high-water $87654.32.', 'insufficient buying power {"buying_power":"98765.43"}',
+    'x {\\"cash\\":\\"87654.32\\",\\"last_equity\\":98765.43}', 'settledCashUsd=98765.43', 'Settled cash: 87,654.32 USD', 'Cash (98765.43)',
+    'EQUITY = 98765.43', 'non_marginable_buying_power: 87654.32', 'daytrading buying power of $98765.43'];
+  const world = makeAgents();
+  const server = new MemoryServer();
+  journal(world.swing, [...said, ...others].map(reason => rec('15:00', 'c', 'halt', {reason, [reason]: 1})));
+  journal(world.swing, [rec('15:01', 'c', 'drawdown_halt', {hwm: 98765.43, equity: 87654.32, drawdownPct: 0.1}),
+    rec('15:01', 'c', 'halt', {detail: {nonMarginableBuyingPower: 98765.43, short_market_value: '76543.21', daytrading_buying_power: 98765.43}})]);
+  await sync(world, server);
+  assert.doesNotMatch(JSON.stringify(server.dump()), /98,?765|87,?654|76543/);
+});
+
+test('what only mentions such words keeps its figures, and ids and symbols are never masked', async () => {
+  const kept = ['asset class is not us_equity, price 12.34', 'class us_equity (tier 2)', 'non-equity position X (3 sh)', 'cashflow grew 12%', 'sold 3 at 12.50; cash unknown',
+    'Equity Residential. 12 analysts'];
+  const world = makeAgents();
+  const server = new MemoryServer();
+  journal(world.swing, kept.map(reason => rec('15:00', 'cash 12', 'halt', {reason, symbol: 'CASH'})));
+  put(world.day, 'stateDir', 'ledger.jsonl', jsonl([
+    fill('day', 'cash-1', 'buy', 'CASH', '1', '10', `${DAY}T15:00:00Z`),
+    fill('day', 'cash-2', 'sell', 'CASH', '1', '12', `${DAY}T16:00:00Z`),
+  ]));
+  await sync(world, server);
+  const rows = server.all('SELECT payload, symbol, cycle_id FROM events ORDER BY line_offset');
+  assert.deepEqual(rows.map(r => JSON.parse(r.payload).reason), kept);
+  assert.ok(rows.every(r => r.symbol === 'CASH' && r.cycle_id === 'cash 12'));
+  assert.equal(one(server, 'SELECT trade_id FROM lots').trade_id, `day:CASH:${DAY}T15:00:00.000000Z`);
+  assert.equal(server.all('SELECT * FROM fills').length, 2);
 });
 
 test('text that would be code is stored as the text it is', async () => {

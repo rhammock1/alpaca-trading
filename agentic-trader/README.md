@@ -698,6 +698,17 @@ The files stay the record; the database can be deleted and filled again from the
    ```
    Started by launchd it may be asked about once more. Its log: `logs/launchd-history-sync.out.log` (and `.err.log`).
 
+Smoke check, once, before step 4 (nothing here was ever run against a real Postgres by the tests):
+
+1. The first `history sync` exits 0 and prints no `history:` error line. A second one right after prints `0 files changed, 0 rows`.
+2. `history trades` and `history summary` agree with the last daily reports (the day agent's trades, win rate and P&L exactly).
+3. `psql ... trader_history -c '\d lots'`: amounts are `numeric`, times `timestamp with time zone`.
+4. Nothing that shouldn't be there: `pg_dump -h 127.0.0.1 trader_history | grep -cE 'sk-ant-|[PA]K[A-Z0-9]{16}|@[a-z0-9-]+\.(com|net|org)'`
+   prints 0, and neither your paper account's equity nor its cash (from the dashboard) is found by the same `grep`.
+5. Quit Postgres.app: `history sync` exits 0 with `the database cannot be reached`, the phone gets one message, a second run sends
+   none. Start Postgres.app again: the next sync catches up.
+6. `npm run agent:monitor:dry` and `npm run agent:day:dry` run the same with Postgres.app quit.
+
 It connects to `127.0.0.1:5432` as the user it runs as and stores no password; host, port and database are constants in
 `history/db.js`, and nothing in the environment (`PG*`), `~/.pgpass` or a config file changes them.
 
@@ -715,17 +726,20 @@ It connects to `127.0.0.1:5432` as the user it runs as and stores no password; h
 | `events` | halts, errors, alerts, check-ins, rejections, what the owner decided; not what every run says | `<agent>:<file>:<offset>` |
 | `sync_state` | how far each file was read | agent, file |
 
-- Money and quantities are `numeric` (exact), times `timestamptz`. Nothing is about the Alpaca account: no equity, cash or
-  buying power of it.
+- Money and quantities are `numeric` (exact), times `timestamptz`. Nothing is about the Alpaca account: fields with its equity, cash or
+  buying power are left out, and in text an amount after such a word reads `[AMOUNT]` (also where it was the sleeve's, or a
+  company's: a text doesn't tell).
 - **Every string is redacted**: as the journal does it, and by what keys look like (`history/redact.js`: Alpaca key ids and secrets
-  beside or after a key-like name, `sk-ant-`, bearer tokens, e-mail addresses). The history knows no key itself: it reads neither
+  beside or after a key-like name, `sk-ant-`, bearer tokens, e-mail addresses, also inside of JSON text and URLs). A bare secret with
+  no such name or key id beside it can't be recognized. The history knows no key itself: it reads neither
   `.env` nor the Keychain (a test proves it), and the files were redacted when they were written. Payloads are cut at 20 kB.
 - It may run any number of times: rows have natural keys and are upserted. It goes on where it stopped, a half-written last line
   waits for the next run, and a file that was cut or replaced is read again from its start (rows of lines that are gone stay). A line
   that can't be read is counted and kept as a `sync_malformed_line` event without its text. A ledger with such a line makes no new
   lots until it is mended; `summary` says so.
 - One transaction per file, one sync at a time. Without a database it exits 0 with a line in its log and at most one
-  notification a day, and catches up by itself. A file that the database refuses exits 1 (also at most one notification a day).
+  notification a day, and catches up by itself. What won't mend by waiting exits 1 and says what it is (also at most one
+  notification a day): a missing `pg`, a permission, a file that the database refuses (the other files are stored).
 
 ### Asking it
 

@@ -221,7 +221,7 @@ test('pg that is not installed', async () => {
     const {deps, seen} = setUp({connect: () => openHistory({load})});
     // eslint-disable-next-line no-await-in-loop
     assert.equal(await runHistory({args, deps}), 1);
-    assert.deepEqual([seen.out, seen.err.length, seen.sent], [[], 1, []]);
+    assert.deepEqual([seen.out, seen.err.length, seen.sent.length], [[], 1, args[0] === 'sync' ? 1 : 0]);
     assert.match(seen.err[0], /^history: .*pg.*not installed.*npm install/);
     assert.doesNotMatch(seen.err[0], /\n/);
   }
@@ -312,7 +312,7 @@ test('a notification that was not sent is tried again; one that timed out may ha
 test('an unreadable or unwritable alert file never fails the run', async () => {
   const {deps, seen} = setUp({
     connect: async () => {
-      throw new Error('refused');
+      throw pgError('ECONNREFUSED', 'refused');
     },
   });
   fs.mkdirSync(deps.stateDir, {recursive: true});
@@ -329,7 +329,7 @@ test('a connection lost on the way: as one that cannot be reached', async () => 
   const {deps, seen, server} = setUp({files: () => historyFiles([world.swing])});
   server.failOn = sql => (/^INSERT INTO events/.test(sql) ? pgError('57P01', 'terminating connection') : null);
   assert.equal(await runHistory({args: ['sync'], deps}), 0);
-  assert.match(seen.out[0], /cannot be reached \(terminating connection\)/);
+  assert.match(seen.out[0], /cannot be reached \(57P01 terminating connection\)/);
   assert.deepEqual([seen.sent.length, seen.closed], [1, 1]);
   const early = setUp();
   early.server.failOn = () => pgError('08006', 'gone at once');
@@ -342,7 +342,8 @@ test('files that could not be stored: exit 1, each named, one notification a day
   const {deps, seen, server} = setUp({files: () => historyFiles([world.swing, world.day])});
   server.failOn = sql => (/^INSERT INTO lots/.test(sql) ? pgError('23514', 'refused by a check') : null);
   assert.equal(await runHistory({args: ['sync'], deps}), 1);
-  assert.deepEqual(seen.err, ['history: swing ledger.jsonl: refused by a check', 'history: day ledger.jsonl: refused by a check']);
+  assert.deepEqual(seen.err, ['history: swing ledger.jsonl: 23514 refused by a check',
+    'history: day ledger.jsonl: 23514 refused by a check']);
   assert.equal(await runHistory({args: ['sync'], deps}), 1);
   assert.equal(seen.sent.length, 1);
   assert.match(seen.sent[0].message, /2 files/);
@@ -356,6 +357,52 @@ test('a database of another version: exit 1, said, nothing written', async () =>
   assert.equal(await runHistory({args: ['sync'], deps}), 1);
   assert.match(seen.err[0], /version 99/);
   assert.deepEqual(server.dump(), before);
+});
+
+test('pg that is not installed is said once a day, as a database that cannot be reached is', async () => {
+  const missing = Object.assign(new Error('the npm package pg is not installed: run npm install'), {code: 'PG_NOT_INSTALLED'});
+  const {deps, seen} = setUp({
+    connect: async () => {
+      throw missing;
+    },
+  });
+  for(let i = 0; i < 3; i += 1) {
+    assert.equal(await runHistory({args: ['sync'], deps}), 1); // eslint-disable-line no-await-in-loop
+  }
+  assert.equal(seen.sent.length, 1);
+  assert.match(seen.sent[0].message, /Trade history: .*not installed.*Trading is not affected/);
+});
+
+test('what will not mend by itself is no "cannot be reached": exit 1, the alert says what it is', async () => {
+  const errors = [new TypeError('connection is not a function'), pgError('28P01', 'password authentication failed'),
+    new Error('the history database asks for a password: it must trust this user on this Mac'), pgError('42501', 'permission denied'),
+    Object.assign(new Error('EACCES: permission denied, open'), {code: 'EACCES', syscall: 'open', path: '/x'})];
+  for(const err of errors) {
+    const atConnect = setUp({
+      connect: async () => {
+        throw err;
+      },
+    });
+    const later = setUp();
+    later.server.failOn = sql => (/^INSERT INTO agents/.test(sql) ? err : null);
+    for(const {deps, seen} of [atConnect, later]) {
+      assert.equal(await runHistory({args: ['sync'], deps}), 1, err.message); // eslint-disable-line no-await-in-loop
+      assert.equal(seen.sent.length, 1);
+      assert.doesNotMatch(JSON.stringify([seen.out, seen.err, seen.sent]), /cannot be reached/);
+      assert.ok(seen.err[0].startsWith('history: '));
+    }
+    atConnect.seen.err.length = 0;
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal(await runHistory({args: ['trades'], deps: atConnect.deps}), 1);
+    assert.doesNotMatch(atConnect.seen.err[0], /cannot be reached/);
+  }
+});
+
+test('a connection lost on the way keeps its code: the hint is there', async () => {
+  const {deps, seen, server} = setUp();
+  server.failOn = sql => (/^INSERT INTO agents/.test(sql) ? pgError('57P01', 'terminating') : null);
+  assert.equal(await runHistory({args: ['sync'], deps}), 0);
+  assert.match(seen.out[0], /cannot be reached \(57P01 terminating\)/);
 });
 
 test('a second sync at the same time exits quietly', async () => {
@@ -373,7 +420,7 @@ test('what is logged and sent is redacted', async () => {
   registerSecret(secret);
   const {deps, seen} = setUp({
     connect: async () => {
-      throw new Error(`refused for ${secret}\nsecond line`);
+      throw pgError('ECONNREFUSED', `refused for ${secret}\nsecond line`);
     },
   });
   await runHistory({args: ['sync'], deps});
@@ -382,7 +429,7 @@ test('what is logged and sent is redacted', async () => {
   assert.equal(seen.out[0].split('\n').length, 1);
   const other = setUp({
     connect: async () => {
-      throw new Error('refused: api_key=0123456789abcdef0123456789abcdef');
+      throw pgError('ECONNREFUSED', 'refused: api_key=0123456789abcdef0123456789abcdef');
     },
   });
   await runHistory({args: ['sync'], deps: other.deps});

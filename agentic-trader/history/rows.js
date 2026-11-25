@@ -14,7 +14,7 @@ const {redact} = require('../src/journal');
 const {EXIT_REASONS, matchLots, orderedLines, parseQty, parseTime, validateLine, valueOf} = require('../src/lots');
 const {etMidnight} = require('../src/time');
 const decimal = require('./decimal');
-const {hideAll, hideClip, storable} = require('./redact');
+const {hideClip, maskAll, maskClip, storable} = require('./redact');
 
 const MAX_PAYLOAD_BYTES = 20000;
 const MAX_LIST_ITEM = 1000;
@@ -28,8 +28,8 @@ const FRACTION_DIGITS = 20;
 const NS_PER_US = 1000n;
 const US_PER_MS = 1000n;
 // Fields that hold the account's own figures wherever they are: the history is about sleeves.
-const ACCOUNT_KEYS = new Set(['account', 'equity', 'lastEquity', 'last_equity', 'cash', 'settledCashUsd', 'settled_cash', 'buying_power',
-  'buyingPower', 'portfolio_value', 'portfolioValue', 'oldEquity']);
+const ACCOUNT_KEY_RE = new RegExp('^(account|(last_?|old_?)?equity|cash|settled_?cash(_?usd)?|hwm|portfolio_?value'
+  + '|pending_?transfer_?out|(short|long)_?market_?value|\\w*buying_?power)$', 'i');
 
 // What every run says. The journals keep it; here it would bury the rest.
 const ROUTINE = new Set(['account_config', 'account_lock_reacquired', 'account_snapshot', 'attribution', 'candidate_skipped',
@@ -87,38 +87,52 @@ function prepare(value, depth = 0) {
   if(Array.isArray(value)) {
     return value.map(v => prepare(v, depth + 1));
   }
-  const entries = Object.entries(value).filter(([k]) => !ACCOUNT_KEYS.has(k));
+  const entries = Object.entries(value).filter(([k]) => !ACCOUNT_KEY_RE.test(k));
   return Object.fromEntries(entries.map(([k, v]) => [storable(k), prepare(v, depth + 1)]));
 }
 
 /**
  * @description A value as it may be stored: prepared, redacted as the journal does (values, and by the names of the keys), and
- *   without what looks like a secret in a value or a key (redact.js).
+ *   without what looks like a secret, or an amount of the account's, in a value or a key (redact.js).
  * @param {*} value JSON value.
  * @returns {*} copy
  */
-const clean = value => hideAll(redact(prepare(value)));
+const clean = value => maskAll(redact(prepare(value)));
 
 /**
  * @description A value as text: redacted, then cut.
  * @param {*} v Value.
- * @param {number} [max] Longest.
+ * @param {number} max Longest.
+ * @param {Function} clip hideClip or maskClip.
  * @returns {string|null} text; null for nothing
  */
-function text(v, max = MAX_TEXT) {
+function textOf(v, max, clip) {
   if(v === null || v === undefined || v === '') {
     return null;
   }
-  const s = typeof v === 'object' ? JSON.stringify(clean(v)) : String(v);
-  return hideClip(s, max);
+  return clip(typeof v === 'object' ? JSON.stringify(clean(v)) : String(v), max);
 }
 
 /**
- * @description An id, or the name of something.
+ * @description Text, without secrets and amounts of the account's.
  * @param {*} v Value.
  * @returns {string|null} text
  */
-const name = v => text(v, MAX_ID);
+const text = v => textOf(v, MAX_TEXT, maskClip);
+
+/**
+ * @description A word or a date that somebody wrote: as text, shorter.
+ * @param {*} v Value.
+ * @returns {string|null} text
+ */
+const word = v => textOf(v, MAX_ID, maskClip);
+
+/**
+ * @description An id or a symbol: without secrets, but nothing in it is an amount.
+ * @param {*} v Value.
+ * @returns {string|null} text
+ */
+const name = v => textOf(v, MAX_ID, hideClip);
 
 /**
  * @description A number from JSON as a plain decimal, from its shortest notation.
@@ -198,7 +212,7 @@ const json = value => clipJson(clean(value === undefined ? null : value));
  * @returns {string} JSON
  */
 const list = value => json(Array.isArray(value)
-  ? value.map(v => (typeof v === 'string' ? hideClip(v, MAX_LIST_ITEM) : v)) : []);
+  ? value.map(v => (typeof v === 'string' ? maskClip(v, MAX_LIST_ITEM) : v)) : []);
 
 /**
  * @description What an event is about, broadly.
@@ -273,9 +287,9 @@ function planColumns(r) {
   const of = isObject(r) ? r : {};
   return {
     plan_entry_id: name(of.planEntryId),
-    kind: name(of.kind),
+    kind: word(of.kind),
     exit_reason: EXIT_REASONS.includes(of.exitReason) ? of.exitReason : null,
-    horizon: name(of.horizon),
+    horizon: word(of.horizon),
     stop_price: amount(of.stop),
     target_price: amount(of.target),
   };
@@ -313,14 +327,14 @@ function orderOf(src, r, orderPlan) {
     return null;
   }
   const at = time(r.ts);
-  const status = name(r.status);
+  const status = word(r.status);
   const record = typeof r.clientOrderId === 'string' && Object.hasOwn(orderPlan, r.clientOrderId) ? orderPlan[r.clientOrderId] : null;
   const planned = planColumns(record);
   return orderRow(src.agent, r, {
     ...planned,
     kind: planned.kind || kindOf(r.clientOrderId),
     ...r.event === 'order_submitted'
-      ? {qty: amount(r.qty), limit_price: amount(r.limitPrice), order_type: name(r.type), submitted_at: at} : {},
+      ? {qty: amount(r.qty), limit_price: amount(r.limitPrice), order_type: word(r.type), submitted_at: at} : {},
     status,
     status_at: status ? at : null,
     filled_qty: amount(r.filledQty),
@@ -338,7 +352,7 @@ function orderOf(src, r, orderPlan) {
  */
 function reviewOf(src, line, r, cycle) {
   const meta = isObject(r.meta) ? r.meta : {};
-  const kind = r.kind === undefined ? 'review' : name(r.kind) || 'unknown';
+  const kind = r.kind === undefined ? 'review' : word(r.kind) || 'unknown';
   const reviewId = kind === 'review' ? r.cycleId : r.reviewId;
   return {
     table: 'reviews',
@@ -348,9 +362,9 @@ function reviewOf(src, line, r, cycle) {
       kind,
       review_id: name(reviewId),
       cycle_id: name(r.cycleId),
-      session: name(r.session),
-      engine: name(r.engine),
-      model: name(meta.model),
+      session: word(r.session),
+      engine: word(r.engine),
+      model: word(meta.model),
       cost_usd: amount(meta.costUsd),
       candidates: cycle.candidates,
       offered: cycle.offered,
@@ -375,14 +389,14 @@ function entryColumns(e) {
     review_id: m ? name(m[1]) : null,
     entry_id: name(e.id),
     symbol: name(e.symbol),
-    action: name(e.action),
+    action: word(e.action),
     target_usd: amount(e.targetUsd),
     limit_price_max: amount(entry.limitPriceMax),
-    valid_until: name(entry.validUntil),
+    valid_until: word(entry.validUntil),
     stop_price: amount(exit.stopPrice),
     target_price: amount(exit.targetPrice),
-    review_by: name(exit.reviewBy),
-    horizon: name(e.horizon),
+    review_by: word(exit.reviewBy),
+    horizon: word(e.horizon),
     confidence: amount(e.confidence),
     thesis: text(e.thesis),
     sources: list(e.sources),
@@ -404,14 +418,14 @@ function rejectedColumns(r) {
     review_id: null,
     entry_id: null,
     symbol: name(a.symbol),
-    action: name(a.action),
+    action: word(a.action),
     target_usd: amount(a.target_usd),
     limit_price_max: amount(entry.limit_price_max),
-    valid_until: name(entry.valid_until),
+    valid_until: word(entry.valid_until),
     stop_price: amount(exit.stop_price),
     target_price: amount(exit.target_price),
-    review_by: name(exit.review_by),
-    horizon: name(a.horizon),
+    review_by: word(exit.review_by),
+    horizon: word(a.horizon),
     confidence: amount(a.confidence),
     thesis: text(a.thesis),
     sources: list(a.sources),
@@ -438,7 +452,7 @@ function recommendationOf(src, line, r, cycle) {
       ts: time(r.ts),
       review: cycle.review,
       cycle_id: name(r.cycleId),
-      origin: name(r.origin || entry.origin),
+      origin: word(r.origin || entry.origin),
       ...columns,
       review_id: columns.review_id || cycle.reviewId,
       is_dry: cycle.isDry,
@@ -465,7 +479,7 @@ function eventOf(src, line, r, isDry) {
     row: {
       ...origin(src, line),
       ts: time(r.ts),
-      event: name(r.event),
+      event: word(r.event),
       category: isAlert ? 'alert' : categoryOf(r.event),
       symbol: name(r.symbol),
       cycle_id: name(r.cycleId),
@@ -474,6 +488,9 @@ function eventOf(src, line, r, isDry) {
     },
   };
 }
+
+// What is known of a run that has said nothing yet.
+const NEW_CYCLE = Object.freeze({isDry: false, candidates: null, offered: null, review: null, reviewId: null});
 
 /**
  * @description Notes what a line says about its run, for the lines after it.
@@ -496,10 +513,11 @@ function noteCycle(cycle, r) {
  *   from an offset on make rows.
  * @param {Object} src {agent, file, generation}.
  * @param {Object[]} lines Lines {offset, text, hash, length}.
- * @param {{from: number, orderPlan: Object}} o From which offset, and the order plan.
- * @returns {{ops: Object[], malformed: number}} rows and changes, in order
+ * @param {{from: number, orderPlan: Object, earlier?: Map}} o From which offset, the order plan, and the runs of the journal
+ *   before this one (its cycles): a run may go on after midnight.
+ * @returns {{ops: Object[], malformed: number, cycles: Map}} rows and changes, in order; what is known of each run in it
  */
-function journalOps(src, lines, {from, orderPlan}) {
+function journalOps(src, lines, {from, orderPlan, earlier = new Map()}) {
   const ops = [];
   let bad = 0;
   const cycles = new Map();
@@ -514,7 +532,7 @@ function journalOps(src, lines, {from, orderPlan}) {
     } else {
       const cycleId = typeof r.cycleId === 'string' ? r.cycleId : '';
       if(!cycles.has(cycleId)) {
-        cycles.set(cycleId, {isDry: false, candidates: null, offered: null, review: null, reviewId: null});
+        cycles.set(cycleId, {...NEW_CYCLE, ...earlier.get(cycleId)});
       }
       const cycle = cycles.get(cycleId);
       noteCycle(cycle, r);
@@ -536,7 +554,7 @@ function journalOps(src, lines, {from, orderPlan}) {
       }
     }
   }
-  return {ops, malformed: bad};
+  return {ops, malformed: bad, cycles};
 }
 
 /**
@@ -554,7 +572,7 @@ function decisionOps(src, lines, {from}) {
       row: {
         ...origin(src, line),
         ts: time(r.at),
-        event: name(`ledger_${r.type}`),
+        event: word(`ledger_${r.type}`),
         category: 'ledger',
         symbol: name(r.symbol),
         cycle_id: null,
@@ -668,7 +686,21 @@ function ledgerOps(src, lines, {from}) {
   const read = lines.map(line => ({line, l: ledgerLine(src.agent, line.text)}));
   const valid = read.map(r => r.l).filter(Boolean);
   const isNew = r => r.line.offset >= from;
-  const ops = read.filter(isNew).flatMap(({line, l}) => (l ? fillRows(l) : [malformed(src, line, 'not a ledger line of this agent')]));
+  // The first line of an id counts, as in the lots.
+  const firsts = new Map();
+  valid.forEach((l) => {
+    const key = `${l.type} ${l.type === 'fill' ? l.fillId : l.id}`;
+    if(!firsts.has(key)) {
+      firsts.set(key, l);
+    }
+  });
+  const counted = new Set(firsts.values());
+  const ops = read.filter(isNew).flatMap(({line, l}) => {
+    if(!l) {
+      return [malformed(src, line, 'not a ledger line of this agent')];
+    }
+    return counted.has(l) ? fillRows(l) : [];
+  });
   const bad = read.filter(r => !r.l);
   return {
     ops,
@@ -790,12 +822,12 @@ function planOps(src, content) {
   }
   const entries = v.entries.filter(e => isObject(e) && name(e.id)).map(e => ({
     id: name(e.id),
-    status: name(e.status),
+    status: word(e.status),
     row: {
       ...origin(src, {offset: 0, hash: sha256(JSON.stringify(clean(e)))}),
       id: `${src.agent}:${src.file}:${name(e.id)}`,
       ts: time(e.createdAt) || time(v.createdAt),
-      origin: name(e.origin),
+      origin: word(e.origin),
       ...entryColumns(e),
       is_dry: false,
       payload: json(e),

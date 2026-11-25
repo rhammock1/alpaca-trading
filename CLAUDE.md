@@ -94,7 +94,8 @@ See `agentic-trader/README.md`. Invariants to preserve when editing:
 
 - Trading never needs Postgres: only `agentic-trader/history/` may use a database, only `history/db.js` names `pg`, and nothing that
   trades, plans, reports or serves may load either (`test/history-guard.test.js`). The history only reads the agents' files, takes
-  no lock of theirs, reads no key (`.env`, Keychain), redacts every string, and stores nothing of the account's equity or cash. Where it connects is constant.
+  no lock of theirs, reads no key (`.env`, Keychain), redacts every string, and stores nothing of the account's equity, cash or
+  buying power (`history/redact.js` masks amounts in text). Where it connects is constant.
 
 ### The day agent (`agentic-trader/agents/day/`, paper sandbox)
 

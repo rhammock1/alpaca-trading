@@ -28,8 +28,12 @@ const REPORT_RE = /^(\d{4}-\d{2}-\d{2})\.json$/;
 const STATE_FILES = [['ledger.jsonl', 'ledger'], ['ledger-drops.jsonl', 'decisions'], ['plan.json', 'plan'],
   ['order-plan.json', 'orderPlan'], ['cost-basis.json', 'sleeve'], ['day-rehearsals.json', 'rehearsals']];
 const APPENDED = new Set(['journal', 'ledger', 'decisions']);
-// The connection, or the server, is no good: Postgres's own codes, a socket's, and what pg says without a code.
-const LOST_CODE_RE = /^((08|53|57|58|XX)[0-9A-Z]{3}|E[A-Z]+)$/;
+// The connection is no good: Postgres's own codes (it ends the connection, or takes none now), a socket's, and what pg says without
+// a code. Anything else will not mend by waiting.
+const LOST_CODE_RE = /^(08[0-9A-Z]{3}|57P0[0-9A-Z]|53300|25P03|25P04)$/;
+const LOST_SOCKET = new Set(['ECONNREFUSED', 'ECONNRESET', 'ECONNABORTED', 'EPIPE', 'ETIMEDOUT', 'EHOSTUNREACH', 'EHOSTDOWN', 'ENETUNREACH',
+  'ENETDOWN', 'ENOTCONN', 'EADDRNOTAVAIL']);
+const FILE_CALLS = new Set(['access', 'open', 'stat', 'lstat', 'fstat', 'scandir', 'close', 'mkdir', 'rename', 'unlink']);
 const LOST_MESSAGE_RE = /connection|not queryable|terminated|timeout/i;
 
 /*
@@ -293,7 +297,7 @@ function resumeAt(data, id, known) {
 
 /**
  * @description What a run needs.
- * @typedef {Object} Run {db, now, known (Map of sync_state rows), result, orderPlans (Map by agent), replaced (Set of
+ * @typedef {Object} Run {db, now, known (Map of sync_state rows), result, orderPlans (Map by agent), journalBefore (Map: a journal's key to the one before), cycles (Map: a journal's key to its runs), replaced (Set of
  *   agents with a journal that was read again), failed (Set of agents with a journal that was not stored)}
  */
 
@@ -310,13 +314,16 @@ const keyOf = file => JSON.stringify([file.agent, file.name]);
  * @param {Object} file File.
  * @param {Object} state Its new sync_state columns.
  * @param {Function} work Called with the transaction; false: the file is to be looked at again next time.
+ * @returns {Promise<boolean>} whether it was not false
  */
 async function store(run, file, state, work) {
   const row = {agent: file.agent, file: file.name, ...state, synced_at: run.now.toISOString().replace('Z', '000Z')};
-  await run.db.transaction(async (tx) => {
-    if(await work(tx) !== false) {
+  return run.db.transaction(async (tx) => {
+    const isDone = await work(tx) !== false;
+    if(isDone) {
       await upsert(tx, 'sync_state', row);
     }
+    return isDone;
   });
 }
 
@@ -327,6 +334,7 @@ async function store(run, file, state, work) {
  * @param {string} agent Agent id.
  * @param {Object[]} lots Rows.
  * @param {Set<string>} fillIds Ids of the ledger's lines.
+ * @returns {Promise<number>} how many are new
  */
 async function storeLots(tx, agent, lots, fillIds) {
   const of = (buy, sell) => JSON.stringify([buy, sell]);
@@ -336,6 +344,32 @@ async function storeLots(tx, agent, lots, fillIds) {
     && (fillIds.has(l.buy_fill_id) || fillIds.has(l.sell_fill_id)));
   await apply(tx, gone.map(l => ({change: 'dropLot', params: [agent, l.buy_fill_id, l.sell_fill_id]})));
   await apply(tx, lots);
+  const had = new Set(stored.map(l => of(l.buy_fill_id, l.sell_fill_id)));
+  return [...now].filter(key => !had.has(key)).length;
+}
+
+/**
+ * @description What the journal before a journal says of the runs in it.
+ * @param {Run} run Run.
+ * @param {Object} file A journal.
+ * @returns {Map} runs (journalOps); none when there is no such journal, or it cannot be read
+ */
+function cyclesBefore(run, file) {
+  const before = run.journalBefore.get(keyOf(file));
+  if(!before) {
+    return new Map();
+  }
+  if(!run.cycles.has(keyOf(before))) {
+    let lines = [];
+    try {
+      ({lines} = linesOf(readNow(before.path).data));
+    } catch(err) {
+      // It has an error of its own.
+    }
+    const src = {agent: before.agent, file: before.name, generation: 0};
+    run.cycles.set(keyOf(before), rows.journalOps(src, lines, {from: Infinity, orderPlan: {}}).cycles);
+  }
+  return run.cycles.get(keyOf(before));
 }
 
 /**
@@ -354,7 +388,11 @@ async function syncAppended(run, file) {
   const isAgain = generation > 0 && from === 0 && generation !== known.generation;
   const src = {agent: file.agent, file: file.name, generation};
   const make = {journal: rows.journalOps, ledger: rows.ledgerOps, decisions: rows.decisionOps}[file.kind];
-  const made = make(src, lines, {from, orderPlan: run.orderPlans.get(file.agent) || {}});
+  const earlier = file.kind === 'journal' ? cyclesBefore(run, file) : undefined;
+  const made = make(src, lines, {from, orderPlan: run.orderPlans.get(file.agent) || {}, earlier});
+  if(made.cycles) {
+    run.cycles.set(keyOf(file), made.cycles);
+  }
   const last = lines[lines.length - 1];
   const state = {
     ...id,
@@ -363,6 +401,7 @@ async function syncAppended(run, file) {
     line_hash: last ? last.hash : '',
     generation,
   };
+  let newLots = 0;
   await store(run, file, state, async (tx) => {
     await apply(tx, made.ops);
     if(isAgain) {
@@ -371,11 +410,11 @@ async function syncAppended(run, file) {
       }
     }
     if(made.lots) {
-      await storeLots(tx, file.agent, made.lots, made.fillIds);
+      newLots = await storeLots(tx, file.agent, made.lots, made.fillIds);
     }
   });
-  run.result.changed += 1;
-  run.result.rows += made.ops.filter(o => o.table).length + (made.lots || []).length;
+  run.result.changed += !known || isAgain || end > from ? 1 : 0;
+  run.result.rows += made.ops.filter(o => o.table).length + newLots;
   run.result.malformed += made.malformed;
   if(isAgain && file.kind === 'journal') {
     run.replaced.add(file.agent);
@@ -429,7 +468,7 @@ async function syncWhole(run, file, {data, id}) {
   const day = file.kind === 'report' ? REPORT_RE.exec(path.basename(file.name))[1] : null;
   const made = isSame ? {ops: [], malformed: 0} : make(src, content, day);
   const state = {...id, byte_offset: data.length, content_hash: hash, line_hash: hash, generation: 0};
-  await store(run, file, state, async (tx) => {
+  const isDone = await store(run, file, state, async (tx) => {
     if(isSame) {
       return true;
     }
@@ -440,7 +479,7 @@ async function syncWhole(run, file, {data, id}) {
     await apply(tx, made.ops);
     return made.entries ? storePlan(tx, file.agent, made) : true;
   });
-  if(!isSame) {
+  if(!isSame && isDone) {
     run.result.changed += 1;
     run.result.rows += made.ops.filter(o => o.table).length;
     run.result.malformed += made.malformed;
@@ -452,8 +491,16 @@ async function syncWhole(run, file, {data, id}) {
  * @param {Error} err Error.
  * @returns {boolean} whether it does
  */
-const isLost = ({code, message}) => (code === undefined ? LOST_MESSAGE_RE.test(message)
-  : LOST_CODE_RE.test(String(code)));
+function isLost(err) {
+  const {code, message, name, syscall, path: file, isOfFile} = err;
+  if(isOfFile || file !== undefined || FILE_CALLS.has(syscall)) {
+    return false;
+  }
+  if(code === undefined) {
+    return name === 'Error' && LOST_MESSAGE_RE.test(message);
+  }
+  return LOST_SOCKET.has(code) || LOST_CODE_RE.test(String(code));
+}
 
 /**
  * @description Runs a file's part, and notes an error of it. Throws when the connection is lost.
@@ -469,13 +516,13 @@ async function guarded(run, file, work) {
     if(err.isOfFile && err.code === 'ENOENT') {
       return undefined; // gone since the directory was read
     }
-    if(!err.isOfFile && isLost(err)) {
+    if(isLost(err)) {
       throw err;
     }
     if(file.kind === 'journal') {
       run.failed.add(file.agent);
     }
-    run.result.errors.push({agent: file.agent, file: file.name, error: hideClip(err.message, 200)});
+    run.result.errors.push({agent: file.agent, file: file.name, error: hideClip(err.message, 200), code: err.code});
     return undefined;
   }
 }
@@ -532,8 +579,9 @@ async function applySchema(db) {
  * @param {Object[]} p.files From historyFiles.
  * @param {{query: Function, transaction: Function}} p.db Database (one connection: the lock is the connection's).
  * @param {Date} [p.now] Clock reading.
- * @returns {Promise<Object>} {status: 'ok', 'locked' (another sync is under way) or 'unreachable' (the connection was
- *   lost), changed (files), rows, malformed, errors ([{agent, file, error}]), error (why it was lost)}
+ * @returns {Promise<Object>} {status: 'ok', 'locked' (another sync is under way), 'unreachable' (the connection was lost) or
+ *   'failed' (another error that is no file's), changed (files), rows, malformed, errors ([{agent, file, error, code}]), error
+ *   and code (why it was lost, or failed)}
  */
 async function syncHistory({files, db, now = new Date()}) {
   const result = {status: 'ok', changed: 0, rows: 0, malformed: 0, errors: []};
@@ -544,12 +592,17 @@ async function syncHistory({files, db, now = new Date()}) {
   try {
     await applySchema(db);
     const {rows: known} = await db.query(SELECT_STATE);
+    const journals = files.filter(f => f.kind === 'journal');
+    const before = journals.map((f, i) => [keyOf(f), journals.slice(0, i).reverse().find(b => b.agent === f.agent)]);
+    const journalBefore = new Map(before.filter(([, b]) => b));
     const run = {
       db,
       now,
       result,
       known: new Map(known.map(k => [keyOf({agent: k.agent, name: k.file}), k])),
       orderPlans: new Map(),
+      journalBefore,
+      cycles: new Map(),
       replaced: new Set(),
       failed: new Set(),
     };
@@ -564,7 +617,8 @@ async function syncHistory({files, db, now = new Date()}) {
         await syncAgent(run, agent, files.filter(f => f.agent === agent)); // eslint-disable-line no-await-in-loop
       }
     } catch(err) {
-      Object.assign(result, {status: 'unreachable', error: hideClip(err.message, 200)});
+      const status = isLost(err) ? 'unreachable' : 'failed';
+      Object.assign(result, {status, error: hideClip(err.message, 200), code: err.code});
     }
     return result;
   } finally {

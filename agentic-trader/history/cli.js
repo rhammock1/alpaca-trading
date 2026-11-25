@@ -1,9 +1,9 @@
 /*
  * The history commands:
  *
- *   history sync                                            the agents' files into the database (launchd, every 15
- *   minutes) history trades [--agent swing|day] [--since D] [--symbol S]
- *   history summary [--agent swing|day] [--since D]
+ *   history sync                                             the agents' files into the database (launchd: every 15 min)
+ *   history trades [--agent swing|day] [--since D] [--symbol S]   trades and adjustments; both agents unless --agent
+ *   history summary [--agent swing|day] [--since D]               figures by agent
  *
  * Trading never needs any of it. A sync that finds no database says so in its log and, once a day, on the phone, and
  * the next one catches up. Its own state (when it last told the phone) is in history-state/: it writes nothing of an
@@ -42,7 +42,11 @@ const HINTS = {
  * @param {Error} err Error.
  * @returns {string} text
  */
-const lineOf = err => hideClip((err && err.message) || err, 200).replace(/\s+/g, ' ').trim();
+function lineOf(err) {
+  const {code, message} = err;
+  const isSaid = code === undefined || code === 'PG_NOT_INSTALLED' || String(message).includes(code);
+  return hideClip(`${isSaid ? '' : `${code} `}${message}`, 200).replace(/\s+/g, ' ').trim();
+}
 
 /**
  * @description Sends to the phone as the trader does (swing's notify.paths).
@@ -122,6 +126,25 @@ function unreachable(deps, err) {
 }
 
 /**
+ * @description A sync that failed for a reason that will not mend by itself.
+ * @param {Object} deps Dependencies.
+ * @param {Error} err Why.
+ * @returns {number} exit code
+ */
+function failed(deps, err) {
+  deps.printError(`history: ${lineOf(err)}`);
+  alertOnceADay(deps, `Trade history: ${lineOf(err)}. Trading is not affected.`);
+  return 1;
+}
+
+/**
+ * @description Whether a refused connection only says that the database is not there, or not allowed, yet.
+ * @param {Error} err What the connection said.
+ * @returns {boolean} whether it does
+ */
+const isAway = err => isLost(err) || Object.hasOwn(HINTS, String(err.code));
+
+/**
  * @description Syncs on an open connection.
  * @param {Object} deps Dependencies.
  * @param {Object} db Database.
@@ -134,16 +157,17 @@ async function syncOn(deps, db) {
     print(`${now().toISOString()} history: another sync is under way`);
     return 0;
   }
-  if(result.status === 'unreachable') {
-    return unreachable(deps, new Error(result.error));
+  if(result.error !== undefined) {
+    const err = Object.assign(new Error(result.error), {code: result.code});
+    return result.status === 'unreachable' ? unreachable(deps, err) : failed(deps, err);
   }
   const {changed, rows, malformed, errors} = result;
   print(`${now().toISOString()} history: ${changed} files changed, ${rows} rows, ${malformed} lines that cannot be read`);
-  errors.forEach(e => printError(`history: ${e.agent} ${e.file}: ${lineOf(new Error(e.error))}`));
+  const said = errors.map(({agent, file, error: message, code}) => `${agent} ${file}: ${lineOf({code, message})}`);
+  said.forEach(line => printError(`history: ${line}`));
   if(errors.length) {
     const what = `${errors.length} ${errors.length === 1 ? 'file' : 'files'}`;
-    alertOnceADay(deps, `Trade history: ${what} could not be stored (${errors[0].agent} ${errors[0].file}: ${lineOf(new Error(errors[0].error))}). `
-      + 'Trading is not affected.');
+    alertOnceADay(deps, `Trade history: ${what} could not be stored (${said[0]}). Trading is not affected.`);
   }
   return errors.length ? 1 : 0;
 }
@@ -158,22 +182,13 @@ async function sync(deps) {
   try {
     connection = await deps.connect();
   } catch(err) {
-    if(err.code === 'PG_NOT_INSTALLED') {
-      deps.printError(`history: ${lineOf(err)}`);
-      return 1;
-    }
-    return unreachable(deps, err);
+    return isAway(err) ? unreachable(deps, err) : failed(deps, err);
   }
   try {
     return await syncOn(deps, connection.db);
   } catch(err) {
     // Before any file: the connection, or the tables.
-    if(isLost(err)) {
-      return unreachable(deps, err);
-    }
-    deps.printError(`history: ${lineOf(err)}`);
-    alertOnceADay(deps, `Trade history: ${lineOf(err)}. Trading is not affected.`);
-    return 1;
+    return isLost(err) ? unreachable(deps, err) : failed(deps, err);
   } finally {
     await connection.close();
   }
@@ -192,7 +207,7 @@ async function query(name, q, deps) {
   try {
     connection = await deps.connect();
   } catch(err) {
-    deps.printError(`history: ${err.code === 'PG_NOT_INSTALLED' ? lineOf(err) : reasonOf(err)}`);
+    deps.printError(`history: ${isAway(err) ? reasonOf(err) : lineOf(err)}`);
     return 1;
   }
   try {
