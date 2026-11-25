@@ -3,7 +3,7 @@
  * neither, so it is written before the order is sent; the fill ledger takes it from here (agent-view.js).
  *
  * A day buy's record also has the holding's {horizon, stop, target (or null)}, which last as long as the holding does
- * (holdings.js) and are only ever tightened; shortenedAt says when its horizon was.
+ * (holdings.js) and are only ever tightened; shortenedAt says when its horizon was. A day sell's has exitReason: why.
  *
  * A read that fails is not a file that is gone: nothing is written over what could not be read. What is not JSON is
  * kept aside (order-plan.json.bad), and the owner told, before the file begins again.
@@ -14,6 +14,7 @@ const path = require('path');
 const {writeFileAtomic} = require('./ledger');
 const {readFacts, tightenFacts} = require('./holdings');
 const {redactClip} = require('./journal');
+const {exitReasonOf} = require('./lots');
 
 const ORDER_PLAN_FILE = 'order-plan.json';
 const KEEP_MS = 400 * 86400e3;
@@ -157,9 +158,11 @@ function writeOrderPlans(stateDir, records) {
  * @param {Date} o.now Clock reading.
  * @param {Object} o.journal Journal.
  * @param {Object} [o.exit] A day buy's facts {horizon, stop, target}.
+ * @param {string|null} [o.exitReason] Why a day sell is made (lots.js EXIT_REASONS).
  * @param {Function} [o.alert] (key, message): the owner is to be told at once.
  */
-function recordOrderPlan(stateDir, {clientOrderId, planEntryId, kind}, {now, journal, exit = null, alert = () => {}}) {
+function recordOrderPlan(stateDir, {clientOrderId, planEntryId, kind}, o) {
+  const {now, journal, exit = null, exitReason = null, alert = () => {}} = o;
   const file = path.join(stateDir, ORDER_PLAN_FILE);
   const oldest = now.getTime() - KEEP_MS;
   const {records: all, isDamaged, error} = readFile(file);
@@ -167,7 +170,8 @@ function recordOrderPlan(stateDir, {clientOrderId, planEntryId, kind}, {now, jou
     setAside(file, {error, now, journal, alert});
   }
   const records = new Map([...all].filter(([, r]) => Date.parse(r.at) >= oldest));
-  records.set(clientOrderId, {planEntryId, kind, at: now.toISOString(), ...readFacts(exit)});
+  const said = {...readFacts(exit), ...exitReasonOf({exitReason})};
+  records.set(clientOrderId, {planEntryId, kind, at: now.toISOString(), ...said});
   writeOrderPlans(stateDir, records);
 }
 

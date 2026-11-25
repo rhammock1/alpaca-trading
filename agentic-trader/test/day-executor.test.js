@@ -1237,3 +1237,23 @@ test('an entry is not bought at or below its stop, nor at or above its target', 
   const wide = {entry: {limitPriceMax: 130, validUntil: 'x'}};
   assert.deepEqual([119.9, 120, 121].map(price => entryAt(price, wide).intents.length), [1, 0, 0]);
 });
+
+test('why each holding is sold is said, by symbol', () => {
+  const h = (symbol, o = {}) => holding({symbol, planEntryId: `p-${symbol}`, ...o});
+  const FRIDAY = '2026-11-20T15:00:00Z';
+  const holdings = [
+    h('SPY', {firstFillTime: '2026-11-18T15:00:00Z'}), // due on Friday
+    h('QQQ', {firstFillTime: FRIDAY, horizon: 'same_day', shortenedAt: '2026-11-23T15:00:00Z'}),
+    h('MSFT', {stop: 101}),
+    h('AAPL', {target: 99}),
+    h('NVDA'),
+    h('JPM'),
+  ];
+  const entries = [exitEntry({symbol: 'NVDA', createdAt: '2026-11-23T16:01:00.000Z'})];
+  const {intents, exitReasons} = run({holdings, entries});
+  assert.deepEqual(exitReasons, {SPY: 'overdue', QQQ: 'horizon_shortened', MSFT: 'stop', AAPL: 'target', NVDA: 'plan_exit'});
+  assert.deepEqual(intents.map(i => i.symbol).sort(), Object.keys(exitReasons).sort());
+  const late = run({now: '2026-11-23T20:35:00.000Z', holdings: [h('SPY', {horizon: 'same_day'})]});
+  assert.deepEqual(late.exitReasons, {SPY: 'deadline'});
+  assert.deepEqual(run({holdings: [h('SPY')]}).exitReasons, {});
+});

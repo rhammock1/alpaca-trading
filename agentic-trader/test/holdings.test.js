@@ -410,3 +410,36 @@ test('holdings(): a read that fails is tried twice more, and then is a state of 
   fs.rmSync(file);
   assert.deepEqual(session.view.holdings(), [{...known, ...none}]);
 });
+
+test('why a sell was made is recorded before it is sent, and reaches its ledger lines; a buy has none', async () => {
+  const {ex, dir, journal, session} = await daySession();
+  session.view.setExitReasons(new Map([['QQQ', 'deadline'], ['SPY', 'stop']]));
+  session.view.setExitFacts(new Map([['rv1-1', FACTS]]));
+  let atSubmit = null;
+  const submit = ex.submitOrder.bind(ex);
+  ex.submitOrder = (a) => {
+    atSubmit = readOrderPlans(dir, journal).get(a.clientOrderId);
+    return submit(a);
+  };
+  const sell = approvedSell();
+  await session.view.submitOrder(sell);
+  assert.equal(atSubmit.exitReason, 'deadline');
+  const bought = approvedBuy();
+  await session.view.submitOrder(bought);
+  assert.equal('exitReason' in atSubmit, false);
+  const placed = id => ex.state.orders.find(o => o.client_order_id === id);
+  ex.fill(placed(sell.clientOrderId), {qty: '0.2', price: 515});
+  ex.fill(placed(sell.clientOrderId), {price: 516});
+  ex.fill(placed(bought.clientOrderId), {price: 600});
+  const view = createAgentView({broker: ex, agent: day, stateDir: dir});
+  await view.sync({persist: true});
+  const lines = readLedger(dir).slice(1);
+  assert.deepEqual(lines.map(l => [l.symbol, l.side, l.exitReason]).sort(), [
+    ['QQQ', 'sell', 'deadline'], ['QQQ', 'sell', 'deadline'], ['SPY', 'buy', undefined]]);
+  // A reason that is none is left out, and so is one of an earlier call.
+  session.view.setExitReasons(new Map([['QQQ', 'luck']]));
+  await session.view.submitOrder({...sell}).catch(() => {});
+  session.view.setExitReasons(new Map());
+  await session.view.submitOrder(sell).catch(() => {});
+  assert.equal('exitReason' in readOrderPlans(dir, journal).get(sell.clientOrderId), false);
+});

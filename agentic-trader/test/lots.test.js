@@ -374,3 +374,23 @@ test('an adjustment may name the order it settles', () => {
     assert.throws(() => appendFill(dir, adjustment({id: 'adj-3', orderId})), /orderId/);
   }
 });
+
+test('a sell line may say why it was sold; one that says something else, or nothing, loads all the same', () => {
+  const dir = tmp();
+  const reasons = ['overdue', 'deadline', 'stop', 'target', 'plan_exit', 'horizon_shortened'];
+  const sells = reasons.map((exitReason, i) => fill('sell', '0.1', '101', `15:0${i}`, {exitReason}));
+  appendFill(dir, fill('buy', '1', '100', '14:30'));
+  sells.forEach(f => appendFill(dir, f));
+  assert.deepEqual(readLedger(dir).slice(1), sells);
+  assert.deepEqual(matchLots(readLedger(dir)).closed.map(c => c.exitReason), reasons);
+  const odd = [fill('sell', '0.1', '1', '16:00', {exitReason: 'luck'}), fill('sell', '0.1', '1', '16:01', {exitReason: 5}),
+    fill('sell', '0.1', '1', '16:02', {exitReason: null}), fill('buy', '0.1', '1', '16:03', {exitReason: 'stop'})];
+  odd.forEach(f => appendFill(dir, f));
+  const bare = (f) => {
+    const copy = {...f};
+    delete copy.exitReason;
+    return copy;
+  };
+  assert.deepEqual(readLedger(dir).slice(7), odd.map(bare));
+  assert.ok(matchLots(readLedger(dir)).closed.slice(6).every(c => !('exitReason' in c)));
+});

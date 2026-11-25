@@ -53,8 +53,8 @@ const {holdingsOf, readFacts} = require('./holdings');
 const {loadOrderPlans, recordOrderPlan, readOrderPlans} = require('./order-plan');
 const {etMidnight} = require('./time');
 const {
-  LEDGER_FILE, appendLines, createLedger, fingerprint, formatQty, isSymbol, loadLedger, orderedLines, parsePrice,
-  parseQty, parseTime, summarize, valueOf,
+  LEDGER_FILE, appendLines, createLedger, exitReasonOf, fingerprint, formatQty, isSymbol, loadLedger, orderedLines,
+  parsePrice, parseQty, parseTime, summarize, valueOf,
 } = require('./lots');
 
 const CACHE_FILE = 'order-agent.json';
@@ -523,6 +523,7 @@ function lineOf(f, agentId, attribution, plans = new Map()) {
     time: f.time,
     planEntryId: record ? record.planEntryId : null,
     kind: record ? record.kind : kindOf(clientOrderId),
+    ...f.side === 'sell' ? exitReasonOf(record) : {},
   };
 }
 
@@ -817,7 +818,7 @@ const isRejection = err => err instanceof BrokerError && err.mayHaveArrived !== 
  * @param {Function} [p.alert] (key, message): tells the owner at once (order-plan.js).
  * @returns {Object} Frozen view. agentId; the broker's get* methods, with getPositions, getOpenOrders, getOrdersSince and
  *   getFillActivitiesSince narrowed to this agent; mode, patchAccountConfigurations, submitOrder and cancelOrder pass
- *   through; plus sync, book, lots, holdings, setExitFacts, ledgerFills,
+ *   through; plus sync, book, lots, holdings, setExitFacts, setExitReasons, ledgerFills,
  *   ledgerLines, ledgerSummary, lagging, unbooked, laggingOrders, unattributed, heldBackFills,
  *   droppedFills, releasedOrders, possibleDoubleCounts, doubtfulOrders, checkDouble, settleDouble, inconsistentSymbols, dropHeldBack, checkRelease and releaseOrder.
  */
@@ -839,6 +840,7 @@ function createAgentView(options) {
   // Result of the last completed sync; null before it, and after a failed one.
   let synced = null;
   let exitFacts = new Map();
+  let exitReasons = new Map();
 
   /**
    * @description The last sync's result. Throws when there is none.
@@ -1631,7 +1633,16 @@ function createAgentView(options) {
     },
 
     /**
-     * @description Records which plan entry the order is for (a buy's with its exit facts), then passes it through, and
+     * @description Says why each symbol's sell is made (lots.js EXIT_REASONS), for the record of it. Replaces what was said
+     *   before. A new view knows none.
+     * @param {Map<string, string>} reasons Symbol -> reason.
+     */
+    setExitReasons(reasons) {
+      exitReasons = new Map(reasons);
+    },
+
+    /**
+     * @description Records which plan entry the order is for (a buy's with its exit facts, a sell's with its reason), then passes it through, and
      *   reserves the shares of a sell at once. When the answer is an error that may have reached Alpaca, or is not this
      *   order, the whole approved quantity stays reserved until the order is seen. What cannot be recorded, and a
      *   sandbox-only agent's buy without usable facts (its exit would be lost), stops a buy (NotSentError), never a
@@ -1642,14 +1653,15 @@ function createAgentView(options) {
     async submitOrder(...args) {
       const [approved] = args;
       if(isGateApproved(approved)) {
-        const {side, clientOrderId, planEntryId} = approved;
+        const {side, symbol, clientOrderId, planEntryId} = approved;
         const exit = side === 'sell' ? null : readFacts(exitFacts.get(planEntryId));
+        const exitReason = side === 'sell' ? exitReasons.get(symbol) : null;
         if(agent.sandboxOnly && side !== 'sell' && exit === null) {
           journal.write('exit_facts_unusable', {clientOrderId, planEntryId});
           throw new NotSentError('refusing to submit: the buy has no usable horizon, stop and target');
         }
         try {
-          recordOrderPlan(stateDir, approved, {now: now(), journal, exit, alert});
+          recordOrderPlan(stateDir, approved, {now: now(), journal, exit, exitReason, alert});
         } catch(err) {
           journal.write('order_plan_write_failed', {clientOrderId: approved.clientOrderId, error: clip(err.message)});
           if(approved.side !== 'sell') {

@@ -28,6 +28,8 @@ const PRICE_RE = /^(\d{1,12})(?:\.(\d{1,18}))?$/;
 const TIME_RE = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
 const SYMBOL_RE = /^[A-Z0-9][A-Z0-9./-]{0,31}$/;
 const NS_PER_MS = 1000000n;
+// Why the day agent sold (day-executor.js), recorded at the submit (order-plan.js).
+const EXIT_REASONS = Object.freeze(['overdue', 'deadline', 'stop', 'target', 'plan_exit', 'horizon_shortened']);
 
 /**
  * @description Short, safe text of an untrusted value for an error message.
@@ -150,10 +152,18 @@ function requireText(v, name) {
 const textOrNull = (v, name) => (v === null ? null : requireText(v, name));
 
 /**
+ * @description Why a sell was made, if that is known.
+ * @param {*} r Ledger line or order-plan record.
+ * @returns {Object} {exitReason}, or {}
+ */
+const exitReasonOf = r => (r && EXIT_REASONS.includes(r.exitReason) ? {exitReason: r.exitReason} : {});
+
+/**
  * @description Validates one ledger line. Throws when any field is missing or malformed.
  * @param {*} line Candidate.
  * @returns {Object} the line with exactly the documented keys:
- *   fill: {v, type: 'fill', fillId, orderId, clientOrderId, agent, symbol, side, qty, price, time, planEntryId, kind};
+ *   fill: {v, type: 'fill', fillId, orderId, clientOrderId, agent, symbol, side, qty, price, time, planEntryId, kind}, plus
+ *   exitReason on a sell that says why (one of EXIT_REASONS; anything else is left out: no line is refused for it);
  *   adjustment: {v, type: 'adjustment', id, agent, symbol, side, qty, price, time, reason}, plus orderId when it settles
  *   shares that order filled whose activity never appeared, or notFor (order ids) when the owner said which unsettled orders
  *   it does not stand for
@@ -206,6 +216,7 @@ function validateLine(line) {
     ...common,
     planEntryId: textOrNull(line.planEntryId, 'planEntryId'),
     kind: textOrNull(line.kind, 'kind'),
+    ...side === 'sell' ? exitReasonOf(line) : {},
   };
 }
 
@@ -257,7 +268,8 @@ function orderedLines(lines) {
  * @param {Object[]} fills Ledger lines, in any order.
  * @returns {{open: Object[], closed: Object[], excess: Object[]}} open: {symbol, fillId, orderId, planEntryId, kind, time,
  *   qty, price}, qty being what is left; closed: {symbol, qty, buyFillId, sellFillId, buyOrderId, sellOrderId, buyPrice,
- *   sellPrice, openedAt, closedAt, heldMs, pnlUsd, planEntryId (the buy's), kind (the sell's)}, pnlUsd unrounded;
+ *   sellPrice, openedAt, closedAt, heldMs, pnlUsd, planEntryId (the buy's), kind (the sell's), exitReason (if the sell has one)},
+ *   pnlUsd unrounded;
  *   excess: {symbol, fillId, qty}
  */
 function matchLots(fills) {
@@ -290,6 +302,7 @@ function matchLots(fills) {
           pnlUsd: Number(formatScaled(gain, VALUE_DECIMALS)),
           planEntryId: lot.line.planEntryId || null,
           kind: line.kind || null,
+          ...exitReasonOf(line),
         });
         left -= take;
         lot.left -= take;
@@ -451,7 +464,9 @@ function createLedger(stateDir, lines) {
 }
 
 module.exports = {
+  EXIT_REASONS,
   LEDGER_FILE,
+  exitReasonOf,
   parseQty,
   parseSignedQty,
   formatQty,

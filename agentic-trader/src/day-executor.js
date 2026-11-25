@@ -52,7 +52,12 @@ const MAX_ID_LENGTH = 100;
 // A position that no holding says anything about.
 const NO_FACTS = {horizon: null, stop: null, target: null};
 const UNKNOWN_HOLDING = Object.freeze({firstFillTime: null, planEntryId: null, clientOrderIds: [], ...NO_FACTS});
-const CLASSES = ['overdue', 'deadline', 'shortened', 'stop', 'target', 'exit'];
+// Classes in order of priority, and what each is called in the ledger (lots.js EXIT_REASONS).
+const REASON_OF = new Map([
+  ['overdue', 'overdue'], ['deadline', 'deadline'], ['shortened', 'horizon_shortened'], ['stop', 'stop'],
+  ['target', 'target'], ['exit', 'plan_exit'],
+]);
+const CLASSES = [...REASON_OF.keys()];
 const KINDS = ['stop', 'target', 'exit'];
 const KIND_RE = /-(exit|stop|target)-\d+$/;
 
@@ -631,7 +636,7 @@ function entryBuys(c) {
  * @param {boolean} [args.mayReprice] False in a run's second call, which must not cancel an exit that no call follows
  *   up.
  * @returns {{intents: Object[], cancels: Object[], events: Object[], triggers: Object, tightened: Object[],
- *   pendingExits: Object[]}}
+ *   pendingExits: Object[], exitReasons: Object}}
  *   intents: for the gate, in order of priority (a batch in which every symbol occurs at most once);
  *   cancels: {order, reason} for approveCancel: 'entry_expired' (an own buy) or 'reprice_exit' (an own sell). Once a
  *     reprice_exit's cancel is confirmed the caller takes a new snapshot and calls again in the same run, with lastRun
@@ -644,6 +649,7 @@ function entryBuys(c) {
  *     by symbol and firstFillTime, as the next call's lastRun.tightened: without a record (no clientOrderIds) that is
  *     the only place;
  *   pendingExits: for the next call's lastRun: {symbol, firstFillTime, kind};
+ *   exitReasons: {[symbol]: reason} of the sells, for the view's setExitReasons;
  *   events: {type, symbol (null for the account's), detail, alertKey?}. One with an alertKey is to be alerted, once
  *     per key: calendar_unreadable and exit_records_unread ("exit records could not be read"), a day;
  *     no_exit_record and dust (a holding); holding_overdue and exit_blocked {reason, cls, isResting} (a symbol and
@@ -671,13 +677,18 @@ function dayIntents(args) {
   }
   const cancels = entryCancels(c);
   const sells = [];
+  const exitReasons = {};
   if(isOpen) {
     c.entries.filter(e => e.status === 'active' && e.action === 'trim').forEach(e => c.event('trim_ignored', e.symbol, {id: e.id}));
     const positions = (c.snapshot.positions || []).filter(p => p && num(p.qty) > DUST);
     const results = [...positions].sort((a, b) => (a.symbol < b.symbol ? -1 : 1)).map(p => exitOf(c, p));
     cancels.push(...results.flatMap(x => x.cancels));
     const isOf = cls => x => x.intent && x.cls === cls;
-    sells.push(...CLASSES.flatMap(cls => results.filter(isOf(cls))).map(x => x.intent));
+    const inOrder = CLASSES.flatMap(cls => results.filter(isOf(cls)));
+    sells.push(...inOrder.map(x => x.intent));
+    inOrder.forEach((x) => {
+      exitReasons[x.intent.symbol] = REASON_OF.get(x.cls);
+    });
   } else {
     c.event('market_closed', null);
   }
@@ -690,6 +701,7 @@ function dayIntents(args) {
     // What was kept and was not looked at now (no position, a closed market) stays kept.
     tightened: [...new Map([...c.keptTight, ...c.tightened]).values()],
     pendingExits: [...c.pending.values()],
+    exitReasons,
   };
 }
 
