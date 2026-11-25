@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {sendNotification, notifyOnce, alertDaily, resetFlagSupport, MAX_MESSAGE} = require('../src/notify');
+const {sendNotification, notifyOnce, alertDaily, resetFlagSupport, titleFor, MAX_MESSAGE} = require('../src/notify');
 const {registerSecret, redact, redactClip, Journal, readJournal} = require('../src/journal');
 const {loadDataSourceConfig} = require('../src/credentials');
 const {etDate} = require('../src/time');
@@ -238,4 +238,35 @@ test('review alerts are redacted', async () => {
   assert.ok(notes.length >= 1);
   assert.ok(notes.every(n => !n.message.includes(secret.slice(0, 6))), JSON.stringify(notes));
   assert.ok(notes.some(n => n.message.includes('[REDACTED]')));
+});
+
+test('titles name the agent, once', () => {
+  const cases = [['Trader alert', 'Swing trader alert'], ['Trader', 'Swing trader'], ['Trader loss', 'Swing trader loss'],
+    [undefined, 'Swing trader'], ['Agentic trader', 'Swing trader'], ['Swing trader', 'Swing trader'],
+    ['Swing trader loss', 'Swing trader loss'], ['Traders meet', 'Swing trader Traders meet']];
+  for(const [title, want] of cases) {
+    assert.equal(titleFor('swing', title), want);
+    assert.equal(titleFor('day', title), want.replace(/^Swing/, 'Day'));
+  }
+});
+
+test('what the runs send by themselves names the swing trader in its title', async () => {
+  resetFlagSupport();
+  // eslint-disable-next-line global-require
+  const {runMonitor, runWeeklyReview, runReport} = require('./swing-fixture');
+  const {bin, calls} = argvCli(tmp());
+  const over = {notify: undefined, config: {notify: {paths: [bin]}, llm: {}}};
+  const broken = () => {
+    const s = runSetup(over);
+    s.deps.broker.getAccount = async () => {
+      throw new Error('down');
+    };
+    return s;
+  };
+  await runMonitor(broken());
+  await runWeeklyReview(broken());
+  await assert.rejects(runReport(broken()));
+  assert.ok(calls().length >= 3, calls().join('\n'));
+  assert.ok(calls().every(l => l.startsWith('--title Swing trader')), calls().join('\n'));
+  resetFlagSupport();
 });

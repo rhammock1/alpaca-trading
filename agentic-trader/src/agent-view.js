@@ -734,7 +734,7 @@ const isRejection = err => err instanceof BrokerError
  * @param {Object} [p.deadlines] See deadline.js (lookupMs, lookupTotalMs).
  * @returns {Object} Frozen view. The broker's get* methods, with getPositions, getOpenOrders, getOrdersSince and
  *   getFillActivitiesSince narrowed to this agent; mode, patchAccountConfigurations, submitOrder and cancelOrder pass
- *   through; plus sync, book, lots, ledgerFills, ledgerSummary, lagging, laggingOrders, unattributed, heldBackFills,
+ *   through; plus sync, book, lots, ledgerFills, ledgerLines, ledgerSummary, lagging, laggingOrders, unattributed, heldBackFills,
  *   droppedFills, inconsistentSymbols, dropHeldBack, checkRelease and releaseOrder.
  */
 function createAgentView(options) {
@@ -1462,6 +1462,15 @@ function createAgentView(options) {
     },
 
     /**
+     * @description Every line of this agent's ledger, as it is stored (a sync's own new ones included, persisted or not), in
+     *   (time, id) order.
+     * @returns {Object[]} lines (see lots.js)
+     */
+    ledgerLines() {
+      return requireSync().lines.map(l => ({...l}));
+    },
+
+    /**
      * @description What the ledger adds up to, for costBasisDiffs.
      * @returns {{units: Map<string, bigint>, avgCost: Map<string, number>, realizedPnlUsd: number}} summary
      */
@@ -1511,8 +1520,8 @@ function createAgentView(options) {
     /**
      * @description This agent's orders that are not settled: some of what they filled is not in the ledger (or might not be), or
      *   they are neither finished nor listed as open. Each is described by what is known of it.
-     * @returns {Object[]} {orderId, clientOrderId, symbol, side, qty, filledQty, status, missingQty (filled and not in the
-     *   ledger), isOpen}; a field is null where unknown
+     * @returns {Object[]} {orderId, clientOrderId, symbol, side, qty, filledQty, status, submittedAt, missingQty (filled and
+     *   not in the ledger), isOpen, isFinal}; a field is null where unknown
      */
     laggingOrders() {
       const state = requireSync();
@@ -1527,8 +1536,10 @@ function createAgentView(options) {
           qty: text(o.qty),
           filledQty: text(o.filled),
           status: isText(o.raw.status) ? clip(o.raw.status) : null,
+          submittedAt: isText(o.raw.submitted_at) ? o.raw.submitted_at : null,
           missingQty: text(late),
           isOpen: listedOpen.has(id),
+          isFinal: o.isFinal,
         }));
     },
 

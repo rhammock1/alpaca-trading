@@ -519,6 +519,16 @@ const EVENT_TEXT = Object.freeze({
     title: isOurSymbol(r, ctx) ? `Held-back fill dropped · ${sym(r)}` : 'Held-back fill dropped',
     body: isOurSymbol(r, ctx) ? detail(r, 'By the owner') : 'By the owner',
   }),
+  ledger_adjusted: r => ({
+    kind: 'info',
+    title: `Ledger adjusted · ${sym(r)}`,
+    body: `${sentence(text(r.side, 'change'))} of ${shares(r.qty)} sh at ${usd(r.price)} by the owner: ${text(r.reason, 'no reason')}`,
+  }),
+  sleeve_close_seeded: r => ({
+    kind: 'info',
+    title: 'Sleeve close recorded',
+    body: `${usd(r.equityUsd)} from the daily report of ${shortDate(r.date)}`,
+  }),
   ledger_order_released: r => ({
     kind: 'info',
     title: `Order released · ${sym(r)}`,

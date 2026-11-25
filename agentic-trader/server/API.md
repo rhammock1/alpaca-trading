@@ -288,6 +288,8 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `fill_invalid` | alert | Unusable fill · SYM |
 | `fill_held_back` | alert | Fill held back · SYM (no symbol when it isn't swing's) |
 | `fill_held_back_dropped` | info | Held-back fill dropped · SYM |
+| `ledger_adjusted` | info | Ledger adjusted · SYM (body: the owner's reason) |
+| `sleeve_close_seeded` | info | Sleeve close recorded |
 | `ledger_order_released` | info | Order released · SYM (body: the owner's reason) |
 | `fill_covered_by_adjustment` | info | Late fill already adjusted · SYM |
 | `adjustment_mismatch` | alert | Adjustment ignored for its order · SYM |

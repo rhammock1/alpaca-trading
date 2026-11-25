@@ -43,7 +43,7 @@
 const {Journal, redact, redactClip} = require('./journal');
 const {accountPhase} = require('./account-phase');
 const {createAlertQueue} = require('./alert-queue');
-const {sendNotification, alertDaily, notifyOnce} = require('./notify');
+const {sendNotification, alertDaily, notifyOnce, titleFor} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credentials');
@@ -95,7 +95,9 @@ function prepareRun(run) {
   }
   run.config = withDefaults('config' in deps ? deps.config : loadAgentConfig());
   run.isDry = summary.mode === 'dry-run';
-  const rawNotify = deps.notify || ((msg, o) => sendNotification(msg, {...o, paths: run.config.notify.paths}));
+  const paths = () => ({paths: run.config.notify.paths});
+  const phone = (msg, o = {}) => sendNotification(msg, {...o, title: titleFor('swing', o.title), ...paths()});
+  const rawNotify = deps.notify || phone;
   const {stateDir, isDry} = run;
   run.alerts = createAlertQueue((msg, o) => rawNotify(redact(String(msg)), o), journal, {stateDir, isDry});
   run.notify = run.alerts.notify;

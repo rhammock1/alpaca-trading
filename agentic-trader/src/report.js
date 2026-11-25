@@ -27,7 +27,7 @@ const {etClock, MAX_SCHEDULED_REPORT_ATTEMPTS} = require('./schedule-window');
 const {accountPhase} = require('./account-phase');
 const {createAlertQueue} = require('./alert-queue');
 const {loadLimits} = require('./limits');
-const {sendNotification, alertDaily, notifyOnce, NO_NOTIFY} = require('./notify');
+const {sendNotification, alertDaily, notifyOnce, titleFor, NO_NOTIFY} = require('./notify');
 
 /**
  * @description Current cycle-lock status, for the report.
@@ -872,7 +872,7 @@ async function runReport({notify = true, scheduled = false, attempt = 1, dirs = 
     } catch(err) {
       paths = undefined;
     }
-    return sendNotification(msg, {...o, ...paths ? {paths} : {}});
+    return sendNotification(msg, {...o, title: titleFor('swing', o && o.title), ...paths ? {paths} : {}});
   };
   const outcome = {isHoliday: false, isDone: false, closeRecorded: false, why: null};
   try {

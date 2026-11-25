@@ -290,8 +290,10 @@ test('an order Alpaca no longer returns is listed, can be released, and then res
     qty: '1',
     filledQty: '0',
     status: 'new',
+    submittedAt: '2026-11-24T15:00:00Z',
     missingQty: '0',
     isOpen: false,
+    isFinal: false,
   }]);
   assert.deepEqual(await view.checkRelease('v1'), {orderId: 'v1', symbol: 'SPY', side: 'sell', missingQty: '0', why: 'Alpaca no longer has it (404)'});
   await view.releaseOrder({orderId: 'v1', reason: 'never reached the exchange'});

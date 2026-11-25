@@ -8,10 +8,11 @@
  *   node agentic-trader/cli.js check [--agent swing|day]
  *   node agentic-trader/cli.js limits use <conservative|standard|aggressive> [--agent swing|day]
  *   node agentic-trader/cli.js resume [--agent swing|day]
+ *   node agentic-trader/cli.js ledger check|adjust|drop-held-back|release-order|migrate ... [--agent swing|day]
  *   node agentic-trader/cli.js serve [--allow-loopback-for-test]
  *
- * --agent          which agent (default swing); for monitor, review, report, check, limits and resume. The day agent has
- *                  no monitor, review or report yet, so those refuse it
+ * --agent          which agent (default swing); for monitor, review, report, check, limits, resume and ledger. The day agent
+ *                  has no monitor, review or report yet, so those refuse it
  * monitor          one monitor pass: executes state/plan.json through the risk gate and submits gate-approved
  *                  limit orders to Alpaca PAPER; a trigger may fire one capped Claude check-in
  *   --in-window    scheduled runs: do nothing (journal monitor_skipped_outside_window, exit 0) unless Mon-Fri 09:40-15:40 ET
@@ -29,6 +30,8 @@
  * check            read-only: validate limits, credentials, account configuration and state
  * limits use      interactive (TTY) only: replace risk-limits.json with a preset after typing its name
  * resume          clear the drawdown buy halt and reset the equity high-water mark
+ * ledger          the agents' books (src/ledger-cli.js; README "Ledger repair"). check is read-only and exits 1 when something is
+ *                  wrong; migrate is dry without --apply; the others are for a terminal, and ask for a typed confirmation
  * serve           read-only app server for the iPhone app, bound to server.bindAddress (WireGuard) from config.json
  *   --allow-loopback-for-test  permit a 127.0.0.1 bind for local checks (never in config or the launchd plist)
  * enforce-account  PAPER: set max_margin_multiplier=1 and no_shorting=true (safety-tightening only), then check
@@ -40,7 +43,7 @@ const {
 } = require('./src/schedule-window');
 const {getAgent} = require('./src/agents');
 
-const AGENT_COMMANDS = new Set(['monitor', 'review', 'report', 'check', 'limits', 'resume']);
+const AGENT_COMMANDS = new Set(['monitor', 'review', 'report', 'check', 'limits', 'resume', 'ledger']);
 // Commands that only the swing agent has. They run swing's code on swing's paths, so any other agent is refused.
 const SWING_ONLY_COMMANDS = new Set(['monitor', 'review', 'report']);
 
@@ -139,6 +142,12 @@ async function main(argv) {
   const [cmd, ...args] = argv;
   // First, so that nothing (not even a schedule gate's journal entry) runs for the wrong agent.
   const {agent, rest} = takeAgent(cmd, args);
+  if(cmd === 'ledger') {
+    // Its own arguments, and a broker that can only read.
+    const {runLedger} = require('./src/ledger-cli'); // eslint-disable-line global-require
+    process.exitCode = await runLedger({agent, args: rest, isTTY: !!process.stdin.isTTY});
+    return;
+  }
   const positional = rest.filter(a => !a.startsWith('--'));
   const flags = new Set(rest.filter(a => a.startsWith('--')));
   const known = new Set(['--in-window', '--scheduled', '--dry-run', '--llm', '--simulate-open', '--offline', '--no-notify',
@@ -271,7 +280,8 @@ async function main(argv) {
   } else {
     console.log('usage: node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify] '
       + '| review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify] | report [--scheduled] [--no-notify] | check [--agent swing|day] '
-      + '| limits use <preset> [--agent swing|day] | resume [--agent swing|day] | enforce-account | serve [--allow-loopback-for-test]');
+      + '| limits use <preset> [--agent swing|day] | resume [--agent swing|day] '
+      + '| ledger check|adjust|drop-held-back|release-order|migrate | enforce-account | serve [--allow-loopback-for-test]');
     process.exitCode = 2;
   }
 }

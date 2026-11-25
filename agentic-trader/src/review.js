@@ -26,7 +26,7 @@ const {withDeadline, deadlinesFor} = require('./deadline');
 const {reviewedToday} = require('./schedule-window');
 const {Journal, redact, redactClip} = require('./journal');
 const {ownerGuidanceFrom} = require('./guidance');
-const {sendNotification, notifyOnce, alertDaily} = require('./notify');
+const {sendNotification, notifyOnce, alertDaily, titleFor} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
 const {enforceAccountConfig} = require('./account-guard');
@@ -386,7 +386,7 @@ function fallbackNotify(deps) {
   } catch(err) {
     paths = undefined;
   }
-  return (msg, o) => sendNotification(msg, {...o, ...paths ? {paths} : {}});
+  return (msg, o = {}) => sendNotification(msg, {...o, title: titleFor('swing', o.title), ...paths ? {paths} : {}});
 }
 
 /**
@@ -682,7 +682,9 @@ async function reviewBody(run) {
   }
 
   const config = withDefaults(deps.config || loadAgentConfig());
-  const rawNotify = deps.notify || ((msg, o) => sendNotification(msg, {...o, paths: config.notify.paths}));
+  const paths = () => ({paths: config.notify.paths});
+  const phone = (msg, o = {}) => sendNotification(msg, {...o, title: titleFor('swing', o.title), ...paths()});
+  const rawNotify = deps.notify || phone;
 
   const anthropicKey = 'anthropicKey' in deps ? deps.anthropicKey : loadAnthropicKeyFromKeychain();
   if(!anthropicKey && !dryRun) {

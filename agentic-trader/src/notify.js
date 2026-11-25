@@ -115,6 +115,18 @@ function sendNotification(
 }
 
 /**
+ * @description A notification title that names the agent it is about: two agents share the phone.
+ * @param {string} agentId 'swing' or 'day'.
+ * @param {string} [title] Title, such as 'Trader alert'.
+ * @returns {string} e.g. 'Swing trader alert'
+ */
+function titleFor(agentId, title = 'Trader') {
+  const name = `${agentId[0].toUpperCase()}${agentId.slice(1)} trader`;
+  const rest = String(title).replace(/^((agentic|swing|day) )?trader\b ?/i, '');
+  return rest ? `${name} ${rest}` : name;
+}
+
+/**
  * @description Reads a JSON object state file. Missing -> {}; unreadable or not an object -> throws.
  * @param {string} file Path.
  * @returns {Object} value
@@ -226,6 +238,7 @@ function alertDaily(ctx, key, message, extra = {thread: 'ops'}) {
 
 module.exports = {
   sendNotification,
+  titleFor,
   notifyOnce,
   alertDaily,
   markAlertSent,

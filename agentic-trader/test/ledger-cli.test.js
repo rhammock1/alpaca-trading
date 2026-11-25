@@ -1,0 +1,846 @@
+/*
+ * The ledger commands: check, adjust, drop-held-back, release-order and migrate. Fixture broker and temp state directories only:
+ * no network, Keychain, phone or real state.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const {spawnSync} = require('child_process');
+const {runLedger, parseLedgerArgs} = require('../src/ledger-cli');
+const {createAgentView} = require('../src/agent-view');
+const {openAccountSession} = require('../src/account-session');
+const {getAgent} = require('../src/agents');
+const {BrokerError} = require('../src/broker');
+const {readDecisions} = require('../src/ledger-drops');
+const {costBasisDiffs} = require('../src/ledger-agreement');
+const {loadCooldowns, loadSleeve} = require('../src/ledger');
+const {readJournal} = require('../src/journal');
+const {appendLines, readLedger, summarize} = require('../src/lots');
+const {acquireLock} = require('../src/lock');
+const {runMonitor} = require('../src/monitor');
+const {etDate} = require('../src/time');
+const {makeLimits} = require('./helpers');
+const {hold, writePlan} = require('./account-run-helpers');
+const {Exchange, migratedState, swingOn, tmp, daysAgo, etDaysAgo} = require('./exchange');
+
+const CLI = path.join(__dirname, '..', 'cli.js');
+const TODAY = etDate();
+const spy = (over = {}) => ({tag: 'swg-c1-entry-0', symbol: 'SPY', side: 'buy', qty: 3, price: 600, at: daysAgo(4), ...over});
+
+/**
+ * @description Every file under a directory with its contents.
+ * @param {string} dir Directory.
+ * @returns {Object} path -> text
+ */
+function contents(dir) {
+  const out = {};
+  for(const name of fs.readdirSync(dir, {recursive: true}).sort()) {
+    const file = path.join(dir, name);
+    if(fs.statSync(file).isFile()) {
+      out[name] = fs.readFileSync(file, 'utf8');
+    }
+  }
+  return out;
+}
+
+/**
+ * @description An exchange where swing has 3 SPY and day 2, and what the commands need on it.
+ * @param {Object} [o] {ex, stateDir, dayDir, answer (what the owner types; a function of the text shown), isTTY, ...deps}.
+ * @returns {Object} {ex, dirs, out, shown, notes, ledger: (args, over) => exit code}
+ */
+function setup({ex = null, stateDir, dayDir, answer = null, isTTY = true, agent = 'swing', ...over} = {}) {
+  let exchange = ex;
+  if(!exchange) {
+    exchange = new Exchange({prices: {SPY: 610, MSFT: 400}});
+    exchange.trade(spy());
+    exchange.trade(spy({tag: 'day-c1-entry-0', qty: 2, price: 605, at: daysAgo(1)}));
+  }
+  const dirs = {
+    stateDir: stateDir || migratedState(exchange, 'swing'),
+    otherStateDir: dayDir === undefined ? migratedState(exchange, 'day') : dayDir,
+    logDir: tmp(),
+    reportDir: tmp(),
+  };
+  const out = [];
+  const shown = [];
+  const notes = [];
+  const base = {
+    broker: exchange,
+    dirs,
+    print: line => out.push(line),
+    notify: (message, opts) => {
+      notes.push({message, ...opts});
+    },
+    loadLimits: () => ({limits: makeLimits()}),
+    lock: {waitMs: 0},
+    confirm: async (text) => {
+      shown.push(text);
+      const typed = typeof answer === 'function' ? answer(text) : answer;
+      return typed === null ? /Type "([^"]+)"/.exec(text)[1] : typed;
+    },
+    ...over,
+  };
+  const ledger = (args, more = {}) => runLedger({
+    agent: getAgent(more.agent || agent),
+    args,
+    isTTY: more.isTTY === undefined ? isTTY : more.isTTY,
+    deps: {...base, ...more.deps},
+  });
+  return {ex: exchange, dirs, out, shown, notes, ledger, text: () => out.join('\n')};
+}
+
+const adjustArgs = (over = {}) => {
+  const o = {symbol: 'SPY', side: 'sell', qty: '1', price: '590', reason: 'sold by hand', ...over};
+  return ['adjust', ...Object.entries(o).filter(([, v]) => v !== undefined).flatMap(([k, v]) => [`--${k}`, v])];
+};
+const events = (s, name) => readJournal(TODAY, s.dirs.logDir).filter(e => e.event === name);
+const bookOf = s => loadSleeve(s.dirs.stateDir).book;
+const agrees = dir => costBasisDiffs(dir, summarize(readLedger(dir)));
+const backups = (s) => {
+  const dir = path.join(s.dirs.stateDir, 'backups');
+  return fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [];
+};
+
+/**
+ * @description Runs fn and asserts that it rejects and changed nothing in the state, journal or on the exchange.
+ * @param {Object} s Setup.
+ * @param {Function} fn async.
+ * @param {RegExp} why Expected message.
+ */
+async function refuses(s, fn, why) {
+  const dirs = [s.dirs.stateDir, s.dirs.logDir, s.dirs.otherStateDir].filter(Boolean);
+  const before = dirs.map(contents);
+  await assert.rejects(fn(), why);
+  assert.deepEqual(dirs.map(contents), before, String(why));
+  assert.deepEqual([s.ex.submitted, s.ex.cancelled], [[], []]);
+}
+
+// ---------------------------------------------------------------- arguments
+
+test('arguments: required, unknown, repeated and misplaced ones are refused before anything happens', () => {
+  const bad = [
+    [[], /usage: ledger/],
+    [['nope'], /usage: ledger/],
+    [['check', 'x'], /unexpected/],
+    [['check', '--apply'], /--apply/],
+    [['check', '--state-dir'], /--state-dir needs/],
+    [['adjust'], /--symbol/],
+    [adjustArgs({reason: undefined}), /--reason/],
+    [adjustArgs({reason: ' '}), /--reason/],
+    [adjustArgs({price: undefined}), /--price/],
+    [[...adjustArgs(), '--qty', '2'], /more than once/],
+    [[...adjustArgs(), '--key', 'x'], /--key/],
+    [adjustArgs({symbol: 'spy'}), /symbol/],
+    [adjustArgs({side: 'short'}), /side/],
+    [adjustArgs({qty: '0'}), /quantity/],
+    [adjustArgs({qty: '-1'}), /quantity/],
+    [adjustArgs({qty: '1e3'}), /quantity/],
+    [adjustArgs({qty: '0.0000000001'}), /quantity/],
+    [adjustArgs({price: '-1'}), /price/],
+    [adjustArgs({price: 'x'}), /price/],
+    [adjustArgs({qty: '--price'}), /--qty needs/],
+    [[...adjustArgs(), '--state-dir', '/tmp/x'], /--state-dir is only for check and migrate/],
+    [['drop-held-back', '--key', 'k', '--reason', 'r', '--state-dir', '/tmp/x'], /--state-dir is only for/],
+    [['release-order', '--order-id', 'o', '--reason', 'r', '--state-dir', '/tmp/x'], /--state-dir is only for/],
+    [['drop-held-back', '--reason', 'r'], /--key/],
+    [['release-order', '--order-id', 'o'], /--reason/],
+  ];
+  for(const [args, why] of bad) {
+    assert.throws(() => parseLedgerArgs(args), why, JSON.stringify(args));
+  }
+  assert.deepEqual(parseLedgerArgs(adjustArgs()).opts.qty, '1');
+  assert.equal(parseLedgerArgs(adjustArgs({price: '0'})).opts.price, '0', 'written off');
+});
+
+test('cli: without a terminal every writing command refuses; --agent is taken; day has no migration', () => {
+  // Keys that PaperBroker refuses: were a check here ever lost, no account could be reached.
+  const env = {...process.env, APCA_API_KEY_ID: 'AK-refused-in-tests', APCA_API_SECRET_KEY: 'x'};
+  const run = (...args) => {
+    const r = spawnSync(process.execPath, [CLI, 'ledger', ...args], {encoding: 'utf8', timeout: 30000, input: '', env});
+    return {status: r.status, text: `${r.stdout}${r.stderr}`};
+  };
+  for(const args of [
+    adjustArgs(),
+    [...adjustArgs(), '--agent', 'day'],
+    ['drop-held-back', '--key', 'id x', '--reason', 'r'],
+    ['release-order', '--order-id', 'x', '--reason', 'r'],
+    ['migrate', '--apply'],
+    ['migrate', '--apply', '--state-dir', tmp()],
+  ]) {
+    const r = run(...args);
+    assert.equal(r.status, 1, r.text);
+    assert.match(r.text, /interactive terminal/);
+  }
+  assert.match(run('migrate', '--agent', 'day').text, /only swing/);
+  assert.match(run('migrate', '--agent', 'both').text, /unknown agent/);
+  assert.match(run('check', '--state-dir', path.join(os.tmpdir(), 'does-not-exist-1')).text, /does not exist/);
+  assert.match(run('check', '--state-dir', path.join(__dirname, '..')).text, /copy/);
+  assert.match(run('adjust').text, /--symbol/);
+});
+
+// ---------------------------------------------------------------- check
+
+test('check: both agents, per symbol, exit 0 when all adds up, and not a byte written', async () => {
+  const s = setup();
+  const before = [s.dirs.stateDir, s.dirs.otherStateDir, s.dirs.logDir].map(contents);
+  assert.equal(await s.ledger(['check'], {isTTY: false}), 0, s.text());
+  assert.deepEqual([s.dirs.stateDir, s.dirs.otherStateDir, s.dirs.logDir].map(contents), before);
+  assert.match(s.text(), /SPY\s+3\s+2\s+0\s+5\s+ok/);
+  assert.match(s.text(), /swing: cost-basis\.json and ledger\.jsonl agree/);
+  assert.match(s.text(), /day: cost-basis\.json and ledger\.jsonl agree/);
+  assert.deepEqual([s.ex.submitted, s.ex.cancelled, s.notes], [[], [], []]);
+});
+
+test('check: says what is wrong, with the keys and ids the other commands take, and exits nonzero', async () => {
+  const cases = {
+    'held back': [(s) => {
+      s.ex.fill(s.ex.place({tag: 'swg-c2-add-0', symbol: 'SPY', side: 'buy', qty: 1, limit: 600}));
+      s.ex.state.orders = s.ex.state.orders.filter(o => o.client_order_id !== 'swg-c2-add-0');
+    }, /held back.*key "id fill-/s],
+    'lagging': [s => s.ex.trade(spy({tag: 'swg-c2-add-0', qty: 1, at: new Date(), hidden: true})), /order .*SPY buy.*1 not in the ledger/],
+    'day lagging': [s => s.ex.trade(spy({tag: 'day-c2-add-0', qty: 1, at: new Date(), hidden: true})), /day: order .*SPY buy/],
+    'short': [(s) => {
+      s.ex.extra.SPY = -1;
+    }, /SPY\s+3\s+2\s+0\s+4\s+short/],
+    'extra': [(s) => {
+      s.ex.extra.MSFT = 2;
+    }, /MSFT\s+0\s+0\s+0\s+2\s+extra/],
+    'disagree': [(s) => {
+      const file = path.join(s.dirs.stateDir, 'cost-basis.json');
+      const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, JSON.stringify({...saved, book: {SPY: {qty: 4, avgCost: 600}}}));
+    }, /swing: cost-basis\.json and ledger\.jsonl disagree: SPY quantity: cost-basis 4, ledger 3/],
+    'not migrated': [s => fs.rmSync(path.join(s.dirs.stateDir, 'ledger.jsonl')), /swing: .*ledger migrat/],
+    'damaged': [s => fs.appendFileSync(path.join(s.dirs.otherStateDir, 'ledger.jsonl'), '{}\n'), /day: .*line 2 is malformed/],
+    'oversold': [s => appendLines(s.dirs.stateDir, [{...readLedger(s.dirs.stateDir)[0], fillId: 'x', side: 'sell', qty: '9', time: new Date().toISOString()}]), /SPY.*inconsistent/],
+  };
+  for(const [name, [change, why]] of Object.entries(cases)) {
+    const s = setup();
+    change(s);
+    const before = [s.dirs.stateDir, s.dirs.otherStateDir].map(contents);
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal(await s.ledger(['check']), 1, name);
+    assert.match(s.text(), why, name);
+    assert.deepEqual([s.dirs.stateDir, s.dirs.otherStateDir].map(contents), before, name);
+  }
+});
+
+test('check: a fill between the reads is looked at again, and new fills are no disagreement', async () => {
+  const s = setup();
+  const inner = s.ex.getPositions.bind(s.ex);
+  let first = true;
+  s.ex.getPositions = async () => {
+    if(first) {
+      first = false;
+      s.ex.trade(spy({tag: 'swg-c2-add-0', qty: 1, at: new Date()}));
+    }
+    return inner();
+  };
+  assert.equal(await s.ledger(['check']), 0, s.text());
+  assert.match(s.text(), /SPY\s+4\s+2\s+0\s+6\s+ok/);
+  assert.match(s.text(), /1 new fill/);
+});
+
+test('check: runs under the account lock', async () => {
+  const s = setup();
+  const lock = acquireLock(path.join(s.dirs.stateDir, 'cycle.lock'), {label: 'swing monitor'});
+  await assert.rejects(s.ledger(['check']), /account lock/);
+  lock.release();
+  let held = null;
+  const inner = s.ex.getPositions.bind(s.ex);
+  s.ex.getPositions = async () => {
+    held = fs.existsSync(path.join(s.dirs.stateDir, 'cycle.lock'));
+    return inner();
+  };
+  assert.equal(await s.ledger(['check']), 0);
+  assert.equal(held, true);
+  assert.equal(fs.existsSync(path.join(s.dirs.stateDir, 'cycle.lock')), false);
+});
+
+test('check: an agent without state is left out; --state-dir reads a copy', async () => {
+  const s = setup({dayDir: null});
+  s.ex.state.orders = s.ex.state.orders.filter(o => !o.client_order_id.startsWith('day-'));
+  s.ex.state.fills = s.ex.state.fills.filter(f => f.order_id.startsWith('a'));
+  assert.equal(await s.ledger(['check']), 0, s.text());
+  assert.match(s.text(), /day: no state/);
+  const copy = tmp();
+  fs.cpSync(s.dirs.stateDir, copy, {recursive: true});
+  fs.rmSync(path.join(s.dirs.stateDir, 'ledger.jsonl'));
+  assert.equal(await s.ledger(['check', '--state-dir', copy]), 0, s.text());
+  assert.equal(await s.ledger(['check']), 1);
+});
+
+// ---------------------------------------------------------------- adjust
+
+test('adjust: shows before and after, asks for symbol and quantity, backs up, and both files agree', async () => {
+  const s = setup();
+  const before = contents(s.dirs.stateDir);
+  assert.equal(await s.ledger(adjustArgs()), 0, s.text());
+  assert.match(s.shown[0], /swing/);
+  assert.match(s.shown[0], /SPY.*3.*600.*->.*2.*600/s);
+  assert.match(s.shown[0], /Type "SPY 1"/);
+  const line = readLedger(s.dirs.stateDir).at(-1);
+  assert.deepEqual([line.type, line.agent, line.symbol, line.side, line.qty, line.price, line.reason, line.orderId], ['adjustment', 'swing', 'SPY', 'sell', '1', '590', 'sold by hand', undefined]);
+  assert.deepEqual(bookOf(s), {SPY: {qty: 2, avgCost: 600}});
+  assert.equal(loadSleeve(s.dirs.stateDir).sleeve.realizedPnlUsd, -10);
+  assert.deepEqual(agrees(s.dirs.stateDir), []);
+  const saved = backups(s);
+  assert.deepEqual(saved.map(f => f.replace(/\.\d{8}T\d{9}Z$/, '')), ['cost-basis.json', 'ledger.jsonl']);
+  saved.forEach(f => assert.equal(fs.readFileSync(path.join(s.dirs.stateDir, 'backups', f), 'utf8'), before[f.replace(/\.\d{8}T\d{9}Z$/, '')]));
+  const [e] = events(s, 'ledger_adjusted');
+  assert.deepEqual([e.symbol, e.side, e.qty, e.price, e.beforeQty, e.afterQty, e.reason, e.id], ['SPY', 'sell', '1', '590', '3', '2', 'sold by hand', line.id]);
+  // Booked like any sale: the loss, its cooldown and its alert, which names the agent.
+  assert.equal(events(s, 'realized_loss').length, 1);
+  assert.ok(loadCooldowns(s.dirs.stateDir).SPY > TODAY);
+  assert.deepEqual(s.notes.map(n => n.title), ['Swing trader loss']);
+  assert.deepEqual([s.ex.submitted, s.ex.cancelled], [[], []]);
+  // Not again by the next run.
+  const m = swingOn(s.ex, {stateDir: s.dirs.stateDir, dayDir: s.dirs.otherStateDir});
+  m.dirs.logDir = s.dirs.logDir;
+  writePlan(m.dirs, [hold('SPY', 1, 900)]);
+  await runMonitor(m);
+  assert.deepEqual(bookOf(s), {SPY: {qty: 2, avgCost: 600}});
+  assert.equal(loadSleeve(s.dirs.stateDir).sleeve.realizedPnlUsd, -10);
+  assert.equal(events(s, 'ledger_oversell').length + events(s, 'cost_basis_disagrees').length, 0);
+});
+
+test('adjust: buys, fractions, a new symbol, a write-off, and the day agent', async () => {
+  const s = setup();
+  assert.equal(await s.ledger(adjustArgs({side: 'buy', qty: '0.123456789', price: '630'})), 0);
+  assert.equal(readLedger(s.dirs.stateDir).at(-1).qty, '0.123456789');
+  assert.equal(await s.ledger(adjustArgs({symbol: 'MSFT', side: 'buy', qty: '2.50', price: '400'})), 0);
+  assert.match(s.shown.at(-1), /Type "MSFT 2\.5"/);
+  assert.equal(await s.ledger(adjustArgs({symbol: 'MSFT', qty: '2.5', price: '0'})), 0);
+  assert.deepEqual(Object.keys(bookOf(s)), ['SPY']);
+  assert.deepEqual(agrees(s.dirs.stateDir), []);
+  const d = setup({agent: 'day'});
+  [d.dirs.stateDir, d.dirs.otherStateDir] = [d.dirs.otherStateDir, d.dirs.stateDir];
+  assert.equal(await d.ledger(adjustArgs({qty: '2', price: '610'})), 0);
+  assert.equal(readLedger(d.dirs.stateDir).at(-1).agent, 'day');
+  assert.deepEqual(bookOf(d), {});
+  assert.match(d.shown[0], /day/);
+});
+
+test('adjust refuses: no terminal, other typing, too much, no ledger, no sleeve, unreadable state, changes meanwhile', async () => {
+  const s = setup();
+  await refuses(s, () => s.ledger(adjustArgs(), {isTTY: false}), /interactive terminal/);
+  for(const typed of ['', 'SPY', '1', 'SPY 2', 'spy 1', 'yes', 'y']) {
+    // eslint-disable-next-line no-await-in-loop
+    await refuses(s, () => s.ledger(adjustArgs(), {deps: {confirm: async () => typed}}), /confirmation failed/);
+  }
+  await refuses(s, () => s.ledger(adjustArgs({qty: '3.000000001'})), /negative/);
+  await refuses(s, () => s.ledger(adjustArgs({symbol: 'MSFT'})), /negative/);
+  const noLedger = setup();
+  fs.rmSync(path.join(noLedger.dirs.stateDir, 'ledger.jsonl'));
+  await refuses(noLedger, () => noLedger.ledger(adjustArgs()), /migrat/);
+  const noSleeve = setup();
+  fs.rmSync(path.join(noSleeve.dirs.stateDir, 'cost-basis.json'));
+  await refuses(noSleeve, () => noSleeve.ledger(adjustArgs()), /cost-basis\.json|sleeve/);
+  const broken = setup();
+  fs.writeFileSync(path.join(broken.dirs.stateDir, 'cost-basis.json'), '{torn');
+  await refuses(broken, () => broken.ledger(adjustArgs()), /cost-basis\.json|JSON/);
+  const limits = setup();
+  const badLimits = () => {
+    throw new Error('risk-limits.json is writable');
+  };
+  await refuses(limits, () => limits.ledger(adjustArgs(), {deps: {loadLimits: badLimits}}), /risk-limits/);
+  // A run between the question and the answer: the owner must look again.
+  const moved = setup();
+  const confirm = async (text) => {
+    moved.ex.trade(spy({tag: 'swg-c9-trim-0', side: 'sell', qty: 1, at: new Date()}));
+    return /Type "([^"]+)"/.exec(text)[1];
+  };
+  await refuses(moved, () => moved.ledger(adjustArgs(), {deps: {confirm}}), /changed while/);
+  const locked = setup();
+  const lock = acquireLock(path.join(locked.dirs.stateDir, 'cycle.lock'), {label: 'swing monitor'});
+  await assert.rejects(locked.ledger(adjustArgs()), /account lock/);
+  lock.release();
+});
+
+test('adjust: the account lock is not held while the owner types', async () => {
+  const s = setup();
+  let heldThen = null;
+  const confirm = async (text) => {
+    heldThen = fs.existsSync(path.join(s.dirs.stateDir, 'cycle.lock'));
+    return /Type "([^"]+)"/.exec(text)[1];
+  };
+  assert.equal(await s.ledger(adjustArgs(), {deps: {confirm}}), 0);
+  assert.equal(heldThen, false);
+});
+
+test('adjust: --order-id is required while an order or row of the symbol is unsettled, lists them, and must fit', async () => {
+  const lagging = setup();
+  const o = lagging.ex.trade(spy({tag: 'swg-c2-add-0', qty: 2, price: 620, at: daysAgo(2), hidden: true}));
+  const buy = over => adjustArgs({side: 'buy', qty: '2', price: '620', ...over});
+  const must = new RegExp(`--order-id.*${o.id}`, 's');
+  await refuses(lagging, () => lagging.ledger(buy()), must);
+  await refuses(lagging, () => lagging.ledger(adjustArgs()), must);
+  await refuses(lagging, () => lagging.ledger(buy({'order-id': 'other'})), must);
+  await refuses(lagging, () => lagging.ledger(buy({'order-id': o.id, 'qty': '2.5'})), /only 2/);
+  await refuses(lagging, () => lagging.ledger(adjustArgs({'order-id': o.id})), /is a buy/);
+  await refuses(lagging, () => lagging.ledger(buy({'order-id': o.id, 'symbol': 'MSFT'})), /not one of|SPY/);
+  // Another symbol is nobody's business.
+  assert.equal(await lagging.ledger(adjustArgs({symbol: 'MSFT', side: 'buy', qty: '1', price: '400'})), 0);
+  assert.equal(await lagging.ledger(buy({'order-id': o.id})), 0);
+  const line = readLedger(lagging.dirs.stateDir).at(-1);
+  assert.equal(line.orderId, o.id);
+  assert.equal(etDate(new Date(line.time)), etDaysAgo(2), 'dated when the order filled');
+  assert.equal(bookOf(lagging).SPY.qty, 5);
+  // The late activity does not count again.
+  lagging.ex.hidden.clear();
+  const view = createAgentView({broker: lagging.ex, agent: getAgent('swing'), stateDir: lagging.dirs.stateDir});
+  await view.sync({persist: true});
+  assert.equal(view.book().SPY.qty, '5');
+  assert.deepEqual(view.laggingOrders(), []);
+  await refuses(lagging, () => lagging.ledger(buy({'order-id': o.id})), /not one of|no unsettled/);
+
+  const open = setup();
+  const p = open.ex.place({tag: 'swg-c2-add-0', symbol: 'SPY', side: 'buy', qty: 2, limit: 620});
+  open.ex.fill(p, {qty: 1, hidden: true});
+  await refuses(open, () => open.ledger(buy({'order-id': p.id, 'qty': '1'})), /still open/);
+
+  // Cancelled after 2 of 3: no more than those 2 can be missing. It is dated when it filled, not when it was sent.
+  const partly = setup();
+  const q = partly.ex.place({tag: 'swg-c2-add-0', symbol: 'SPY', side: 'buy', qty: 3, limit: 620, at: daysAgo(3)});
+  partly.ex.fill(q, {qty: 2, at: daysAgo(2), hidden: true});
+  q.status = 'canceled';
+  await refuses(partly, () => partly.ledger(buy({'order-id': q.id, 'qty': '2.5'})), /only 2 /);
+  assert.equal(await partly.ledger(buy({'order-id': q.id})), 0, partly.text());
+  assert.equal(etDate(new Date(readLedger(partly.dirs.stateDir).at(-1).time)), etDaysAgo(2));
+  // Open when last seen, and gone from Alpaca since: it may have filled all it was for.
+  const gone = setup();
+  const g = gone.ex.place({tag: 'swg-c2-add-0', symbol: 'SPY', side: 'buy', qty: 2, limit: 620, at: daysAgo(1)});
+  await createAgentView({broker: gone.ex, agent: getAgent('swing'), stateDir: gone.dirs.stateDir}).sync({persist: true});
+  gone.ex.state.orders = gone.ex.state.orders.filter(o2 => o2 !== g);
+  await refuses(gone, () => gone.ledger(buy({'order-id': g.id, 'qty': '2.5'})), /only 2 /);
+  assert.equal(await gone.ledger(buy({'order-id': g.id})), 0, gone.text());
+  assert.equal(etDate(new Date(readLedger(gone.dirs.stateDir).at(-1).time)), etDaysAgo(1), 'when it was sent: no more is known');
+
+  // An order whose symbol cannot be read concerns every symbol; an unreadable filled quantity has no limit.
+  const odd = setup();
+  const x = odd.ex.trade(spy({tag: 'swg-c2-add-0', qty: 2, at: daysAgo(1), hidden: true}));
+  Object.assign(x, {symbol: null, filled_qty: null});
+  await refuses(odd, () => odd.ledger(buy()), new RegExp(x.id));
+  assert.equal(await odd.ledger(buy({'order-id': x.id})), 0, odd.text());
+  assert.equal(bookOf(odd).SPY.qty, 5);
+});
+
+test('adjust: held-back and dropped rows of the symbol need their order id too', async () => {
+  const heldBack = (over = {}) => {
+    const s = setup();
+    const o = s.ex.trade(spy({tag: 'swg-c2-add-0', qty: 2, price: 620, at: daysAgo(1), ...over}));
+    s.ex.state.orders = s.ex.state.orders.filter(q => q !== o); // Alpaca does not find it
+    return {s, o, key: `id fill-${o.id}-2`};
+  };
+  const a = heldBack();
+  const buy = over => adjustArgs({side: 'buy', qty: '2', price: '620', ...over});
+  await refuses(a.s, () => a.s.ledger(buy()), new RegExp(`held back.*${a.o.id}`, 's'));
+  await refuses(a.s, () => a.s.ledger(adjustArgs({'order-id': a.o.id})), /is a buy/);
+  assert.equal(await a.s.ledger(['drop-held-back', '--key', a.key, '--reason', 'r']), 0, a.s.text());
+  await refuses(a.s, () => a.s.ledger(buy()), new RegExp(`dropped.*${a.o.id}`, 's'));
+  assert.equal(await a.s.ledger(buy({'order-id': a.o.id})), 0, a.s.text());
+  assert.equal(await a.s.ledger(buy({side: 'sell', qty: '1', price: '620'})), 0, 'settled: nothing is outstanding');
+  // The owner of the row turns up, the cache is lost: 4, whatever happens (never 6).
+  fs.rmSync(path.join(a.s.dirs.stateDir, 'order-agent.json'));
+  a.s.ex.state.orders.push(a.o);
+  const view = createAgentView({broker: a.s.ex, agent: getAgent('swing'), stateDir: a.s.dirs.stateDir});
+  await view.sync({persist: true});
+  assert.equal(view.book().SPY.qty, '4');
+  assert.deepEqual(view.lagging(), {});
+  // A row of another symbol, or a malformed one of the other agent's, is no reason.
+  const c = heldBack({symbol: 'MSFT'});
+  assert.equal(await c.s.ledger(adjustArgs({side: 'buy'})), 0, c.s.text());
+  const d = setup();
+  const theirs = d.ex.trade(spy({tag: 'day-c2-add-0', qty: 1, at: daysAgo(1)}));
+  d.ex.state.fills.find(f => f.order_id === theirs.id).price = 'x';
+  assert.equal(await d.ledger(adjustArgs({side: 'buy'})), 0, d.text());
+  // Nor is one that was dropped.
+  const b = heldBack({tag: 'day-c2-add-0'});
+  assert.equal(await b.s.ledger(['drop-held-back', '--key', b.key, '--reason', 'r']), 0);
+  b.s.ex.state.orders.push(b.o);
+  assert.equal(await b.s.ledger(adjustArgs({side: 'buy'})), 0, b.s.text());
+});
+
+test('adjust: a buy that never appeared, dated when it filled, mends a ledger that sold it already', async () => {
+  const s = setup();
+  const o = s.ex.trade(spy({tag: 'swg-c2-add-0', qty: 2, price: 620, at: daysAgo(3), hidden: true}));
+  s.ex.trade(spy({tag: 'swg-c3-exit-0', side: 'sell', qty: 5, price: 640, at: daysAgo(2)}));
+  const m = swingOn(s.ex, {stateDir: s.dirs.stateDir, dayDir: s.dirs.otherStateDir});
+  m.dirs.logDir = s.dirs.logDir;
+  writePlan(m.dirs, []);
+  await runMonitor(m);
+  assert.equal(await s.ledger(adjustArgs({'side': 'buy', 'qty': '2', 'price': '620', 'order-id': o.id})), 0, s.text());
+  const view = createAgentView({broker: s.ex, agent: getAgent('swing'), stateDir: s.dirs.stateDir});
+  await view.sync({persist: true});
+  assert.deepEqual([view.inconsistentSymbols(), view.book()], [[], {}]);
+  assert.deepEqual(agrees(s.dirs.stateDir).filter(d => !/realized/.test(d)), []);
+});
+
+test('adjust: a crash after the backup changes nothing; after the append, the next run books it, once', async () => {
+  const crash = at => ({
+    onStep: (step) => {
+      if(step === at) {
+        throw new Error('crash');
+      }
+    },
+  });
+  const s = setup();
+  const before = contents(s.dirs.stateDir);
+  await assert.rejects(s.ledger(adjustArgs(), {deps: crash('backup')}), /crash/);
+  const left = contents(s.dirs.stateDir);
+  assert.equal(backups(s).length, 2);
+  ['ledger.jsonl', 'cost-basis.json'].forEach(f => assert.equal(left[f], before[f]));
+  assert.deepEqual(events(s, 'ledger_adjusted'), []);
+
+  const t = setup();
+  await assert.rejects(t.ledger(adjustArgs(), {deps: crash('append')}), /is in the ledger.*next run/s);
+  assert.equal(readLedger(t.dirs.stateDir).length, 2);
+  assert.deepEqual(bookOf(t), {SPY: {qty: 3, avgCost: 600}});
+  assert.equal(events(t, 'ledger_adjusted').length, 1, 'journaled when it was written');
+  const m = swingOn(t.ex, {stateDir: t.dirs.stateDir, dayDir: t.dirs.otherStateDir});
+  writePlan(m.dirs, [hold('SPY', 1, 900)]);
+  for(let i = 0; i < 2; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    await runMonitor(m);
+    assert.deepEqual(bookOf(t), {SPY: {qty: 2, avgCost: 600}});
+    assert.equal(loadSleeve(t.dirs.stateDir).sleeve.realizedPnlUsd, -10);
+  }
+  assert.deepEqual(agrees(t.dirs.stateDir), []);
+
+  // The append itself fails: nothing but the backup is left.
+  const u = setup();
+  const was = contents(u.dirs.stateDir);
+  await assert.rejects(u.ledger(adjustArgs(), {
+    deps: {
+      append: () => {
+        throw new Error('disk full');
+      },
+    },
+  }), /disk full/);
+  ['ledger.jsonl', 'cost-basis.json'].forEach(f => assert.equal(contents(u.dirs.stateDir)[f], was[f]));
+});
+
+test('adjust: when the two files disagreed before, it says they still do', async () => {
+  const s = setup();
+  const file = path.join(s.dirs.stateDir, 'cost-basis.json');
+  const saved = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({...saved, sleeve: {...saved.sleeve, realizedPnlUsd: 5}}));
+  assert.equal(await s.ledger(adjustArgs({side: 'buy', price: '600'})), 1);
+  assert.match(s.shown[0], /disagree/);
+  assert.match(s.text(), /still disagree/);
+});
+
+// ---------------------------------------------------------------- drop-held-back
+
+test('drop-held-back: by key, with a typed confirmation, for good, journaled', async () => {
+  const s = setup();
+  const o = s.ex.trade(spy({tag: 'mystery', qty: 2, at: daysAgo(0.1)}));
+  s.ex.state.orders = s.ex.state.orders.filter(q => q !== o);
+  s.ex.extra.SPY = 0;
+  const key = `id fill-${o.id}-2`;
+  const drop = (over = {}) => ['drop-held-back', '--key', over.key || key, '--reason', 'the owner\'s'];
+  await refuses(s, () => s.ledger(drop(), {isTTY: false}), /interactive terminal/);
+  await refuses(s, () => s.ledger(drop(), {deps: {confirm: async () => 'yes'}}), /confirmation failed/);
+  await refuses(s, () => s.ledger(drop({key: 'id nope'})), /no fill.*held back.*id fill-/s);
+  assert.equal(await s.ledger(drop()), 0, s.text());
+  assert.match(s.shown.at(-1), /SPY.*buy.*2/s);
+  assert.deepEqual([...readDecisions(s.dirs.stateDir).drops.keys()], [key]);
+  assert.deepEqual(events(s, 'fill_held_back_dropped').map(e => e.reason), ['the owner\'s']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.dirs.stateDir, 'order-agent.json'), 'utf8')).heldBack, []);
+  await assert.rejects(s.ledger(drop()), /no fill/);
+  assert.deepEqual([s.ex.submitted, s.ex.cancelled, s.notes], [[], [], []]);
+  // A bare fill id works too; a row without an id is named by its text.
+  const t = setup();
+  const row = {activity_type: 'FILL', symbol: 'SPY', side: 'sell', qty: 'x', order_id: 'gone', price: '1', transaction_time: new Date().toISOString()};
+  t.ex.state.fills.push(row);
+  t.ex.getPositions = async () => [];
+  assert.equal(await t.ledger(drop({key: `row ${JSON.stringify(row)}`})), 0, t.text());
+  const u = setup();
+  const v = u.ex.trade(spy({tag: 'mystery', qty: 2, at: daysAgo(0.1)}));
+  u.ex.state.orders = u.ex.state.orders.filter(q => q !== v);
+  assert.equal(await u.ledger(drop({key: `fill-${v.id}-2`})), 0, u.text());
+});
+
+test('drop-held-back: a row that resolved while the owner typed is not dropped', async () => {
+  const s = setup();
+  const o = s.ex.trade(spy({tag: 'swg-c2-add-0', qty: 2, at: daysAgo(0.1)}));
+  s.ex.state.orders = s.ex.state.orders.filter(q => q !== o);
+  const confirm = async (text) => {
+    s.ex.state.orders.push(o);
+    return /Type "([^"]+)"/.exec(text)[1];
+  };
+  await assert.rejects(s.ledger(['drop-held-back', '--key', `id fill-${o.id}-2`, '--reason', 'r'], {deps: {confirm}}), /no fill/);
+  assert.equal(readDecisions(s.dirs.stateDir).drops.size, 0);
+});
+
+// ---------------------------------------------------------------- release-order
+
+test('release-order: only what Alpaca lost, or cannot say; typed; journaled; then nothing is reserved', async () => {
+  const s = setup();
+  const o = s.ex.place({tag: 'swg-c2-exit-0', symbol: 'SPY', side: 'sell', qty: 1, limit: 650});
+  const release = (id = o.id) => ['release-order', '--order-id', id, '--reason', 'lost'];
+  await refuses(s, () => s.ledger(release(), {isTTY: false}), /interactive terminal/);
+  await refuses(s, () => s.ledger(release()), /lists it as open/);
+  const view = createAgentView({broker: s.ex, agent: getAgent('swing'), stateDir: s.dirs.stateDir});
+  await view.sync({persist: true});
+  s.ex.state.orders = s.ex.state.orders.filter(q => q !== o);
+  await refuses(s, () => s.ledger(release('nope')), /no unsettled order/);
+  await refuses(s, () => s.ledger(release(), {deps: {confirm: async () => 'release'}}), /confirmation failed/);
+  const inner = s.ex.getOrder.bind(s.ex);
+  s.ex.getOrder = async () => {
+    throw new BrokerError('down', 503, null);
+  };
+  await refuses(s, () => s.ledger(release()), /could not be read/);
+  s.ex.getOrder = inner;
+  assert.equal(await s.ledger(release()), 0, s.text());
+  assert.match(s.shown.at(-1), /404/);
+  assert.deepEqual([...readDecisions(s.dirs.stateDir).settled.keys()], [o.id]);
+  assert.deepEqual(events(s, 'ledger_order_released').map(e => e.reason), ['lost']);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.dirs.stateDir, 'order-agent.json'), 'utf8')).laggingOrders, []);
+  assert.equal(await s.ledger(['check']), 0, s.text());
+  assert.deepEqual([s.ex.submitted, s.ex.cancelled], [[], []]);
+});
+
+test('release-order: shares known to have filled are pointed out', async () => {
+  const s = setup();
+  const o = s.ex.trade(spy({tag: 'swg-c2-trim-0', side: 'sell', qty: 1, at: daysAgo(1), hidden: true}));
+  const view = createAgentView({broker: s.ex, agent: getAgent('swing'), stateDir: s.dirs.stateDir});
+  await view.sync({persist: true});
+  s.ex.state.orders = s.ex.state.orders.filter(q => q !== o);
+  assert.equal(await s.ledger(['release-order', '--order-id', o.id, '--reason', 'r']), 0, s.text());
+  assert.match(s.shown[0], /1 share.*filled.*adjust/s);
+});
+
+// ---------------------------------------------------------------- migrate
+
+/**
+ * @description Swing's state as it is before the migration, with a report.
+ * @param {Object} [o] {report ({day, sleeveEquityUsd} or null), ...setup}.
+ * @returns {Object} setup
+ */
+function unmigrated({report = {day: etDaysAgo(1), sleeveEquityUsd: 4321.09}, ...over} = {}) {
+  const s = setup({dayDir: null, ...over});
+  ['ledger.jsonl', 'sleeve-close.json'].forEach(f => fs.rmSync(path.join(s.dirs.stateDir, f)));
+  if(report) {
+    fs.writeFileSync(path.join(s.dirs.reportDir, `${report.day}.json`), JSON.stringify(report));
+  }
+  return s;
+}
+const closeOf = dir => JSON.parse(fs.readFileSync(path.join(dir, 'sleeve-close.json'), 'utf8'));
+
+test('migrate: dry by default: proves what it would write, and writes nothing', async () => {
+  const s = unmigrated();
+  const before = [s.dirs.stateDir, s.dirs.logDir, s.dirs.reportDir].map(contents);
+  assert.equal(await s.ledger(['migrate'], {isTTY: false}), 0, s.text());
+  assert.deepEqual([s.dirs.stateDir, s.dirs.logDir, s.dirs.reportDir].map(contents), before);
+  assert.match(s.text(), /1 fill/);
+  assert.match(s.text(), /SPY.*3.*=.*3.*600.*=.*600/s);
+  assert.match(s.text(), /realized P&L.*0.*=.*0/i);
+  assert.match(s.text(), new RegExp(`sleeve-close\\.json.*4321\\.09.*${etDaysAgo(1)}`));
+  assert.match(s.text(), /nothing was written/i);
+});
+
+test('migrate --apply: typed, backed up, ledger and close written, and the next run trades on it', async () => {
+  const s = unmigrated();
+  const before = contents(s.dirs.stateDir);
+  await refuses(s, () => s.ledger(['migrate', '--apply'], {isTTY: false}), /interactive terminal/);
+  await refuses(s, () => s.ledger(['migrate', '--apply'], {deps: {confirm: async () => 'y'}}), /confirmation failed/);
+  assert.equal(await s.ledger(['migrate', '--apply']), 0, s.text());
+  assert.deepEqual(readLedger(s.dirs.stateDir).map(l => [l.symbol, l.qty]), [['SPY', '3']]);
+  assert.deepEqual(closeOf(s.dirs.stateDir), {date: etDaysAgo(1), equityUsd: 4321.09});
+  assert.equal(contents(s.dirs.stateDir)['cost-basis.json'], before['cost-basis.json']);
+  const [dir] = backups(s);
+  assert.match(dir, /^migrate\.\d{8}T\d{9}Z$/);
+  assert.deepEqual(contents(path.join(s.dirs.stateDir, 'backups', dir)), before);
+  assert.equal(events(s, 'ledger_migrated').length, 1);
+  assert.equal(events(s, 'sleeve_close_seeded').length, 1);
+  assert.equal(await s.ledger(['check']), 1, 'day has shares but no state here');
+  await assert.rejects(s.ledger(['migrate', '--apply']), /already exists/);
+  const session = await openAccountSession({
+    broker: s.ex,
+    agent: getAgent('swing'),
+    stateDir: s.dirs.stateDir,
+    logDir: s.dirs.logDir,
+    journal: {write: () => {}},
+    alertCtx: {stateDir: s.dirs.stateDir, journal: {write: () => {}}, isDry: true, notify: () => {}},
+    persist: true,
+  });
+  assert.equal(session.failed, false);
+  assert.equal(session.view.book().SPY.qty, '3');
+});
+
+test('migrate: a mismatch refuses, dry and applied, and says what differs', async () => {
+  for(const change of [
+    c => ({...c, book: {SPY: {qty: 3.000000002, avgCost: 600}}}),
+    c => ({...c, book: {SPY: {qty: 3, avgCost: 600.00001}}}),
+    c => ({...c, sleeve: {...c.sleeve, realizedPnlUsd: 0.01}}),
+    c => ({...c, book: {...c.book, MSFT: {qty: 1, avgCost: 1}}}),
+  ]) {
+    const s = unmigrated();
+    const file = path.join(s.dirs.stateDir, 'cost-basis.json');
+    fs.writeFileSync(file, JSON.stringify(change(JSON.parse(fs.readFileSync(file, 'utf8')))));
+    // eslint-disable-next-line no-await-in-loop
+    await refuses(s, () => s.ledger(['migrate']), /migration refused: .*(SPY|MSFT|realized)/);
+    // eslint-disable-next-line no-await-in-loop
+    await refuses(s, () => s.ledger(['migrate', '--apply']), /migration refused/);
+  }
+});
+
+test('migrate --apply: fills that arrive while the owner types are not written unseen', async () => {
+  const s = unmigrated();
+  const confirm = async (text) => {
+    s.ex.trade(spy({tag: 'swg-c2-add-0', qty: 1, at: new Date()}));
+    const file = path.join(s.dirs.stateDir, 'cost-basis.json');
+    const c = JSON.parse(fs.readFileSync(file, 'utf8'));
+    fs.writeFileSync(file, JSON.stringify({...c, book: {SPY: {qty: 4, avgCost: 600}}}));
+    return /Type "([^"]+)"/.exec(text)[1];
+  };
+  await assert.rejects(s.ledger(['migrate', '--apply'], {deps: {confirm}}), /changed since/);
+  assert.equal(fs.existsSync(path.join(s.dirs.stateDir, 'ledger.jsonl')), false);
+  assert.equal(fs.existsSync(path.join(s.dirs.stateDir, 'sleeve-close.json')), false);
+});
+
+test('migrate --state-dir: a rehearsal writes only inside the copy', async () => {
+  const s = unmigrated();
+  const copy = tmp();
+  fs.cpSync(s.dirs.stateDir, copy, {recursive: true});
+  const others = () => [s.dirs.stateDir, s.dirs.logDir, s.dirs.reportDir].map(contents);
+  const before = others();
+  assert.equal(await s.ledger(['migrate', '--state-dir', copy]), 0, s.text());
+  assert.equal(fs.existsSync(path.join(copy, 'ledger.jsonl')), false);
+  assert.equal(await s.ledger(['migrate', '--state-dir', copy, '--apply']), 0, s.text());
+  assert.deepEqual(others(), before);
+  assert.equal(readLedger(copy).length, 1);
+  assert.equal(closeOf(copy).equityUsd, 4321.09);
+  assert.equal(readJournal(TODAY, path.join(copy, 'logs')).filter(e => e.event === 'ledger_migrated').length, 1);
+  assert.match(s.shown.at(-1), new RegExp(copy));
+  assert.equal(await s.ledger(['check', '--state-dir', copy]), 1);
+  assert.match(s.text(), /swing: cost-basis\.json and ledger\.jsonl agree/);
+  // The trader's own directories are never a copy; nor is one whose backups or logs point elsewhere.
+  for(const dir of [path.join(__dirname, '..', 'state'), path.join(__dirname, '..'), path.join(__dirname, '..', '..')]) {
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(s.ledger(['migrate', '--state-dir', dir]), /copy|does not exist/);
+  }
+  const link = path.join(tmp(), 'link');
+  fs.symlinkSync(path.join(__dirname, '..', 'src'), link);
+  await assert.rejects(s.ledger(['migrate', '--state-dir', link]), /copy/);
+  const tricky = tmp();
+  fs.cpSync(s.dirs.stateDir, tricky, {recursive: true});
+  fs.symlinkSync(s.dirs.reportDir, path.join(tricky, 'backups'));
+  await assert.rejects(s.ledger(['migrate', '--state-dir', tricky, '--apply']), /symbolic link/);
+  assert.deepEqual(others(), before);
+});
+
+test('migrate: the close is seeded only from a report of an earlier day, or of today after its close', async () => {
+  const at = iso => ({now: () => new Date(iso)});
+  // Wednesday 2026-12-02; the session closes 16:00 ET (21:00 UTC).
+  const day = '2026-12-02';
+  const evening = at('2026-12-02T22:00:00Z');
+  const written = (s, name, iso) => {
+    const file = path.join(s.dirs.reportDir, name);
+    fs.utimesSync(file, new Date(iso), new Date(iso));
+  };
+  // Fixed dates: the fill is from 2026-11-27, the sleeve from 2026-11-23.
+  const fixed = () => {
+    const ex = new Exchange({prices: {SPY: 610}});
+    ex.trade(spy({at: new Date('2026-11-27T15:00:00Z')}));
+    return ex;
+  };
+  const startOn = (s, date) => {
+    const file = path.join(s.dirs.stateDir, 'cost-basis.json');
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace(/"startDate":"[^"]+"/, `"startDate":"${date}"`));
+  };
+  const seeded = async (report, deps, change = () => {}) => {
+    const s = unmigrated({report, ex: fixed(), ...deps});
+    startOn(s, '2026-11-23');
+    s.ex.getCalendar = async (a, b) => [{date: day, open: '09:30', close: '16:00'}].filter(r => r.date >= a && r.date <= b);
+    if(report) {
+      written(s, `${report.day}.json`, '2026-12-02T21:30:00Z');
+    }
+    change(s);
+    assert.equal(await s.ledger(['migrate', '--apply']), 0, s.text());
+    const file = path.join(s.dirs.stateDir, 'sleeve-close.json');
+    return {close: fs.existsSync(file) ? closeOf(s.dirs.stateDir) : null, text: s.text()};
+  };
+  const good = {day, sleeveEquityUsd: 4000};
+  const none = async (report, deps, change) => {
+    const r = await seeded(report, deps, change);
+    assert.equal(r.close, null, r.text);
+    assert.match(r.text, /buys will wait/);
+  };
+  const ok = async (report, deps, change) => {
+    assert.deepEqual((await seeded(report, deps, change)).close, {date: report.day, equityUsd: 4000});
+  };
+  await ok(good, evening);
+  await ok({...good, day: '2026-12-01'}, evening);
+  await none(good, at('2026-12-02T20:00:00Z')); // during the session
+  await none(good, evening, s => written(s, `${day}.json`, '2026-12-02T20:59:00Z')); // made before the close
+  await none(good, evening, (s) => { // the file was copied since: the journal knows when it was made
+    fs.writeFileSync(path.join(s.dirs.logDir, `${day}.jsonl`), `${JSON.stringify({ts: '2026-12-02T19:00:00Z', event: 'report'})}\n`);
+  });
+  await ok(good, evening, (s) => {
+    fs.writeFileSync(path.join(s.dirs.logDir, `${day}.jsonl`), `${JSON.stringify({ts: '2026-12-02T19:00:00Z', event: 'report'})}\n`
+      + `${JSON.stringify({ts: '2026-12-02T21:20:00Z', event: 'report'})}\n`);
+  });
+  await ok(good, at('2026-12-02T22:00:00Z'), (s) => { // a half day
+    s.ex.getCalendar = async () => [{date: day, open: '09:30', close: '13:00'}];
+  });
+  for(const calendar of [async () => [], async () => [{date: day}], async () => [{date: day, close: 'x'}], async () => {
+    throw new BrokerError('down', 503, null);
+  }]) {
+    // eslint-disable-next-line no-await-in-loop
+    await none(good, evening, (s) => {
+      s.ex.getCalendar = calendar;
+    });
+  }
+  await none(null, evening);
+  await none({day, sleeveEquityUsd: null}, evening);
+  await none({day: '2026-12-01', sleeveEquityUsd: 'x'}, evening);
+  await none({day: '2026-01-05', sleeveEquityUsd: 4000}, evening); // before the sleeve started
+  await none(null, evening, s => fs.writeFileSync(
+    path.join(s.dirs.reportDir, '2026-12-01.json'),
+    JSON.stringify({day: '2026-11-30', sleeveEquityUsd: 4000}),
+  ));
+  // The newest report decides, even when it says nothing.
+  await none({...good, day: '2026-12-01'}, evening, (s) => {
+    fs.writeFileSync(path.join(s.dirs.reportDir, '2026-12-02.json'), JSON.stringify({day, sleeveEquityUsd: null}));
+  });
+  // Old, but the only one: seeded, and said to be too old.
+  const old = await seeded({day: '2026-11-26', sleeveEquityUsd: 4000}, evening);
+  assert.equal(old.close.date, '2026-11-26');
+  assert.match(old.text, /buys will wait/);
+  // A close on record is never replaced.
+  const s = unmigrated();
+  fs.writeFileSync(path.join(s.dirs.stateDir, 'sleeve-close.json'), JSON.stringify({date: etDaysAgo(2), equityUsd: 7}));
+  assert.equal(await s.ledger(['migrate', '--apply']), 0);
+  assert.equal(closeOf(s.dirs.stateDir).equityUsd, 7);
+});
+
+test('migrate --apply: a crash after the backup or the close leaves a state that migrates again', async () => {
+  for(const at of ['backup', 'close']) {
+    const s = unmigrated();
+    const onStep = (step) => {
+      if(step === at) {
+        throw new Error('crash');
+      }
+    };
+    // eslint-disable-next-line no-await-in-loop
+    await assert.rejects(s.ledger(['migrate', '--apply'], {deps: {onStep}}), /crash/);
+    assert.equal(fs.existsSync(path.join(s.dirs.stateDir, 'ledger.jsonl')), false);
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal(await s.ledger(['migrate', '--apply']), 0, s.text());
+    assert.equal(readLedger(s.dirs.stateDir).length, 1);
+    assert.equal(closeOf(s.dirs.stateDir).equityUsd, 4321.09);
+  }
+});
+
+test('migrate: another agent, or a broker that fails, writes nothing', async () => {
+  const s = unmigrated();
+  await refuses(s, () => s.ledger(['migrate'], {agent: 'day'}), /only swing/);
+  s.ex.getFillActivitiesSince = async () => {
+    throw new BrokerError('down', 503, null);
+  };
+  await refuses(s, () => s.ledger(['migrate', '--apply']), /down/);
+});
