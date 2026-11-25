@@ -1,7 +1,7 @@
 /*
  * The agents' files as rows of the trade history. Pure: no files, no database.
  *
- * Whatever is stored goes through clean() (objects) or text() (one value): the journal's redaction. Nothing about the
+ * Whatever is stored goes through clean() (objects) or text() (one value): redact.js, journal's redaction included. Nothing about the
  * Alpaca account is kept: account snapshots are left out, and so is every field that is named like one (ACCOUNT_KEYS).
  *
  * A row is {table, row}, a change of rows that are there already {change, params} (the statements are in sync.js).
@@ -14,6 +14,7 @@ const {redact} = require('../src/journal');
 const {EXIT_REASONS, matchLots, orderedLines, parseQty, parseTime, validateLine, valueOf} = require('../src/lots');
 const {etMidnight} = require('../src/time');
 const decimal = require('./decimal');
+const {hideAll, hideClip, storable} = require('./redact');
 
 const MAX_PAYLOAD_BYTES = 20000;
 const MAX_LIST_ITEM = 1000;
@@ -68,14 +69,6 @@ const sha256 = data => crypto.createHash('sha256').update(data).digest('hex');
 const isObject = v => !!v && typeof v === 'object' && !Array.isArray(v);
 
 /**
- * @description A string that Postgres takes: no NUL, no half of a character. Before redacting: what is left out must
- *   not hide a secret that shows once it is gone.
- * @param {string} s String.
- * @returns {string} string
- */
-const storable = s => s.toWellFormed().replaceAll('\u0000', '');
-
-/**
  * @description A copy of a value without the account's figures, in which every string (keys, too) can be stored.
  * @param {*} value JSON value.
  * @param {number} [depth] How deep it is.
@@ -99,27 +92,12 @@ function prepare(value, depth = 0) {
 }
 
 /**
- * @description A copy of a value with its keys redacted.
- * @param {*} value Value.
- * @returns {*} copy
- */
-function redactKeys(value) {
-  if(Array.isArray(value)) {
-    return value.map(redactKeys);
-  }
-  if(!isObject(value)) {
-    return value;
-  }
-  return Object.fromEntries(Object.entries(value).map(([k, v]) => [redact(k), redactKeys(v)]));
-}
-
-/**
- * @description A value as it may be stored: prepared, redacted as the journal does (values, and by the names of the
- *   keys), and the keys themselves redacted.
+ * @description A value as it may be stored: prepared, redacted as the journal does (values, and by the names of the keys), and
+ *   without what looks like a secret in a value or a key (redact.js).
  * @param {*} value JSON value.
  * @returns {*} copy
  */
-const clean = value => redactKeys(redact(prepare(value)));
+const clean = value => hideAll(redact(prepare(value)));
 
 /**
  * @description A value as text: redacted, then cut.
@@ -132,7 +110,7 @@ function text(v, max = MAX_TEXT) {
     return null;
   }
   const s = typeof v === 'object' ? JSON.stringify(clean(v)) : String(v);
-  return redact(storable(s)).slice(0, max).toWellFormed();
+  return hideClip(s, max);
 }
 
 /**
@@ -220,7 +198,7 @@ const json = value => clipJson(clean(value === undefined ? null : value));
  * @returns {string} JSON
  */
 const list = value => json(Array.isArray(value)
-  ? value.map(v => (typeof v === 'string' ? redact(storable(v)).slice(0, MAX_LIST_ITEM) : v)) : []);
+  ? value.map(v => (typeof v === 'string' ? hideClip(v, MAX_LIST_ITEM) : v)) : []);
 
 /**
  * @description What an event is about, broadly.

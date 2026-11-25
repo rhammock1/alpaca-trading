@@ -13,13 +13,13 @@
 const fs = require('fs');
 const path = require('path');
 const {getAgent} = require('../src/agents');
-const {redactClip} = require('../src/journal');
 const {isSymbol} = require('../src/lots');
 const {sendNotification} = require('../src/notify');
 const {AGENT_CONFIG_PATH, AGENT_DIR} = require('../src/paths');
 const {etDate} = require('../src/time');
 const {DATABASE, HOST, PORT, openHistory} = require('./db');
 const {readSummary, readTrades, summaryText, tradesText} = require('./queries');
+const {hideClip} = require('./redact');
 const {historyFiles, isLost, syncHistory} = require('./sync');
 
 const HISTORY_STATE_DIR = path.join(AGENT_DIR, 'history-state');
@@ -42,17 +42,7 @@ const HINTS = {
  * @param {Error} err Error.
  * @returns {string} text
  */
-const lineOf = err => redactClip((err && err.message) || err, 200).replace(/\s+/g, ' ').trim();
-
-/**
- * @description Registers the keys that the journal never writes, so that none gets into the history either.
- */
-function registerSecrets() {
-  const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('../src/credentials'); // eslint-disable-line global-require
-  loadAlpacaPaperCredentials();
-  loadDataSourceConfig();
-  loadAnthropicKeyFromKeychain();
-}
+const lineOf = err => hideClip((err && err.message) || err, 200).replace(/\s+/g, ' ').trim();
 
 /**
  * @description Sends to the phone as the trader does (swing's notify.paths).
@@ -77,7 +67,6 @@ const DEFAULTS = {
   print: line => console.log(line),
   printError: line => console.error(line),
   notify: notifyOwner,
-  registerSecrets,
   stateDir: HISTORY_STATE_DIR,
 };
 
@@ -140,14 +129,6 @@ function unreachable(deps, err) {
  */
 async function syncOn(deps, db) {
   const {print, printError, now} = deps;
-  try {
-    deps.registerSecrets();
-  } catch(err) {
-    const message = `the secrets to leave out cannot be read (${lineOf(err)}), so nothing was stored`;
-    printError(`history: ${message}`);
-    alertOnceADay(deps, `Trade history: ${message}. Trading is not affected.`);
-    return 1;
-  }
   const result = await syncHistory({files: deps.files(), db, now: now()});
   if(result.status === 'locked') {
     print(`${now().toISOString()} history: another sync is under way`);

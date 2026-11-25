@@ -22,10 +22,10 @@ const tmp = () => fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'histor
 /**
  * @description Everything the commands need, pretended.
  * @param {Object} [more] Other deps.
- * @returns {Object} deps, and what happened: out, err (lines), sent (messages), closed, registered
+ * @returns {Object} deps, and what happened: out, err (lines), sent (messages), closed
  */
 function setUp(more = {}) {
-  const seen = {out: [], err: [], sent: [], closed: 0, registered: 0};
+  const seen = {out: [], err: [], sent: [], closed: 0};
   const server = new MemoryServer();
   const deps = {
     connect: async () => {
@@ -45,9 +45,6 @@ function setUp(more = {}) {
     notify: (message, o) => {
       seen.sent.push({message, ...o});
       return {sent: true};
-    },
-    registerSecrets: () => {
-      seen.registered += 1;
     },
     stateDir: path.join(tmp(), 'history-state'),
     ...more,
@@ -238,32 +235,16 @@ test('history sync: one line, exit 0, closed', async () => {
   assert.equal(await runHistory({args: ['sync'], deps}), 0);
   assert.equal(seen.out.length, 1);
   assert.match(seen.out[0], /^2026-11-25T22:00:00\.000Z history: 11 files changed, \d+ rows, 0 lines that cannot be r/);
-  assert.deepEqual([seen.err, seen.sent, seen.closed, seen.registered], [[], [], 1, 1]);
+  assert.deepEqual([seen.err, seen.sent, seen.closed], [[], [], 1]);
   assert.equal(server.all('SELECT * FROM lots').length, 6);
   assert.equal(fs.existsSync(deps.stateDir), false, 'nothing to remember');
-});
-
-test('secrets are registered before any file is looked at; without them nothing is stored', async () => {
-  const order = [];
-  const {deps} = setUp({registerSecrets: () => order.push('secrets'), files: () => order.push('files') && []});
-  await runHistory({args: ['sync'], deps});
-  assert.deepEqual(order, ['secrets', 'files']);
-  const bad = setUp({
-    registerSecrets: () => {
-      throw new Error('unreadable');
-    },
-    files: () => assert.fail('files'),
-  });
-  assert.equal(await runHistory({args: ['sync'], deps: bad.deps}), 1);
-  assert.match(bad.seen.err[0], /secrets.*nothing was stored/);
-  assert.deepEqual([bad.seen.closed, bad.seen.sent.length, bad.server.statements.length], [1, 1, 0]);
 });
 
 test('a database that cannot be reached: exit 0, a line in the log, one notification a day', async () => {
   const refuse = async () => {
     throw pgError('ECONNREFUSED', 'connect ECONNREFUSED 127.0.0.1:5432');
   };
-  const {deps, seen} = setUp({connect: refuse, files: () => assert.fail('no file is looked at'), registerSecrets: () => assert.fail('no key is read')});
+  const {deps, seen} = setUp({connect: refuse, files: () => assert.fail('no file is looked at')});
   let now = NOW;
   deps.now = () => now;
   for(let i = 0; i < 5; i += 1) {
@@ -399,6 +380,13 @@ test('what is logged and sent is redacted', async () => {
   const text = JSON.stringify([seen.out, seen.sent]);
   assert.ok(!text.includes(secret) && text.includes('[REDACTED]'));
   assert.equal(seen.out[0].split('\n').length, 1);
+  const other = setUp({
+    connect: async () => {
+      throw new Error('refused: api_key=0123456789abcdef0123456789abcdef');
+    },
+  });
+  await runHistory({args: ['sync'], deps: other.deps});
+  assert.doesNotMatch(JSON.stringify([other.seen.out, other.seen.sent]), /0123456789/, 'one that nobody registered');
 });
 
 // ---------------------------------------------------------------- history trades, history summary
@@ -415,7 +403,6 @@ test('history trades and summary print tables, without a terminal, and write not
   assert.equal(await runHistory({args: ['summary'], deps}), 0);
   assert.match(seen.out[2], /day +2/);
   assert.deepEqual(server.dump(), before);
-  assert.equal(seen.registered, 0);
 });
 
 test('history trades when there is no database, or nothing in it: one line, exit 1, no notification', async () => {

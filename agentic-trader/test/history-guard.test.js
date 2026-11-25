@@ -138,6 +138,29 @@ test('history/ has no way to trade: it reaches no broker, gate, lock or Claude',
   assert.deepEqual([...files].map(f => path.relative(AGENT_DIR, f)).filter(n => forbidden.test(n)), []);
 });
 
+test('history/ needs no keys: it reaches neither the credentials nor dotenv, and names no .env, Keychain or environment key', () => {
+  const entries = fs.readdirSync(HISTORY).filter(n => n.endsWith('.js')).map(n => path.join(HISTORY, n));
+  const {files, packages, unknown} = reach([...entries]);
+  assert.deepEqual(unknown, []);
+  assert.deepEqual([...packages].filter(p => p !== 'pg'), []);
+  const reached = [...files].filter(f => !f.endsWith(path.join('src', 'paths.js')));
+  const isOfKeys = f => /credential|keychain|dotenv|server\/config|data-sources/i.test(path.relative(AGENT_DIR, f));
+  assert.deepEqual(reached.filter(isOfKeys), []);
+  for(const file of reached.filter(f => f.endsWith('.js'))) {
+    const code = codeOf(file);
+    assert.doesNotMatch(code, /DOTENV_PATH|find-generic-password|usr\/bin\/security|[A-Z]_API_(KEY|SECRET)/, file);
+    assert.doesNotMatch(code, /SEC_USER_AGENT|APCA_API/, file);
+  }
+  // At run time, too, with everything of it loaded (pg is not).
+  const script = `
+    for(const f of ${JSON.stringify(entries)}) { require(f); }
+    process.stdout.write(JSON.stringify(Object.keys(require.cache).filter(f => /credentials|dotenv|node_modules/.test(f))));
+    process.exit(0);`;
+  const res = spawnSync(process.execPath, ['-e', script], {encoding: 'utf8', cwd: require('os').tmpdir(), timeout: 60e3}); // eslint-disable-line global-require
+  assert.equal(res.status, 0, res.stderr);
+  assert.equal(res.stdout, '[]');
+});
+
 test('in a process: loading every entry point, and cli.js, loads neither', () => {
   const script = `
     const before = new Set();

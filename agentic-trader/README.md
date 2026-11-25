@@ -717,8 +717,9 @@ It connects to `127.0.0.1:5432` as the user it runs as and stores no password; h
 
 - Money and quantities are `numeric` (exact), times `timestamptz`. Nothing is about the Alpaca account: no equity, cash or
   buying power of it.
-- **Every string is redacted as the journal does it.** For that, `history sync` reads the same keys as the trader (`.env` and the
-  Keychain), so that it knows what to leave out; it stores and sends none of them. Payloads are cut at 20 kB.
+- **Every string is redacted**: as the journal does it, and by what keys look like (`history/redact.js`: Alpaca key ids and secrets
+  beside or after a key-like name, `sk-ant-`, bearer tokens, e-mail addresses). The history knows no key itself: it reads neither
+  `.env` nor the Keychain (a test proves it), and the files were redacted when they were written. Payloads are cut at 20 kB.
 - It may run any number of times: rows have natural keys and are upserted. It goes on where it stopped, a half-written last line
   waits for the next run, and a file that was cut or replaced is read again from its start (rows of lines that are gone stay). A line
   that can't be read is counted and kept as a `sync_malformed_line` event without its text. A ledger with such a line makes no new

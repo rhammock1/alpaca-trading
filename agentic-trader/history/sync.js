@@ -15,7 +15,7 @@
 const fs = require('fs');
 const path = require('path');
 const {getAgent} = require('../src/agents');
-const {redactClip} = require('../src/journal');
+const {hideClip} = require('./redact');
 const rows = require('./rows');
 
 // Any constant: the one lock of this database's syncs.
@@ -475,7 +475,7 @@ async function guarded(run, file, work) {
     if(file.kind === 'journal') {
       run.failed.add(file.agent);
     }
-    run.result.errors.push({agent: file.agent, file: file.name, error: redactClip(err.message, 200)});
+    run.result.errors.push({agent: file.agent, file: file.name, error: hideClip(err.message, 200)});
     return undefined;
   }
 }
@@ -564,7 +564,7 @@ async function syncHistory({files, db, now = new Date()}) {
         await syncAgent(run, agent, files.filter(f => f.agent === agent)); // eslint-disable-line no-await-in-loop
       }
     } catch(err) {
-      Object.assign(result, {status: 'unreachable', error: redactClip(err.message, 200)});
+      Object.assign(result, {status: 'unreachable', error: hideClip(err.message, 200)});
     }
     return result;
   } finally {

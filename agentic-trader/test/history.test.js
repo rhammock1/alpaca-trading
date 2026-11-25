@@ -10,6 +10,7 @@ const path = require('path');
 const {registerSecret} = require('../src/journal');
 const {getAgent} = require('../src/agents');
 const {LOCK_KEY, historyFiles, syncHistory} = require('../history/sync');
+const {hide} = require('../history/redact');
 const {MAX_PAYLOAD_BYTES} = require('../history/rows');
 const {MemoryServer, TABLES, TYPES, pgError} = require('./history-db');
 const {DAY, DAY_LEDGER, NOW, SWING_LEDGER, adjustment, fill, journal, jsonl, makeAgents, makeWorld, put, rec, sync, synced} = require('./history-fixture');
@@ -898,6 +899,85 @@ test('planted secrets are in no table', async () => {
     assert.ok(!text.includes(bad), bad);
   }
   assert.ok(text.includes('[REDACTED]'));
+});
+
+// Nothing registered these: made up, in the shape of the real ones, put together here so that no scanner takes them for real.
+const hex = n => crypto.createHash('sha512').update(`planted ${n}`).digest('hex');
+const KEY_ID = `PK${hex(1).toUpperCase().slice(0, 18)}`;
+const LIVE_ID = `AK${hex(2).toUpperCase().slice(0, 24)}`;
+const SECRET = `aB${hex(3).slice(0, 38)}`;
+const BASE64 = Buffer.from(hex(4)).toString('base64').slice(0, 44);
+const PLANTED = [
+  [`key ${KEY_ID} was refused`, [KEY_ID]],
+  [`(${LIVE_ID})`, [LIVE_ID]],
+  [`${KEY_ID}:${SECRET}`, [KEY_ID, SECRET]],
+  [`${KEY_ID} / ${SECRET}`, [KEY_ID, SECRET]],
+  [`APCA-API-KEY-ID: ${KEY_ID}, APCA-API-SECRET-KEY: ${SECRET}`, [KEY_ID, SECRET]],
+  [`APCA_API_SECRET_KEY=${SECRET}`, [SECRET]],
+  [`{"secretKey":"${SECRET}"}`, [SECRET]],
+  [`{\\"api_key\\":\\"${SECRET}\\"}`, [SECRET]],
+  [`https://api.example.com/x?api_key=${hex(5).slice(0, 32)}&y=1`, [hex(5).slice(0, 32)]],
+  [`the secret is ${SECRET}.`, [SECRET]],
+  [`token ${BASE64}`, [BASE64]],
+  [`password = '${BASE64}'`, [BASE64]],
+  [`sk-ant-api03-${BASE64.replace(/\W/g, '_')}-x`, [BASE64.replace(/\W/g, '_').slice(0, 20)]],
+  [`Authorization: Bearer ${BASE64}`, [BASE64]],
+  [`bearer ${hex(6).slice(0, 12)}`, [hex(6).slice(0, 12)]],
+  [`Authorization: Basic ${BASE64}`, [BASE64]],
+  [`eyJhbGciOiJI.${hex(7).slice(0, 20)}.${hex(8).slice(0, 20)}`, [hex(7).slice(0, 20), hex(8).slice(0, 20)]],
+  ['User-Agent: Some Person some.person+sec@planted.co.uk', ['Some Person', 'some.person', 'planted.co']],
+  ['mail some.person@example.com now', ['some.person@example.com']],
+  [`-----BEGIN PRIVATE KEY-----\n${BASE64}\n-----END PRIVATE KEY-----`, [BASE64]],
+];
+
+test('what looks like a secret is in no table, though nobody registered it', async () => {
+  const world = makeAgents();
+  const server = new MemoryServer();
+  const lines = PLANTED.map(([s], i) => rec('15:00', `c${i}`, 'halt', {reason: s, [s]: [{deep: s}], [`list ${s}`]: [s]}));
+  journal(world.swing, [
+    ...lines,
+    ...PLANTED.map(([s], i) => rec('15:01', `c${i} ${s}`, 'plan_accepted', {entry: {id: `e ${s}`, symbol: s, action: s, thesis: s, sources: [{type: 'web', value: s}, s]}})),
+    ...PLANTED.map(([s]) => rec('15:02', 'c', 'plan_rejected', {action: {symbol: s, thesis: s, sources: [s]}, reasons: [s]})),
+    ...PLANTED.map(([s]) => rec('15:03', s, 'llm_decision', {engine: s, meta: {model: s, costUsd: 1}, error: s, skipped: s})),
+    ...PLANTED.map(([s], i) => rec('15:04', 'c', 'order_submitted', {orderId: `${i} ${s}`, clientOrderId: s, symbol: s, side: 'buy', status: s})),
+    rec('15:05', 'c', 'halt', {'User-Agent': 'Some Person', 'cookie': 'id=1', 'x-apca-thing': 'short', 'apca-x': 'shorty'}),
+  ]);
+  put(world.swing, 'stateDir', 'ledger.jsonl', jsonl(PLANTED.map(([s], i) => (
+    {...adjustment('swing', `${i} ${s}`, 'buy', 'AAA', '1', '1', `${DAY}T17:00:00Z`), reason: s, orderId: s}))));
+  put(world.swing, 'stateDir', 'plan.json', {version: 1, reviewId: PLANTED[0][0], createdAt: NOW.toISOString(), marketView: PLANTED.map(p => p[0]).join('\n'), entries: []});
+  put(world.swing, 'reportDir', `${DAY}.json`, {day: DAY, notes: PLANTED.map(p => p[0])});
+  const result = await sync(world, server);
+  assert.deepEqual(result.errors, []);
+  const dump = server.dump();
+  const n = PLANTED.length;
+  assert.deepEqual([dump.events.length, dump.fills.length, dump.reviews.length], [n + 1, n, n]);
+  const text = JSON.stringify(dump);
+  for(const bad of [...PLANTED.flatMap(p => p[1]), 'id=1', 'shorty']) {
+    assert.ok(!text.includes(bad), bad);
+  }
+});
+
+test('what only resembles a secret stays as it is', async () => {
+  const kept = ['The token economy grew; the secret sauce is management of working capital.', 'secret: margins', 'tokens: 123456',
+    'o-61e69015-8549-4bfd-b9c3-01e75843f47d', '20261124093500123::61e69015-8549-4bfd-b9c3-01e75843f47d', 'day-20261124T1445-entry-0',
+    'rv20261122230000ab12-1', 'dy20261124-0945-1', 'PKG', 'AKAM', 'news:123456789', 'bought @ 12.50, sold @ 13', 'Basic Materials',
+    'https://www.sec.gov/Archives/edgar/data/320193/000032019326000123/0000320193-26-000123-index.htm', 'a bearer market', 'bearer instruments are rare', 'Basic Industries', hex(9)];
+  const world = makeAgents();
+  const server = new MemoryServer();
+  journal(world.swing, kept.map(reason => rec('15:00', 'c', 'halt', {reason})));
+  await sync(world, server);
+  assert.deepEqual(server.all('SELECT payload FROM events ORDER BY line_offset').map(r => JSON.parse(r.payload).reason), kept);
+});
+
+test('looking for secrets takes no long time, whatever the text', () => {
+  const long = 200000;
+  for(const s of ['a'.repeat(long), 'a.'.repeat(long / 2), '@'.repeat(long), 'PK'.repeat(long / 2), 'token '.repeat(long / 6), 'sk-'.repeat(long / 3),
+    ' '.repeat(long), '-----BEGIN PRIVATE KEY-----'.repeat(long / 27), `token ${'a'.repeat(long)}`, 'a@a.'.repeat(long / 4), 'eyJ'.repeat(long / 3),
+    'user-agent:'.repeat(long / 11), 'key_id= '.repeat(long / 8)]) {
+    const before = performance.now();
+    hide(s);
+    assert.ok(performance.now() - before < 2000, s.slice(0, 20));
+  }
 });
 
 test('a secret that a NUL byte splits, or that straddles a cut, leaves nothing behind', async () => {
