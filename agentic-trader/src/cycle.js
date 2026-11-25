@@ -437,7 +437,7 @@ function isOrderRefusal(err) {
  * @param {number} [p.deadlineMs]
  * @param {Function} [p.now]
  * @param {string|string[]} [p.killSwitchPath] Kill switch path(s); any that exists is on. Default swing's.
- * @param {Function} [p.notify] - (message, {title}); called for every failed sell order
+ * @param {Function} [p.notify] - (message, {title}); called for every sell order that failed, or whose answer was lost
  * @param {Function} [p.onSent] - (approved); called for every order that was, or may have been, submitted
  * @param {Function} [p.onRejected] - (approved); called for every order that Alpaca refused
  * @returns {Promise<Object[]>} submitted orders
@@ -474,17 +474,22 @@ async function submitApproved({
       });
     } catch(err) {
       errors.push(err.message);
-      if(mayHaveReached(err)) {
+      const maybeSent = mayHaveReached(err);
+      if(maybeSent) {
         onSent(a);
       } else if(isOrderRefusal(err)) {
         onRejected(a);
       }
-      journal.write('order_error', {clientOrderId: a.clientOrderId, symbol: a.symbol, side: a.side, kind: a.kind, error: err.message});
+      const {clientOrderId, symbol, side, kind} = a;
+      journal.write('order_error', {clientOrderId, symbol, side, kind, error: err.message, ...maybeSent ? {maybeSent} : {}});
       if(a.side === 'sell' && notify) {
-        // Every failed sell (stop, target, exit, trim) is surfaced, not once per day: the position is unprotected.
+        // Every failed sell (stop, target, exit, trim) is surfaced, not once per day: the position is unprotected. One that may
+        // have arrived is not called a failure: the next run sees whether it did (monitor-stages.js alertAboutExits).
+        const why = redactClip(err.message, 150);
         try {
           notify(
-            `Trader: ${a.kind} sell of ${a.symbol} failed: ${redactClip(err.message, 150)}`,
+            maybeSent ? `Trader: ${kind} sell of ${symbol} was sent but Alpaca's answer was lost (${why}); checking next run.`
+              : `Trader: ${kind} sell of ${symbol} failed: ${why}`,
             {title: 'Trader alert', thread: 'ops', priority: 'high'},
             {id: `sell_failed:${a.clientOrderId}`, durable: true},
           );

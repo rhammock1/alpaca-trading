@@ -731,6 +731,19 @@ async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
 }
 
 /**
+ * @description This agent's resting sells whose submit got no usable answer earlier today (journal order_error, maybeSent).
+ * @param {Object} run Run state.
+ * @param {Object} snapshot Snapshot.
+ * @returns {Map<string, string>} symbol -> kind of the sell
+ */
+function foundAfterAll({today, logDir}, {openOrders}) {
+  const open = new Set(openOrders.filter(o => o.side === 'sell').map(o => o.client_order_id));
+  return new Map(readJournal(today, logDir)
+    .filter(r => r.event === 'order_error' && r.maybeSent === true && r.side === 'sell' && open.has(r.clientOrderId))
+    .map(r => [r.symbol, r.kind]));
+}
+
+/**
  * @description Alerts (once a day each) for held symbols without a stop and for exits blocked by a resting order.
  * @param {Object} run Run state.
  * @param {Object} plan Plan.
@@ -740,7 +753,21 @@ async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
  */
 function alertAboutExits(run, plan, snapshot, events) {
   alertUnprotected(run, plan, snapshot.positions.map(p => p.symbol), run.today);
-  for(const e of events.filter(x => x.type === 'stop_suppressed_open_order')) {
+  const suppressed = events.filter(x => x.type === 'stop_suppressed_open_order');
+  const found = suppressed.length ? foundAfterAll(run, snapshot) : new Map();
+  for(const {symbol} of suppressed.filter(x => found.has(x.symbol))) {
+    // The other half of "its answer was lost; checking next run": not a sell that could not be sent.
+    notifyOnce(
+      run,
+      `alerts-${run.today}.json`,
+      `found:${symbol}`,
+      `Trader: the ${found.get(symbol)} sell of ${symbol} whose answer was lost did reach Alpaca. It is resting, not filled yet, so it is `
+        + 'not sent again. It can be cancelled in the dashboard.',
+      'Trader alert',
+      {thread: 'ops'},
+    );
+  }
+  for(const e of suppressed.filter(x => !found.has(x.symbol))) {
     notifyOnce(
       run,
       `alerts-${run.today}.json`,

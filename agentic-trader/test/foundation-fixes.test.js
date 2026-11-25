@@ -10,6 +10,7 @@ const {runMonitor} = require('../src/monitor');
 const {acquireLock, cachedProcessStart, parseProcessStart, readProcessStart} = require('../src/lock');
 const {readPending} = require('../src/pending-alerts');
 const {runReport} = require('../src/report');
+const {BrokerError} = require('../src/broker');
 const {readJournal} = require('../src/journal');
 const {etDate} = require('../src/time');
 const h = require('./account-run-helpers');
@@ -247,4 +248,90 @@ test('I3: the alert about a held lock is durable; a lock held for less, or of un
     assert.equal(about(t, /exits are not being sent/).length, 0, startedAt);
     assert.equal(about(t, /another run holds state\/cycle\.lock/).length, 1);
   }
+});
+
+// ---------------------------------------------------------------- M3, M6: what the alerts say
+
+/**
+ * @description Makes an exchange lose its answers to submits: the orders arrive all the same (or not).
+ * @param {Exchange} ex Exchange.
+ * @param {Error} error What the caller gets.
+ * @param {boolean} [arrives] Whether the order arrives.
+ */
+function loseAnswers(ex, error, arrives = true) {
+  const inner = ex.submitOrder.bind(ex);
+  ex.submitOrder = async (a) => {
+    if(arrives) {
+      await inner(a);
+    }
+    throw error;
+  };
+}
+
+const SENT = /^Trader: stop sell of SPY was sent but Alpaca's answer was lost \(.*\); checking next run\.$/;
+const FOUND = /^Trader: the stop sell of SPY whose answer was lost did reach Alpaca\. It is resting, not filled yet/;
+
+test('M3: a sell whose answer is lost, and that rests, is one story: sent, then found', async () => {
+  const lost = [new TypeError('fetch failed'), new DOMException('timed out', 'TimeoutError'), new BrokerError('gateway', 504, null)];
+  for(const error of lost) {
+    const ex = holdSpy({day: 0});
+    const s = monitorOn(ex);
+    loseAnswers(ex, error);
+    // eslint-disable-next-line no-await-in-loop
+    await runMonitor(s);
+    assert.equal(ex.open.length, 1);
+    assert.equal(s.notes.length, 1, JSON.stringify(s.notes));
+    assert.match(s.notes[0].message, SENT);
+    assert.equal(s.notes[0].priority, 'high');
+    assert.equal(events(s, 'order_error')[0].maybeSent, true);
+    for(let i = 0; i < 2; i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      await runMonitor(s);
+    }
+    assert.equal(ex.open.length, 1, 'not sent again');
+    assert.equal(s.notes.length, 2, JSON.stringify(s.notes));
+    assert.match(s.notes[1].message, FOUND);
+    assert.notEqual(s.notes[1].priority, 'high');
+  }
+});
+
+test('M3: one that never arrived is sent by the next run; a refusal and another resting sell read as before', async () => {
+  const ex = holdSpy({day: 0});
+  const s = monitorOn(ex);
+  const inner = ex.submitOrder;
+  loseAnswers(ex, new TypeError('fetch failed'), false);
+  await runMonitor(s);
+  ex.submitOrder = inner;
+  await runMonitor(s);
+  assert.equal(ex.open.length, 1);
+  assert.equal(s.notes.length, 1, JSON.stringify(s.notes));
+
+  const refused = holdSpy({day: 0});
+  const r = monitorOn(refused);
+  loseAnswers(refused, new BrokerError('no', 422, null), false);
+  await runMonitor(r);
+  assert.match(r.notes[0].message, /^Trader: stop sell of SPY failed: no/);
+  assert.equal(events(r, 'order_error')[0].maybeSent, undefined);
+
+  // An own sell rests that is not the one whose answer was lost.
+  const other = holdSpy({day: 0});
+  const t = monitorOn(other);
+  const {submitOrder} = other;
+  loseAnswers(other, new TypeError('fetch failed'), false);
+  await runMonitor(t);
+  other.submitOrder = submitOrder;
+  other.place({tag: 'swg-c9-target-0', symbol: 'SPY', side: 'sell', qty: 0.5, limit: 700});
+  await runMonitor(t);
+  assert.equal(about(t, /SPY stop not sent: an open sell of it is resting/).length, 1, JSON.stringify(t.notes));
+});
+
+test('M6: a sync failure says that the next run tries again', async () => {
+  const ex = holdSpy();
+  const s = monitorOn(ex);
+  ex.getOrdersSince = async () => {
+    throw new Error('orders down');
+  };
+  await runMonitor(s);
+  const [alert] = about(s, /could not be attributed/);
+  assert.match(alert.message, /No orders, sells included, until it completes\. The next run tries again\.$/);
 });

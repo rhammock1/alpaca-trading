@@ -486,8 +486,8 @@ async function openAccountSession(p) {
    */
   const raiseAlerts = () => {
     if(own.error) {
-      const sells = own.ok ? 'No buys; sells continue from the positions it could prove.'
-        : 'No orders, sells included, until it completes.';
+      const sells = own.ok ? 'No buys; sells continue from the positions it could prove. The next run tries again.'
+        : 'No orders, sells included, until it completes. The next run tries again.';
       const why = redactClip(own.error.message, 120);
       alert(`attribution_sync_failed:${own.ok ? 'buys' : 'all'}`, `Trader: fills could not be attributed (${why}). ${sells}`, HIGH, !own.ok);
     }
