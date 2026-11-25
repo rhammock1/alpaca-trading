@@ -73,10 +73,20 @@ test('stop() after expiry does not call off the exit', async () => {
   assert.deepEqual(exits, [WATCHDOG_EXIT_CODE]);
 });
 
-test('child process: does not keep a finished process alive', () => {
-  const r = child('idle');
-  assert.equal(r.status, 0, r.stderr);
-  assert.ok(r.elapsedMs < 5000);
+test('child process: a stopped one, and a released lock\'s, does not keep a finished process alive', () => {
+  for(const scenario of ['idle', 'released']) {
+    const r = child(scenario);
+    assert.equal(r.status, 0, r.stderr);
+    assert.ok(r.elapsedMs < 5000, scenario);
+  }
+});
+
+test('child process: a promise that never settles, with nothing else alive, still ends in the watchdog', () => {
+  const dir = tmp();
+  const r = child('unsettled', dir);
+  assert.equal(r.status, WATCHDOG_EXIT_CODE, `${r.status} ${r.stderr}${r.stdout}`);
+  const journal = fs.readdirSync(dir).filter(f => f.endsWith('.jsonl')).map(f => fs.readFileSync(path.join(dir, f), 'utf8')).join('');
+  assert.match(journal, /watchdog_expired/);
 });
 
 test('child process: hung call under the account lock exits nonzero and leaves the lock for the dead-process rule', () => {

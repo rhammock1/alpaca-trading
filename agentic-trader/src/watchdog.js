@@ -3,7 +3,8 @@
  * lock.js's dead-process rule frees it for the next run. Dying mid-submit is safe: order ids are unique and fills are
  * re-read from Alpaca.
  *
- * The timer never keeps the process alive. Once it has fired there is no way back: the alert gets hardExitMs at most,
+ * The timer keeps the process alive until it is stopped, which it is when the lock is released: a promise that never settles,
+ * with nothing else alive, must end here too, not silently. Once it has fired there is no way back: the alert gets hardExitMs at most,
  * and since an alert can block the whole process (the notify CLI is run synchronously), a worker thread kills the
  * process if nothing else has by then.
  */
@@ -65,8 +66,8 @@ function startWatchdog({ms = WATCHDOG_MS, onExpire, exit = null, hardExitMs = HA
     }
     Promise.resolve(alerted).then(finish, finish);
   };
+  // Not unref'd either: with nothing else alive, a call that never settles would end the process silently with exit code 0.
   const timer = setTimeout(expire, ms);
-  timer.unref();
   return () => clearTimeout(timer);
 }
 

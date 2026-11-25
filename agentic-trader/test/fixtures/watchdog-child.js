@@ -10,7 +10,13 @@ const {Journal} = require('../../src/journal');
 const [scenario, dir] = process.argv.slice(2);
 
 if(scenario === 'idle') {
-  startWatchdog({ms: 60000, onExpire: () => {}});
+  startWatchdog({ms: 60000, onExpire: () => {}})();
+} else if(scenario === 'released' || scenario === 'unsettled') {
+  // Nothing but the watchdog keeps this process alive.
+  const journal = new Journal({cycleId: 'child', dir, echo: false});
+  const hang = scenario === 'unsettled' ? () => new Promise(() => {}) : () => {};
+  const opts = {watchdogMs: scenario === 'unsettled' ? 300 : 60000};
+  accountPhase({label: 'child', stateDir: dir, journal, alerts: createAlertQueue(() => {}, journal), opts}, hang);
 } else if(scenario === 'hung') {
   const journal = new Journal({cycleId: 'child', dir, echo: false});
   const alerts = createAlertQueue(() => {}, journal);
