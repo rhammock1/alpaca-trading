@@ -1039,7 +1039,8 @@ async function once(run, session, engine) {
 function makeRun(args) {
   const day = getAgent('day');
   const {now = () => new Date(), stateDir = day.stateDir, killSwitchPaths = day.killSwitchPaths} = args;
-  const {deps = {}, buyHalts = [], isDry = false, isOffline = false, isRehearsal = false, holdings = [], broker} = args;
+  const {deps = {}, buyHalts = [], skipped = [], holdings = [], broker} = args;
+  const {isDry = false, isOffline = false, isRehearsal = false} = args;
   return {
     ...args,
     now,
@@ -1047,6 +1048,7 @@ function makeRun(args) {
     killSwitchPaths,
     deps,
     buyHalts,
+    skipped,
     isDry,
     isOffline,
     isRehearsal,
@@ -1077,6 +1079,7 @@ function makeRun(args) {
  * @param {Object} args.journal Journal.
  * @param {Object} args.alerts The run's alert queue (alert-queue.js).
  * @param {string[]} [args.buyHalts] Why the run itself halts buys (reconcile failed, for example).
+ * @param {string[]} [args.skipped] Today's sessions that were skipped for a reason that lasts: they were not missed.
  * @param {boolean} [args.isDry] Ask the stub, save and mark nothing.
  * @param {boolean} [args.isRehearsal] See rehearseDaySession.
  * @param {boolean} [args.isOffline] No EDGAR.
@@ -1104,7 +1107,7 @@ async function runDaySession(args) {
     }
     const {maxCallsPerDay: maxCalls} = run.config.llm;
     const {session, reason, missed} = dueSession({now: now(), calendar: args.calendar, marks, maxCalls});
-    missed.forEach(s => skip(run, s, 'missed'));
+    missed.filter(s => !run.skipped.includes(s)).forEach(s => skip(run, s, 'missed'));
     if(!session) {
       const isNoted = reason === 'no_calendar' || reason === 'call_limit';
       return isNoted ? skip(run, 'day', reason) : {status: 'none', session: null, reason};

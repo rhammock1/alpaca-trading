@@ -150,3 +150,21 @@ test('a message holds as many as fit; the rest goes with the next one', (t) => {
   }
   assert.equal(groupText([{id: '1', ...loss('SPY', -2, {isRestated: true})}]).message, 'Loss: SPY (restated) −$2.00');
 });
+
+test('a group of less than a dollar is sent at normal priority, one of a dollar or more at high', (t) => {
+  t.mock.timers.enable({apis: ['Date'], now: START});
+  const cases = [
+    [[['SPY', -0.4], ['QQQ', -0.59]], 'normal'],
+    [[['SPY', -0.4], ['QQQ', -0.6]], 'high'],
+    [[['SPY', -0.999]], 'high'],
+    [[['SPY', -0.2], ['QQQ', -3, {isRestated: true}]], 'high'],
+    [[['SPY', -0.2], ['QQQ', 0.9, {isRestated: true}]], 'high'],
+    [[['SPY', -0.01]], 'normal'],
+  ];
+  cases.forEach(([losses, priority], i) => {
+    const s = setup(t);
+    losses.forEach(([symbol, usd, o], n) => s.alerts.record(`loss:${n}`, loss(symbol, usd, o)));
+    s.alerts.flush();
+    assert.deepEqual(s.sent.map(n => n.priority), [priority], `${i}`);
+  });
+});

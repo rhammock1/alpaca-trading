@@ -15,6 +15,7 @@
  */
 
 const {loadLimits, assertLimitsOf} = require('./limits');
+const {withSwingDenylists} = require('./day-denylists');
 const {alertDaily} = require('./notify');
 const {redactClip} = require('./journal');
 const {readPlan} = require('./check-in');
@@ -39,14 +40,15 @@ const BUYS_UNTIL_MS = 70e3;
 const FILLS_UNTIL_MS = 100e3;
 
 /**
- * @description The day agent's limits.
- * @param {Object} run Run state {agent, deps}.
- * @returns {{limits: Object, limitsSha256: string}} limits. Throws when they may not be used.
+ * @description The day agent's limits, swing's denylists included.
+ * @param {Object} run Run state {agent, deps, ...see withSwingDenylists}.
+ * @returns {{limits: Object, limitsSha256: string}} limits (the hash is the file's). Throws when they may not be used.
  */
-function loadDayLimits({agent, deps}) {
+function loadDayLimits(run) {
+  const {agent, deps} = run;
   const {limits, sha256} = deps.limits || loadLimits({agent});
   assertLimitsOf(agent, limits);
-  return {limits, limitsSha256: sha256};
+  return {limits: withSwingDenylists(run, limits), limitsSha256: sha256};
 }
 
 /**

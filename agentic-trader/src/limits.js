@@ -287,6 +287,24 @@ function assertLimitsOf(agent, limits) {
 }
 
 /**
+ * @description An agent's limits with more entries in its denylists, which can only exclude more. Good for the same agent. (The caps
+ *   on the length of a list are for what is written in a file.)
+ * @param {Object} agent Profile from getAgent.
+ * @param {Object} limits Its limits, from validateLimits.
+ * @param {{symbolDenylist: string[], nameDenylist: string[]}} more Entries of other validated limits.
+ * @returns {Object} deep-frozen limits
+ */
+function withDenylists(agent, limits, more) {
+  assertLimitsOf(agent, limits);
+  const copy = JSON.parse(JSON.stringify(limits));
+  copy.symbolDenylist = [...new Set([...limits.symbolDenylist, ...more.symbolDenylist])];
+  const known = new Set(limits.nameDenylist.map(n => n.toLowerCase()));
+  copy.nameDenylist = [...limits.nameDenylist, ...more.nameDenylist.filter(n => !known.has(n.toLowerCase()))];
+  madeFor.set(copy, agent);
+  return deepFreeze(copy);
+}
+
+/**
  * @description Error for an agent whose limits file does not exist. There is never a fallback to another agent's file.
  * @param {Object} agent Profile from getAgent.
  * @param {string} filePath Missing file.
@@ -341,5 +359,13 @@ function loadLimits({agent = getAgent('swing'), filePath = agent.limitsPath} = {
 }
 
 module.exports = {
-  assertLimitsOf, loadLimits, validateLimits, missingLimitsError, LimitsError, HARD_CAPS, LIST_CAPS, SYMBOL_RE,
+  assertLimitsOf,
+  loadLimits,
+  validateLimits,
+  withDenylists,
+  missingLimitsError,
+  LimitsError,
+  HARD_CAPS,
+  LIST_CAPS,
+  SYMBOL_RE,
 };

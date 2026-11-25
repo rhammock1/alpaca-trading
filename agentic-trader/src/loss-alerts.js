@@ -1,6 +1,6 @@
 /*
  * Loss alerts of the day agent, grouped: small losses are routine for it, so at most one alert per 30 minutes, with every
- * loss since the last one. The first goes out at once, and the report after the close sends what is left.
+ * loss since the last one, at normal priority when they are less than a dollar together. The first goes out at once, and the report after the close sends what is left.
  *
  * state/loss-alerts.jsonl is an append-only log of {loss}, {tried}, {failed} and {sent} lines, written as pending-alerts.js
  * writes its own. A loss is in it, fsynced, before the books say that it was booked (ledger.js calls notify first), and
@@ -19,6 +19,8 @@ const LOSS_FILE = 'loss-alerts.jsonl';
 const LOCK_FILE = 'loss-alerts.lock';
 const GROUP_MS = 30 * 60e3;
 const CLEAR_AFTER_MS = 24 * 3600e3;
+// Losses that are less than this together make no noise.
+const LOUD_CENTS = 100;
 // Below notify.js MAX_MESSAGE, with room for the prefix.
 const MAX_TEXT = 900;
 
@@ -66,7 +68,7 @@ const money = usd => `${usd < 0 ? '−' : '+'}$${Math.abs(usd).toFixed(2)}`;
 /**
  * @description The alert for pending losses: by symbol, as many as fit.
  * @param {Object[]} pending From readLosses.
- * @returns {{message: string, ids: string[]}} text, and the losses in it
+ * @returns {{message: string, ids: string[], priority: string}} text, the losses in it, and 'high' or, under a dollar, 'normal'
  */
 function groupText(pending) {
   const groups = new Map();
@@ -86,7 +88,10 @@ function groupText(pending) {
   }
   const total = shown.filter(l => !l.isRestated).reduce((sum, l) => sum + l.pnlUsd, 0);
   const sum = shown.length > 1 ? `. Together ${money(total)}` : '';
-  return {message: `${shown.length === 1 ? 'Loss' : 'Losses'}: ${parts.join(', ')}${sum}`, ids: shown.map(l => l.id)};
+  const message = `${shown.length === 1 ? 'Loss' : 'Losses'}: ${parts.join(', ')}${sum}`;
+  // A restatement counts whichever way it goes.
+  const cents = Math.round(shown.reduce((all, l) => all + Math.abs(l.pnlUsd), 0) * 100);
+  return {message, ids: shown.map(l => l.id), priority: cents < LOUD_CENTS ? 'normal' : 'high'};
 }
 
 /**
@@ -122,13 +127,13 @@ function createLossAlerts({stateDir, journal, send}) {
     if(!pending.length || (!isLast && Math.abs(Date.now() - lastAt) < GROUP_MS)) {
       return;
     }
-    const {message, ids} = groupText(pending);
+    const {message, ids, priority} = groupText(pending);
     // First: should this process end in between, the next alert still keeps its distance.
     append({tried: new Date().toISOString(), ids});
     let error = null;
     let timedOut = false;
     try {
-      const res = send(message, {title: 'Trader loss', thread: 'loss', priority: 'high'});
+      const res = send(message, {title: 'Trader loss', thread: 'loss', priority});
       error = res && res.sent === false ? res.reason || 'not sent' : null;
       timedOut = !!res && res.timedOut === true;
     } catch(err) {

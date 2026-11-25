@@ -42,7 +42,7 @@ const ALERT_EVENTS = new Set([...HALT_EVENTS, 'alert_given_up', 'alert_state_wri
   'alpaca_clock_contradicted', 'at_risk_unknown',
   'buys_left_for_next_run', 'cancel_refused', 'day_calendar_unread', 'day_config_unreadable', 'day_marks_unreadable',
   'day_run_error', 'day_run_expired', 'day_run_unreadable', 'day_run_write_failed', 'day_session_failed',
-  'day_session_spawn_failed', 'exit_facts_unusable', 'exit_not_replaced', 'exits_at_risk', 'exits_blocked_by_lock',
+  'day_session_spawn_failed', 'denylists_differ', 'denylists_unread', 'exit_facts_unusable', 'exit_not_replaced', 'exits_at_risk', 'exits_blocked_by_lock',
   'exits_failed', 'held_past_deadline', 'loss_alert_failed', 'order_plan_unreadable', 'order_plan_write_failed', 'resell_failed',
   'sells_left_for_next_run', 'skip_locked', 'tighten_failed']);
 // A price under this share of the cost may be a split or a bad tick, and says nothing about dust.
@@ -268,6 +268,7 @@ function haltLines(run, day) {
   const killSwitch = activeName(run);
   return [
     ...killSwitch ? [`${killSwitch} is on: nothing is bought or sold, open positions included`] : [],
+    ...run.buyHalts.map(why => `No buys: ${why}`),
     ...isThere('drawdown-halt.json') ? ['Drawdown halt: no buys until `resume --agent day`'] : [],
     ...isThere(`halt-${day}.json`) ? ['Daily loss halt: no buys today'] : [],
   ];

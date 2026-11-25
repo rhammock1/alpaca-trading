@@ -833,6 +833,8 @@ const FILTERED_EVENTS = Object.freeze({
   at_risk_unknown: 'the day agent\'s own runs; Activity shows swing only',
   day_assets_not_kept: 'the day agent\'s own runs; Activity shows swing only',
   exits_at_risk: 'the day agent\'s own runs; Activity shows swing only',
+  denylists_differ: 'the day agent\'s own runs; Activity shows swing only',
+  denylists_unread: 'the day agent\'s own runs; Activity shows swing only',
   held_past_deadline: 'the day agent\'s own runs; Activity shows swing only',
   exits_failed: 'the day agent\'s own runs; Activity shows swing only',
   sells_left_for_next_run: 'the day agent\'s own runs; Activity shows swing only',

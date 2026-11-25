@@ -7,7 +7,7 @@
  * the lock, plans without it (day-session.js: holding the day agent's review.lock, so a second child finds it busy), and after a
  * session was held makes one trading pass in a new lock hold, so that new entries go out at once.
  *
- * A session that a child skipped for a reason that lasts gets no second child (day-session-skips.json); one whose child found
+ * A session that a child skipped for a reason that lasts gets no second child (day-session-skips.json), and was not missed; one whose child found
  * buys halted or another child busy, or died before it began, does. A child that dies leaves its mark (the session does not run again), its reserved cost and a dead process's review.lock, which
  * the next session breaks.
  */
@@ -205,6 +205,7 @@ async function planAndTrade(run) {
     journal,
     alerts,
     buyHalts: run.buyHalts,
+    skipped: Object.keys(readSkips(stateDir)),
     isDry,
     isOffline: offline,
     killSwitchPaths: run.killSwitchPath,

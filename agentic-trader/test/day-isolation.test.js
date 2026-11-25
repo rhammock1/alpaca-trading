@@ -40,9 +40,9 @@ for(const file of ['sources.json', 'risk-limits.json', path.join('agents', 'day'
 const example = JSON.parse(fs.readFileSync(path.join(REAL, 'agents', 'day', 'config.example.json'), 'utf8'));
 fs.writeFileSync(at('agents', 'day', 'config.json'), JSON.stringify({...example, notify: {paths: []}}));
 
-// Where swing's profile is needed: its ledger, for the account check.
+// Where swing's profile is needed: its ledger, for the account check, and its denylists.
 const agents = require('../src/agents');
-const ALLOWED_CALLERS = /readOther|otherStateDirFor/;
+const ALLOWED_CALLERS = /readOther|otherStateDirFor|swingDenylists/;
 const trap = {isOn: false};
 const {getAgent} = agents;
 agents.getAgent = (id) => {
@@ -82,7 +82,7 @@ for(const [names, set] of [[READS, 'reads'], [WRITES, 'writes']]) {
 const isDays = file => file === path.join('agents', 'day') || file.startsWith(path.join('agents', 'day') + path.sep);
 // Swing's files that a day run may read, and what it may write of the shared ones (the account lock, and its directory).
 const SHARED_READS = new Set([
-  'sources.json', 'KILL_SWITCH', 'KILL_SWITCH_day', 'state', 'state/cycle.lock', 'state/cycle.lock.break', 'state/ledger.jsonl',
+  'sources.json', 'risk-limits.json', 'KILL_SWITCH', 'KILL_SWITCH_day', 'state', 'state/cycle.lock', 'state/cycle.lock.break', 'state/ledger.jsonl',
   'state/order-agent.json', 'state/order-plan.json', 'state/cost-basis.json', 'state/ledger-drops.jsonl',
   'state/conflict-cancels.json', '.env',
 ]);

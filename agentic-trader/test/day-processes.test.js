@@ -39,7 +39,7 @@ async function until(cond, what) {
 test('the runner starts the real cli.js day-session, which plans and trades', async (t) => {
   // The program, moved to a temp directory, as the preload tells it.
   const root = fs.realpathSync(tmp());
-  for(const file of ['sources.json', path.join('agents', 'day', 'risk-limits.json')]) {
+  for(const file of ['sources.json', 'risk-limits.json', path.join('agents', 'day', 'risk-limits.json')]) {
     fs.mkdirSync(path.dirname(path.join(root, file)), {recursive: true});
     fs.copyFileSync(path.join(REAL, file), path.join(root, file));
     fs.chmodSync(path.join(root, file), 0o444);

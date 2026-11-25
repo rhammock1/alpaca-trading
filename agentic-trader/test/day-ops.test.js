@@ -96,6 +96,9 @@ test('M-2, N-2: no second child for a session that was skipped for a reason that
     assert.equal(d.spawned.length, 1, reason);
     await d.runAt(MON, '11:01');
     assert.equal(d.spawned.length, 2, `${reason}: the next session`);
+    await d.sessionAt(MON, '11:02', []);
+    const said = d.events('day_session_skipped').filter(e => e.session === '09:45').map(e => e.reason);
+    assert.deepEqual([...new Set(said)], [reason], 'it was skipped, not missed');
     /* eslint-enable no-await-in-loop */
   }
 });
@@ -124,6 +127,17 @@ test('N-2: what may be over in 5 minutes (halted buys, a kill switch, an unsafe 
     assert.equal(held.planned.status, 'saved');
     /* eslint-enable no-await-in-loop */
   }
+});
+
+test('a session that nothing lasting kept from being held, and was not, is still journaled as missed', async (t) => {
+  const d = monday(t);
+  await d.runAt(MON, '09:40');
+  fs.writeFileSync(path.join(d.dirs.stateDir, 'drawdown-halt.json'), '{}');
+  await d.sessionAt(MON, '09:47', []);
+  fs.unlinkSync(path.join(d.dirs.stateDir, 'drawdown-halt.json'));
+  await d.sessionAt(MON, '11:02', [buyOf(d.ex, 'NVDA')]);
+  const said = d.events('day_session_skipped').filter(e => e.session === '09:45').map(e => e.reason);
+  assert.deepEqual(said, ['buys_halted', 'missed']);
 });
 
 test('M-2: a child that found another one busy, or died, does not mark its session', async (t) => {
