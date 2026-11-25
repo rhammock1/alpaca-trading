@@ -264,7 +264,8 @@ test('N2: holidays come from the calendar; a missing or stale bar or a clock tha
     [{bar: null}, false, true],
     [{bar: etDaysAgo(1)}, false, true],
     [{clock: 'down'}, false, false],
-    [{isSession: false}, true, false],
+    [{isSession: false}, false, true], // a bar of today says otherwise
+    [{isSession: false, bar: etDaysAgo(1)}, true, false],
     [{isSession: false, bar: null}, true, false],
     [{calendar: 'down'}, false, true],
     [{calendar: 'down', bar: etDaysAgo(1)}, true, false], // the fallback
@@ -284,7 +285,7 @@ test('N2: holidays come from the calendar; a missing or stale bar or a clock tha
 });
 
 test('N2: the last attempt of a weekday without a close alerts; on a holiday, or with a close, it does not', async () => {
-  for(const [o, alerts] of [[{}, 0], [{isSession: false}, 0], [{clock: 'down'}, 1]]) {
+  for(const [o, alerts] of [[{}, 0], [{isSession: false, bar: etDaysAgo(1)}, 0], [{clock: 'down'}, 1]]) {
     const ex = both(600);
     const s = monitorOn(ex);
     market(ex, o);

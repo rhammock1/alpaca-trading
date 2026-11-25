@@ -350,6 +350,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `entry_not_reached` | info | SYM entry not reached |
 | `entry_expired` | info | SYM entry expired |
 | `below_min_order` | info | SYM order too small |
+| `older_remainder_too_small` | info | SYM: too little to sell today (once a day) |
 | `buy_skipped_sell_pending` | info | SYM buy skipped |
 | `zero_qty_skipped` | info | SYM order skipped |
 | `no_quote` | info | SYM: no price |

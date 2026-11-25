@@ -69,19 +69,32 @@ function hasClose(stateDir, day) {
 const dayOf = t => (Number.isNaN(Date.parse(t)) ? '' : etDate(new Date(t)));
 
 /**
- * @description Whether a day had a session: from Alpaca's calendar; from the day of SPY's last bar only when the calendar
- *   cannot be read.
+ * @description Alpaca's calendar rows, when every one of them has a date.
+ * @param {*} calendar Rows, untrusted ([] is a range without sessions).
+ * @returns {{rows: Object[], isReadable: boolean}} the rows with a date, and whether that is all of them
+ */
+function calendarRows(calendar) {
+  const all = Array.isArray(calendar) ? calendar : [];
+  const isDated = r => !!r && typeof r.date === 'string' && DATE_RE.test(r.date) && !Number.isNaN(Date.parse(r.date));
+  const rows = all.filter(isDated);
+  return {rows, isReadable: Array.isArray(calendar) && rows.length === all.length};
+}
+
+/**
+ * @description Whether a day had a session. Alpaca's calendar or a bar of SPY's of that day says so; the calendar without
+ *   the day says not; the day of SPY's last bar says not only when the calendar cannot be read.
  * @param {{calendar: (Object[]|null), spy: Object}} market Alpaca's calendar rows around the day (null: unreadable), and SPY's
  *   snapshot.
  * @param {string} day ET date.
  * @returns {boolean|null} null when it cannot be known
  */
 function hadSession({calendar, spy}, day) {
-  if(Array.isArray(calendar)) {
-    return calendar.some(r => !!r && r.date === day);
-  }
+  const {rows, isReadable} = calendarRows(calendar);
   const last = spy && spy.dailyBar ? dayOf(spy.dailyBar.t) : '';
-  return last === '' ? null : last === day;
+  if(last === day || rows.some(r => r.date === day)) {
+    return true;
+  }
+  return isReadable || last !== '' ? false : null;
 }
 
 /**
@@ -109,7 +122,7 @@ const sessionEnded = (market, day) => isOver(market.clock, day) && hadSession(ma
  * @returns {boolean} whether it is a holiday (or a weekend)
  */
 const isHoliday = (market, day) => hadSession(market, day) === false
-  && (Array.isArray(market.calendar) || isOver(market.clock, day));
+  && (calendarRows(market.calendar).isReadable || isOver(market.clock, day));
 
 /**
  * @description Stores today's close, atomically.

@@ -32,6 +32,8 @@ const {planText, readPlan, planCheckIn, commitCheckIn, checkInFailed} = require(
 // is about to be freed.
 const GATE_LOCK_WAIT_MS = 200000;
 const FILLED_FRACTION = 0.95;
+// Plan events journaled once a day, not every run.
+const DAILY_PLAN_EVENTS = new Set(['older_remainder_too_small']);
 const EXIT_KINDS = new Set(['stop', 'target', 'exit', 'trim']);
 // Sells that one price triggers. The others (a plan's exit or trim) need no second look.
 const PRICE_KINDS = new Set(['stop', 'target']);
@@ -288,14 +290,18 @@ function updateDrawdown(run, snapshot) {
 }
 
 /**
- * @description Journals plan events not journaled yet this run, and alerts on suspected splits.
+ * @description Journals plan events not journaled yet this run (some: not yet today), and alerts on suspected splits.
  * @param {Object} run Run state.
  * @param {Object[]} events From planIntents.
  * @returns {void}
  */
 function journalPlanEvents(run, events) {
-  const {journal, today, seenEvents} = run;
+  const {journal, today, logDir, seenEvents} = run;
   const key = e => `${e.type}:${e.symbol}`;
+  if(events.some(e => DAILY_PLAN_EVENTS.has(e.type))) {
+    readJournal(today, logDir).filter(r => r.event === 'plan_event' && DAILY_PLAN_EVENTS.has(r.type))
+      .forEach(r => seenEvents.add(key(r)));
+  }
   for(const e of events.filter(x => !seenEvents.has(key(x)))) {
     journal.write('plan_event', e);
   }

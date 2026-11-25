@@ -73,14 +73,18 @@ function supportsFlags(bin, timeoutMs) {
  * @param {string[]} [opts.paths]
  * @param {string} [opts.priority] 'high' or 'normal' (default).
  * @param {string} [opts.thread] Lock-screen group: loss, halt, checkin, review, ops or report.
- * @param {number} [opts.timeoutMs] Longest wait for the probe and, separately, for the send (default 5 s and 60 s).
+ * @param {number} [opts.timeoutMs] Longest wait for the send (default 60 s), and for the probe.
+ * @param {number} [opts.probeTimeoutMs] Longest wait for the probe (default 5 s, at most timeoutMs).
  * @returns {{sent: boolean, path?: string, reason?: string, flagsUnsupported?: boolean, timedOut?: boolean}} flagsUnsupported is set only
  *   on the send that first discovered the binary lacks --priority/--thread (the flags are then left off). timedOut is
  *   set when the CLI did not finish in time: it may have delivered, so callers treat the alert as sent unless it is durable.
  */
 function sendNotification(
   message,
-  {title = 'Agentic trader', paths = DEFAULT_PATHS, priority = 'normal', thread, timeoutMs = SEND_TIMEOUT_MS} = {},
+  {
+    title = 'Agentic trader', paths = DEFAULT_PATHS, priority = 'normal', thread, timeoutMs = SEND_TIMEOUT_MS,
+    probeTimeoutMs = PROBE_TIMEOUT_MS,
+  } = {},
 ) {
   const bin = (paths || DEFAULT_PATHS).find((p) => {
     try {
@@ -97,7 +101,7 @@ function sendNotification(
   const base = ['--title', redact(String(title))];
   const tail = ['--', text];
   const known = flagSupport.has(bin);
-  const useFlags = supportsFlags(bin, Math.min(PROBE_TIMEOUT_MS, timeoutMs));
+  const useFlags = supportsFlags(bin, Math.min(probeTimeoutMs, timeoutMs));
   const flags = useFlags
     ? ['--priority', priority === 'high' ? 'high' : 'normal', ...thread ? ['--thread', String(thread)] : []]
     : [];

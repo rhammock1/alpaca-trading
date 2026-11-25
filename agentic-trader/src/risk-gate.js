@@ -568,10 +568,10 @@ function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state}) {
 
 /**
  * @description Sell-specific reasons (held, available qty, fractional rule, same-day sell).
- * @param {Object} ctx {symbol, qty, asset, limits, state, snapshot}
+ * @param {Object} ctx {symbol, qty, limitPrice, asset, limits, state, snapshot}
  * @returns {string[]} reasons
  */
-function sellReasons({symbol, qty, asset, limits, state, snapshot}) {
+function sellReasons({symbol, qty, limitPrice, asset, limits, state, snapshot}) {
   const reasons = [];
   const held = state.positions.get(symbol);
   if(held) {
@@ -599,11 +599,12 @@ function sellReasons({symbol, qty, asset, limits, state, snapshot}) {
   }
   if(state.boughtToday === null) {
     reasons.push('bought-today state unknown');
-  } else if(limits.blockSameDaySells && state.boughtToday.has(symbol)) {
-    const allowed = held ? sellableToday(held, snapshot) : 0;
+  } else if(limits.blockSameDaySells) {
+    const unheld = state.boughtToday.has(symbol) ? 0 : null;
+    const allowed = held ? sellableToday(held, snapshot, limitPrice) : unheld;
     if(allowed === 0) {
       reasons.push(SAME_DAY_REASON);
-    } else if(!(qty <= allowed)) {
+    } else if(allowed !== null && !(qty <= allowed)) {
       reasons.push(`sell qty ${qty} exceeds the ${allowed} held since before today: ${SAME_DAY_REASON}`);
     }
   }
@@ -718,7 +719,7 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
       const ctx = {p, asset: assetOrNull, ref, qty, notional, snapshot, limits, state};
       reasons.push(...buyReasons(ctx));
     } else {
-      const ctx = {symbol, qty, asset: assetOrNull, limits, state, snapshot};
+      const ctx = {symbol, qty, limitPrice, asset: assetOrNull, limits, state, snapshot};
       reasons.push(...sellReasons(ctx));
     }
 

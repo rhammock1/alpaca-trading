@@ -3,7 +3,6 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-process.env.NOTIFY_SEND_TIMEOUT_MS = '300'; // the timeout test must not wait 60s
 const {sendNotification, notifyOnce, alertDaily, resetFlagSupport, MAX_MESSAGE} = require('../src/notify');
 const {registerSecret, redact, redactClip, Journal, readJournal} = require('../src/journal');
 const {loadDataSourceConfig} = require('../src/credentials');
@@ -69,7 +68,8 @@ test('old notify without flags: detected once via --help, sent without flags', (
     journal,
     isDry: false,
     today: '2026-11-20',
-    notify: (m, o) => sendNotification(m, {...o, paths: [bin]}),
+    // A probe that times out (a loaded machine) keeps the flags, as it should: here it must not.
+    notify: (m, o) => sendNotification(m, {...o, paths: [bin], probeTimeoutMs: 60000}),
   };
   alertDaily(ctx, 'k1', 'first', {thread: 'halt', priority: 'high'});
   alertDaily(ctx, 'k2', 'second', {thread: 'halt', priority: 'high'});
@@ -98,11 +98,14 @@ test('a timed-out send is not retried', () => {
   const bin = path.join(dir, 'notify');
   fs.writeFileSync(
     bin, 
-    `#!/bin/sh\n[ "$1" = --help ] && { echo '--priority'; exit 0; }\necho x >> '${log}'\nsleep 3\n`,
+    `#!/bin/sh\n[ "$1" = --help ] && { echo '--priority'; exit 0; }\necho x >> '${log}'\nexec sleep 60\n`,
     {mode: 0o755},
   );
-  const res = sendNotification('slow', {paths: [bin], priority: 'high', thread: 'halt'});
-  assert.equal(res.sent, false);
+  // Only this test waits for a timeout, longer until the script has started; the others allow the 60 s default.
+  for(let timeoutMs = 500; !fs.existsSync(log) && timeoutMs < 60000; timeoutMs *= 2) {
+    const res = sendNotification('slow', {paths: [bin], priority: 'high', thread: 'halt', timeoutMs});
+    assert.deepEqual([res.sent, res.timedOut], [false, true]);
+  }
   assert.equal(fs.readFileSync(log, 'utf8').trim().split('\n').length, 1, 'sent exactly once');
 });
 

@@ -112,12 +112,20 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
 
   /**
    * @description Shares of a position to plan a sell of: what is available, less what was bought today where that must stay
-   *   (it is sold the next day). With nothing older, all of it, for the gate to refuse and say so.
+   *   (it is sold the next day). With nothing older that Alpaca would take, all of it, for the gate to refuse and say so.
    * @param {Object} pos Position.
+   * @param {number} limit Limit price.
    * @returns {number} quantity
    */
-  const sellable = (pos) => {
-    const older = limits.blockSameDaySells ? sellableToday(pos, snapshot) : null;
+  const sellable = (pos, limit) => {
+    if(!limits.blockSameDaySells) {
+      return num(pos.qty_available);
+    }
+    const older = sellableToday(pos, snapshot, limit);
+    const remainder = older === 0 ? sellableToday(pos, snapshot) : 0;
+    if(remainder > 0) {
+      event('older_remainder_too_small', pos.symbol, {qty: remainder, limit});
+    }
     return older || num(pos.qty_available);
   };
 
@@ -184,12 +192,12 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
     if(!pos) {
       return;
     }
-    const avail = sellable(pos);
     const ref = refFor(e.symbol);
     if(ref === null) {
       return;
     }
     const limit = ceilCents(ref * (1 - limits.maxLimitDeviationPct));
+    const avail = sellable(pos, limit);
     if(e.action === 'exit') {
       sell(e, 'exit', avail, limit);
       return;
@@ -282,7 +290,8 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
       return;
     }
     // Targets are priced like stops (marketable sell limit) so a target exit fills instead of resting above the market.
-    sell(e, kind, sellable(pos), ceilCents(ref * (1 - limits.maxLimitDeviationPct)));
+    const limit = ceilCents(ref * (1 - limits.maxLimitDeviationPct));
+    sell(e, kind, sellable(pos, limit), limit);
   };
 
   // Sells for the whole plan first (explicit exit/trim win over stop/target), then buys, so the result does not

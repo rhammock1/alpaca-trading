@@ -252,6 +252,11 @@ const PLAN_EVENT_TEXT = Object.freeze({
     title: `${s} order too small`,
     body: `${usd(d.want)} is below the ${usd(d.min)} minimum order`,
   }),
+  older_remainder_too_small: (s, d) => ({
+    kind: 'info',
+    title: `${s}: too little to sell today`,
+    body: `${shares(d.qty)} sh were held since before today, worth less than Alpaca's $1 minimum`,
+  }),
   stop_hit: (s, d) => ({kind: 'info', title: `${s} hit its stop`, body: `Price ${usd(d.ref)} at or below the ${usd(d.stopPrice)} stop`}),
   target_hit: (s, d) => ({
     kind: 'info',
