@@ -8,6 +8,8 @@ const fs = require('fs');
 const path = require('path');
 const {checkAccount, estimateSettledCash, isPaperMode} = require('./account-guard');
 const {readWindows} = require('./agent-view');
+const {BrokerError} = require('./broker');
+const {formatQty, parseQty} = require('./lots');
 const {readConflictCancels} = require('./conflict-log');
 const {loadCooldowns, loadSleeve} = require('./ledger');
 const {computeSleeve} = require('./sleeve');
@@ -109,6 +111,21 @@ function conflictCancelledBuys(orders, {otherStateDir}, stateDir, journal) {
   const isUnfilled = o => o.filled_qty !== null && o.filled_qty !== undefined && o.filled_qty !== '' && Number(o.filled_qty) === 0;
   const isCancelled = o => o.side === 'buy' && o.status === 'canceled' && isUnfilled(o) && recorded.has(o.id);
   return new Set(orders.filter(isCancelled).map(o => o.id));
+}
+
+/**
+ * @description How much of each position this agent bought today. From the ledger alone, as the positions are: shares that are
+ *   not in the ledger yet are in no position either.
+ * @param {Object} view View.
+ * @param {string} today ET date.
+ * @returns {Object} {[symbol]: exact quantity string}; a symbol not listed has none
+ */
+function boughtTodayQuantities(view, today) {
+  const units = new Map();
+  for(const f of view.ledgerFills().filter(x => x.side === 'buy' && etDate(new Date(x.transaction_time)) === today)) {
+    units.set(f.symbol, (units.get(f.symbol) || 0n) + parseQty(f.qty));
+  }
+  return Object.fromEntries([...units].map(([symbol, n]) => [symbol, formatQty(n)]));
 }
 
 /**
@@ -325,10 +342,12 @@ async function buildSnapshot(session, limits, {
   const journalSubmitted = todays.filter(r => r.event === 'order_submitted' && !cancelled.has(r.orderId)).length;
   const todayOrders = countedOrders.filter(o => etDate(new Date(o.created_at)) === today);
   const symbolsBoughtToday = await boughtToday({view, orders: todayOrders, since, today, journal});
+  const boughtTodayQty = boughtTodayQuantities(view, today);
   const {disputed, buyBlocks, buyHalts, lagging} = session.status();
   const sleeve = snapshotSleeve(stateDir, positions, openOrders, disputed, lagging);
-  const {pnlUsd: dayPnlUsd, reason: dayPnlUnknown} = sleeveDayPnl(stateDir, sleeve, today);
-  if(dayPnlUnknown && sleeve.known && !todays.some(r => r.event === 'day_pnl_unknown')) {
+  const {pnlUsd: dayPnlUsd, reason: dayPnlReason} = sleeveDayPnl(stateDir, sleeve, today);
+  const dayPnlUnknown = sleeve.known ? dayPnlReason : null; // an unknown sleeve says why itself
+  if(dayPnlUnknown && !todays.some(r => r.event === 'day_pnl_unknown')) {
     journal.write('day_pnl_unknown', {reason: dayPnlUnknown});
   }
 
@@ -367,6 +386,7 @@ async function buildSnapshot(session, limits, {
       .map(o => [o.id, {status: o.status, filledQty: Number(o.filled_qty) || 0}])),
     ordersSubmittedToday: Math.max(todayOrders.length, journalSubmitted),
     symbolsBoughtToday,
+    boughtTodayQty,
     buySymbolsThisWeek: [...new Set(countedOrders.filter(o => o.side === 'buy').map(o => o.symbol))],
     lossCooldownUntil: loadCooldowns(stateDir),
     avgDollarVolume20d,
@@ -377,18 +397,29 @@ async function buildSnapshot(session, limits, {
     quotes,
     snapshots,
     dayPnlUsd,
+    dayPnlUnknown,
   };
 }
 
 /**
  * @description Whether a failed submit may have reached Alpaca all the same: a timeout, a network failure, an answer whose
- *   body could not be read, or a server error. A refusal (here, or a 4xx) did not.
+ *   body could not be read, a 408 or a server error. A refusal (here, or a 4xx) did not.
  * @param {*} err Error.
  * @returns {boolean} may be at Alpaca
  */
 function mayHaveReached(err) {
-  return !!err && (err.name === 'TimeoutError' || err.name === 'AbortError' || err.status >= 500
+  return !!err && (err.name === 'TimeoutError' || err.name === 'AbortError' || err.status >= 500 || err.status === 408
     || (err instanceof TypeError && /fetch failed|terminated/.test(err.message)));
+}
+
+/**
+ * @description Whether Alpaca refused the order itself: a 4xx that is not about the request (401 the keys, 408 the time it took,
+ *   429 how many were made). An order refused here, before it was sent, is not one.
+ * @param {*} err Error.
+ * @returns {boolean} whether the order was refused
+ */
+function isOrderRefusal(err) {
+  return err instanceof BrokerError && err.status >= 400 && err.status < 500 && ![401, 408, 429].includes(err.status);
 }
 
 /**
@@ -408,7 +439,7 @@ function mayHaveReached(err) {
  * @param {string|string[]} [p.killSwitchPath] Kill switch path(s); any that exists is on. Default swing's.
  * @param {Function} [p.notify] - (message, {title}); called for every failed sell order
  * @param {Function} [p.onSent] - (approved); called for every order that was, or may have been, submitted
- * @param {Function} [p.onRejected] - (approved); called for every order that certainly was not
+ * @param {Function} [p.onRejected] - (approved); called for every order that Alpaca refused
  * @returns {Promise<Object[]>} submitted orders
  */
 async function submitApproved({
@@ -445,7 +476,7 @@ async function submitApproved({
       errors.push(err.message);
       if(mayHaveReached(err)) {
         onSent(a);
-      } else {
+      } else if(isOrderRefusal(err)) {
         onRejected(a);
       }
       journal.write('order_error', {clientOrderId: a.clientOrderId, symbol: a.symbol, side: a.side, kind: a.kind, error: err.message});

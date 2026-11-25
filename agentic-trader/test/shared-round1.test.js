@@ -326,8 +326,7 @@ test('bought today is known from the ledger when the fills cannot be read again'
     return inner(...a);
   };
   await runMonitor(s);
-  assert.deepEqual(ex.sent, []);
-  assert.match(rejection(s, 'SPY').join(), /bought today/);
+  assert.deepEqual(ex.sent.map(x => [x[1], x[3]]), [['sell', 0.5]], 'the 0.1 bought today stays');
 });
 
 test('another agent\'s cancelled buy closes nothing in swing\'s plan', async () => {
@@ -369,6 +368,8 @@ function market(ex, when) {
     next_close: at(tomorrow(), '13:00'),
   };
   const bar = when === 'holiday' || when === 'before' ? etDaysAgo(1) : TODAY;
+  const session = {date: TODAY, open: '09:30', close: '16:00'};
+  ex.state.calendar = when === 'holiday' ? [] : [session];
   const t = `${bar}T17:00:00Z`;
   ex.getSnapshots = async () => ({SPY: {latestTrade: {p: 600, t}, dailyBar: {c: 600, t}, prevDailyBar: {c: 599}}});
 }
@@ -710,9 +711,9 @@ test('M4: after its sell was rejected, a symbol gets at most 2 conflict cancels 
     // eslint-disable-next-line no-await-in-loop
     await runMonitor(s);
   }
-  assert.equal(ex.cancelled.length, 2);
-  assert.equal(about(s, /SPY stop not sent: .*rejected/).length, 1);
-  assert.ok(pending.some(id => /conflict:SPY/.test(id)), 'durable');
+  assert.equal(ex.cancelled.length, 3, 'one, whose sell is refused, and 2 more');
+  assert.equal(about(s, /SPY stop sent beside an open buy/).length, 1);
+  assert.ok(pending.some(id => /conflict_cap:SPY/.test(id)), 'durable');
 
   const fine = both();
   const t = monitorOn(fine, {entries: [hold('SPY', 570, 700)]});

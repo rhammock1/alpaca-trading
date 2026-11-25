@@ -376,6 +376,24 @@ class PaperBroker {
     return this.trading('GET', '/v2/clock'); 
   }
 
+  /**
+   * @description Alpaca's market calendar: one row per session, {date, open, close} in New York time (half days included);
+   *   days without a session are not listed.
+   * @param {string} start First day, YYYY-MM-DD.
+   * @param {string} end Last day, YYYY-MM-DD.
+   * @returns {Promise<Object[]>} rows
+   */
+  async getCalendar(start, end) {
+    if(![start, end].every(d => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d))) {
+      throw new Error('getCalendar needs two dates (YYYY-MM-DD)');
+    }
+    const rows = await this.trading('GET', `/v2/calendar?start=${start}&end=${end}`);
+    if(!Array.isArray(rows)) {
+      throw new Error('unexpected calendar response');
+    }
+    return rows;
+  }
+
   getPositions() {
     return this.trading('GET', '/v2/positions'); 
   }

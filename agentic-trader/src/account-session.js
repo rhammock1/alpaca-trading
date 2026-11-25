@@ -102,7 +102,8 @@ function dailyJournal(journal, logDir) {
 /**
  * @description The broker, with reads shared: positions and open orders are read once until refresh(), so the check, the
  *   views and the snapshot look at the same ones; and a list of fills, or (while a sync runs) of orders, serves every later
- *   request it covers.
+ *   request it covers, until refreshAll(). So the settled-cash estimate may use fills that are seconds older than the
+ *   account's cash; a sale that filled in between counts as settled for that run, and the sleeve still caps buys.
  * @param {Object} broker Broker.
  * @returns {Object} the broker's methods that views use, and refresh, refreshAll, shareOrders, keep and restore
  */
@@ -172,9 +173,11 @@ function sharedReads(broker) {
       };
       return known.rows.filter(isIn);
     }
+    // A read that is overtaken by refreshAll must not be found by what comes after it.
+    const mine = lists;
     const rows = await broker[name](after, until);
     if(Array.isArray(rows)) {
-      lists.push({name, after: after.getTime(), until: until ? until.getTime() : null, rows});
+      mine.push({name, after: after.getTime(), until: until ? until.getTime() : null, rows});
     }
     return rows;
   };
@@ -280,6 +283,7 @@ async function openAccountSession(p) {
   let isChecked = false;
   let checkError = null;
   let disagrees = false;
+  let isBookingFailed = false;
   let booking = null; // the last reconcile's arguments
 
   /**
@@ -354,13 +358,18 @@ async function openAccountSession(p) {
     try {
       await reconcile(booking); // eslint-disable-line no-use-before-define
     } catch(err) {
-      disagrees = true;
-      journal.write('reconcile_error', {error: redactClip(err.message, 300)});
+      const error = redactClip(err.message, 300);
+      isBookingFailed = true;
+      journal.write('reconcile_error', {error});
+      alert('reconcile_error', `Trader: fill reconcile failed (${redactClip(error, 100)}); ` // eslint-disable-line no-use-before-define
+        + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
     }
   };
 
   /**
-   * @description The second look.
+   * @description The second look. Its sync is kept even if its read of the positions then fails: the positions of the first
+   *   look are then a little older than the ledger. That is safe for sells (a position is the ledger's, capped by what
+   *   Alpaca said was available, and what the first look found short stays so), and buys halt.
    */
   const lookAgain = async () => {
     const compared = raw.keep();
@@ -410,6 +419,7 @@ async function openAccountSession(p) {
       ...isUnreadable ? ['account check: positions or fills unreadable'] : [],
       ...other.state === 'unreadable' ? [`account check: the ${otherId} agent's books could not be read`] : [],
       ...held.some(f => f.stopsAllBuys) ? ['a fill of an unknown symbol is held back'] : [],
+      ...isBookingFailed ? ['fill reconcile failed'] : [],
       ...disagrees ? ['cost-basis.json and ledger.jsonl disagree'] : [],
     ];
     const disputed = isChecked ? Object.fromEntries(rows.map(r => [r.symbol, r.status])) : null;

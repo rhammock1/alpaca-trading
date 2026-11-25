@@ -838,6 +838,7 @@ test('the close: written by the report, atomically; a second report the same day
   const spy = {latestTrade: {p: 620, t: new Date().toISOString()}, dailyBar: {c: 620, t: new Date().toISOString()}};
   ex.getSnapshots = async () => ({SPY: {...spy, prevDailyBar: {c: 600}}});
   const later = new Date(Date.now() + (2 * 86400e3)).toISOString();
+  ex.state.calendar = [{date: TODAY, open: '09:30', close: '16:00'}];
   ex.state.clock = {is_open: false, timestamp: new Date().toISOString(), next_open: later, next_close: later};
   const report = await runReport(s);
   assert.match(report.md, /Sleeve day P&L: \+\$6\.00/, 'swing\'s own, not the account\'s +20');

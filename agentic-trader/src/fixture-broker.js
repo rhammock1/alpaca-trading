@@ -107,6 +107,22 @@ class FixtureBroker {
     return {...this.state.clock}; 
   }
 
+  /**
+   * @param {string} start First day, YYYY-MM-DD.
+   * @param {string} end Last day.
+   * @returns {Promise<Object[]>} one session per weekday, unless state.calendar says otherwise
+   */
+  async getCalendar(start, end) {
+    const all = [];
+    for(let t = Date.parse(`${start}T12:00:00Z`); t <= Date.parse(`${end}T12:00:00Z`); t += 86400e3) {
+      const d = new Date(t);
+      if(d.getUTCDay() % 6 !== 0) {
+        all.push({date: d.toISOString().slice(0, 10), open: '09:30', close: '16:00'});
+      }
+    }
+    return (this.state.calendar || all).filter(r => r.date >= start && r.date <= end).map(copyRow);
+  }
+
   async getPositions() {
     return this.state.positions.map(p => ({...p})); 
   }

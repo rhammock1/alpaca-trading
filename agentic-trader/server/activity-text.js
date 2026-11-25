@@ -605,6 +605,11 @@ const EVENT_TEXT = Object.freeze({
     title: `Buy skipped · ${sym(r)}`,
     body: `The ${text(r.agent, 'other')} agent is selling it`,
   }),
+  conflict_cancel_capped: r => ({
+    kind: 'alert',
+    title: `Sell sent beside a buy · ${sym(r)}`,
+    body: 'Its sells were refused after the buys in the way were cancelled; no more are cancelled today',
+  }),
   conflict_log_unreadable: r => ({kind: 'info', title: 'Conflict record unreadable', body: detail(r, 'Started again')}),
   conflict_log_write_failed: r => ({kind: 'info', title: 'Conflict record not saved', body: detail(r, 'Unknown error')}),
   settled_cash_unknown: r => ({kind: 'alert', title: 'Settled cash unknown', body: `${detail(r, 'Unknown error')}. No buys`}),

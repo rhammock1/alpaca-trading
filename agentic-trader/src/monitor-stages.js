@@ -15,8 +15,9 @@ const {notifyOnce, alertDaily} = require('./notify');
 const {enforceAccountConfig} = require('./account-guard');
 const {buildSnapshot, readDrawdownState, submitApproved, sleeveEquity} = require('./cycle');
 const {openAccountSession} = require('./account-session');
-const {resolveConflicts, blockingBuys} = require('./conflicts');
-const {recordRejection} = require('./conflict-log');
+const {resolveConflicts, blockingBuys, cancelOwnBuys} = require('./conflicts');
+const {recordRejection, clearRejections} = require('./conflict-log');
+const {SAME_DAY_REASON} = require('./same-day');
 const {updateHighWaterMark} = require('./ledger');
 const {updateEntries} = require('./plan');
 const {planIntents, ceilCents} = require('./executor');
@@ -211,6 +212,9 @@ async function takeSnapshot(run, symbols) {
   );
   const snap = await buildSnapshot(session, limits, {...opts, persistHalt: !isDry, beforeDailyHalt});
   session.raiseAlerts(); // its reads may have held back more fills
+  if(snap.dayPnlUnknown) {
+    alertDaily(run, 'day_pnl_unknown', `Trader: No buys: no recent close (${snap.dayPnlUnknown}).`);
+  }
   if(simulateOpen) {
     const nowIso = new Date().toISOString();
     const nextClose = new Date(Date.now() + (3 * 3600e3)).toISOString();
@@ -580,7 +584,8 @@ function closeOwnBuys({journal, stateDir, session}, cancelled) {
 /**
  * @description Submits gate-approved orders. Those without a conflict go first; then, one at a time, sells that an open buy
  *   of either agent stands in the way of, once that buy is cancelled. A sell whose conflict cannot be cleared is withheld
- *   (alerted) until the next run; a buy is skipped while the other agent sells its symbol.
+ *   (alerted) until the next run; one whose symbol has had its cancels for today goes out beside the buy (alerted); a buy is
+ *   skipped while the other agent sells its symbol.
  * @param {Object} run Run state.
  * @param {Object[]} approved Gate-approved orders.
  * @param {Object[]} allOpenOrders Everyone's open orders.
@@ -596,7 +601,11 @@ async function submitWithoutConflicts(run, approved, allOpenOrders, startedAt) {
     const {errors} = summary;
     const hooks = {notify, onSent, onRejected};
     const shared = {broker: view, journal, cycleStartedAt: startedAt, errors, killSwitchPath, ...hooks};
-    summary.submitted += (await submitApproved({...shared, approved: list})).length;
+    const submitted = await submitApproved({...shared, approved: list});
+    summary.submitted += submitted.length;
+    const accepted = new Set(submitted.map(o => o.client_order_id));
+    list.filter(a => a.side === 'sell' && accepted.has(a.clientOrderId))
+      .forEach(a => clearRejections(stateDir, a.symbol, {now: new Date(), journal}));
   };
   const resolve = async (intents) => {
     const res = await resolveConflicts({intents, allOpenOrders, broker: view, agent, journal, stateDir, isDry, until});
@@ -610,6 +619,18 @@ async function submitWithoutConflicts(run, approved, allOpenOrders, startedAt) {
         `conflict:${intent.symbol}`,
         `Trader: ${intent.symbol} ${intent.kind} not sent: an open buy of it is in the way (${redactClip(reason, 120)}). `
           + 'The next run tries again.',
+        'Trader alert',
+        {thread: 'ops', priority: 'high'},
+        true,
+      );
+    }
+    for(const intent of res.capped) {
+      notifyOnce(
+        run,
+        `exit-alerts-${run.today}.json`,
+        `conflict_cap:${intent.symbol}`,
+        `Trader: ${intent.symbol} ${intent.kind} sent beside an open buy of it: Alpaca refused its sells after the buys in the `
+          + 'way were cancelled, so no more are cancelled today.',
         'Trader alert',
         {thread: 'ops', priority: 'high'},
         true,
@@ -640,6 +661,39 @@ async function submitWithoutConflicts(run, approved, allOpenOrders, startedAt) {
 }
 
 /**
+ * @description Cancels swing's own open buys of symbols whose exit is due but was refused because all of it was bought today:
+ *   it must not keep buying a stock at its stop. Their plan entries are closed.
+ * @param {Object} run Run state.
+ * @param {Object[]} rejected From the gate.
+ * @param {Object[]} allOpenOrders Everyone's open orders.
+ * @returns {Promise<void>}
+ */
+async function cancelBuysOfRefusedExits(run, rejected, allOpenOrders) {
+  const {journal, isDry, session, stateDir, killSwitchPath} = run;
+  const isSameDay = r => r.reasons.length > 0 && r.reasons.every(x => x === SAME_DAY_REASON);
+  const intents = rejected.filter(isSameDay).map(r => r.intent);
+  if(!intents.length || activeKillSwitch(killSwitchPath)) {
+    return;
+  }
+  const until = Date.now() + CONFLICT_BUDGET_MS;
+  const {agent, view} = session;
+  const res = await cancelOwnBuys({intents, allOpenOrders, broker: view, agent, journal, stateDir, isDry, until});
+  closeOwnBuys(run, res.cancelled);
+  for(const {symbol, reason} of res.failed) {
+    notifyOnce(
+      run,
+      `exit-alerts-${run.today}.json`,
+      `own_buy:${symbol}`,
+      `Trader: ${symbol}'s exit is due but its own open buy was not cancelled (${redactClip(reason, 120)}). `
+        + 'The next run tries again.',
+      'Trader alert',
+      {thread: 'ops', priority: 'high'},
+      true,
+    );
+  }
+}
+
+/**
  * @description Gates the intents (stops and targets after a second look) and submits what was approved (or, dry, journals
  *   it).
  * @param {Object} run Run state.
@@ -666,6 +720,7 @@ async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
   if(result.approved.length) {
     await submitWithoutConflicts(run, result.approved, snapshot.allOpenOrders, startedAt);
   }
+  await cancelBuysOfRefusedExits(run, result.rejected, snapshot.allOpenOrders);
   return result;
 }
 

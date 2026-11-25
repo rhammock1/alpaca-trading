@@ -23,6 +23,7 @@ const {hasClose, isHoliday, sessionEnded, sleeveDayPnl, writeSleeveClose} = requ
 const {deadlinesFor} = require('./deadline');
 const {openAccountSession} = require('./account-session');
 const {getAgent} = require('./agents');
+const {etClock, MAX_SCHEDULED_REPORT_ATTEMPTS} = require('./schedule-window');
 const {accountPhase} = require('./account-phase');
 const {createAlertQueue} = require('./alert-queue');
 const {loadLimits} = require('./limits');
@@ -104,6 +105,7 @@ function computePerformance({equity, dayChangeUsd, spyLast, spyPrevClose, baseli
 const MAX_THESIS_CHARS = 200;
 const SPEND_CAP_DEFAULT_USD = 50;
 const MIN_NEWS_OUTAGE_RUNS = 3;
+const LAST_TICK = '23:30'; // the schedule ticks every 30 minutes, until 23:59 ET
 // Journal events shown under "Halts and alerts". Every name here is emitted by a producer (grep the name in src/).
 const HALT_EVENTS = ['halt', 'daily_halt', 'drawdown_halt', 'plan_unreadable', 'abort', 'monitor_error', 'fill_invalid',
   'order_error', 'checkin_error', 'checkin_skipped_no_key', 'anthropic_key_missing', 'review_malformed_output',
@@ -659,12 +661,56 @@ async function ensureSleeveBaseline({broker, stateDir, sleeveState, spyLast, jou
 }
 
 /**
+ * @description What says whether today had a session and whether it is over. Only SPY's snapshot must be readable.
+ * @param {Object} broker Broker.
+ * @param {string} day ET date.
+ * @param {Object} journal Journal.
+ * @returns {Promise<{clock: (Object|null), calendar: (Object[]|null), spy: Object}>} null: unreadable
+ */
+async function readMarket(broker, day, journal) {
+  const orNull = async (source, read) => {
+    try {
+      return await read();
+    } catch(err) {
+      journal.write('context_error', {source, error: redactClip(err.message, 200)});
+      return null;
+    }
+  };
+  const clock = await orNull('clock', () => broker.getClock());
+  const calendar = await orNull('calendar', () => broker.getCalendar(day, day));
+  const snaps = await broker.getSnapshots(['SPY']);
+  return {clock, calendar: Array.isArray(calendar) ? calendar : null, spy: (snaps || {}).SPY || {}};
+}
+
+/**
+ * @description Whether no further scheduled attempt comes today: they are used up, or the next tick is after the window.
+ * @param {number} attempt This one's number.
+ * @param {Date} now Clock reading.
+ * @returns {boolean} whether this is the last
+ */
+const isLastAttempt = (attempt, now) => attempt >= MAX_SCHEDULED_REPORT_ATTEMPTS || etClock(now).time >= LAST_TICK;
+
+/**
+ * @description Alerts, after the last scheduled attempt of a day with a session, that its close was not recorded.
+ * @param {Object} p {ctx, outcome ({isHoliday, closeRecorded, isDone, why}), attempt, now}.
+ * @returns {void}
+ */
+function alertNoClose({ctx, outcome, attempt, now}) {
+  if(outcome.isHoliday || outcome.closeRecorded || !isLastAttempt(attempt, now)) {
+    return;
+  }
+  const why = outcome.isDone ? outcome.why || 'Alpaca did not show that the session has ended' : 'the report failed';
+  alertDaily(ctx, 'no_close', `Trader: no close was recorded today (${redactClip(why, 120)}). `
+    + 'Buys stop once the last one is 5 days old.', {thread: 'ops', priority: 'high'});
+}
+
+/**
  * @description Records today's close, once, when the session has ended and the sleeve is known.
- * @param {Object} p {clock, spy, sleeve, stateDir, day, journal}.
+ * @param {Object} p {market, sleeve, stateDir, day, journal}.
  * @returns {boolean} whether today's close is on record
  */
-function recordClose({clock, spy, sleeve, stateDir, day, journal}) {
-  if(!hasClose(stateDir, day) && sleeve.known && sessionEnded(clock, spy, day)) {
+function recordClose({market, sleeve, stateDir, day, journal}) {
+  if(!hasClose(stateDir, day) && sleeve.known && sessionEnded(market, day)) {
     try {
       writeSleeveClose(stateDir, {date: day, equityUsd: sleeve.equityUsd});
     } catch(err) {
@@ -689,10 +735,11 @@ function isPhoneDue(records, closeRecorded) {
 
 /**
  * @description Builds and writes the report (see runReport).
- * @param {Object} r {day, journal, stateDir, logDir, reportDir, deps, notify, send, scheduled}.
+ * @param {Object} r {day, journal, stateDir, logDir, reportDir, deps, notify, send, scheduled, outcome} (outcome receives what
+ *   alertNoClose needs).
  * @returns {Promise<Object>} {md, lines, notified}, or {skipped, notified: null}
  */
-async function reportBody({day, journal, stateDir, logDir, reportDir, deps, notify, send, scheduled}) {
+async function reportBody({day, journal, stateDir, logDir, reportDir, deps, notify, send, scheduled, outcome}) {
   let {broker} = deps;
   if(!broker) {
     const creds = loadAlpacaPaperCredentials();
@@ -705,13 +752,10 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   const config = deps.config || loadAgentConfig();
   const alertCtx = {stateDir, journal, isDry: !notify, notify: send, today: day};
 
-  const clock = await broker.getClock().catch((err) => {
-    journal.write('context_error', {source: 'clock', error: redactClip(err.message, 200)});
-    return null;
-  });
-  const snaps = await broker.getSnapshots(['SPY']);
-  const spy = (snaps || {}).SPY || {};
-  if(scheduled && isHoliday(clock, spy, day)) {
+  const market = await readMarket(broker, day, journal);
+  const {spy} = market;
+  if(scheduled && isHoliday(market, day)) {
+    Object.assign(outcome, {isHoliday: true});
     journal.write('report_skipped_schedule', {reason: 'no_session'});
     return {skipped: 'no_session', notified: null};
   }
@@ -730,7 +774,8 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   fs.mkdirSync(stateDir, {recursive: true});
   const {sleeve, sleeveState} = sleeveFigures({stateDir, account: own});
   const dayPnl = sleeveDayPnl(stateDir, sleeve, day);
-  const closeRecorded = recordClose({clock, spy, sleeve, stateDir, day, journal});
+  const closeRecorded = recordClose({market, sleeve, stateDir, day, journal});
+  Object.assign(outcome, {isDone: true, closeRecorded, why: sleeve.known ? null : `the sleeve is unknown: ${sleeve.reasons[0]}`});
   const baseline = await ensureSleeveBaseline({broker, stateDir, sleeveState, spyLast, journal, day});
   const perf = sleeve.known && Number.isFinite(spyLast) && Number.isFinite(spyPrevClose) ? computePerformance({
     equity: sleeve.equityUsd,
@@ -801,11 +846,13 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
  * @param {Object} [opts]
  * @param {boolean} [opts.notify] Send the phone summary and alerts (false: --no-notify).
  * @param {boolean} [opts.scheduled] A launchd run: does nothing on a weekday without a session.
+ * @param {number} [opts.attempt] Which of the day's scheduled attempts this is.
  * @param {Object} [opts.dirs] {stateDir, logDir, reportDir}; tests only.
- * @param {Object} [opts.deps] Injection for tests: broker, limits ({limits}), config, notify, accountLock, otherStateDir.
+ * @param {Object} [opts.deps] Injection for tests: broker, limits ({limits}), config, notify, accountLock, otherStateDir, deadlines,
+ *   now (only decides whether a scheduled attempt is the day's last).
  * @returns {Promise<Object>} {md, lines, notified}, or {skipped, notified: null}
  */
-async function runReport({notify = true, scheduled = false, dirs = {}, deps = {}} = {}) {
+async function runReport({notify = true, scheduled = false, attempt = 1, dirs = {}, deps = {}} = {}) {
   const {stateDir = STATE_DIR, logDir = LOG_DIR, reportDir = REPORT_DIR} = dirs;
   const day = etDate();
   const journal = new Journal({cycleId: `report-${day}`, dir: logDir, echo: false});
@@ -827,8 +874,9 @@ async function runReport({notify = true, scheduled = false, dirs = {}, deps = {}
     }
     return sendNotification(msg, {...o, ...paths ? {paths} : {}});
   };
+  const outcome = {isHoliday: false, isDone: false, closeRecorded: false, why: null};
   try {
-    return await reportBody({day, journal, stateDir, logDir, reportDir, deps, notify, send, scheduled});
+    return await reportBody({day, journal, stateDir, logDir, reportDir, deps, notify, send, scheduled, outcome});
   } catch(err) {
     const message = redactClip(err && err.message ? err.message : err, 150);
     journal.write('report_error', {error: message});
@@ -842,6 +890,11 @@ async function runReport({notify = true, scheduled = false, dirs = {}, deps = {}
       }
     }
     throw err;
+  } finally {
+    if(scheduled) {
+      const ctx = {stateDir, journal, isDry: !notify, notify: send, today: day};
+      alertNoClose({ctx, outcome, attempt, now: deps.now ? deps.now() : new Date()});
+    }
   }
 }
 

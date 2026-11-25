@@ -299,6 +299,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `conflict_cancel_dry_run` | info | Dry run · would cancel a buy of SYM |
 | `sell_withheld_conflict` | alert | Sell held back · SYM |
 | `skipped_other_agent_sell` | info | Buy skipped · SYM |
+| `conflict_cancel_capped` | alert | Sell sent beside a buy · SYM |
 | `conflict_log_unreadable` | info | Conflict record unreadable |
 | `conflict_log_write_failed` | info | Conflict record not saved |
 | `settled_cash_unknown` | alert | Settled cash unknown |

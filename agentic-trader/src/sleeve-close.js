@@ -62,32 +62,54 @@ function hasClose(stateDir, day) {
 }
 
 /**
- * @description Whether a session took place on a day and has ended: the market is closed, opens next on a later day (so this
- *   is after the close, not before the open; a half day needs nothing special), and SPY traded that day (so it was no
- *   holiday). Anything unreadable is "no".
- * @param {Object} clock Alpaca's clock.
- * @param {Object} spy SPY's snapshot.
- * @param {string} day ET date.
- * @returns {boolean} whether that day's close can be recorded
+ * @description ET date of an instant, '' when it cannot be read.
+ * @param {*} t Instant.
+ * @returns {string} YYYY-MM-DD or ''
  */
-function sessionEnded(clock, spy, day) {
-  const dayOf = t => (Number.isNaN(Date.parse(t)) ? '' : etDate(new Date(t)));
-  const isClosed = !!clock && clock.is_open === false && dayOf(clock.timestamp) === day && dayOf(clock.next_open) > day;
-  return isClosed && !!spy && !!spy.dailyBar && dayOf(spy.dailyBar.t) === day;
+const dayOf = t => (Number.isNaN(Date.parse(t)) ? '' : etDate(new Date(t)));
+
+/**
+ * @description Whether a day had a session: from Alpaca's calendar; from the day of SPY's last bar only when the calendar
+ *   cannot be read.
+ * @param {{calendar: (Object[]|null), spy: Object}} market Alpaca's calendar rows around the day (null: unreadable), and SPY's
+ *   snapshot.
+ * @param {string} day ET date.
+ * @returns {boolean|null} null when it cannot be known
+ */
+function hadSession({calendar, spy}, day) {
+  if(Array.isArray(calendar)) {
+    return calendar.some(r => !!r && r.date === day);
+  }
+  const last = spy && spy.dailyBar ? dayOf(spy.dailyBar.t) : '';
+  return last === '' ? null : last === day;
 }
 
 /**
- * @description Whether a weekday certainly had no session: closed, opening on a later day, and SPY last traded before it.
- * @param {Object} clock Alpaca's clock.
- * @param {Object} spy SPY's snapshot.
+ * @description Whether the market is closed until a later day: after the day's close (half days included), not before its
+ *   open.
+ * @param {Object|null} clock Alpaca's clock.
  * @param {string} day ET date.
- * @returns {boolean} whether it was a holiday
+ * @returns {boolean} whether it certainly is
  */
-function isHoliday(clock, spy, day) {
-  const dayOf = t => (Number.isNaN(Date.parse(t)) ? '' : etDate(new Date(t)));
-  const last = spy && spy.dailyBar ? dayOf(spy.dailyBar.t) : '';
-  return !!clock && clock.is_open === false && dayOf(clock.next_open) > day && last !== '' && last < day;
-}
+const isOver = (clock, day) => !!clock && clock.is_open === false && dayOf(clock.timestamp) === day
+  && dayOf(clock.next_open) > day;
+
+/**
+ * @description Whether a day's session took place and has ended, so its close can be recorded.
+ * @param {Object} market {calendar, spy, clock}.
+ * @param {string} day ET date.
+ * @returns {boolean} whether it certainly has
+ */
+const sessionEnded = (market, day) => isOver(market.clock, day) && hadSession(market, day) === true;
+
+/**
+ * @description Whether a day certainly has no session. Without the calendar the clock has to agree.
+ * @param {Object} market {calendar, spy, clock}.
+ * @param {string} day ET date.
+ * @returns {boolean} whether it is a holiday (or a weekend)
+ */
+const isHoliday = (market, day) => hadSession(market, day) === false
+  && (Array.isArray(market.calendar) || isOver(market.clock, day));
 
 /**
  * @description Stores today's close, atomically.

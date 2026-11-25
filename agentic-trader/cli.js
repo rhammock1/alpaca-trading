@@ -176,6 +176,7 @@ async function main(argv) {
       return;
     }
   }
+  let attempt = 1;
   if(flags.has('--scheduled')) {
     if(cmd !== 'review' && cmd !== 'report') {
       throw new Error('--scheduled is only for review and report');
@@ -194,10 +195,11 @@ async function main(argv) {
     // Marker before the run (and before any lock/trading module) so crashed attempts still count toward the cap.
     const {Journal: GateJournal} = require('./src/journal'); // eslint-disable-line global-require
     const marker = new GateJournal({cycleId: `cli-${cmd}-schedule`});
+    attempt = attempts + 1;
     if(cmd === 'review') {
-      marker.write('review_scheduled_attempt', {attempt: attempts + 1});
+      marker.write('review_scheduled_attempt', {attempt});
     } else {
-      marker.write('report_scheduled_attempt', {attempt: attempts + 1});
+      marker.write('report_scheduled_attempt', {attempt});
     }
   }
   const mods = trading();
@@ -253,7 +255,7 @@ async function main(argv) {
     });
     console.log(`\nSUMMARY ${JSON.stringify(summary)}`);
   } else if(cmd === 'report') {
-    const res = await runReport({notify: !flags.has('--no-notify'), scheduled: flags.has('--scheduled')});
+    const res = await runReport({notify: !flags.has('--no-notify'), scheduled: flags.has('--scheduled'), attempt});
     console.log(res.skipped ? `report skipped: ${res.skipped}` : res.md);
     console.log(`notify: ${JSON.stringify(res.notified)}`);
   } else if(cmd === 'check') {

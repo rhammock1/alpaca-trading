@@ -4,6 +4,7 @@
  * actually become orders.
  */
 const {maxPositionUsdFor} = require('./risk-gate');
+const {sellableToday} = require('./same-day');
 
 const SPLIT_RATIO = 0.6;
 const RATIONALE_MAX = 300;
@@ -110,6 +111,17 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
   const protecting = (plan.entries || []).filter(e => e.status === 'active' || e.status === 'filled');
 
   /**
+   * @description Shares of a position to plan a sell of: what is available, less what was bought today where that must stay
+   *   (it is sold the next day). With nothing older, all of it, for the gate to refuse and say so.
+   * @param {Object} pos Position.
+   * @returns {number} quantity
+   */
+  const sellable = (pos) => {
+    const older = limits.blockSameDaySells ? sellableToday(pos, snapshot) : null;
+    return older || num(pos.qty_available);
+  };
+
+  /**
    * @description Emits a sell intent for a symbol unless one is already open or produced.
    * @param {Object} entry Plan entry.
    * @param {string} kind Intent kind.
@@ -172,7 +184,7 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
     if(!pos) {
       return;
     }
-    const avail = num(pos.qty_available);
+    const avail = sellable(pos);
     const ref = refFor(e.symbol);
     if(ref === null) {
       return;
@@ -270,7 +282,7 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
       return;
     }
     // Targets are priced like stops (marketable sell limit) so a target exit fills instead of resting above the market.
-    sell(e, kind, num(pos.qty_available), ceilCents(ref * (1 - limits.maxLimitDeviationPct)));
+    sell(e, kind, sellable(pos), ceilCents(ref * (1 - limits.maxLimitDeviationPct)));
   };
 
   // Sells for the whole plan first (explicit exit/trim win over stop/target), then buys, so the result does not

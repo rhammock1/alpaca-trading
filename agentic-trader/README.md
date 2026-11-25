@@ -13,7 +13,7 @@ positions for days to weeks. Claude is called once a week, plus a few capped che
 |---|---|---|---|
 | `cli.js review` | Sunday 18:00-23:59 ET (launchd `StartInterval` 1800 with `--scheduled`; runs once, skipped if a plan was already saved today) | Yes (deep, `effort: high`) | Gathers data, asks Claude for a plan, validates it in code, saves `state/plan.json`. Places no orders. Writes `reports/review-<date>.md` and a 3-line phone summary. |
 | `cli.js monitor` | every 30 min (launchd `StartInterval` 1800); `--in-window` skips outside Mon-Fri 9:40-15:40 ET | Only on a trigger | Executes the plan in code through the gate and submits approved limit orders. May fire one capped check-in. |
-| `cli.js report` | Mon-Fri 16:20-23:59 ET (`StartInterval` 1800 with `--scheduled`; until today's sleeve close is on record, at most 4 attempts; nothing on a holiday) | No | `reports/<date>.md` plus a 3-line phone summary. |
+| `cli.js report` | Mon-Fri 16:20-23:59 ET (`StartInterval` 1800 with `--scheduled`; until today's sleeve close is on record, at most 4 attempts, the last alerts if there is still none; nothing on a day without a session in Alpaca's calendar) | No | `reports/<date>.md` plus a 3-line phone summary. |
 
 ```
 cli.js monitor
@@ -43,7 +43,7 @@ cli.js monitor
                         was not ordered yet,
  12. risk gate          evaluate() in src/risk-gate.js: pure function of (intents, snapshot, frozen limits)
  13. conflicts          before a sell, an open buy of it by either agent (its own too) is cancelled (if that can't be confirmed, the
-                        sell waits for the next run); a buy is skipped while the other agent sells the symbol
+                        sell waits for the next run; after 2 cancels since Alpaca refused its sell it goes out beside the buy); a buy is skipped while the other agent sells the symbol
  14. paper broker       submits only gate-approved objects (WeakSet token): limit / day / regular hours
  15. journal            logs/<ET-date>.jsonl
 ```
@@ -63,8 +63,10 @@ only, no same-day sells).
   Limits on the notional per order, minimum order size, total deployed capital, open positions, new buys per
   week, orders per day and intents per run all apply. A symbol sold at a loss is blocked from re-buying for
   `lossRebuyCooldownDays`.
-- **Sell**: only a symbol held long, at most `min(qty, qty_available)`, and not a symbol bought today (no day
-  trades). No eligibility or confidence check: a held position can always be exited.
+- **Sell**: only a symbol held long, at most `min(qty, qty_available)`. With `blockSameDaySells`, shares bought today stay:
+  at most that less the quantity bought today (from the fill ledger, exactly) may be sold, and the rest the next day; where
+  that quantity is unknown, nothing of the symbol. When an exit is due but all of it was bought today, the trader's own open
+  buy of the symbol is cancelled, so it doesn't keep buying at its stop. An own open sell blocks a second sell. No eligibility or confidence check: a held position can always be exited.
 
 ### What it rejects
 Shorting, options, crypto, margin, notional orders, market orders (Claude cannot set an order type; the broker

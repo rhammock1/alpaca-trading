@@ -13,8 +13,10 @@
  *          4 decimals) only when limits.allowFractional and the asset is fractionable; otherwise whole shares.
  *          Position size is scaled by confidence (maxPositionUsdFor).
  *   - SELL of shares already held long, up to min(qty, qty_available), at most 9 decimals (Alpaca's maximum, so a
- *          full exit leaves no dust). qty_available and the bought-today list must be known. No eligibility or
- *          confidence check: we must always be able to exit a position we hold.
+ *          full exit leaves no dust). qty_available and the bought-today list must be known. With blockSameDaySells,
+ *          shares bought today stay: at most qty_available less the quantity bought today (snapshot.boughtTodayQty, exact
+ *          units; unknown: none of a symbol bought today) may be sold (same-day.js). No eligibility or confidence check:
+ *          we must always be able to exit a position we hold.
  * Rejected: everything else (shorting, options, crypto, margin, notional orders, market orders, extended hours,
  *          unknown fields, malformed values...).
  *
@@ -42,6 +44,7 @@ const {SYMBOL_RE} = require('./limits');
 const {eligibilityReasons, hasAssetName} = require('./eligibility');
 const {openBuyNotionalOf} = require('./sleeve');
 const {getAgent, assertKnownAgent, assertAgentMode} = require('./agents');
+const {SAME_DAY_REASON, sellableToday} = require('./same-day');
 
 const approvedRegistry = new WeakSet();
 const cancelRegistry = new WeakSet();
@@ -565,10 +568,10 @@ function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state}) {
 
 /**
  * @description Sell-specific reasons (held, available qty, fractional rule, same-day sell).
- * @param {Object} ctx {symbol, qty, asset, limits, state}
+ * @param {Object} ctx {symbol, qty, asset, limits, state, snapshot}
  * @returns {string[]} reasons
  */
-function sellReasons({symbol, qty, asset, limits, state}) {
+function sellReasons({symbol, qty, asset, limits, state, snapshot}) {
   const reasons = [];
   const held = state.positions.get(symbol);
   if(held) {
@@ -597,7 +600,12 @@ function sellReasons({symbol, qty, asset, limits, state}) {
   if(state.boughtToday === null) {
     reasons.push('bought-today state unknown');
   } else if(limits.blockSameDaySells && state.boughtToday.has(symbol)) {
-    reasons.push('shares bought today cannot be sold today (day-trade / PDT avoidance)');
+    const allowed = held ? sellableToday(held, snapshot) : 0;
+    if(allowed === 0) {
+      reasons.push(SAME_DAY_REASON);
+    } else if(!(qty <= allowed)) {
+      reasons.push(`sell qty ${qty} exceeds the ${allowed} held since before today: ${SAME_DAY_REASON}`);
+    }
   }
   return reasons;
 }
@@ -710,7 +718,7 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
       const ctx = {p, asset: assetOrNull, ref, qty, notional, snapshot, limits, state};
       reasons.push(...buyReasons(ctx));
     } else {
-      const ctx = {symbol, qty, asset: assetOrNull, limits, state};
+      const ctx = {symbol, qty, asset: assetOrNull, limits, state, snapshot};
       reasons.push(...sellReasons(ctx));
     }
 
