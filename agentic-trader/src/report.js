@@ -486,21 +486,23 @@ function readJsonOrNull(file) {
 }
 
 /**
- * @description What the report needs of swing's side of the account. Under the account lock (waited for): attribution sync,
- *   ledger reconcile, then swing's positions and open orders. If another run still holds the lock, nothing is synced to
- *   disk or reconciled (journaled), and the report is rendered from a sync in memory. Throws when the sync fails (journaled and
- *   alerted once per ET day): a report without positions must never take the place of one that has them, which the migration
- *   may seed the sleeve's close from.
- * @param {Object} p {broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts, deadlines}.
- * @returns {Promise<{positions: Object[], openOrders: (Object[]|null), disputed: (Object|null), lagging: (string[]|null)}>}
- *   swing's side of the account
+ * @description What the report needs of an agent's side of the account. Under the account lock (waited for): attribution sync,
+ *   ledger reconcile, then the agent's positions and open orders. If another run still holds the lock, nothing is synced to
+ *   disk or reconciled (journaled), and the report is rendered from a sync in memory. Throws when the sync fails (code
+ *   SYNC_FAILED; journaled and alerted once per ET day): a report of swing's without positions must never take the place of one
+ *   that has them, which the migration may seed the sleeve's close from.
+ * @param {Object} p {broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts, deadlines, agent (default
+ *   swing), alerts (alert queue; default: one around alertCtx.notify) and notify (default: the queue's)}.
+ * @returns {Promise<{session: Object, positions: Object[], openOrders: (Object[]|null), disputed: (Object|null),
+ *   lagging: (string[]|null)}>} the agent's side of the account
  */
-async function readAccount({broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts, deadlines}) {
+async function readAccount({agent = getAgent('swing'), ...o}) {
+  const {broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts, deadlines} = o;
   const {isDry} = alertCtx;
   // --no-notify (isDry): durable alerts are stored for a later run.
-  const alerts = createAlertQueue(isDry ? () => NO_NOTIFY : alertCtx.notify, journal, {stateDir});
-  const {notify} = alerts;
-  const where = {broker, agent: getAgent('swing'), stateDir, otherStateDir, logDir, journal};
+  const {alerts = createAlertQueue(isDry ? () => NO_NOTIFY : alertCtx.notify, journal, {stateDir})} = o;
+  const {notify = alerts.notify} = o;
+  const where = {broker, agent, stateDir, otherStateDir, logDir, journal};
 
   /**
    * @description Opens a session and reads through it.
@@ -510,7 +512,7 @@ async function readAccount({broker, journal, stateDir, logDir, otherStateDir, li
   const read = async (isLocked) => {
     const session = await openAccountSession({...where, alertCtx: {...alertCtx, notify}, persist: isLocked, deadlines});
     if(session.failed) {
-      throw new Error(`fills could not be attributed (${session.syncError.message})`);
+      throw Object.assign(new Error(`fills could not be attributed (${session.syncError.message})`), {code: 'SYNC_FAILED'});
     }
     if(isLocked && session.saved) {
       try {
@@ -530,11 +532,13 @@ async function readAccount({broker, journal, stateDir, logDir, otherStateDir, li
       // the sleeve says so
     }
     const {disputed, lagging} = session.status();
-    return {positions, openOrders, disputed, lagging};
+    return {session, positions, openOrders, disputed, lagging};
   };
-  alerts.drain();
+  if(!o.alerts) {
+    alerts.drain(); // a queue that was given has been
+  }
   try {
-    return await accountPhase({label: 'swing report', stateDir, journal, alerts, isDry, opts: lockOpts}, () => read(true));
+    return await accountPhase({label: `${agent.id} report`, stateDir, journal, alerts, isDry, opts: lockOpts}, () => read(true));
   } catch(err) {
     if(err.code !== 'LOCK_TIMEOUT') {
       throw err;
@@ -893,4 +897,23 @@ async function runReport({notify = true, scheduled = false, attempt = 1, dirs = 
   }
 }
 
-module.exports = {runReport, buildDailyReport, computePerformance, summariseJournal, lockStatus, lockReport};
+module.exports = {
+  runReport,
+  buildDailyReport,
+  computePerformance,
+  summariseJournal,
+  lockStatus,
+  lockReport,
+  // Shared with the day agent's report (day-report.js).
+  HALT_EVENTS,
+  alertNoClose,
+  clip,
+  isPhoneDue,
+  readAccount,
+  readMarket,
+  recordClose,
+  sleeveFigures,
+  topReasons,
+  uniq,
+  usd,
+};

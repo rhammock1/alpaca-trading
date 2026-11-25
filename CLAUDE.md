@@ -4,13 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Development Commands
 
-The active program is the swing trader in `agentic-trader/` (paper only). See `agentic-trader/README.md`.
+The active program is `agentic-trader/` (paper only): the swing trader and the day trader, a sandbox. See `agentic-trader/README.md`.
 
 - **Tests**: `npm run agent:test` (also what `npm test` runs)
 - **Health check**: `npm run agent:check`
 - **Weekly review**: `npm run agent:review` (dry run: `npm run agent:review:dry`)
 - **Monitor**: `npm run agent:monitor` (dry run: `npm run agent:monitor:dry`)
-- **Daily report**: `npm run agent:report`
+- **Daily report**: `npm run agent:report` (the day agent's: `npm run agent:report -- --agent day`)
+- **Day trader**: `npm run agent:day` (dry run, which writes and sends nothing: `npm run agent:day:dry`)
 - **Limits / resume**: `npm run agent:limits -- <conservative|standard|aggressive>` (TTY only), `npm run agent:resume`
 - **Ledger**: `node agentic-trader/cli.js ledger check` (read-only); `adjust`, `drop-held-back`, `release-order`, `settle-double` and
   `migrate --apply` are the owner's, at a terminal
@@ -87,3 +88,25 @@ See `agentic-trader/README.md`. Invariants to preserve when editing:
 - Never auto-load the launchd jobs. `agentic-trader/launchd/*.plist` are templates the owner copies and loads by hand; no script, hook or agent runs `launchctl` or copies them into `~/Library/LaunchAgents`.
 - The Anthropic key is read from the macOS Keychain (`anthropic-api-key`). Never export `ANTHROPIC_API_KEY` or edit shell rc files.
 - Live trading is intentionally unimplemented. Run `npm run agent:test` after any change to the gate, limits, broker or account guard.
+- How old prices are and how long there is to the close go by Alpaca's clock (`src/alpaca-clock.js`), for both agents; how long a run
+  may go on by the Mac's. Never loosen the age limits to work around a clock.
+
+### The day agent (`agentic-trader/agents/day/`, paper sandbox)
+
+See the README's "The day trader". What holds for swing above holds for it, and:
+- It is `sandboxOnly` and never runs live. Its profile in `src/agents.js` is the only place that says so; nothing else may lift a rule
+  for it. Its limits file stays chmod 444 and has swing's denylists.
+- Everything of its own is under `agents/day/` (by its profile). It writes nothing of swing's but the shared account lock, and of
+  swing's files reads only the books for the account check and, in its report, the last close (`day-isolation.test.js`).
+- Exits come first and are code's: a holding's horizon, stop and target are recorded at the buy (`order-plan.json`) and only ever
+  tightened; Claude can shorten a horizon, never extend it. A missing record means same day with a stop 5% under cost. The pending
+  exits are in `day-run.json` before any exit is cancelled, and no exit is cancelled whose successor is not sure to be taken.
+- The runner never waits for Claude: a planning session is a detached process of its own, its call is made without the account lock,
+  at most 5 a day, at most $30 a month, paced over the month. Skips that last mark their session; the rest may be tried again.
+- A pass must end before the watchdog (180 s): keep the time limits in `day-pass.js` and `day-cancels.js`, and the request budget (both
+  agents share 200 requests a minute).
+- Unknown state stops buys, not sells. A run that cannot trade while something is due must say so (`day-failures.js`). Alerts are
+  durable, start with "Day trader", and may never hold up exits; losses are grouped (`loss-alerts.js`).
+- The report (`day-report.js`) places and cancels nothing, records the sleeve's close by swing's rules and only after the session, and
+  says "unknown" rather than a number it cannot prove. Trades and P&L there are FIFO lots; adjustments are in no figure.
+- A dry run writes, sends, cancels and orders nothing, and takes no lock.

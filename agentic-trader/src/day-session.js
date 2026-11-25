@@ -151,6 +151,13 @@ function sessionsFor(calendarRow) {
 }
 
 /**
+ * @description How many Claude calls a day's sessions were. One without an outcome counts: it may have been one.
+ * @param {Object} sessions Marks: {[id]: {startedAt, outcome}}.
+ * @returns {number} calls
+ */
+const callsOf = sessions => Object.values(sessions).filter(m => !NO_CALL_OUTCOMES.has(m.outcome)).length;
+
+/**
  * @description The session that is due now.
  * @param {Object} o
  * @param {Date} o.now Clock reading.
@@ -183,8 +190,7 @@ function dueSession({now, calendar, marks, maxCalls = MAX_CALLS_PER_DAY}) {
   if(isLate(last)) {
     return none('missed');
   }
-  const calls = Object.values(ran).filter(m => !NO_CALL_OUTCOMES.has(m.outcome)).length;
-  return calls < Math.min(maxCalls, MAX_CALLS_PER_DAY) ? {session: last, reason: 'due', missed} : none('call_limit');
+  return callsOf(ran) < Math.min(maxCalls, MAX_CALLS_PER_DAY) ? {session: last, reason: 'due', missed} : none('call_limit');
 }
 
 /**
@@ -1043,4 +1049,14 @@ async function runDaySession(args) {
   }
 }
 
-module.exports = {contextFor, dayConfig, dueSession, pacedUsd, readMarks, runDaySession, sellByOf, sessionsFor};
+module.exports = {
+  callsOf,
+  contextFor,
+  dayConfig,
+  dueSession,
+  pacedUsd,
+  readMarks,
+  runDaySession,
+  sellByOf,
+  sessionsFor,
+};

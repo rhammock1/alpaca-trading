@@ -20,6 +20,7 @@ const {Journal, redact, redactClip} = require('./journal');
 const {createLossAlerts} = require('./loss-alerts');
 const {alertDaily, sendNotification, titleFor, NO_NOTIFY} = require('./notify');
 const {createAssets} = require('./day-state');
+const {ensureDirs} = require('./day-dirs');
 const {tellAtRisk} = require('./day-failures');
 const {abortRun, haltIfKilled} = require('./run-account');
 
@@ -235,12 +236,16 @@ const freshPass = () => {
  * @param {boolean} p.offline Fixture broker (dry runs).
  * @param {Object} p.dirs {stateDir, logDir}; default: the day agent's.
  * @param {boolean} [p.isQuiet] Do not print the journal.
+ * @param {boolean} [p.evenIfKilled] A kill switch does not end it (the report's).
  * @param {Object} p.deps See day-runner.js runDay.
  * @returns {{run: Object, ended: (Object|null)}} ended: the summary of a run that ends before it begins (kill switch, no keys)
  */
-function createDayRun({job, idPrefix, dryRun, offline, dirs, deps, isQuiet = false}) {
+function createDayRun({job, idPrefix, dryRun, offline, dirs, deps, isQuiet = false, evenIfKilled = false}) {
   const agent = getAgent('day');
   const {stateDir = agent.stateDir, logDir = agent.logDir} = dirs;
+  if(!dryRun) {
+    ensureDirs({stateDir, logDir, reportDir: dirs.stateDir ? dirs.reportDir : agent.reportDir});
+  }
   const runId = newId(idPrefix, new Date());
   const {echo = !isQuiet} = deps;
   const journal = dryRun ? dryJournal(runId, echo) : new Journal({cycleId: runId, dir: logDir, echo});
@@ -277,6 +282,7 @@ function createDayRun({job, idPrefix, dryRun, offline, dirs, deps, isQuiet = fal
   const send = dryRun ? () => ({sent: false, reason: 'dry run'}) : sender(deps, config, run.budget);
   run.config = config;
   run.configError = error;
+  run.send = send;
   run.alerts = createAlertQueue(send, journal, {stateDir, isDry: dryRun});
   run.losses = createLossAlerts({stateDir, journal, send});
   run.notify = notifier(run);
@@ -285,7 +291,7 @@ function createDayRun({job, idPrefix, dryRun, offline, dirs, deps, isQuiet = fal
     journal.write('day_config_unreadable', {error});
     alertDaily(run, 'day_config_unreadable', `Trader: config.json cannot be used (${error}): no planning sessions. Exits go on.`);
   }
-  const killed = haltIfKilled(run, 'kill switch file present');
+  const killed = evenIfKilled ? null : haltIfKilled(run, 'kill switch file present');
   if(killed) {
     return {run, ended: killed};
   }

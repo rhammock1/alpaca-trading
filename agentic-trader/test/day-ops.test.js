@@ -280,6 +280,25 @@ test('N-3: one that failed, or whose time was not cut short, is an attempt', asy
   }
 });
 
+test('N-3: a loss alert that ran out of time keeps its distance, as it may have arrived', async (t) => {
+  const tried = [];
+  const notify = (message, opts) => {
+    tried.push(message);
+    t.mock.timers.setTime(Date.now() + opts.timeoutMs);
+    return {sent: false, timedOut: true, reason: 'ETIMEDOUT'};
+  };
+  const d = await holding(t, ['NVDA'], {notify});
+  d.ex.state.prices.NVDA = 170;
+  for(const time of ['10:05', '10:10', '10:15', '10:20']) {
+    // eslint-disable-next-line no-await-in-loop
+    await d.runAt(MON, time);
+  }
+  assert.equal(tried.filter(m => /Loss/.test(m)).length, 1);
+  await d.runAt(MON, '10:45');
+  assert.equal(tried.filter(m => /Loss/.test(m)).length, 2);
+  assert.equal(readLosses(d.dirs.stateDir).pending.length, 1);
+});
+
 test('N-3: a hung probe under a short budget keeps the priority and the thread', () => {
   const dir = tmp();
   const bin = path.join(dir, 'notify');

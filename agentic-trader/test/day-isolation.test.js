@@ -54,6 +54,7 @@ agents.getAgent = (id) => {
 
 const {runDay} = require('../src/day-runner');
 const {runDayPlanning} = require('../src/day-planning');
+const {runDayReport} = require('../src/day-report');
 const {readJournal} = require('../src/journal');
 const {migratedState} = require('./exchange');
 const {DayMarket, buyOf, et} = require('./day-market');
@@ -172,6 +173,16 @@ test('a whole day, and a dry run, by the profile alone: nothing of swing\'s is w
   const without = await go('12:20', runDay);
   assert.deepEqual([without.halted, without.planning], [undefined, null]);
   fs.writeFileSync(at('agents', 'day', 'config.json'), JSON.stringify({...example, notify: {paths: []}}));
+  // The report reads one file of swing's more, and that only the report.
+  const closeOfSwing = path.join('state', 'sleeve-close.json');
+  assert.equal(seen.reads.has(closeOfSwing), false);
+  const {md} = await go('16:30', runDayReport, {scheduled: true});
+  assert.equal(seen.reads.delete(closeOfSwing), true);
+  assert.match(md, /Swing: \$\d/);
+  for(const name of [`${MON}.md`, `${MON}.json`]) {
+    assert.ok(fs.existsSync(at('agents', 'day', 'reports', name)), name);
+  }
+  assert.equal(JSON.parse(fs.readFileSync(at('agents', 'day', 'state', 'sleeve-close.json'), 'utf8')).date, MON);
   // The shared kill switch stops it, swing's own does not.
   fs.writeFileSync(at('KILL_SWITCH_swing'), '');
   assert.equal((await go('15:40', runDay)).halted, undefined);

@@ -431,12 +431,12 @@ test('cli: a bad --agent throws before anything runs', async () => {
   await assert.rejects(main(['--agent', 'day', 'monitor']), /unexpected argument/);
 });
 
-test('cli: monitor, review and report never run for day, and write nothing', () => {
+test('cli: monitor and review never run for day, and write nothing', () => {
   const {dir, cli} = sandbox();
   const before = fs.readdirSync(dir).sort();
   const tries = [
     ['monitor'], ['monitor', '--dry-run'], ['monitor', '--in-window'], ['monitor', '--dry-run', '--offline'],
-    ['review'], ['review', '--scheduled'], ['review', '--dry-run'], ['report'], ['report', '--scheduled', '--no-notify'],
+    ['review'], ['review', '--scheduled'], ['review', '--dry-run'],
   ];
   for(const args of tries) {
     const r = cli(...args, '--agent', 'day');

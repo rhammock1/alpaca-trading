@@ -4,7 +4,7 @@
  *
  *   node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify]
- *   node agentic-trader/cli.js report [--scheduled] [--no-notify]
+ *   node agentic-trader/cli.js report [--agent swing|day] [--scheduled] [--no-notify]
  *   node agentic-trader/cli.js day-run [--in-window] [--dry-run [--offline]] [--no-notify]
  *   node agentic-trader/cli.js day-session [--dry-run [--offline]] [--no-notify]
  *   node agentic-trader/cli.js check [--agent swing|day]
@@ -15,7 +15,7 @@
  *   node agentic-trader/cli.js serve [--allow-loopback-for-test]
  *
  * --agent          which agent (default swing); for monitor, review, report, check, limits, resume and ledger. The day agent
- *                  has no monitor, review or report yet, so those refuse it
+ *                  has no monitor and no review (day-run and day-session are its own), so those refuse it
  * monitor          one monitor pass: executes state/plan.json through the risk gate and submits gate-approved
  *                  limit orders to Alpaca PAPER; a trigger may fire one capped Claude check-in
  *   --in-window    scheduled runs: do nothing (journal monitor_skipped_outside_window, exit 0) unless Mon-Fri 09:40-15:40 ET
@@ -25,11 +25,12 @@
  * cycle            retired: prints "cycle was replaced by monitor" and exits 2
  * --scheduled     (review, report) launchd runs: do nothing (journal review_/report_skipped_schedule, exit 0) unless in the
  *                  window (review Sun 18:00-23:59 ET and no plan saved today; report Mon-Fri 16:20-23:59 ET and today's sleeve
- *                  close not on record yet, at most 4 times)
+ *                  close not on record yet, at most 4 times). Each agent's report has its own attempts, close and journal
  * review           weekly review: gathers data, asks Claude for a plan, validates and saves state/plan.json.
  *                  Places NO orders. --dry-run validates but does not save (stub engine unless --llm);
  *                  --offline (dry-run only) uses fixture data and skips EDGAR/FRED
- * report           end-of-day report + phone summary
+ * report           end-of-day report + phone summary; after the session it records the sleeve's close. --agent day: the day
+ *                  agent's, in agents/day/reports (src/day-report.js)
  * day-run          one trading pass of the day agent (sandbox only): its exits and entries, through the risk gate, to Alpaca
  *                  PAPER; then starts the planning session that is due, if one is, as a process of its own (day-session)
  *   --in-window    scheduled runs: do nothing at all (exit 0) unless Mon-Fri 09:28-16:02 ET, on a day with a session, and not
@@ -59,7 +60,7 @@ const {getAgent} = require('./src/agents');
 
 const AGENT_COMMANDS = new Set(['monitor', 'review', 'report', 'check', 'limits', 'resume', 'ledger']);
 // Commands that only the swing agent has. They run swing's code on swing's paths, so any other agent is refused.
-const SWING_ONLY_COMMANDS = new Set(['monitor', 'review', 'report']);
+const SWING_ONLY_COMMANDS = new Set(['monitor', 'review']);
 // The day agent's own commands. They end their process: the next scheduled run must not wait for what a read left behind.
 const DAY_COMMANDS = new Set(['day-run', 'day-session']);
 
@@ -111,6 +112,16 @@ function takeAgent(cmd, args) {
     throw new Error(`the ${agent.id} agent has no ${cmd} yet`);
   }
   return {agent, rest: [...args.slice(0, at), ...args.slice(at + 2)]};
+}
+
+/**
+ * @description Makes the day agent's directories. Swing's are made by whatever writes in them.
+ * @param {Object} agent Profile from getAgent.
+ */
+function makeDirs(agent) {
+  if(agent === getAgent('day')) {
+    require('./src/day-dirs').ensureDirs(agent); // eslint-disable-line global-require
+  }
 }
 
 /**
@@ -240,18 +251,20 @@ async function main(argv) {
     }
     // Gate first: nothing else (trading modules, lock, network) is touched unless the job is due.
     const now = new Date();
-    const attempts = cmd === 'report' ? scheduledReportAttempts(now) : scheduledReviewAttempts(now);
-    const verdict = cmd === 'report' ? reportDue(now, closeRecordedToday(now), attempts)
+    const {stateDir, logDir: dir} = agent;
+    const attempts = cmd === 'report' ? scheduledReportAttempts(now, dir) : scheduledReviewAttempts(now);
+    const verdict = cmd === 'report' ? reportDue(now, closeRecordedToday(now, stateDir), attempts)
       : reviewDue(now, reviewedToday(now), attempts);
+    makeDirs(agent);
     if(!verdict.due) {
       const {weekday, time} = etClock(now);
       const {Journal: GateJournal} = require('./src/journal'); // eslint-disable-line global-require
-      new GateJournal({cycleId: `cli-${cmd}-schedule`}).write(`${cmd}_skipped_schedule`, {reason: verdict.reason, etWeekday: weekday, etTime: time});
+      new GateJournal({cycleId: `cli-${cmd}-schedule`, dir}).write(`${cmd}_skipped_schedule`, {reason: verdict.reason, etWeekday: weekday, etTime: time});
       return;
     }
     // Marker before the run (and before any lock/trading module) so crashed attempts still count toward the cap.
     const {Journal: GateJournal} = require('./src/journal'); // eslint-disable-line global-require
-    const marker = new GateJournal({cycleId: `cli-${cmd}-schedule`});
+    const marker = new GateJournal({cycleId: `cli-${cmd}-schedule`, dir});
     attempt = attempts + 1;
     if(cmd === 'review') {
       marker.write('review_scheduled_attempt', {attempt});
@@ -280,6 +293,7 @@ async function main(argv) {
     if(agent !== getAgent('swing')) {
       // Not set up (or not safely) yet: fail here rather than create state for it.
       loadLimits({agent});
+      makeDirs(agent);
     }
     const res = resumeBuying({stateDir: agent.stateDir});
     new Journal({cycleId: 'cli-resume', dir: agent.logDir}).write('buying_resumed', {haltCleared: res.cleared});
@@ -317,7 +331,9 @@ async function main(argv) {
     });
     console.log(`\nSUMMARY ${JSON.stringify(summary)}`);
   } else if(cmd === 'report') {
-    const res = await runReport({notify: !flags.has('--no-notify'), scheduled: flags.has('--scheduled'), attempt});
+    // eslint-disable-next-line global-require
+    const run = agent === getAgent('day') ? require('./src/day-report').runDayReport : runReport;
+    const res = await run({notify: !flags.has('--no-notify'), scheduled: flags.has('--scheduled'), attempt});
     console.log(res.skipped ? `report skipped: ${res.skipped}` : res.md);
     console.log(`notify: ${JSON.stringify(res.notified)}`);
   } else if(cmd === 'check') {
@@ -333,7 +349,7 @@ async function main(argv) {
   } else {
     console.log('usage: node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify] '
       + '| day-run [--in-window] [--dry-run [--offline]] [--no-notify] | day-session [--dry-run [--offline]] [--no-notify] '
-      + '| review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify] | report [--scheduled] [--no-notify] | check [--agent swing|day] '
+      + '| review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify] | report [--agent swing|day] [--scheduled] [--no-notify] | check [--agent swing|day] '
       + '| limits use <preset> | limits show [--agent swing|day] | resume [--agent swing|day] '
       + '| ledger check|adjust|drop-held-back|release-order|settle-double|migrate | enforce-account | serve [--allow-loopback-for-test]');
     process.exitCode = 2;

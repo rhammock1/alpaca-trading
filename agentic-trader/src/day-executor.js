@@ -715,4 +715,4 @@ function dayIntents(args) {
   };
 }
 
-module.exports = {DUST, dayIntents, exitFactsOf, exitLimit, isTooSmall, minutesToClose};
+module.exports = {DUST, dayIntents, defaultFacts, exitFactsOf, exitLimit, isTooSmall, minutesToClose};

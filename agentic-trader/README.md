@@ -1,13 +1,15 @@
-# Agentic swing trader (PAPER ONLY)
+# Agentic traders (PAPER ONLY): swing and day
 
 Claude writes a weekly plan. Plain code executes it. A deterministic risk gate decides every order. Only
 gate-approved limit orders reach Alpaca's **paper** API. Live trading is not implemented (see
 [Path to live](#path-to-live)).
 
-The account is shared with a second agent, `day`, a paper sandbox that is still being built (see
-[Two agents, one account](#two-agents-one-account)). Unless it says otherwise, this file is about the swing trader.
+Two agents share the account: **swing** (a weekly plan, days to weeks) and **day** (a paper sandbox that never goes live: several
+plans a day, everything sold the same day or within two trading days). What they share is in
+[Two agents, one account](#two-agents-one-account); the day agent has [its own chapter](#the-day-trader). Unless it says
+otherwise, this file is about the swing trader.
 
-The trader acts on a **$1,000 sleeve** of the paper account (see [The sleeve](#the-sleeve)), holding a handful of
+Swing acts on a **$1,000 sleeve** of the paper account (see [The sleeve](#the-sleeve)), holding a handful of
 positions for days to weeks. Claude is called once a week, plus a few capped check-ins when a trigger fires.
 
 ## Architecture
@@ -122,9 +124,11 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 
 | Path | Purpose |
 |---|---|
-| `cli.js` | `monitor`, `review`, `report`, `check`, `limits use`, `limits show`, `resume`, `ledger`, `enforce-account`, `serve` (`cycle` is retired and exits 2) |
+| `cli.js` | `monitor`, `review`, `report`, `day-run`, `day-session`, `check`, `limits use`, `limits show`, `resume`, `ledger`, `enforce-account`, `serve` (`cycle` is retired and exits 2) |
 | `risk-limits.json` | all risk limits (chmod 444) |
 | `agents/day/risk-limits.json` | the day agent's risk limits (chmod 444) |
+| `agents/day/config.json` | its non-safety settings (gitignored; copy `config.example.json`) |
+| `agents/day/state`, `logs`, `reports` | its runtime output (gitignored) |
 | `limit-presets/` | swing's `conservative`, `standard`, `aggressive`; applied with `limits use` |
 | `sources.json` | approved domains Claude may cite and search (chmod 444) |
 | `config.json` | non-safety settings: model, effort, token limits, spend cap, check-in caps, trigger thresholds, universe size, notify paths |
@@ -146,8 +150,14 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/spend.js` | Anthropic usage to USD (tokens and web-search fees), monthly cap |
 | `src/report.js`, `src/notify.js` | daily report and phone summary |
 | `src/journal.js` | JSONL journal with secret redaction |
+| `src/alpaca-clock.js` | Alpaca's time for both agents, whatever the Mac's clock says |
+| `src/day-runner.js`, `src/day-pass.js`, `src/day-run.js`, `src/day-cancels.js`, `src/run-account.js`, `src/run-orders.js`, `src/run-lock.js` | the day runner: one trading pass; its set-up, its cancels; what it shares with the monitor |
+| `src/day-planning.js`, `src/day-session.js`, `src/intraday.js` | the day agent's planning sessions: their own process, the call, the indicators |
+| `src/day-executor.js`, `src/holdings.js`, `src/market-calendar.js` | its plan and holdings to intents; exits and deadlines; trading days and closes |
+| `src/day-state.js`, `src/day-dirs.js`, `src/day-events.js`, `src/day-failures.js`, `src/loss-alerts.js` | what it keeps between runs, its directories, its alerts |
+| `src/day-report.js`, `src/day-report-text.js`, `src/day-trades.js` | its daily report; the trades in its ledger |
 | `server/` | read-only app server (swing's figures only, `swing-state.js`) for the Swing Trader iPhone app (`cli.js serve`); contract in `server/API.md` |
-| `launchd/*.plist` | `review`, `monitor` and `report` schedules, and the `app-server` job (never auto-loaded) |
+| `launchd/*.plist` | `review`, `monitor` and `report` schedules, the `app-server` job, and the day agent's `runner` and `report` (never auto-loaded) |
 | `legacy-original/` | pre-change copies of every existing file this work rewrote or edited |
 | `test/` | `npm run agent:test` |
 | `logs/`, `state/`, `reports/` | runtime output (gitignored) |
@@ -217,7 +227,7 @@ and SPY's price then, for the benchmark).
     - `npm run agent:report -- --no-notify`
 11. Scheduling, only once the dry runs look right. The plists are not loaded for you:
     ```sh
-    cp agentic-trader/launchd/*.plist ~/Library/LaunchAgents/
+    cp agentic-trader/launchd/com.alpaca-trading.agentic-trader.*.plist ~/Library/LaunchAgents/
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.review.plist
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.monitor.plist
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.report.plist
@@ -392,8 +402,8 @@ of a day without a session is passed over for the one before it, up to 5 days ba
   Remove the file to resume. Open orders are left alone; cancel them in the Alpaca dashboard if needed.
   (The other agent may still cancel a stopped agent's open buy that is in the way of its own sell: that only reduces risk.)
   `KILL_SWITCH` stops both agents; `KILL_SWITCH_swing` and `KILL_SWITCH_day` each stop one.
-- **Agents**: `check`, `limits`, `resume` and `ledger` take `--agent swing|day` (default swing). The day agent
-  (`agents/day/`, a paper sandbox) has no monitor, review or report yet.
+- **Agents**: `report`, `check`, `limits`, `resume` and `ledger` take `--agent swing|day` (default swing). The day agent has no
+  monitor and no review: `day-run` and `day-session` are its own (see [The day trader](#the-day-trader)).
 - **Changing limits**: `npm run agent:limits -- <conservative|standard|aggressive>` (same as
   `node agentic-trader/cli.js limits use <preset>`). It works only at an interactive terminal, asks you to type
   the preset name, and replaces `risk-limits.json` with the preset (chmod 444). The change is journaled.
@@ -473,6 +483,152 @@ of a day without a session is passed over for the one before it, up to 5 days ba
   flags are account-wide. In paper mode they only warn (`account_guard_warning`, once a day); same-day selling is
   governed by each agent's `blockSameDaySells`. In any other mode the guard refuses on an explicit flag, and when
   the field is absent it proceeds only if `blockSameDaySells` is true.
+
+## The day trader
+
+A paper sandbox (`sandboxOnly` in `src/agents.js`: limits with live trading in them are refused everywhere). It has its own
+$1,000 sleeve, limits, config, plan, spend, halts and reports in `agents/day/`, and its orders are tagged `day-`. It never
+touches swing's files, except that it shares `state/cycle.lock` and reads swing's ledger for the account check (and its last
+close, for the report). Neither agent's failure stops the other from selling.
+
+| Job | When (ET, days with a session) | Claude? | What it does |
+|---|---|---|---|
+| `day-run` (runner) | every 5 minutes, 9:28-16:02 (launchd `StartInterval` 300 with `--in-window`; on a half day until 2 minutes after the close) | No | One pass under the account lock: exits that are due, entries of the plan, through the gate. Then it starts the planning session that is due, as a process of its own. |
+| `day-session` (planning) | 9:45, 11:00, 12:15, 13:30, 14:45; on a half day as long before its close, none before 9:45. One missed by more than 20 minutes is skipped | Yes, one call | Candidates, news and filings, one call of at most 4 minutes without the account lock, the answer validated in code, `plan.json` saved, then one trading pass. The runner starts it; you need not. |
+| `report --agent day` | Mon-Fri 16:20-23:59 (`StartInterval` 1800 with `--scheduled`), like swing's and independent of it: own attempts (4), own close, own journal | No | `agents/day/reports/<date>.md` and `.json`, the sleeve's close, pending alerts and losses, one line to the phone. |
+
+**Exits are code's, not Claude's.** A holding's horizon, stop and target are recorded when it is bought and only ever tightened:
+`same_day` is sold from 30 minutes before the close, `two_day` from 30 minutes before the close of the second trading day after
+the purchase; a stop, a target or Claude's exit sells earlier. A sell goes 1% under the last price (2% in the last 10 minutes);
+one that does not fill is cancelled and priced again by the next run, only when its successor is sure to be taken. Entries end
+when the next session begins, after 90 minutes at most. Nothing held is added to; a symbol sold at a loss waits 30 minutes.
+
+### Setting it up (owner)
+
+1. Config: `cp agentic-trader/agents/day/config.example.json agentic-trader/agents/day/config.json`, and set `notify.paths` to the
+   real `notify` CLI. Without a file the defaults hold and alerts use the default paths; with one that cannot be read there are
+   no planning sessions (exits go on).
+2. Limits: `chmod 444 agentic-trader/agents/day/risk-limits.json` (a checkout leaves it writable, and then nothing runs, exits
+   included). Look at them with `node agentic-trader/cli.js limits show --agent day`.
+3. Directories: `mkdir -p agentic-trader/agents/day/state agentic-trader/agents/day/logs agentic-trader/agents/day/reports`
+   **before** loading the schedules: launchd does not create the directory of its log files. (A day command that writes makes
+   those that are missing, mode 755.)
+4. Keys are shared: Alpaca's paper keys in `.env`, Anthropic's in the Keychain, `sources.json`. `npm run agent:check -- --agent day`.
+5. The schedules, only after the [supervised start](#supervised-start):
+   ```sh
+   cp agentic-trader/launchd/com.alpaca-trading.day-trader.*.plist ~/Library/LaunchAgents/
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.day-trader.runner.plist
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.day-trader.report.plist
+   ```
+   To stop them: `launchctl bootout gui/$(id -u)/com.alpaca-trading.day-trader.runner` (and `.report`). Load both or neither: without
+   the report there is no close, and from the second day on every buy halts. A plist in `~/Library/LaunchAgents` is loaded at
+   the next login, so remove the file, too, to keep a job off. Only the owner runs `launchctl`.
+
+The sleeve starts with the first non-dry `day-run`, `day-session` or `report --agent day`.
+
+### Commands
+
+| Command | What it does |
+|---|---|
+| `node agentic-trader/cli.js day-run [--dry-run [--offline]] [--no-notify]` (`npm run agent:day`, `agent:day:dry`) | One trading pass. `--dry-run` reads the account and prints the intents, cancels and orders it would make: no lock, nothing written, sent, cancelled or ordered. |
+| `... day-run --in-window` | What launchd runs: nothing outside the schedule. |
+| `... day-session [--dry-run [--offline]] [--no-notify]` | The planning session that is due, if one is. `--dry-run` asks the stub engine and saves nothing. |
+| `... report --agent day [--scheduled] [--no-notify]` | The report. By hand at any time; the close is recorded only once the session has ended, and only once a day. |
+| `... check --agent day`, `limits show --agent day` | Read-only. (`limits use --agent day` is refused: there are no presets. Edit the file.) |
+| `... resume --agent day` | Ends its drawdown halt and restarts its high-water mark. |
+| `... ledger check --agent day`, and the owner's `ledger` commands with `--agent day` | Its books, see [Ledger repair](#ledger-repair). |
+
+### The report
+
+Positions (losers first, when bought, horizon, when it must be sold from, stop, target), the day's trades, win rate, average hold,
+best and worst, P&L by exit reason, the planning sessions, Claude's cost against the P&L (day and month), the account check, both
+sleeves (swing's from its files, at its last close), halts, alerts, orders. Trades and P&L are the **first-in-first-out lots of the
+ledger**, so they differ per sale from the average-cost P&L of the loss alerts; the total is the same once everything is sold.
+A trade is one holding, from its first share to its last; the win rate counts what was sold out that day, "Realized" what was sold
+that day. Adjustments of the books are in no figure and are listed apart. What cannot be read (ledger, exit records, spend, marks,
+swing's files) is said to be unknown and the rest is reported; only Alpaca out of reach fails the report, and it is tried again.
+
+### What it costs
+
+`llm.monthlySpendCapUsd` in its config, at most **$30 a month** whatever the config says, tracked apart from swing's $50 in
+`agents/day/state/anthropic-usage-<YYYY-MM>.json`. Every call's worst case is charged before it is sent and settled after it; a process that dies
+leaves it charged. At most 5 calls a day, failed ones included, `effort: medium`, at most 2 web searches. **Pacing**: month-to-date
+may not exceed the share of the month's trading days that have come, so a session is skipped (`pacing`, journaled, no alert) rather than
+the cap being spent in the first weeks. Expect $0.20-0.30 a call, $20-29 a month. A session with nothing to decide makes no call. A session
+skipped for a reason that lasts (no key, pacing, cap, nothing to decide, no time, stub) is not tried again; one skipped for halted buys, a
+kill switch or an unsafe account is, for 20 minutes.
+
+### What its alerts mean
+
+All start with "Day trader" and survive a crash until they are sent (`agents/day/state/pending-alerts.jsonl`); a send that ran out of
+the little time a run has for alerts counts as no attempt, so it may reach you twice.
+
+| Alert | Meaning, and what to do |
+|---|---|
+| `Loss: ...` / `Losses: ...` | Realized losses, at most one message in 30 minutes; the report sends what is left. Nothing to do. |
+| `exits failing: ...`, `exits still failing, 15 minutes before the close` | Sells that Alpaca refused, or that could not be sent or replaced, with the reason. The next run (5 minutes) tries again. If it is still there after the close, the holding is sold at the next open. A dispute or a halted stock needs you. |
+| `no exits could be sent for ...` | A whole run could not trade (lock, snapshot, sync, configuration, limits, keys) while something was due. At most every 30 minutes. Look at the reason; `ledger check` and `check --agent day` help. |
+| `past the deadline, being sold now` | A holding outlived its deadline (the Mac slept, a halt). Nothing to do. |
+| `exits are not being sent: ... held by pid N` | A process holds the account lock for more than 5 minutes. Stop it. |
+| `... shares ... short` (account check, urgent) | Alpaca holds fewer shares than the two agents own: that symbol is frozen for both. [Ledger repair](#ledger-repair). |
+| `No buys: ...`, `fill reconcile failed`, `cost-basis.json and ledger.jsonl disagree` | Buys stop, sells go on. `ledger check --agent day`. |
+| `Daily loss halt` | No buys until tomorrow. |
+| Drawdown halt | No buys until `resume --agent day`. Look at the reports first. |
+| `no recent close`, `no close was recorded today` | The report has not recorded a close (see its reason), so the day's P&L is, or will be, unknown and buys halt. Run `report --agent day` by hand the same evening. |
+| `the planning session ... failed`, `planning session skipped`, `no Anthropic key`, `could not be started` | No new plan this time, at most one such alert a day. Exits go on. |
+| `the run failed`, `the run could not start` | An unforeseen error; the second also means no exits until it can. Read `logs/<date>.jsonl` and `launchd-runner.err.log`. |
+| `order-plan.json was damaged`, `exit records could not be read`, `X has no exit record` | Exit plans are missing: such a holding is sold the day it was bought, with a stop 5% under cost (while the file cannot be *read*, older ones keep two days). |
+| `day-run.json ...`, `plan.json unreadable`, `config.json cannot be used` | That file could not be used. Exits go on; the first is rebuilt, the second is replaced by the next session, the third you repair. |
+| `the trading calendar could not be read` | No buys; holdings are sold by the earliest time they could be due. |
+| `price ... far below previous close (split or bad tick?)` | Its stop and target are suspended, its time exit is not. Look at it. |
+| `what is left of X ... It stays.` | Dust worth under $1.05 cannot be sold. X is not bought again. |
+| `the Mac's clock is N s behind/ahead` | Exits go by Alpaca's time all the same. Set the Mac's clock (buys need it within 5 s). |
+| `Alpaca's clock is N s behind ..., but trades are newer` | Alpaca's clock is wrong and is ignored. Nothing to set. |
+| `daily report failed` | See the reason; the schedule tries again, 4 times in all. |
+
+### Stopping it
+
+- **`touch agentic-trader/KILL_SWITCH_day`** stops its runner and planning at once, before any network call. **It stops its sells, too**:
+  stops, targets and deadlines of what it holds are not executed while the file is there (the report names the holdings, and swing
+  may still cancel a day buy that is in the way of its own sell). `KILL_SWITCH` stops both agents in the same way. Decide what becomes of the positions:
+  - *Leave them*: after the file is removed, the next run sells everything that is due or overdue, stops and targets first.
+  - *Sell by hand*: cancel its open orders in the Alpaca dashboard, sell exactly the day agent's quantities there (the report
+    lists them; swing may hold the same stock), then record each: `ledger adjust --agent day --symbol S --side sell --qty Q --price P
+    --reason "sold by hand"` (the price it really sold at), and `ledger check`. Until then the symbol is *short* and frozen for
+    both agents.
+- **To wind it down without a switch**: set `llm.maxCallsPerDay` to `0` in its config. There are no more sessions, so no new
+  entries after 90 minutes at most, and the runner sells what is held by its deadlines: everything within two trading days.
+- **`.env`, the Keychain key and `sources.json` are shared**: taking one away stops swing, too.
+
+### Rolling it back
+
+1. Wind it down (above), or put `KILL_SWITCH_day` there if it must stop now.
+2. `launchctl bootout` the runner **after** it holds nothing (`report --agent day`, or `ledger check --agent day`), then the report; remove
+   both plists from `~/Library/LaunchAgents`. With the jobs stopped nothing sells by itself: what is left is sold by hand (above) or
+   by a final `npm run agent:day` in the last 30 minutes of its last day (it sells only what is due, so repeat it on the next
+   day for a two-day holding; `maxCallsPerDay: 0` first, or that run may start a planning session).
+3. Keep `agents/day/state`. Swing's account check needs its ledger while it holds anything, and it is the history of who
+   bought what. Without the directory its shares look like the owner's: swing does not buy those symbols.
+4. Swing needs no change: it runs the same without the day agent. **Never check out a version from before the two-agent ledger
+   while the day agent holds anything**: that code takes every share in the account for swing's, and could sell them. A
+   version that knows both agents rebuilds `state/order-agent.json` once (a journal line).
+
+### Supervised start
+
+The controller does 1-3 and the owner decides; nothing is loaded before 5.
+
+1. `npm run agent:test` (one known failure), the limits files and `sources.json` mode 444, `config.json` copied, directories made.
+2. `ledger check` for both agents: everything adds up. `check --agent day`.
+3. During market hours, against real data, with no orders: `npm run agent:day:dry` (account check balanced, no unexplained halts,
+   candidates sensible) and `day-session --dry-run` (the stub). One real Claude session that saves nothing, its cost noted: no
+   command does that (`day-session` has no `--llm`), so the controller arranges it.
+4. Owner, about 9:35 on a full trading day: `npm run agent:day` by hand. Expect `halted` absent, no intents, the sleeve started at
+   $1,000, and at 9:45 or after it a planning session started (`planning` in the summary; `logs/day-session.out.log`).
+5. Load the schedules (above) and watch: a run in `agents/day/logs/<date>.jsonl` every 5 minutes (`day_run_end` without `halted`),
+   the first entries (`order_submitted`, `day-` in the dashboard), swing's monitor runs beside it without `skip_locked`.
+6. After 15:30: every `same_day` holding is sold by the close. Nothing of swing's moved (`ledger check`).
+7. 16:20 or later: the report is there, `state/sleeve-close.json` has today's date, the phone got one line.
+8. The next morning at 9:35: no `day P&L unknown` in `buyHaltReasons`.
 
 ## App server
 

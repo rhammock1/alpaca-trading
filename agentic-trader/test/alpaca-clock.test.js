@@ -173,6 +173,36 @@ test('swing: a Mac clock that is off refuses no stop, whichever way, and is jour
   }
 });
 
+test('a trade a moment newer than the answer is no other clock; a full read for an exit sent again goes by it', async (t) => {
+  const s = swing(t, 10e3);
+  const clock = s.ex.getClock;
+  s.ex.getClock = async () => {
+    const c = await clock();
+    return {...c, timestamp: iso(Date.parse(c.timestamp) - 500)};
+  };
+  await s.run();
+  assert.match(s.notes[0].message, /10 s behind Alpaca's\. Exits go by Alpaca's/);
+  // 20 minutes ahead; an exit's cancel has an unknown outcome, so the whole account is read again.
+  const d = await lied(t, 0);
+  d.ex.skewMs = 20 * 60e3;
+  const at = (time) => {
+    t.mock.timers.setTime(et(MON, time) - d.ex.skewMs);
+    d.ex.step();
+  };
+  d.ex.frozen.add('NVDA');
+  d.ex.state.prices.NVDA = 174;
+  at('14:00');
+  await d.run();
+  d.ex.state.prices.NVDA = 165;
+  at('14:10');
+  d.ex.onCancel = (cancel, order) => {
+    order.status = 'canceled';
+    return 'unknown';
+  };
+  await d.run();
+  assert.deepEqual(d.open().map(o => [o.symbol, o.limit_price]), [['NVDA', '163.35']], JSON.stringify(d.events('gate_rejected')));
+});
+
 test('swing: the age limits are as they were, by Alpaca\'s time', async (t) => {
   for(const skewMs of [0, 10 * 60e3, -10 * 60e3]) {
     for(const [minutes, isSold] of [[14, true], [16, false], [60, false]]) {

@@ -124,7 +124,7 @@ test('the commands: their flags, and nothing else', async () => {
   }
   await assert.rejects(cli('day-session', '--in-window'), /only for monitor and day-run/);
   await assert.rejects(cli('review', '--in-window'), /only for monitor and day-run/);
-  await assert.rejects(cli('report', '--agent', 'day'), /the day agent has no report yet/);
+  await assert.rejects(cli('review', '--agent', 'day'), /the day agent has no review yet/);
   await assert.rejects(cli('monitor', '--agent', 'day'), /the day agent has no monitor yet/);
 });
 

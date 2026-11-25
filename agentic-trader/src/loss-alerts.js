@@ -1,6 +1,6 @@
 /*
  * Loss alerts of the day agent, grouped: small losses are routine for it, so at most one alert per 30 minutes, with every
- * loss since the last one. The first goes out at once.
+ * loss since the last one. The first goes out at once, and the report after the close sends what is left.
  *
  * state/loss-alerts.jsonl is an append-only log of {loss}, {tried}, {failed} and {sent} lines, written as pending-alerts.js
  * writes its own. A loss is in it, fsynced, before the books say that it was booked (ledger.js calls notify first), and
@@ -86,8 +86,8 @@ function groupText(pending) {
  * @param {string} p.stateDir State directory.
  * @param {Object} p.journal Journal.
  * @param {Function} p.send (message, opts) => notify result. Redacts. May throw.
- * @returns {{record: Function, flush: Function}} record(id, loss): throws when it cannot be written; flush(): sends what is
- *   due, never throws
+ * @returns {{record: Function, flush: Function}} record(id, loss): throws when it cannot be written; flush({isLast}): sends what is
+ *   due (isLast: what is pending, however long ago the last alert was), never throws
  */
 function createLossAlerts({stateDir, journal, send}) {
   const file = path.join(stateDir, LOSS_FILE);
@@ -106,10 +106,11 @@ function createLossAlerts({stateDir, journal, send}) {
 
   /**
    * @description Sends one alert with what is pending, if one may be sent now.
+   * @param {boolean} isLast No run comes after this one today.
    */
-  const sendDue = () => {
+  const sendDue = (isLast) => {
     const {pending, lastAt} = readLosses(stateDir);
-    if(!pending.length || Math.abs(Date.now() - lastAt) < GROUP_MS) {
+    if(!pending.length || (!isLast && Math.abs(Date.now() - lastAt) < GROUP_MS)) {
       return;
     }
     const {message, ids} = groupText(pending);
@@ -142,7 +143,7 @@ function createLossAlerts({stateDir, journal, send}) {
       clear();
       append({loss: {id, symbol, pnlUsd, kind, isRestated, at: new Date().toISOString()}});
     },
-    flush: () => {
+    flush: ({isLast = false} = {}) => {
       try {
         if(!fs.existsSync(file)) {
           return;
@@ -152,7 +153,7 @@ function createLossAlerts({stateDir, journal, send}) {
           return; // the process that has it is sending
         }
         try {
-          sendDue();
+          sendDue(isLast);
         } finally {
           lock.release();
         }
