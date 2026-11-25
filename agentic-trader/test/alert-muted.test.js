@@ -86,7 +86,7 @@ test('D: the CLI mutes with the value the queue knows', () => {
   const cli = fs.readFileSync(path.join(__dirname, '..', 'cli.js'), 'utf8');
   const {NO_NOTIFY} = require('../src/notify'); // eslint-disable-line global-require
   assert.equal(NO_NOTIFY.reason, '--no-notify');
-  assert.equal((cli.match(/notify: \(\) => NO_NOTIFY/g) || []).length, 2);
+  assert.equal((cli.match(/notify: \(\) => NO_NOTIFY/g) || []).length, 3);
 });
 
 test('minor 3: a send that timed out counts as sent: marked, not pending, not repeated', () => {

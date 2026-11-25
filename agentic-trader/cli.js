@@ -5,6 +5,8 @@
  *   node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify]
  *   node agentic-trader/cli.js report [--scheduled] [--no-notify]
+ *   node agentic-trader/cli.js day-run [--in-window] [--dry-run [--offline]] [--no-notify]
+ *   node agentic-trader/cli.js day-session [--dry-run [--offline]] [--no-notify]
  *   node agentic-trader/cli.js check [--agent swing|day]
  *   node agentic-trader/cli.js limits use <conservative|standard|aggressive>
  *   node agentic-trader/cli.js limits show [--agent swing|day]
@@ -28,6 +30,14 @@
  *                  Places NO orders. --dry-run validates but does not save (stub engine unless --llm);
  *                  --offline (dry-run only) uses fixture data and skips EDGAR/FRED
  * report           end-of-day report + phone summary
+ * day-run          one trading pass of the day agent (sandbox only): its exits and entries, through the risk gate, to Alpaca
+ *                  PAPER; then starts the planning session that is due, if one is, as a process of its own (day-session)
+ *   --in-window    scheduled runs: do nothing at all (exit 0) unless Mon-Fri 09:28-16:02 ET, on a day with a session, and not
+ *                  more than 2 minutes after its close (from the calendar the last run read)
+ *   --dry-run      read the account and print the intents, cancels and orders it would make; writes, sends and cancels nothing
+ *   --offline      (dry-run only) use built-in fixture data instead of Alpaca
+ * day-session      the planning session that is due, if one is: one Claude call, then one trading pass. Started by day-run;
+ *                  --dry-run asks the stub and saves nothing
  * check            read-only: validate limits, credentials, account configuration and state
  * limits use      interactive (TTY) only: replace risk-limits.json with a preset after typing its name. The day agent has no
  *                  presets, so it refuses it
@@ -42,13 +52,15 @@
 
 const {
   inTradingWindow, etClock, reportDue, reviewDue, closeRecordedToday, reviewedToday, scheduledReviewAttempts,
-  scheduledReportAttempts,
+  scheduledReportAttempts, dayRunDue,
 } = require('./src/schedule-window');
 const {getAgent} = require('./src/agents');
 
 const AGENT_COMMANDS = new Set(['monitor', 'review', 'report', 'check', 'limits', 'resume', 'ledger']);
 // Commands that only the swing agent has. They run swing's code on swing's paths, so any other agent is refused.
 const SWING_ONLY_COMMANDS = new Set(['monitor', 'review', 'report']);
+// The day agent's own commands. They end their process: the next scheduled run must not wait for what a read left behind.
+const DAY_COMMANDS = new Set(['day-run', 'day-session']);
 
 /* eslint-disable global-require */
 /**
@@ -138,6 +150,33 @@ async function check(agent) {
 }
 
 /**
+ * @description Runs one of the day agent's commands.
+ * @param {string} cmd day-run or day-session.
+ * @param {Set<string>} flags Its flags.
+ */
+async function dayCommand(cmd, flags) {
+  const extra = [...flags].filter(f => !['--in-window', '--dry-run', '--offline', '--no-notify'].includes(f));
+  if(extra.length) {
+    throw new Error(`${extra[0]} is not supported by ${cmd}`);
+  }
+  const [dryRun, offline] = [flags.has('--dry-run'), flags.has('--offline')];
+  if(offline && !dryRun) {
+    throw new Error('--offline requires --dry-run');
+  }
+  // Gate first: outside the window do nothing else (no journal, no lock, no network, no trading module).
+  if(flags.has('--in-window') && !dayRunDue(new Date(), getAgent('day').stateDir).due) {
+    return;
+  }
+  /* eslint-disable global-require */
+  const {NO_NOTIFY} = require('./src/notify');
+  const deps = flags.has('--no-notify') ? {notify: () => NO_NOTIFY, isMuted: true} : {};
+  const {run} = cmd === 'day-run' ? {run: require('./src/day-runner').runDay}
+    : {run: require('./src/day-planning').runDayPlanning};
+  /* eslint-enable global-require */
+  console.log(`\nSUMMARY ${JSON.stringify(await run({dryRun, offline, deps}))}`);
+}
+
+/**
  * @description Entry point.
  * @param {string[]} argv
  */
@@ -175,10 +214,14 @@ async function main(argv) {
   if(flags.has('--allow-loopback-for-test')) {
     throw new Error('--allow-loopback-for-test is only for serve');
   }
+  if(flags.has('--in-window') && cmd !== 'monitor' && cmd !== 'day-run') {
+    throw new Error('--in-window is only for monitor and day-run');
+  }
+  if(DAY_COMMANDS.has(cmd)) {
+    await dayCommand(cmd, flags);
+    return;
+  }
   if(flags.has('--in-window')) {
-    if(cmd !== 'monitor') {
-      throw new Error('--in-window is only for monitor');
-    }
     // Gate first: outside the window do nothing else (no lock, no network, no monitor run).
     const now = new Date();
     if(!inTradingWindow(now)) {
@@ -287,6 +330,7 @@ async function main(argv) {
     await check(agent);
   } else {
     console.log('usage: node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify] '
+      + '| day-run [--in-window] [--dry-run [--offline]] [--no-notify] | day-session [--dry-run [--offline]] [--no-notify] '
       + '| review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify] | report [--scheduled] [--no-notify] | check [--agent swing|day] '
       + '| limits use <preset> | limits show [--agent swing|day] | resume [--agent swing|day] '
       + '| ledger check|adjust|drop-held-back|release-order|settle-double|migrate | enforce-account | serve [--allow-loopback-for-test]');
@@ -298,7 +342,7 @@ if(require.main === module) {
   main(process.argv.slice(2)).catch((err) => {
     console.error(`agentic-trader: ${err.message}`);
     process.exitCode = 1;
-  });
+  }).then(() => DAY_COMMANDS.has(process.argv[2]) && process.exit());
 }
 
 module.exports = {main};

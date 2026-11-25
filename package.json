@@ -14,6 +14,8 @@
     "agent:limits": "node agentic-trader/cli.js limits use",
     "agent:resume": "node agentic-trader/cli.js resume",
     "agent:report": "node agentic-trader/cli.js report",
+    "agent:day": "node agentic-trader/cli.js day-run",
+    "agent:day:dry": "node agentic-trader/cli.js day-run --dry-run",
     "agent:serve": "node agentic-trader/cli.js serve"
   },
   "author": "smokeybear",
