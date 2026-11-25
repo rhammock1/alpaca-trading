@@ -353,7 +353,6 @@ function performanceLines({perf, sleeve, equity}) {
  * @param {Object[]} input.records - today's journal records
  * @param {Object|null} input.plan - state/plan.json contents
  * @param {Object[]} input.positions - the trader's own position rows (Alpaca's shape)
- * @param {string|null} [input.positionsError] - why the positions are unknown, when they are
  * @param {Object|null} input.costBasis - state/cost-basis.json contents ({book, ...})
  * @param {Object|null} input.spend - month spend ({totalUsd, calls})
  * @param {string} input.date - ET date
@@ -367,13 +366,12 @@ function performanceLines({perf, sleeve, equity}) {
  * @returns {{md: string, phoneSummary: string}}
  */
 function buildDailyReport({
-  records, plan, positions, costBasis, spend, date, perf = null, equity = null, sleeve = null, positionsError = null,
+  records, plan, positions, costBasis, spend, date, perf = null, equity = null, sleeve = null,
   spendCapUsd = SPEND_CAP_DEFAULT_USD,
   lockLines = [], lockPhone = '', reviewFile = null,
 }) {
   const j = summariseJournal(records || []);
   const book = costBasis && costBasis.book;
-  const noPositions = positionsError ? `- unknown (${clip(positionsError, 200)})` : '- none';
   const heldUnknown = (positions || []).map(p => p.symbol).filter(s => !!book && !book[s]);
   const unknownBasis = uniq([...j.unknownBasis, ...heldUnknown]);
   const realizedTotal = j.realized.reduce((a, r) => a + (Number(r.pnlUsd) || 0), 0);
@@ -390,7 +388,7 @@ function buildDailyReport({
     `# Swing trader report ${date} (PAPER)`,
     '',
     '## Positions (losers first)',
-    ...positions && positions.length ? positionLines({positions, plan, costBasis, unknownBasis}) : [noPositions],
+    ...positions && positions.length ? positionLines({positions, plan, costBasis, unknownBasis}) : ['- none'],
     unknownBasis.length ? `- Unknown cost basis: ${unknownBasis.join(', ')} (sells of these realize no P&L)` : null,
     '',
     '## Realized today',
@@ -490,12 +488,12 @@ function readJsonOrNull(file) {
 /**
  * @description What the report needs of swing's side of the account. Under the account lock (waited for): attribution sync,
  *   ledger reconcile, then swing's positions and open orders. If another run still holds the lock, nothing is synced to
- *   disk or reconciled (journaled), and the report is rendered from a sync in memory. A failure is journaled and alerted
- *   once per ET day; the report is then rendered without positions.
+ *   disk or reconciled (journaled), and the report is rendered from a sync in memory. Throws when the sync fails (journaled and
+ *   alerted once per ET day): a report without positions must never take the place of one that has them, which the migration
+ *   may seed the sleeve's close from.
  * @param {Object} p {broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts, deadlines}.
- * @returns {Promise<{positions: Object[], openOrders: (Object[]|null), disputed: (Object|null), lagging: (string[]|null),
- *   error: (string|null)}>}
- *   positions [] and error set when they are unknown
+ * @returns {Promise<{positions: Object[], openOrders: (Object[]|null), disputed: (Object|null), lagging: (string[]|null)}>}
+ *   swing's side of the account
  */
 async function readAccount({broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts, deadlines}) {
   const {isDry} = alertCtx;
@@ -512,7 +510,7 @@ async function readAccount({broker, journal, stateDir, logDir, otherStateDir, li
   const read = async (isLocked) => {
     const session = await openAccountSession({...where, alertCtx: {...alertCtx, notify}, persist: isLocked, deadlines});
     if(session.failed) {
-      return {positions: [], openOrders: null, disputed: null, lagging: null, error: session.syncError.message};
+      throw new Error(`fills could not be attributed (${session.syncError.message})`);
     }
     if(isLocked && session.saved) {
       try {
@@ -532,7 +530,7 @@ async function readAccount({broker, journal, stateDir, logDir, otherStateDir, li
       // the sleeve says so
     }
     const {disputed, lagging} = session.status();
-    return {positions, openOrders, disputed, lagging, error: null};
+    return {positions, openOrders, disputed, lagging};
   };
   alerts.drain();
   try {
@@ -548,7 +546,7 @@ async function readAccount({broker, journal, stateDir, logDir, otherStateDir, li
 
 /**
  * @description The sleeve's figures for the report, from the ledger plus the positions and open orders. A corrupt or
- *   missing ledger makes the sleeve unknown, and so do unknown positions.
+ *   missing ledger makes the sleeve unknown.
  * @param {Object} p {stateDir, account} (account from readAccount)
  * @returns {{sleeve: Object, sleeveState: (Object|null)}} sleeve ({known, reasons, equityUsd, cashUsd}) and
  *   the ledger's sleeve record (startDate, startingCapitalUsd, ...) or null
@@ -562,9 +560,6 @@ function sleeveFigures({stateDir, account}) {
     return {sleeve: unknown('sleeve state unreadable'), sleeveState: null};
   }
   const sleeveState = loaded && loaded.sleeve;
-  if(account.error) {
-    return {sleeve: unknown('positions unknown (attribution sync failed)'), sleeveState};
-  }
   if(!account.openOrders) {
     return {sleeve: unknown('open orders unreadable'), sleeveState};
   }
@@ -798,7 +793,6 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
     records,
     plan,
     positions,
-    positionsError: own.error,
     costBasis: readJsonOrNull(path.join(stateDir, 'cost-basis.json')),
     spend: new SpendTracker({monthlyCapUsd: cap, dir: stateDir, journal}).read(),
     date: day,

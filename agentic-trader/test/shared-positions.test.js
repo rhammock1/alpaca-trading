@@ -154,15 +154,14 @@ test('swing with positions and no ledger: refused, with a pointer at the migrati
   assert.equal(dry.halted, 'attribution sync failed');
 });
 
-test('a report and a review whose sync fails say so and change nothing', async () => {
+test('a report and a review whose sync fails fail and change nothing', async () => {
   const ex = bothHoldSpy();
   const s = monitorOn(ex);
   ex.getOrdersSince = async () => {
     throw new Error('orders down');
   };
-  const report = await runReport(s);
-  assert.match(report.md, /## Positions \(losers first\)\n- unknown \(orders down\)/);
-  assert.match(report.md, /Sleeve: unknown \(positions unknown/);
+  await assert.rejects(runReport(s), /could not be attributed \(orders down\)/);
+  assert.deepEqual(fs.readdirSync(s.dirs.reportDir), []);
   assert.equal(JSON.parse(fs.readFileSync(path.join(s.dirs.stateDir, 'sleeve-close.json'), 'utf8')).date, etDaysAgo(1));
   const review = await runWeeklyReview(s);
   assert.equal(review.halted, 'attribution sync failed');

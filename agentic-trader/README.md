@@ -340,9 +340,11 @@ terminal and typing) and every `launchctl` command.
    node agentic-trader/cli.js ledger migrate --state-dir "$REHEARSAL" --apply   # owner; writes only inside the copy
    node agentic-trader/cli.js ledger check --state-dir "$REHEARSAL"
    ```
-2. Owner, after the market's close: unload the schedules, migrate, check, load them again.
+2. Owner, after the market's close: unload the schedules **before** checking out (or merging) this version, so that no run of
+   it happens on books that are not migrated; then migrate, check, and load them again.
    ```sh
    for job in monitor review report; do launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.$job; done
+   # now check out this version
    node agentic-trader/cli.js ledger migrate
    node agentic-trader/cli.js ledger migrate --apply
    node agentic-trader/cli.js ledger check
@@ -350,16 +352,23 @@ terminal and typing) and every `launchctl` command.
      launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.$job.plist
    done
    ```
-3. To go back (owner), with the schedules unloaded as above:
+   (Should a run happen all the same, it halts and alerts, and a report fails without touching the day's report file, which
+   the close is seeded from.)
+3. To go back (owner): unload the schedules as above, check out the previous version, load the schedules. **Restore nothing.**
+   The previous version runs on the state as it is: `cost-basis.json` is its own file, kept up to date, and it ignores the new
+   ones. An older `cost-basis.json` would make it book the last 5 days' fills again and lose those before. Coming back to this
+   version later needs no second migration: it reads what was traded meanwhile from Alpaca.
+
+   `KILL_SWITCH_swing` (and `KILL_SWITCH_day`) mean nothing to the previous version: to stop it, use `KILL_SWITCH`.
+4. Only to undo a migration after which **no run of this version has happened yet** (no monitor, review or report; none can
+   while the schedules are unloaded), with the schedules unloaded:
    ```sh
    ls agentic-trader/state/backups/                          # pick the migrate.<time> directory
-   rm agentic-trader/state/ledger.jsonl
+   rm -f agentic-trader/state/ledger.jsonl agentic-trader/state/order-agent.json
    rm -f agentic-trader/state/sleeve-close.json              # only if the migration said it seeded it
    cp -p agentic-trader/state/backups/migrate.<time>/* agentic-trader/state/
    ```
-   Then check out the previous version, and load the schedules. All restored files are as they were at the migration, also the
-   plan, the halts and the spend: don't copy those you want to keep as they are now. Fills since then (of the last 5 days) are
-   booked again from Alpaca by the previous version's first run.
+   Then check out the previous version, and load the schedules.
 
 It refuses unless the fills give exactly what `cost-basis.json` has (quantities to 1e-9, average costs to 1e-6, realized P&L to
 the cent) and never more was sold than bought. `--apply` copies the state directory's files to `state/backups/` first and
