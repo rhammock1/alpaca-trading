@@ -287,6 +287,29 @@ test('check: an agent without state is left out; --state-dir reads a copy', asyn
   assert.equal(await s.ledger(['check']), 1);
 });
 
+test('check: a state directory without books is an agent that has not started, for either agent and whichever is asked', async () => {
+  const dayDir = tmp();
+  fs.writeFileSync(path.join(dayDir, 'day-calendar.json'), '{}');
+  const s = setup({dayDir});
+  s.ex.state.orders = s.ex.state.orders.filter(o => !o.client_order_id.startsWith('day-'));
+  s.ex.state.fills = s.ex.state.fills.filter(f => f.order_id.startsWith('a'));
+  assert.equal(await s.ledger(['check']), 0, s.text());
+  assert.match(s.text(), /day: not started/);
+  assert.match(s.text(), /all adds up/);
+  const dirs = {...s.dirs, stateDir: dayDir, otherStateDir: s.dirs.stateDir};
+  assert.equal(await s.ledger(['check'], {agent: 'day', deps: {dirs}}), 0, s.text());
+  assert.deepEqual(fs.readdirSync(dayDir), ['day-calendar.json']);
+  // Not hidden: one of the files alone, and shares that nobody's books have.
+  fs.writeFileSync(path.join(dayDir, 'cost-basis.json'), '{');
+  assert.equal(await s.ledger(['check']), 1);
+  fs.rmSync(path.join(dayDir, 'cost-basis.json'));
+  fs.writeFileSync(path.join(dayDir, 'ledger.jsonl'), '{garbage\n{"more"\n');
+  assert.equal(await s.ledger(['check']), 1);
+  const lost = setup({dayDir: tmp()});
+  assert.equal(await lost.ledger(['check']), 1, 'day has shares but no books');
+  assert.match(lost.text(), /SPY.*extra/);
+});
+
 // ---------------------------------------------------------------- adjust
 
 test('adjust: shows before and after, asks for symbol and quantity, backs up, and both files agree', async () => {

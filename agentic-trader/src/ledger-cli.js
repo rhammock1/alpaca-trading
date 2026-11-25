@@ -52,6 +52,8 @@ const ACTIONS = Object.freeze({
 });
 // View events that belong in the real journal; the rest are notes on what every run journals anyway.
 const JOURNALED = new Set(['ledger_double_settled', 'ledger_line_repaired', 'fill_held_back_dropped', 'ledger_order_released', 'ledger_migrated']);
+// An agent's books: without either it has not started.
+const BOOKS = ['cost-basis.json', LEDGER_FILE];
 const MAX_REASON = 300;
 const HOUR_MS = 3600e3;
 const MINUTE_MS = 60e3;
@@ -394,14 +396,31 @@ function restCommands(agentId, d) {
 // ---------------------------------------------------------------- check
 
 /**
+ * @description Whether a name is taken. What cannot be looked at may be: reading it says what is wrong.
+ * @param {string} file Path.
+ * @returns {boolean} whether it is
+ */
+function hasEntry(file) {
+  try {
+    return fs.lstatSync(file, {throwIfNoEntry: false}) !== undefined;
+  } catch(err) {
+    return true;
+  }
+}
+
+/**
  * @description One agent's books, read and compared.
  * @param {Object} run Run, for this agent.
- * @returns {Promise<Object>} {id, view (null: no state, or unreadable), lines (what to print), problems (how many)}
+ * @returns {Promise<Object>} {id, view (null: no state, not started, or unreadable), lines (what to print), problems (how many)}
  */
 async function readAgent(run) {
   const {agent: {id}, stateDir} = run;
   if(!stateDir || !fs.existsSync(stateDir)) {
     return {id, view: null, hasState: false, lines: [`${id}: no state`], problems: 0};
+  }
+  if(!BOOKS.some(name => hasEntry(path.join(stateDir, name)))) {
+    // Were they lost, what the agent holds is nobody's, and shows as extra.
+    return {id, view: null, hasState: false, lines: [`${id}: not started (${BOOKS.join(' and ')} do not exist)`], problems: 0};
   }
   const lines = [];
   let problems = 0;
