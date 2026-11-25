@@ -347,6 +347,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `order_skipped_recent` | info | Order held back · SYM |
 | `account_guard_warning` | info | Account warning (body: the warning; once a day) |
 | `skip_locked` | info | Run skipped |
+| `exits_blocked_by_lock` | info | Exits blocked |
 | `reconcile_skipped_locked` | info | Fill reconcile skipped |
 | `stale_lock_removed` | info | Stale lock removed |
 | `offline_fallback` | info | Ran offline |

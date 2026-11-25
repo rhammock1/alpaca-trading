@@ -748,6 +748,7 @@ const EVENT_TEXT = Object.freeze({
   }),
   account_guard_warning: r => ({kind: 'info', title: 'Account warning', body: sentence(text(r.warning, 'Unknown warning'))}),
   skip_locked: () => ({kind: 'info', title: 'Run skipped', body: 'Another run held the lock'}),
+  exits_blocked_by_lock: () => ({kind: 'info', title: 'Exits blocked', body: 'A process has held the lock for over 5 minutes'}),
   reconcile_skipped_locked: () => ({kind: 'info', title: 'Fill reconcile skipped', body: 'Another run held the lock'}),
   stale_lock_removed: () => ({kind: 'info', title: 'Stale lock removed', body: 'A lock left by a crashed run was cleared'}),
   offline_fallback: r => ({kind: 'info', title: 'Ran offline', body: detail(r, 'Fixture data used')}),
