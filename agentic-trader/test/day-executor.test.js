@@ -486,26 +486,89 @@ test('what is assumed while the records cannot be read is never kept for when th
   ]);
 });
 
+test('what a plan says while the records cannot be read is kept as it says it, not as it compares with what is assumed', () => {
+  const unread = o => holding({horizon: null, stop: null, target: null, clientOrderIds: [], isUnread: true, ...o});
+  const {firstFillTime} = unread();
+  const record = holding({stop: 90});
+  const plan = (o, e) => [holdEntry({horizon: 'same_day', exitPlan: {stopPrice: 93, targetPrice: 105, ...o}, ...e})];
+  const first = run({holdings: [unread()], entries: plan()});
+  // Assumed: same_day and a stop of 95, which hold meanwhile.
+  assert.deepEqual([first.intents, first.triggers.entries[0].exitPlan], [[], {stopPrice: 95, targetPrice: 105}]);
+  const said = {symbol: 'SPY', firstFillTime, clientOrderIds: [], horizon: 'same_day', stop: 93, target: 105};
+  const at1 = '2026-11-23T16:01:00.000Z';
+  assert.deepEqual(first.tightened, [{...said, shortenedAt: at1}]);
+  assert.deepEqual(one(first, 'holding_tightened').detail.changes.map(c => c.field), ['horizon', 'stop', 'target']);
+  assert.equal(one(first, 'looser_ignored'), undefined);
+  const lastRun = {tightened: first.tightened};
+  const recovered = run({holdings: [record], lastRun});
+  assert.deepEqual(recovered.triggers.entries[0].exitPlan, {stopPrice: 93, targetPrice: 105});
+  const [kept] = recovered.tightened;
+  assert.deepEqual([kept.horizon, kept.stop, kept.clientOrderIds], ['same_day', 93, record.clientOrderIds], 'on its way to the record');
+  assert.equal(sold(run({holdings: [record], lastRun, prices: {SPY: 93}}))[0][1], 'stop');
+  assert.deepEqual(sold(run({holdings: [record], lastRun, prices: {SPY: 94}})), [], 'the assumed stop is gone');
+  assert.ok(types(run({now: '2026-11-23T20:30:00Z', holdings: [record], lastRun})).includes('deadline_reached'));
+  // Still unread: the same plan says nothing new, a looser one is ignored, a tighter one counts.
+  const again = run({holdings: [unread()], entries: plan(), lastRun});
+  assert.deepEqual([again.tightened, types(again)], [first.tightened, ['exit_records_unread']]);
+  const loose = run({holdings: [unread()], entries: plan({stopPrice: 92, targetPrice: 106}, {horizon: 'two_day'}), lastRun});
+  assert.deepEqual(loose.tightened, first.tightened);
+  assert.deepEqual(one(loose, 'looser_ignored').detail.ignored.map(i => i.field), ['horizon', 'stop', 'target']);
+  const more = run({holdings: [unread()], entries: plan({stopPrice: 94}), lastRun});
+  assert.deepEqual(more.tightened, [{...said, stop: 94, shortenedAt: at1}]);
+  // A record that is tighter than what was said stays.
+  const tight = run({holdings: [holding({stop: 94, target: 104})], lastRun});
+  assert.deepEqual(tight.triggers.entries[0].exitPlan, {stopPrice: 94, targetPrice: 104});
+  // An older holding: two_day says nothing about when it was shortened, a later same_day does.
+  const older = unread({firstFillTime: '2026-11-20T15:00:00Z'});
+  const two = run({holdings: [older], entries: plan({}, {horizon: 'two_day'})});
+  assert.deepEqual(two.tightened, [{...said, firstFillTime: older.firstFillTime, horizon: 'two_day'}]);
+  const short = run({holdings: [older], entries: plan(), lastRun: {tightened: two.tightened}});
+  assert.deepEqual(short.tightened, [{...said, firstFillTime: older.firstFillTime, shortenedAt: at1}]);
+  assert.ok(types(short).includes('horizon_shortened'));
+  // Values that are not usable are not kept, whoever said them.
+  const bad = run({holdings: [unread()], entries: plan({stopPrice: -1, targetPrice: 'x'}, {horizon: 'x'})});
+  assert.deepEqual(bad.tightened, []);
+  const stored = {symbol: 'SPY', firstFillTime, clientOrderIds: 'x', horizon: 5, stop: 'x', target: 120};
+  const quiet = plan({targetPrice: null}, {horizon: null});
+  const res = run({holdings: [unread()], entries: quiet, lastRun: {tightened: [stored]}});
+  assert.deepEqual(res.tightened, [{symbol: 'SPY', firstFillTime, clientOrderIds: [], stop: 93, target: 120}]);
+});
+
 test('a holding worth under $1.05 is dust: neither sold nor overdue, one alert', () => {
+  const previous = {SPY: 100};
   const dust = holding({qty: '0.0099', firstFillTime: '2026-11-19T15:00:00Z'});
   const open = order({qty: '0.0099', limit_price: '150', submitted_at: plus(MON_11, -9)});
-  const res = run({holdings: [dust], orders: [open], entries: [buyEntry({symbol: 'SPY'})]});
+  const res = run({holdings: [dust], orders: [open], entries: [buyEntry({symbol: 'SPY'})], previous});
   assert.deepEqual([res.intents, res.cancels, types(res)], [[], [], ['dust', 'entry_blocked']]);
-  const later = run({now: '2026-11-25T14:31:00Z', holdings: [dust], prices: {SPY: 50}});
+  const now = '2026-11-25T14:31:00Z';
+  const later = run({now, holdings: [dust], prices: {SPY: 70}, previous});
   assert.deepEqual(types(later), ['dust']);
   assert.equal(one(later, 'dust').alertKey, one(res, 'dust').alertKey, 'once per holding');
-  assert.notEqual(one(run({holdings: [{...dust, firstFillTime: '2026-11-20T15:00:00Z'}]}), 'dust').alertKey, one(res, 'dust').alertKey);
-  assert.deepEqual(types(run({holdings: [dust], quoteAges: {SPY: 90000}})), ['dust'], 'whatever the age of its price');
-  const now = '2026-11-25T14:31:00Z';
-  const noPrice = run({now, holdings: [dust], prices: {SPY: null}, positions: [positionOf(dust, {current_price: '100'})]});
-  assert.deepEqual(types(noPrice), ['dust'], 'the position\'s price when there is no quote');
-  const unknown = run({now, holdings: [dust], prices: {SPY: null}});
-  assert.ok(types(unknown).includes('exit_blocked'), 'no price: not known to be dust');
-  assert.deepEqual(types(run({now, holdings: [{...dust, qty: '0.0104'}]})), ['dust'], '$1.04: 2% under it and the cents below');
-  assert.equal(sold(run({now, holdings: [{...dust, qty: '0.0105'}]})).length, 1, 'exactly $1.05');
+  const other = run({holdings: [{...dust, firstFillTime: '2026-11-20T15:00:00Z'}], previous});
+  assert.notEqual(one(other, 'dust').alertKey, one(res, 'dust').alertKey);
+  assert.deepEqual(types(run({now, holdings: [{...dust, qty: '0.0104'}], previous})), ['dust'], '$1.04: 2% under it and the cents below');
+  assert.equal(sold(run({now, holdings: [{...dust, qty: '0.0105'}], previous})).length, 1, 'exactly $1.05');
   // A price that may be a bad tick makes nothing dust.
   const tick = run({now: '2026-11-25T20:30:00Z', holdings: [holding()], prices: {SPY: 1}, previous: {SPY: 100}});
   assert.equal(sold(tick).length, 1);
+});
+
+test('without a recent price and a known previous close nothing is dust', () => {
+  const now = '2026-11-25T14:31:00Z'; // overdue
+  const previous = {SPY: 100};
+  const dust = holding({qty: '0.0099', firstFillTime: '2026-11-19T15:00:00Z'});
+  const of = o => run({now, holdings: [dust], previous, ...o});
+  assert.deepEqual(types(of({quoteAges: {SPY: 900}})), ['dust']);
+  const positions = [positionOf(dust, {current_price: '100'})];
+  for(const o of [{quoteAges: {SPY: 901}}, {prices: {SPY: null}}, {prices: {SPY: null}, positions}]) {
+    const res = of(o);
+    assert.deepEqual([res.intents, types(res).includes('dust')], [[], false], JSON.stringify(o));
+    assert.equal(one(res, 'exit_blocked').detail.reason, 'no recent price');
+  }
+  for(const bad of [undefined, {}, {SPY: 0}, {SPY: -1}, {SPY: NaN}, {SPY: null}, {SPY: 'x'}]) {
+    const res = of({previous: bad});
+    assert.deepEqual([sold(res).length, types(res).includes('dust')], [1, false], JSON.stringify(bad));
+  }
 });
 
 test('a split or a bad tick (40% under the previous close) stops stops and targets, not deadlines, overdue or Claude\'s exits', () => {
@@ -1006,7 +1069,7 @@ class Market {
       return positionOf(h, {qty_available: formatQty(parseQty(h.qty) - reserved)});
     });
     const orders = this.open.map(o => ({...o}));
-    const state = {holdings, positions, orders, plan, prices, lastRun};
+    const state = {holdings, positions, orders, plan, prices, previous: prices, lastRun};
     const res = run({now, ...state, calendar: rows, snap, quoteAges, mayReprice});
     const all = res.intents.map(i => i.symbol);
     assert.equal(new Set(all).size, all.length, 'one order per symbol');

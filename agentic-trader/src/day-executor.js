@@ -10,7 +10,8 @@
  *   3. shortened: a plan of a later day than its purchase made it same_day, so it is sold at once;
  *   4. stop; 5. target: the holding's own, recorded when it was bought (holdings.js). A later plan only tightens them;
  *   6. Claude's exit.
- * Trims and adds do not exist, and a holding worth under $1.05 (Alpaca's smallest order is $1) is left alone. Sells go
+ * Trims and adds do not exist, and a holding worth under $1.05 (Alpaca's smallest order is $1) is left alone: dust. Its
+ * symbol cannot be bought again while it is held, as a rebuy would take over the dust's purchase time and deadline. Sells go
  * 1% under the last price, 2% in the last 10 minutes; one that rests above that for more than a check is cancelled,
  * when its successor is sure to be taken, and that is sent by the next call. There is never a second sell beside an
  * open one.
@@ -190,8 +191,21 @@ function defaultFacts({stop, target, isUnread, firstFillTime}, pos, today) {
 }
 
 /**
+ * @description What plans said of a holding while its records cannot be read, as it was said: nothing is compared with
+ *   what is assumed meanwhile, which says nothing about the record.
+ * @param {Object|undefined} kept What earlier calls kept of it, untrusted.
+ * @returns {{facts: Object, shortenedAt: (string|null|undefined)}} facts {horizon, stop, target}: null where nothing was
+ *   said; shortenedAt undefined: nothing was said of it
+ */
+function saidOf(kept) {
+  const {facts} = tightenFacts({horizon: null, stop: null, target: null}, kept || {});
+  return {facts, shortenedAt: facts.horizon === null ? undefined : (kept || {}).shortenedAt};
+}
+
+/**
  * @description The facts of a holding now: those on record (or the defaults), tightened by what earlier calls returned
- *   and by the plan's holds that were made after it was bought. What tightens them is kept in the context.
+ *   and by the plan's holds that were made after it was bought. What tightens them is kept in the context. While the
+ *   records cannot be read, what is kept is all that plans have said.
  * @param {Object} c Context.
  * @param {Object} h Holding.
  * @param {Object} pos Position.
@@ -219,12 +233,22 @@ function factsNow(c, h, pos) {
   if(kept) {
     tighten(kept, kept.shortenedAt);
   }
+  const said = saidOf(kept);
+  const saidNow = [];
   const boughtMs = Date.parse(firstFillTime);
   const isLater = e => e.symbol === symbol && (e.status === 'active' || e.status === 'filled')
     && (e.action === 'hold' || e.action === 'trim') && Date.parse(e.createdAt) > boughtMs;
   for(const e of c.entries.filter(isLater)) {
     const {stopPrice, targetPrice} = e.exitPlan || {};
-    const {changes, ignored} = tighten({horizon: e.horizon, stop: stopPrice, target: targetPrice}, e.createdAt);
+    const next = {horizon: e.horizon, stop: stopPrice, target: targetPrice};
+    const toFacts = tighten(next, e.createdAt);
+    const toSaid = tightenFacts(said.facts, next);
+    const {changes, ignored} = h.isUnread ? toSaid : toFacts;
+    said.facts = toSaid.facts;
+    saidNow.push(...toSaid.changes);
+    if(toSaid.changes.some(x => x.field === 'horizon' && x.to === 'same_day')) {
+      said.shortenedAt = e.createdAt;
+    }
     if(changes.length) {
       c.event('holding_tightened', symbol, {entryId: e.id, changes});
     }
@@ -232,14 +256,15 @@ function factsNow(c, h, pos) {
       c.event('looser_ignored', symbol, {entryId: e.id, ignored});
     }
   }
-  const changed = ['horizon', 'stop', 'target'].filter(key => facts[key] !== recorded[key]);
   const clientOrderIds = h.clientOrderIds || [];
-  if(changed.length && h.isUnread) {
-    // Only what a plan has said: the rest is assumed, and the record may be looser.
-    const said = Object.fromEntries(changed.map(key => [key, facts[key]]));
-    const at = changed.includes('horizon') ? {shortenedAt} : {};
-    c.tightened.set(symbol, {symbol, firstFillTime, clientOrderIds, ...kept, ...said, ...at});
-  } else if(changed.length) {
+  if(h.isUnread) {
+    if(saidNow.length) {
+      const ids = kept && Array.isArray(kept.clientOrderIds) ? kept.clientOrderIds : clientOrderIds;
+      const values = Object.fromEntries(Object.entries(said.facts).filter(([, v]) => v !== null));
+      const at = said.shortenedAt === undefined ? {} : {shortenedAt: said.shortenedAt};
+      c.tightened.set(symbol, {symbol, firstFillTime, clientOrderIds: ids, ...values, ...at});
+    }
+  } else if(['horizon', 'stop', 'target'].some(key => facts[key] !== recorded[key])) {
     c.tightened.set(symbol, {symbol, firstFillTime, clientOrderIds, ...facts, shortenedAt});
   }
   return {...facts, shortenedAt};
@@ -385,18 +410,20 @@ function repriceCancels(c, symbol, {price, reason, h}) {
 }
 
 /**
- * @description Whether a holding is worth less than Alpaca's smallest order at its last price, whatever that price's
- *   age. A price that may be a bad tick, or none, says nothing.
+ * @description Whether a holding is dust: worth less than Alpaca's smallest order at a recent price that the previous
+ *   close says is no bad tick. Without either it is not known to be, and is a holding like any other.
  * @param {Object} c Context.
  * @param {Object} pos Position.
  * @returns {boolean} whether it is
  */
-function isTooSmall({snapshot}, pos) {
-  const {symbol} = pos;
-  const prices = [num(((snapshot.quotes || {})[symbol] || {}).price), num(pos.current_price)];
-  const price = prices.find(isPrice);
-  return price !== undefined && num(pos.qty) * price < MIN_HOLDING_USD - 1e-9
-    && !isSuspectedSplit(snapshot, symbol, price).isSuspected;
+function isTooSmall(c, pos) {
+  const {symbol, qty} = pos;
+  const price = priceOf(c, symbol, c.limits.maxSellQuoteAgeSeconds);
+  if(price === null || !(num(qty) * price < MIN_HOLDING_USD - 1e-9)) {
+    return false;
+  }
+  const {isSuspected, prevClose} = isSuspectedSplit(c.snapshot, symbol, price);
+  return isPrice(prevClose) && !isSuspected;
 }
 
 /**
@@ -491,7 +518,7 @@ function entryCancels(c) {
 }
 
 /**
- * @description Why a symbol cannot be bought, if it cannot.
+ * @description Why a symbol cannot be bought, if it cannot. Dust is held like anything else: its symbol is not bought.
  * @param {Object} c Context.
  * @param {string} symbol Symbol.
  * @returns {string|null} reason
@@ -606,7 +633,8 @@ function entryBuys(c) {
  *   triggers: {entries: [{id, symbol, exitPlan: {stopPrice, targetPrice}}]}, the stops and targets that hold now, by
  *     the plan_entry_id of the sells: the second look's `plan`;
  *   tightened: {symbol, firstFillTime, clientOrderIds, horizon, stop, target, shortenedAt} of every holding that is
- *     tighter than its record. With clientOrderIds: for order-plan.js tightenOrderPlan. Always for the caller to store,
+ *     tighter than its record (while the records cannot be read: what plans have said of it, and so maybe not every
+ *     field). With clientOrderIds: for order-plan.js tightenOrderPlan. Always for the caller to store,
  *     by symbol and firstFillTime, as the next call's lastRun.tightened: without a record (no clientOrderIds) that is
  *     the only place;
  *   pendingExits: for the next call's lastRun: {symbol, firstFillTime, kind};
