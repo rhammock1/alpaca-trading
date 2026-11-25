@@ -407,6 +407,8 @@ of a day without a session is passed over for the one before it, up to 5 days ba
   agent's: `limits show [--agent day]`. Only an agent marked `sandboxOnly` in `src/agents.js`, which can never run live, may have
   `lossRebuyCooldownDays` under 31, `blockSameDaySells` false or no weekly cap (`maxNewBuysPerWeek` null): the loader and the
   gate refuse them for swing. Its denylists and `newListingSymbols` must be swing's (a test compares them), so change both files.
+  What Alpaca says about an asset that can be traded is kept for the ET day (`day-assets.json`), so for a buy it can be as old
+  as the day: one that Alpaca stops meanwhile is refused by Alpaca, not by the gate. No sell depends on it.
 - **Exclusions and new listings** (in every preset, so `limits use` keeps them; buys only, a held symbol can always be
   sold):
   - `symbolDenylist`: tickers never bought (Musk companies, Meta, Palantir, companies that mainly serve defense contracts

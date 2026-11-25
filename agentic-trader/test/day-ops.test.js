@@ -10,6 +10,7 @@ const {BrokerError} = require('../src/broker');
 const {acquireLock} = require('../src/lock');
 const {addPending, readPending} = require('../src/pending-alerts');
 const {readLosses} = require('../src/loss-alerts');
+const {createDayRun} = require('../src/day-run');
 const {sendNotification} = require('../src/notify');
 const {dayRunDue} = require('../src/schedule-window');
 const {main} = require('../cli');
@@ -20,6 +21,9 @@ const {rowsFor} = require('./market-days');
 const MON = '2026-11-23';
 const TUE = '2026-11-24';
 const messages = d => d.notes.map(n => n.message);
+const refuseWith = (status) => {
+  throw new BrokerError('down', status, null);
+};
 
 /**
  * @description The day agent on a Monday.
@@ -52,17 +56,27 @@ async function holding(t, symbols = ['NVDA'], o = {}) {
 
 // ---------------------------------------------------------------- M-2, M-3: the planning process
 
-test('M-2: no second child for a session that was skipped, whatever it was skipped for; the next session gets one', async (t) => {
+test('M-2, N-2: no second child for a session that was skipped for a reason that lasts; the next session gets one', async (t) => {
   const skips = [
-    ['buys_halted', (d) => {
-      fs.writeFileSync(path.join(d.dirs.stateDir, 'drawdown-halt.json'), '{}');
-    }],
     ['no_key', (d) => {
       d.deps.anthropicKey = null;
     }],
     ['pacing', (d) => {
       const usage = {month: '2026-11', totalUsd: 29, calls: 1};
       fs.writeFileSync(path.join(d.dirs.stateDir, 'anthropic-usage-2026-11.json'), JSON.stringify(usage));
+    }],
+    ['monthly_cap', (d) => {
+      d.deps.engine = {kind: 'claude', budgetFor: () => ({allowed: false, error: 'cap'})};
+    }],
+    ['nothing_to_decide', (d) => {
+      d.ex.fault = name => (['getMostActives', 'getMovers', 'getAsset'].includes(name) ? refuseWith(503) : undefined);
+      fs.rmSync(path.join(d.dirs.stateDir, 'day-assets.json'), {force: true});
+    }],
+    ['no_time', (d) => {
+      d.deps.deadlines = {dayMinCallMs: 10 * 60e3};
+    }],
+    ['stub_engine', (d) => {
+      d.deps.engine = {kind: 'stub'};
     }],
   ];
   for(const [reason, change] of skips) {
@@ -74,11 +88,38 @@ test('M-2: no second child for a session that was skipped, whatever it was skipp
     assert.equal(d.spawned.length, 1, reason);
     const res = await d.sessionAt(MON, '09:47', []);
     assert.deepEqual([res.planned.status, res.planned.reason], ['skipped', reason]);
+    assert.deepEqual(d.state('day-session-skips.json').sessions, {'09:45': reason});
     await d.runAt(MON, '09:51');
     await d.runAt(MON, '09:56');
     assert.equal(d.spawned.length, 1, reason);
     await d.runAt(MON, '11:01');
     assert.equal(d.spawned.length, 2, `${reason}: the next session`);
+    /* eslint-enable no-await-in-loop */
+  }
+});
+
+test('N-2: what may be over in 5 minutes (halted buys, a kill switch, an unsafe account) marks no session', async (t) => {
+  const passing = [
+    ['buys_halted', d => fs.writeFileSync(path.join(d.dirs.stateDir, 'drawdown-halt.json'), '{}'),
+      d => fs.unlinkSync(path.join(d.dirs.stateDir, 'drawdown-halt.json'))],
+    ['account_guard', (d) => {
+      d.ex.state.account.trading_blocked = true;
+    }, (d) => {
+      d.ex.state.account.trading_blocked = false;
+    }],
+  ];
+  for(const [reason, change, undo] of passing) {
+    /* eslint-disable no-await-in-loop */
+    const d = monday(t);
+    await d.runAt(MON, '09:40');
+    change(d);
+    const res = await d.sessionAt(MON, '09:47', []);
+    assert.deepEqual([res.planned.status, res.planned.reason], ['skipped', reason]);
+    undo(d);
+    await d.runAt(MON, '09:51');
+    assert.equal(d.spawned.length, 1, `${reason}: the session still has its chance`);
+    const held = await d.sessionAt(MON, '09:52', [buyOf(d.ex, 'NVDA')]);
+    assert.equal(held.planned.status, 'saved');
     /* eslint-enable no-await-in-loop */
   }
 });
@@ -187,6 +228,67 @@ test('M-4: the notify CLI is given no more than the time there is, its probe inc
   const ms = Number(process.hrtime.bigint() - startedAt) / 1e6;
   assert.deepEqual([res.sent, res.timedOut], [false, true]);
   assert.ok(ms < 1500, `${ms}`);
+});
+
+test('N-3: a send that runs out of the little time it was given is no attempt: the alert stays until it had its time', async (t) => {
+  const tried = [];
+  let isHung = true;
+  const notify = (message, opts) => {
+    tried.push([message, opts]);
+    t.mock.timers.setTime(Date.now() + (isHung ? opts.timeoutMs : 1));
+    return isHung ? {sent: false, timedOut: true, reason: 'ETIMEDOUT'} : {sent: true};
+  };
+  const d = await holding(t, ['NVDA'], {notify});
+  const file = path.join(d.dirs.stateDir, 'pending-alerts.jsonl');
+  addPending(d.dirs.stateDir, {id: 'x', message: 'left', opts: {priority: 'high', thread: 'ops'}});
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replaceAll(`"pid":${process.pid}`, '"pid":99999999'));
+  for(const time of ['10:05', '10:10', '10:15', '10:20', '10:25']) {
+    // eslint-disable-next-line no-await-in-loop
+    await d.runAt(MON, time);
+  }
+  assert.ok(tried.length >= 5);
+  assert.equal(readPending(d.dirs.stateDir).length, 1, 'five hung drains of 5 s use up none of its three attempts');
+  assert.doesNotMatch(fs.readFileSync(file, 'utf8'), /"failed"/);
+  isHung = false;
+  await d.runAt(MON, '10:30');
+  assert.deepEqual(readPending(d.dirs.stateDir), []);
+  const [message, opts] = tried.pop();
+  assert.deepEqual([message, opts.priority, opts.thread], ['Day trader: left', 'high', 'ops']);
+});
+
+test('N-3: one that failed, or whose time was not cut short, is an attempt', async (t) => {
+  const results = [{sent: false, reason: 'down'}, {sent: false, timedOut: true, reason: 'ETIMEDOUT'}];
+  for(const [i, result] of results.entries()) {
+    const notify = (message, opts) => {
+      t.mock.timers.setTime(Date.now() + 1);
+      return i === 1 && opts.timeoutMs < 1000 ? {sent: true} : result;
+    };
+    /* eslint-disable no-await-in-loop */
+    const d = await holding(t, ['NVDA'], {notify});
+    const opts = i === 1 ? {timeoutMs: 1000} : {};
+    d.ex.halted.set('NVDA', new Date(Date.now() - 1000).toISOString());
+    fs.writeFileSync(path.join(d.dirs.stateDir, 'day-run.json'), '{');
+    if(i === 1) {
+      const {run} = createDayRun({job: 'run', idPrefix: 'dr', dryRun: false, offline: false, dirs: d.dirs, deps: d.deps});
+      run.notify('x', opts, {id: 'urgent', durable: true});
+    } else {
+      await d.runAt(MON, '10:05');
+    }
+    const text = fs.readFileSync(path.join(d.dirs.stateDir, 'pending-alerts.jsonl'), 'utf8');
+    assert.match(text, /"failed"/, `${i}`);
+    /* eslint-enable no-await-in-loop */
+  }
+});
+
+test('N-3: a hung probe under a short budget keeps the priority and the thread', () => {
+  const dir = tmp();
+  const bin = path.join(dir, 'notify');
+  const log = path.join(dir, 'args');
+  fs.writeFileSync(bin, `#!/bin/sh\nif [ "$1" = "--help" ]; then sleep 5; fi\necho "$@" > "${log}"\n`);
+  fs.chmodSync(bin, 0o755);
+  const opts = {paths: [bin], timeoutMs: 3000, probeTimeoutMs: 200, priority: 'high', thread: 'ops'};
+  assert.equal(sendNotification('x', opts).sent, true);
+  assert.match(fs.readFileSync(log, 'utf8'), /--priority high --thread ops/);
 });
 
 test('M-5: with the kill switch on, pending alerts and losses still go out, and nothing is read', async (t) => {

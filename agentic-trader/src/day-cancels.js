@@ -16,7 +16,7 @@ const {exitFactsOf, dayIntents} = require('./day-executor');
 const {sendCancel} = require('./conflicts');
 const {nearCloseReason, buildSnapshot} = require('./cycle');
 const {openAccountSession} = require('./account-session');
-const {clockOffsetMs, atAlpacaTime} = require('./day-clock');
+const {adoptTime} = require('./day-clock');
 const {withDeadline} = require('./deadline');
 const {redactClip} = require('./journal');
 const {approveCancel} = require('./risk-gate');
@@ -123,7 +123,7 @@ async function sendCancels(run, cancels, {allOpenOrders, startedAt, isKept, sell
  * @description Reads the whole account again. Writes nothing: what is left behind when time runs out may go on after the lock is
  *   released.
  * @param {Object} run Run state.
- * @returns {Promise<Object>} {session, snapshot}. Rejects when it cannot be read.
+ * @returns {Promise<Object>} {session, snapshot, isNew}. Rejects when it cannot be read.
  */
 async function readAll(run) {
   const {broker, agent, stateDir, logDir, journal, deps, limits, accountGuard, killSwitchPath, deadlines} = run;
@@ -135,7 +135,7 @@ async function readAll(run) {
   const said = {accountGuard, journal, stateDir, logDir, killSwitchPath};
   const opts = {...said, symbols: [], persistHalt: false, deferBars: true};
   const snapshot = await buildSnapshot(session, limits, opts);
-  return {session, snapshot: atAlpacaTime(snapshot, clockOffsetMs(snapshot))};
+  return {session, snapshot, isNew: true};
 }
 
 /**
@@ -187,7 +187,8 @@ async function attempt(run, {plan, calendar, lastRun, startedAt, snapshot: taken
   if(expired) {
     return null;
   }
-  const {session, snapshot} = value;
+  const {session} = value;
+  const snapshot = value.isNew ? adoptTime(run, value.snapshot) : value.snapshot;
   const {limits, clockNow} = run;
   const openLots = session.view.holdings();
   const now = new Date(clockNow());
@@ -214,7 +215,7 @@ async function attempt(run, {plan, calendar, lastRun, startedAt, snapshot: taken
   const wanted = decided.intents.filter(i => i.side === 'sell' && pending.has(i.symbol) && !pending.get(i.symbol).isUnknown);
   const sells = allowedIntents(again, wanted, snapshot);
   if(sells.length) {
-    const opts = {startedAt: startedAt.alpaca, cycleId: `${run.summary.runId}r${n}`, plan: decided.triggers, isConfirmed: true};
+    const opts = {startedAt, cycleId: `${run.summary.runId}r${n}`, plan: decided.triggers, isConfirmed: true};
     await gateAndSubmit(again, sells, snapshot, opts);
   }
   for(const symbol of sent) {
@@ -259,7 +260,7 @@ function noAttempt({killSwitchPath, limits, clockNow}, {startedAt, snapshot, spe
   if(activeKillSwitch(killSwitchPath)) {
     return 'kill switch';
   }
-  if(Date.now() - startedAt.mac >= RESELL_UNTIL_MS) {
+  if(Date.now() - startedAt >= RESELL_UNTIL_MS) {
     return 'no time left in this run';
   }
   if(n > 1 && spent + cost > RESELL_REQUESTS) {
@@ -272,8 +273,8 @@ function noAttempt({killSwitchPath, limits, clockNow}, {startedAt, snapshot, spe
  * @description Sends the exits again that were cancelled to be priced again (see the top of this file).
  * @param {Object} run Run state.
  * @param {Object[]} cancelled From sendCancels.
- * @param {Object} p {plan, calendar, lastRun ({pendingExits, tightened} of the first call), startedAt ({mac, alpaca}: when the
- *   run got the lock, by each clock), snapshot}.
+ * @param {Object} p {plan, calendar, lastRun ({pendingExits, tightened} of the first call), startedAt (when the run
+ *   got the lock, by the Mac's clock), snapshot}.
  * @returns {Promise<{decided: (Object|null), failed: string[]}>} the last decision; symbols that could not be sent again
  */
 async function resell(run, cancelled, p) {
@@ -310,7 +311,7 @@ async function resell(run, cancelled, p) {
         if(isUnclosed && !await isClear(run, pending)) {
           continue; // eslint-disable-line no-continue
         }
-        const leftMs = Math.max(p.startedAt.mac + RESELL_UNTIL_MS - Date.now(), 0);
+        const leftMs = Math.max(p.startedAt + RESELL_UNTIL_MS - Date.now(), 0);
         decided = await attempt(run, p, pending, {n, isFull, leftMs}) || decided;
       } catch(err) {
         journal.write('resell_failed', {attempt: n, error: redactClip(err && err.message, 200)});

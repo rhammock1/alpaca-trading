@@ -96,8 +96,8 @@ function createBudget() {
 }
 
 /**
- * @description The function that sends one alert of the day agent, in the time there is. Without any it is as if it were muted:
- *   no attempt, so that it stays pending.
+ * @description The function that sends one alert of the day agent, in the time there is. Without any, or when what there was
+ *   ran out, it is as if it were muted: no attempt, so that it stays pending.
  * @param {Object} deps notify: instead of the phone.
  * @param {Object} config Config.
  * @param {Object} budget From createBudget.
@@ -116,7 +116,9 @@ function sender(deps, config, budget) {
     const probeTimeoutMs = Math.min(PROBE_MS, Math.floor(left / 4));
     const timeoutMs = Math.min(opts.timeoutMs || SEND_MS, left - probeTimeoutMs);
     const times = {timeoutMs, probeTimeoutMs};
-    return phone(dayText(redact(String(message))), {...opts, ...times, title: titleFor('day', opts.title)});
+    const res = phone(dayText(redact(String(message))), {...opts, ...times, title: titleFor('day', opts.title)});
+    const isCutShort = timeoutMs < (opts.timeoutMs || SEND_MS);
+    return isCutShort && res && res.timedOut ? {...NO_NOTIFY, timedOut: true} : res;
   };
 }
 
@@ -207,18 +209,22 @@ function brokerFor(run) {
  * @description What is particular to one pass.
  * @returns {Object} fields of the run state
  */
-const freshPass = () => ({
-  clockNow: () => Date.now(),
-  failedExits: new Map(),
-  buyHalts: [],
-  ordered: new Set(),
-  unsent: new Set(),
-  soldQty: new Map(),
-  gatedBuys: 0,
-  session: null,
-  read: null,
-  orderFillsDue: false,
-});
+const freshPass = () => {
+  const time = {offsetMs: 0}; // what is to be added to the Mac's clock (day-clock.js)
+  return {
+    time,
+    clockNow: () => Date.now() + time.offsetMs,
+    failedExits: new Map(),
+    buyHalts: [],
+    ordered: new Set(),
+    unsent: new Set(),
+    soldQty: new Map(),
+    gatedBuys: 0,
+    session: null,
+    read: null,
+    orderFillsDue: false,
+  };
+};
 
 /**
  * @description Creates the state of a run.

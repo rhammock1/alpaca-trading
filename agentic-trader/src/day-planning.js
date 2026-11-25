@@ -7,8 +7,8 @@
  * the lock, plans without it (day-session.js: holding the day agent's review.lock, so a second child finds it busy), and after a
  * session was held makes one trading pass in a new lock hold, so that new entries go out at once.
  *
- * A session that a child skipped gets no second child (day-session-skips.json); one whose child found another busy, or died
- * before it began, does. A child that dies leaves its mark (the session does not run again), its reserved cost and a dead process's review.lock, which
+ * A session that a child skipped for a reason that lasts gets no second child (day-session-skips.json); one whose child found
+ * buys halted or another child busy, or died before it began, does. A child that dies leaves its mark (the session does not run again), its reserved cost and a dead process's review.lock, which
  * the next session breaks.
  */
 
@@ -36,8 +36,10 @@ const CHILD_LIMIT_MS = 14 * 60e3;
 const CLI_PATH = path.join(AGENT_DIR, 'cli.js');
 // How long a process is waited for to say that it was started, or that it could not be.
 const SPAWN_MS = 2000;
-// Sessions a child has skipped (buys halted, no key, ahead of its pace, ...): no other one is started for them.
+// Sessions a child has skipped for a reason that lasts: no other one is started for them. Anything else (halted buys, a kill
+// switch, an unsafe account, another child at work) may be over by the next run.
 const SKIPS_FILE = 'day-session-skips.json';
+const LASTING_SKIPS = new Set(['no_key', 'pacing', 'monthly_cap', 'nothing_to_decide', 'no_time', 'stub_engine']);
 
 /**
  * @description The session that is due, as far as its marks say.
@@ -67,13 +69,12 @@ function readSkips(stateDir) {
 }
 
 /**
- * @description Remembers that a session was skipped, so that no other child is started for it.
+ * @description Remembers that a session was skipped for a reason that lasts, so that no other child is started for it.
  * @param {Object} run Run state.
  * @param {{status: string, session: string, reason: string}} planned runDaySession's result.
  */
 function noteSkip({stateDir, journal, isDry}, {status, session, reason}) {
-  // A child that found another one busy says nothing about the session.
-  if(isDry || status !== 'skipped' || reason === 'busy') {
+  if(isDry || status !== 'skipped' || !LASTING_SKIPS.has(reason)) {
     return;
   }
   try {

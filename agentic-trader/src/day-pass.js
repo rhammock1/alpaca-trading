@@ -23,7 +23,7 @@ const {readOrderPlans, tightenOrderPlan} = require('./order-plan');
 const {dayIntents, exitFactsOf, exitLimit, minutesToClose} = require('./day-executor');
 const {loadDayCalendar, pruneAlertFiles, readDayRun, writeDayRun} = require('./day-state');
 const {noteEvents} = require('./day-events');
-const {alertClock, atAlpacaTime, clockOffsetMs} = require('./day-clock');
+const {adoptTime} = require('./day-clock');
 const {tellFailedExits} = require('./day-failures');
 const {CONFLICT_UNTIL_MS, SUBMIT_UNTIL_MS, resell, sendCancels} = require('./day-cancels');
 const {abortRun, haltIfKilled, journalSnapshot, openCheckedSession, reconcile} = require('./run-account');
@@ -212,12 +212,8 @@ async function runPass(run) {
   if(read.done) {
     return read.done;
   }
-  const offsetMs = clockOffsetMs(read.snapshot);
-  alertClock(run, offsetMs);
-  run.clockNow = () => Date.now() + offsetMs;
-  run.read = {...read, snapshot: atAlpacaTime(read.snapshot, offsetMs)};
+  run.read = {...read, snapshot: adoptTime(run, read.snapshot)};
   const {snapshot, calendar} = run.read;
-  const startedAt = {mac: startedMs, alpaca: startedMs + offsetMs};
   const {limits, session} = run;
   const plan = markFilled(run, before);
   const kept = readDayRun(run);
@@ -241,7 +237,7 @@ async function runPass(run) {
     Object.assign(summary, {intents: decided.intents.map(brief), cancels, exitReasons: decided.exitReasons});
   }
 
-  const opts = {startedAt: startedAt.alpaca, cycleId: summary.runId, plan: decided.triggers, sentBefore: 0};
+  const opts = {startedAt: startedMs, cycleId: summary.runId, plan: decided.triggers, sentBefore: 0};
   let cancelling = Promise.resolve([]);
   const afterGate = ({approved}) => {
     const selling = new Set(approved.map(a => a.symbol));
@@ -254,7 +250,7 @@ async function runPass(run) {
   const cancelled = await cancelling;
   noteUnsent(run, results[0].approved);
   const lastRun = {pendingExits: decided.pendingExits, tightened: decided.tightened};
-  const again = await resell(run, cancelled, {plan, calendar, lastRun, startedAt, snapshot});
+  const again = await resell(run, cancelled, {plan, calendar, lastRun, startedAt: startedMs, snapshot});
   if(again.decided && !isDry) {
     writeDayRun(run, again.decided, readDayRun(run));
   }

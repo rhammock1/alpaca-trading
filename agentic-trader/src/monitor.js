@@ -221,10 +221,12 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
   }
   const {limitsSha256, sourcesSha256} = loaded;
   journal.write('monitor_start', {mode: summary.mode, limitsSha256, sourcesSha256, simulateOpen, offline});
+  const time = {offsetMs: 0};
   const run = {
     agent: getAgent('swing'),
     job: 'monitor',
-    clockNow: () => Date.now(),
+    time,
+    clockNow: () => Date.now() + time.offsetMs,
     // A sell goes as far under the price as the gate allows.
     sellLimit: (price, limits) => ceilCents(price * (1 - limits.maxSellDeviationPct)),
     dryRun,
