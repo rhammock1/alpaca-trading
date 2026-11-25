@@ -1868,8 +1868,8 @@ function createAgentView(options) {
      *   more than their adjustments cover), and finished ones missing shares that some adjustment could be.
      * @returns {Object[]} {orderId, symbol, side, missingQty (filled, and neither booked nor covered; null when unknown), isInDoubt,
      *   isOpen, isListed (Alpaca lists it), fillIds and fillQty (its fills held back), adjustments: [{id, qty, leftQty (what no
-     *   order has taken of it: never 0 here), isExcluding (it was said not to be for the order, and the two are still open)}] it
-     *   could be}
+     *   order has taken of it: never 0 here), isExcluding (it was said not to be for the order, and the two are still open), isOther
+     *   (the owner said that what it has left is other shares)}] it could be}
      */
     doubtfulOrders() {
       const state = requireSync();
@@ -1892,8 +1892,13 @@ function createAgentView(options) {
           isListed: !!tracked,
           fillIds: fills.map(f => f.fillId),
           fillQty: formatQty(fills.reduce((sum, f) => sum + f.units, 0n)),
-          adjustments: [...open, ...others].map(l => (
-            {id: l.id, qty: l.qty, leftQty: formatQty(doubts.leftOf(l)), isExcluding: open.includes(l)})),
+          adjustments: [...open, ...others].map(l => ({
+            id: l.id,
+            qty: l.qty,
+            leftQty: formatQty(doubts.leftOf(l)),
+            isExcluding: open.includes(l),
+            isOther: doubts.isOther(id, l.id),
+          })),
         };
       });
       return entries.filter(d => d.missingQty !== '0' && (d.isInDoubt || (!d.isOpen && d.adjustments.length)));

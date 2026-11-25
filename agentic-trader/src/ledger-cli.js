@@ -374,7 +374,7 @@ function settleCommands(agentId, d) {
 
 /**
  * @description What is left to do about an order after a decision about it: one line per adjustment that could still be its
- *   shares, and only when there is none, how to book the rest.
+ *   shares (not those that the owner said are other shares), and only when there is none, how to book the rest.
  * @param {string} agentId Agent id.
  * @param {Object} d From view.doubtfulOrders().
  * @returns {string[]} lines
@@ -382,11 +382,12 @@ function settleCommands(agentId, d) {
 function restCommands(agentId, d) {
   const qty = d.missingQty === null ? '?' : d.missingQty;
   const what = `${qty} of order ${d.orderId} ${d.missingQty === '1' ? 'is' : 'are'} not settled yet`;
-  if(!d.adjustments.length) {
+  const candidates = d.adjustments.filter(l => !l.isOther);
+  if(!candidates.length) {
     return [`${what}: no adjustment has shares left that could be these, so book the rest with ledger adjust --agent ${agentId} `
       + `--symbol ${d.symbol} --side ${d.side} --qty ${qty} --order-id ${d.orderId}`];
   }
-  return d.adjustments.map(l => `${what} (${l.leftQty} of an adjustment could be): ledger settle-double --agent ${agentId} `
+  return candidates.map(l => `${what} (${l.leftQty} of an adjustment could be): ledger settle-double --agent ${agentId} `
     + `--order-id ${d.orderId} --adjustment ${l.id}`);
 }
 
@@ -671,14 +672,19 @@ const printOf = values => fingerprint(values.map(v => JSON.stringify(v))).sha256
 
 /**
  * @description Refuses a bought adjustment while an order of either agent in the symbol is in doubt (or might be in it): its
- *   shares may be the ones that seem to be without an owner, and would then be in the books twice. The order the adjustment
- *   names itself is no reason.
+ *   shares may be the ones that seem to be without an owner, and would then be in the books twice. Not when the adjustment names
+ *   an order that this agent's view has in doubt itself: it cannot be more than what is missing of that order (namedOrder), and
+ *   two such orders must not refuse what is advised about each other.
  * @param {Object} run Run.
  * @param {Object} view Synced view of the run's agent.
  */
 async function refuseWhileInDoubt(run, view) {
   const {agent, broker, otherStateDir, opts: {symbol, orderId}} = run;
   const otherId = OTHER[agent.id];
+  const named = view.doubtfulOrders().find(d => d.orderId === orderId);
+  if(named && named.isInDoubt && named.missingQty !== null) {
+    return;
+  }
   const views = [[agent.id, view]];
   if(otherStateDir && fs.existsSync(otherStateDir)) {
     try {

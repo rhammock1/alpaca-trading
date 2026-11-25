@@ -1434,6 +1434,77 @@ test('P2: no buy is adjusted into either agent\'s books while an order in the sy
   assert.equal(await none.ledger(adjustArgs({side: 'buy'})), 0, 'no other agent');
 });
 
+/**
+ * @description The options of the commands that a text advises: one object per `ledger <action> ...` in it.
+ * @param {string} text Text.
+ * @param {string} action Action.
+ * @returns {Object[]} options by name
+ */
+const advised = (text, action) => [...text.matchAll(new RegExp(`ledger ${action}((?: --[a-z-]+ [A-Za-z0-9.-]+)+)`, 'g'))]
+  .map(m => Object.fromEntries([...m[1].matchAll(/--([a-z-]+) ([A-Za-z0-9.-]+)/g)].map(x => [x[1], x[2]])));
+
+test('4c m1: the advice about two vanished buys can be followed: neither refuses the other\'s', async () => {
+  const s = setup();
+  const [x, y] = ['swg-c2-add-0', 'swg-c3-add-0']
+    .map(tag => s.ex.place({tag, symbol: 'SPY', side: 'buy', qty: 3, limit: 610, at: daysAgo(1)}));
+  await viewOn(s);
+  s.ex.state.orders = s.ex.state.orders.filter(o => o !== x && o !== y);
+  for(const {id} of [x, y]) {
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal(await s.ledger(['release-order', '--order-id', id, '--reason', 'lost']), 0, s.text());
+  }
+  const buy = (id, qty) => adjustArgs({'side': 'buy', qty, 'price': '610', 'order-id': id});
+  assert.equal(await s.ledger(buy(x.id, '2')), 0, s.text());
+  assert.equal(await s.ledger(buy(y.id, '2')), 0, s.text());
+  s.ex.fill(x, {at: daysAgo(0.5)});
+  s.ex.fill(y, {at: daysAgo(0.4)});
+  const half = await sessionOn(s);
+  assert.deepEqual([half.view.book().SPY.qty, half.view.possibleDoubleCounts()], ['7', []]);
+  assert.equal(half.view.doubtfulOrders().length, 2);
+
+  assert.equal(await s.ledger(['check']), 1);
+  const ids = advised(s.text(), 'adjust').map(o => o['order-id']);
+  assert.deepEqual(ids.sort(), [x.id, y.id].sort());
+  // Nothing but the orders in doubt themselves, and no more of them than is missing.
+  await refuses(s, () => s.ledger(buy(x.id, '1.5')), /only 1 /);
+  await refuses(s, () => s.ledger([...adjustArgs({side: 'buy', qty: '1', price: '610'}), '--none-of-these']), /in doubt/);
+  for(const id of ids) {
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal(await s.ledger(buy(id, '1')), 0, s.text());
+  }
+  const {status, view} = await sessionOn(s);
+  assert.deepEqual([view.book().SPY.qty, view.heldBackFills(), status.disputed, status.buyBlocks], ['9', [], {}, {}]);
+  assert.deepEqual(view.doubtfulOrders(), []);
+});
+
+test('4c m1: an order that is not in doubt itself is still refused while another is', async () => {
+  const {s} = await doubted({side: 'buy', qty: 2, listed: 'filled', isOther: true});
+  const o = s.ex.trade(spy({tag: 'swg-c7-add-0', qty: 1, price: 610, at: daysAgo(0.4)}));
+  await viewOn(s);
+  s.ex.trade(spy({tag: 'swg-c8-add-0', qty: 1, price: 610, at: daysAgo(0.3), hidden: true}));
+  const lagging = s.ex.state.orders.at(-1);
+  const buy = id => adjustArgs({'side': 'buy', 'qty': '1', 'price': '610', 'order-id': id});
+  await refuses(s, () => s.ledger(buy(lagging.id)), /in doubt/);
+  await refuses(s, () => s.ledger(buy(o.id)), /in doubt|not one of the unsettled/);
+});
+
+test('4c m2: after --not-double on one of two adjustments the advice leaves it out, and can be followed to the end', async () => {
+  // 6 filled; the owner had adjusted 2 and 4 without it: the 4 are other shares, the 2 are of this order.
+  const {s, o, ids: [two, four], fill} = await vanished({side: 'buy', adjusted: ['2', '4']});
+  fill(6, true);
+  s.ex.extra.SPY = 4;
+  assert.equal(await s.ledger(settle(o, two)), 0, s.text());
+  assert.deepEqual(advised(s.text(), 'settle-double').map(x => x.adjustment), [four]);
+  assert.equal(await s.ledger(settle(o, four, '--not-double')), 0, s.text());
+  const printed = s.text().slice(s.text().lastIndexOf('settled'));
+  assert.deepEqual(advised(printed, 'settle-double'), [], printed);
+  const [book] = advised(printed, 'adjust');
+  assert.deepEqual([book.symbol, book.side, book.qty, book['order-id']], ['SPY', 'buy', '4', o.id], printed);
+  const args = Object.entries({...book, price: '610', reason: 'r'}).flatMap(([k, v]) => [`--${k}`, v]);
+  assert.equal(await s.ledger(['adjust', ...args.filter((x, i) => x !== '--agent' && args[i - 1] !== '--agent')]), 0, s.text());
+  assert.deepEqual(await spyOn(s), {...SETTLED, qty: '18', available: '18'});
+});
+
 test('M1, M2: an adjustment for an order covers its quantity and no more; advice and list agree on what is left', async () => {
   const start = async () => {
     const s = setup();
