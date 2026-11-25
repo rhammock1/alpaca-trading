@@ -94,7 +94,7 @@ async function inRounds(s, {during = () => {}, dryRun = false} = {}) {
  * @returns {number} how many rounds came before the one with the first order
  */
 const before = rounds => rounds.findIndex(names => names.includes('submitOrder'));
-// The settled-cash fills are in the list that the sync read, unless that is still being read.
+// (The settled-cash fills are in the list that the sync read.)
 const SNAPSHOT = ['getAccount', 'getAsset', 'getAsset', 'getClock', 'getOpenOrders', 'getOrdersSince', 'getPositions', 'getSnapshots'];
 
 test('I4: the first sell waits for 4 reads, one after the other: orders, fills, the account, the second look', async () => {
@@ -113,16 +113,15 @@ test('I4: the first sell waits for 4 reads, one after the other: orders, fills, 
   assert.deepEqual(s.ex.sent.map(o => o.slice(0, 2)), [['SPY', 'sell'], ['NVDA', 'buy']]);
 });
 
-test('I4: with a dispute it waits for 6', async () => {
+test('I4: with a dispute it waits for 7: the second look is made after the second sync\'s fills', async () => {
   for(const extra of [{SPY: 1}, {MSFT: 2}, {SPY: 1, MSFT: -1}]) {
     /* eslint-disable no-await-in-loop */
     const s = await warm();
     s.ex.extra = extra;
     const {rounds, result} = await inRounds(s);
     const name = JSON.stringify({extra, rounds});
-    const FILLS = ['getFillActivitiesSince', 'getFillActivitiesSince'];
-    assert.equal(before(rounds), 6, name);
-    assert.deepEqual(rounds.slice(3, 5), [['getOpenOrders', 'getOrdersSince'], [...SNAPSHOT, ...FILLS].sort()], name);
+    assert.equal(before(rounds), 7, name);
+    assert.deepEqual(rounds.slice(2, 6), [SNAPSHOT, ['getOpenOrders', 'getOrdersSince'], ['getFillActivitiesSince'], SNAPSHOT], name);
     assert.equal(s.ex.sent[0][0], 'SPY', name);
     assert.ok(result.submitted >= 1, name);
     /* eslint-enable no-await-in-loop */
@@ -343,7 +342,7 @@ test('I4: a configuration that fails ends the run at once, whatever the orders d
   assert.ok(!files.includes('cycle.lock'), 'released');
 });
 
-// ---------------------------------------------------------------- the same moment
+// ---------------------------------------------------------------- positions after fills
 
 /**
  * @description Has something happen while a method's n-th call is being answered: Alpaca reads its answer, then it happens.
@@ -369,50 +368,54 @@ function afterAnswer(ex, name, nth, happens) {
 }
 
 test('I4: a fill between the positions and the fills of a second look cannot hide a shortage', async () => {
-  // 0.5 is missing: short. While the second look is made the day agent sells 1 of its 2: its positions (from before) and its
-  // fills (from after) together would show 0.5 too many, and swing could sell shares of the day agent's.
+  // 0.5 is missing: short. While the second look is made the day agent sells 1 of its 2: positions from before it and fills from
+  // after it would together show 0.5 too many, and swing could sell shares of the day agent's.
   const s = await warm();
   s.ex.extra = {SPY: -0.5};
   const order = s.ex.place({tag: 'day-c5-target-0', symbol: 'SPY', side: 'sell', qty: 1, limit: 559});
-  const fillsAsked = [];
   const fills = s.ex.getFillActivitiesSince.bind(s.ex);
   s.ex.getFillActivitiesSince = async (...args) => {
-    fillsAsked.push(args);
-    await sleep(20); // answered after the positions asked for at the same time
+    await sleep(20); // answered after positions asked for at the same time would be
     return fills(...args);
   };
   const looks = afterAnswer(s.ex, 'getPositions', 2, () => s.ex.fill(order));
   await runMonitor(s);
-  assert.equal(looks(), 3, 'looked at again, after the fills');
+  assert.equal(looks(), 2);
   assert.deepEqual(s.ex.sent.filter(o => o[1] === 'sell'), []);
   assert.equal(events(s, 'attribution').at(-1).disputed.SPY, 'short');
 });
 
-test('I4: with no fill since, the look made alongside the sync counts; with one whose time is unreadable it does not', async () => {
-  const s = await warm();
-  s.ex.extra = {MSFT: 2};
-  const looks = afterAnswer(s.ex, 'getPositions', 99, () => {});
-  await runMonitor(s);
-  assert.equal(looks(), 2);
-  const t = await warm();
-  t.ex.extra = {MSFT: 2};
-  const fills = t.ex.getFillActivitiesSince.bind(t.ex);
-  t.ex.getFillActivitiesSince = async (...args) => [...await fills(...args), {id: 'odd', activity_type: 'FILL', transaction_time: 'soon'}];
-  const again = afterAnswer(t.ex, 'getPositions', 99, () => {});
-  await runMonitor(t);
-  assert.equal(again(), 3);
-});
-
-test('I4: an order that has to be looked up during the second sync makes the look again after it', async () => {
-  const s = await warm();
-  s.ex.extra = {MSFT: 2};
-  // A fill of an order in no list, published between the looks.
+test('I4: every look\'s positions are asked for once the sync\'s fills, and the orders it looks up, have been answered', async () => {
   const odd = {id: 'late', activity_type: 'FILL', order_id: 'gone', symbol: 'NVDA', side: 'buy', qty: '1', price: '180'};
-  const looks = afterAnswer(s.ex, 'getPositions', 1, () => {
-    s.ex.state.fills.push({...odd, transaction_time: daysAgo(0.1).toISOString()});
-  });
-  await runMonitor(s);
-  assert.equal(looks(), 3);
+  for(const isLookedUp of [false, true]) {
+    /* eslint-disable no-await-in-loop */
+    const s = await warm();
+    s.ex.extra = {MSFT: 2};
+    const log = [];
+    ['getPositions', 'getFillActivitiesSince', 'getOrder'].forEach((name) => {
+      const inner = s.ex[name].bind(s.ex);
+      s.ex[name] = async (...args) => {
+        log.push(name);
+        await sleep(15);
+        try {
+          return await inner(...args);
+        } finally {
+          log.push(`${name} done`);
+        }
+      };
+    });
+    if(isLookedUp) { // a fill of an order in no list, published between the looks
+      afterAnswer(s.ex, 'getPositions', 1, () => s.ex.state.fills.push({...odd, transaction_time: daysAgo(0.1).toISOString()}));
+    }
+    await runMonitor(s);
+    const fills = ['getFillActivitiesSince', 'getFillActivitiesSince done'];
+    const positions = ['getPositions', 'getPositions done'];
+    const lookUp = isLookedUp ? ['getOrder', 'getOrder done'] : [];
+    const last = log.lastIndexOf('getPositions done') + 1;
+    assert.deepEqual(log.slice(0, last), [...fills, ...positions, ...fills, ...lookUp, ...positions]);
+    assert.deepEqual(s.ex.sent.map(o => o.slice(0, 2))[0], ['SPY', 'sell']);
+    /* eslint-enable no-await-in-loop */
+  }
 });
 
 test('I4: the snapshot is of the look that counted, and all of it was read after takenAt', async () => {
@@ -457,19 +460,33 @@ test('I4: the snapshot is of the look that counted, and all of it was read after
   }
 });
 
-test('I4: a position that the second sync brings in is quoted too', async () => {
-  const s = await warm({entries: [hold('SPY', 500, 700)]});
-  s.ex.extra = {MSFT: 2};
-  // Bought a minute ago, published between the looks: nothing newer than the second look.
-  const order = s.ex.trade({tag: 'swg-c5-entry-0', symbol: 'NVDA', side: 'buy', qty: 0.2, price: 180, at: daysAgo(0.001), hidden: true});
-  const during = (n, names) => names.includes('getPositions') && s.ex.hidden.clear();
-  const {rounds, result} = await inRounds(s, {during});
-  assert.equal(order.status, 'filled');
-  assert.equal(result.halted, undefined);
-  assert.equal(rounds.filter(r => r.includes('getPositions')).length, 2);
-  assert.deepEqual(rounds[rounds.findLastIndex(r => r.includes('getPositions')) + 1], ['getAsset', 'getSnapshots']);
-  const [snap] = events(s, 'account_snapshot').slice(-1);
-  assert.deepEqual(snap.positions.map(p => p.symbol), ['NVDA', 'SPY']);
+test('I4: a position that the second sync brings in is quoted too, also when the second look then fails', async () => {
+  for(const fails of [false, true]) {
+    /* eslint-disable no-await-in-loop */
+    const s = await warm({entries: [hold('SPY', 500, 700)]});
+    s.ex.extra = {MSFT: 2};
+    // Bought a minute ago, published between the looks.
+    s.ex.trade({tag: 'swg-c5-entry-0', symbol: 'NVDA', side: 'buy', qty: 0.2, price: 180, at: daysAgo(0.001), hidden: true});
+    const positions = s.ex.getPositions.bind(s.ex);
+    let n = 0;
+    s.ex.getPositions = async () => {
+      n += 1;
+      s.ex.hidden.clear();
+      if(fails && n === 2) {
+        throw down('positions');
+      }
+      return positions();
+    };
+    const {rounds, result} = await inRounds(s);
+    assert.equal(result.halted, undefined);
+    assert.equal(n, 2);
+    const next = rounds[rounds.findLastIndex(r => r.includes('getPositions')) + 1];
+    assert.equal(JSON.stringify(next) === '["getAsset","getSnapshots"]', fails, 'only then they are read afterwards');
+    const [snap] = events(s, 'account_snapshot').slice(-1);
+    assert.deepEqual(snap.positions.map(p => p.symbol), ['NVDA', 'SPY']);
+    assert.equal(rounds.flat().filter(x => x === 'getAsset').length, 3 + (fails ? 1 : 0), 'the failed look\'s two, too');
+    /* eslint-enable no-await-in-loop */
+  }
 });
 
 test('I4: buys that had to wait too long after the snapshot are refused by the gate', async () => {

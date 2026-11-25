@@ -346,7 +346,7 @@ async function buildSnapshot(session, limits, {
 
   const heldSymbols = positions.map(p => p.symbol);
   const allSymbols = [...new Set([...symbols, ...heldSymbols])];
-  // A second look may have brought in a position that was not known when the reads were started.
+  // When the second look failed after its sync, the reads are the first one's, and the sync may have brought in a position.
   const unread = allSymbols.filter(s => !reads.symbols.includes(s));
   const more = unread.length ? startQuotes(broker, unread) : {assets: new Map(), snapshots: {}};
   const assets = {};

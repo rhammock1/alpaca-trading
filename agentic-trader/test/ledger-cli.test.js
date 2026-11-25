@@ -1488,6 +1488,29 @@ test('4c m1: an order that is not in doubt itself is still refused while another
   await refuses(s, () => s.ledger(buy(o.id)), /in doubt|not one of the unsettled/);
 });
 
+test('4c m1: an order in doubt of which the missing quantity is unknown has no cap: refused while another is in doubt', async () => {
+  const s = setup();
+  const orders = ['swg-c2-add-0', 'swg-c3-add-0']
+    .map(tag => s.ex.place({tag, symbol: 'SPY', side: 'buy', qty: 3, limit: 610, at: daysAgo(1)}));
+  orders.forEach(o => s.ex.fill(o, {at: daysAgo(0.5)}));
+  // Alpaca loses both orders; their fills, which nobody can attribute, are dropped; the shares are adjusted as other ones.
+  s.ex.state.orders = s.ex.state.orders.filter(o => !orders.includes(o));
+  for(const {key} of (await sessionOn(s)).view.heldBackFills()) {
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal(await s.ledger(['drop-held-back', '--key', key, '--reason', 'lost']), 0, s.text());
+  }
+  assert.equal(await s.ledger([...adjustArgs({side: 'buy', qty: '3', price: '610'}), '--none-of-these']), 0, s.text());
+  // They come back, one with a filled quantity that cannot be read.
+  s.ex.state.orders.push(...orders);
+  orders[0].filled_qty = 'junk';
+  const {view} = await sessionOn(s);
+  const missing = Object.fromEntries(view.doubtfulOrders().map(d => [d.orderId, [d.missingQty, d.isInDoubt]]));
+  assert.deepEqual(missing, {[orders[0].id]: [null, true], [orders[1].id]: ['3', true]});
+  const buy = (o, qty) => adjustArgs({'side': 'buy', qty, 'price': '610', 'order-id': o.id});
+  await refuses(s, () => s.ledger(buy(orders[0], '300')), /in doubt/);
+  await refuses(s, () => s.ledger(buy(orders[1], '4')), /only 3 /);
+});
+
 test('4c m2: after --not-double on one of two adjustments the advice leaves it out, and can be followed to the end', async () => {
   // 6 filled; the owner had adjusted 2 and 4 without it: the 4 are other shares, the 2 are of this order.
   const {s, o, ids: [two, four], fill} = await vanished({side: 'buy', adjusted: ['2', '4']});

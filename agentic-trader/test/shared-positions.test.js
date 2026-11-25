@@ -487,7 +487,6 @@ test('a difference that is gone on a second look is no dispute', async () => {
     return (await inner()).map(p => (reads === 1 ? {...p, qty: '0.1'} : p));
   };
   const s = monitorOn(ex);
-  await daySync(ex, s.dayDir);
   await runMonitor(s);
   assert.equal(reads, 2, 'one more look, and the snapshot uses that one');
   assert.deepEqual(ex.sent.map(o => o.slice(0, 2)), [['SPY', 'sell'], ['NVDA', 'buy']]);

@@ -294,7 +294,7 @@ test('a fill that a second sync brings in is booked before anything else, so buy
     return inner();
   };
   await runMonitor(s);
-  assert.equal(n, 3, 'the look made alongside the second sync does not count: that sync shows a fill from just then');
+  assert.equal(n, 2);
   assert.deepEqual(sides(ex), [['NVDA', 'buy']], rejection(s, 'NVDA').join());
   const {book} = JSON.parse(fs.readFileSync(path.join(s.dirs.stateDir, 'cost-basis.json'), 'utf8'));
   assert.ok(book.MSFT);

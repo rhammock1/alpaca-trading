@@ -1035,10 +1035,9 @@ function createAgentView(options) {
    * @param {boolean} opts.persist Required. False (dry runs) keeps everything in memory and writes nothing.
    * @param {Promise} [opts.ready] Nothing is written, nor any answer used, before this resolves; the first two reads are made
    *   meanwhile. If it rejects, so does the sync.
-   * @param {Function} [opts.onOrders] Called once the orders are known, before the fills are read.
    * @returns {Promise<{newFills: number, heldBack: number}>} counts
    */
-  async function sync({persist, ready = null, onOrders = () => {}} = {}) {
+  async function sync({persist, ready = null} = {}) {
     if(typeof persist !== 'boolean') {
       throw new Error('sync needs persist: true or false');
     }
@@ -1113,7 +1112,6 @@ function createAgentView(options) {
     ownOrders(listed);
     await refreshOrders(open);
     save();
-    onOrders();
 
     const readFills = (after, until) => broker.getFillActivitiesSince(after, until);
     const latest = await readWindows(readFills, sinceMs, startedMs);
