@@ -102,6 +102,37 @@ test('requests: any minute stays under 150 with swing running beside, however ma
   }
 });
 
+test('requests: 25 exits priced again go out whole; with no asset on disk, as many as a minute allows', async (t) => {
+  const warm = await manyResting(t, 25);
+  const out = await warm.run();
+  assert.deepEqual([out.cancelled, out.submitted, warm.open().length], [25, 25, 25]);
+  const cold = await manyResting(t, 25);
+  fs.unlinkSync(path.join(cold.dirs.stateDir, 'day-assets.json'));
+  await cold.swing.run();
+  const some = await cold.run();
+  await cold.swing.run();
+  t.diagnostic(`cold: ${some.cancelled} cancelled, ${cold.ex.worstMinute()} in the worst minute`);
+  assert.ok(cold.ex.worstMinute() <= 150, `${cold.ex.worstMinute()}`);
+  assert.ok(some.cancelled >= 15 && some.submitted === some.cancelled, `${some.cancelled}`);
+  assert.equal(cold.open().length, 25, 'the others rest where they were');
+});
+
+test('an attempt that finds shares missing which the other agent has just sold looks again, and sells', async (t) => {
+  const d = await holding(t, ['NVDA'], {swing: true});
+  d.ex.frozen.add('NVDA');
+  d.ex.state.prices.NVDA = 174;
+  await d.runAt(MON, '12:30');
+  const theirs = d.ex.place({tag: 'swg-z-trim-0', symbol: 'NVDA', side: 'sell', qty: 1, limit: 160});
+  d.ex.state.prices.NVDA = 165;
+  d.at(MON, '12:40');
+  d.ex.onCancel = () => {
+    d.ex.fill(theirs, {price: 165});
+  };
+  await d.run();
+  assert.deepEqual(d.open().map(o => [o.symbol, o.limit_price]), [['NVDA', '163.35']]);
+  assert.deepEqual(d.events('exit_not_replaced'), []);
+});
+
 test('an attempt to replace an exit reads positions and open orders, nothing else; 2, 4, 8, 8 seconds apart', async (t) => {
   const d = await holding(t, ['NVDA']);
   d.ex.frozen.add('NVDA');
@@ -321,12 +352,30 @@ test('prices, stops, buys and the last minutes go by Alpaca\'s time too', async 
   assert.deepEqual(e.sent()[1], ['NVDA', 'sell', 'stop'], '14 minutes old, 24 by the Mac');
 });
 
+test('a Mac clock that says the session is over does not end it', async (t) => {
+  const d = await holding(t, ['NVDA', 'MSFT']);
+  d.ex.skewMs = -20 * 60e3;
+  t.mock.timers.setTime(et(MON, '15:45') - d.ex.skewMs);
+  d.ex.step();
+  await d.run();
+  assert.equal(d.sent().length, 4, JSON.stringify(d.events('order_not_sent_near_close')));
+});
+
 test('a slow answer about the time is not a clock that is off; a time that cannot be read changes nothing', async (t) => {
   const d = await holding(t, ['NVDA']);
-  d.ex.latency = name => (name === 'getClock' ? 9000 : 0);
+  d.ex.latency = name => (name === 'getClock' ? 9000 : 0); // it says when it arrived
   await d.runAt(MON, '15:31');
   assert.equal(d.sent().length, 2);
   assert.deepEqual(messages(d), []);
+  const f = await holding(t, ['NVDA']);
+  const ask = f.ex.getClock;
+  f.ex.getClock = async () => {
+    const answer = await ask();
+    t.mock.timers.setTime(Date.now() + 9000); // it says when it was asked
+    return answer;
+  };
+  await f.runAt(MON, '15:31');
+  assert.deepEqual([f.sent().length, messages(f)], [2, []]);
   const e = await holding(t, ['NVDA']);
   const clock = e.ex.getClock;
   e.ex.getClock = async () => ({...await clock(), timestamp: 'soon'});
@@ -366,6 +415,15 @@ test('a run that fails in the last half hour names what is held, durably, once p
     assert.equal(said().length, 3, '30 minutes later');
     /* eslint-enable no-await-in-loop */
   }
+});
+
+test('in the last half hour what is not due counts too: it is the last chance for a stop', async (t) => {
+  const d = await holding(t, ['NVDA'], {buy: {horizon: 'two_day'}});
+  d.ex.fault = called => (called === 'getClock' ? refuse(503) : undefined);
+  await d.runAt(MON, '15:25');
+  assert.deepEqual(d.notes.filter(n => /no exits could be sent/.test(n.message)), []);
+  await d.runAt(MON, '15:31');
+  assert.equal(d.notes.filter(n => /no exits could be sent for NVDA/.test(n.message)).length, 1);
 });
 
 test('so does one without the lock, the limits or the keys, or that cannot begin; not one the kill switch stopped', async (t) => {
@@ -423,6 +481,7 @@ test('25 exits with every request taking 5 s: the run ends before the watchdog, 
   t.diagnostic(`took ${took / 1000} s, submitted ${out.submitted}`);
   assert.ok(took < 170e3, `${took}`);
   assert.equal(out.halted, undefined);
+  assert.equal(d.ex.stamps[d.ex.stamps.length - 1][1], 'submitOrder', 'nothing is read for the journal any more');
   assert.ok(out.submitted >= 10 && out.submitted < 24, `${out.submitted}`);
   assert.ok(d.notes.some(n => n.thread === 'loss'), 'the loss flush');
   assert.equal(d.events('sells_left_for_next_run').length, 1);

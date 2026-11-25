@@ -300,13 +300,18 @@ test('M-9: assets are asked for once a day, also by the next process; a sell doe
   d.ex.state.prices.NVDA = 170;
   await d.runAt(MON, '10:00');
   assert.deepEqual([d.ex.counts.getAsset, d.sent()[2]], [1, ['NVDA', 'sell', 'stop']]);
-  for(const text of ['{', '[]', JSON.stringify({date: MON, assets: 5}), JSON.stringify({date: MON, assets: {MSFT: null}})]) {
+  const {MSFT} = JSON.parse(fs.readFileSync(file, 'utf8')).assets;
+  const of = (date, kept) => JSON.stringify({date, assets: kept});
+  for(const text of ['{', '[]', of(MON, 5), of(MON, {MSFT: null}), of('2026-11-20', {MSFT})]) {
     fs.writeFileSync(file, text);
     d.ex.takeCount();
     // eslint-disable-next-line no-await-in-loop
     await d.runAt(MON, '10:05');
     assert.equal(d.ex.counts.getAsset, 1, text);
   }
+  fs.unlinkSync(file);
+  await d.runAt(MON, '10:08');
+  assert.ok(fs.existsSync(file), 'the runner keeps them, too');
   // Nothing to be had: the sell goes all the same.
   fs.writeFileSync(file, '{');
   d.ex.fault = (name) => {
@@ -320,7 +325,10 @@ test('M-9: assets are asked for once a day, also by the next process; a sell doe
   d.ex.fault = () => {};
   // Tomorrow everything is asked again.
   d.endDay(MON);
+  await d.runAt(TUE, '09:35');
+  d.ex.takeCount();
   await d.sessionAt(TUE, '09:46', [buyOf(d.ex, 'XOM')]);
+  assert.ok(d.ex.counts.getAsset >= 5, 'the candidates');
   assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).date, TUE);
   // Nothing is written by a dry run.
   fs.writeFileSync(file, '{');
