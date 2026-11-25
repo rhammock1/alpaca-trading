@@ -295,6 +295,19 @@ async function journalOrderFills(broker, journal, seen) {
 }
 
 /**
+ * @description Journals order-level fills not yet recorded, apart from the reconcile (orderFills false).
+ * @param {Object} p {broker (a synced AgentView), journal, stateDir}.
+ * @returns {Promise<number>} how many
+ */
+async function recordOrderFills({broker, journal, stateDir}) {
+  const seenFile = path.join(stateDir, 'fills-seen.json');
+  const seen = readJsonState(seenFile, {});
+  const count = await journalOrderFills(broker, journal, seen);
+  writeJsonState(seenFile, seen);
+  return count;
+}
+
+/**
  * @description A ledger line's key among the applied ones.
  * @param {Object} f Ledger line (see agent-view.js ledgerFills).
  * @returns {string} key
@@ -362,9 +375,12 @@ function lateSymbols(lines, applied, book) {
  * @param {Function} p.notify - (message, {title})
  * @param {Object} p.limits
  * @param {Function} [p.now]
+ * @param {boolean} [p.orderFills] Journal order-level fills too, which takes a read of the orders. False: the caller does it
+ *   later (recordOrderFills), and this reads nothing from Alpaca (but the order of a sale whose kind is not on record).
  * @returns {Promise<{newFills: number, losses: Object[]}>}
  */
-async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limits, now = () => new Date()}) {
+async function reconcileFillsAndLedger(p) {
+  const {broker, journal, stateDir, notify, limits, now = () => new Date(), orderFills = true} = p;
   if(typeof broker.ledgerFills !== 'function') {
     throw new Error('reconcile needs an agent view');
   }
@@ -389,7 +405,7 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
     realizedUnknown: false,
   };
   const cooldowns = loadCooldowns(stateDir);
-  let newFills = await journalOrderFills(broker, journal, seen);
+  let newFills = orderFills ? await journalOrderFills(broker, journal, seen) : 0;
   const losses = [];
   const ledger = broker.ledgerFills().filter(f => f && f.id !== undefined);
   const valid = ledger.filter(isValidFill);
@@ -547,7 +563,9 @@ async function reconcileFillsAndLedger({broker, journal, stateDir, notify, limit
     pending = {};
   }
   writeJsonState(path.join(stateDir, 'cost-basis.json'), {book, applied, invalid, pendingCooldowns: pending, sleeve});
-  writeJsonState(seenFile, seen);
+  if(orderFills) {
+    writeJsonState(seenFile, seen);
+  }
   return {newFills, losses};
 }
 
@@ -610,6 +628,7 @@ function updateHighWaterMark({equity, stateDir, limits, journal, notify}) {
 module.exports = {
   applyFill,
   reconcileFillsAndLedger,
+  recordOrderFills,
   updateHighWaterMark,
   loadCooldowns,
   loadSleeve,

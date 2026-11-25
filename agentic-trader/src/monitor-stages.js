@@ -3,8 +3,11 @@
  *
  * Rules both stages keep:
  *  - Reconcile and the account configuration come BEFORE the account check, with which the snapshot begins; after the
- *    snapshot the only network read until the gate has decided is the short second look at the prices of stops and targets.
+ *    snapshot the only network read until the sells are decided is the short second look at the prices of stops and targets.
  *    So slow reads age nothing the gate looks at.
+ *  - Sells first: what they wait for is read in parallel where one read does not depend on another, and what only buys and the
+ *    journal need (average volumes, order-level fills) is read once the sells are out. The gate still judges the snapshot's age
+ *    when it decides the buys.
  *  - What fails along the way (reconcile, high-water mark, a later account configuration read) halts buys, never sells.
  *  - Swing sees only itself: each stage opens one account session (account-session.js) and reads its orders, fills and
  *    positions through it.
@@ -13,7 +16,7 @@
 const {redactClip, readJournal} = require('./journal');
 const {notifyOnce, alertDaily} = require('./notify');
 const {enforceAccountConfig} = require('./account-guard');
-const {buildSnapshot, readDrawdownState, submitApproved, sleeveEquity} = require('./cycle');
+const {buildSnapshot, dollarVolumes, readDrawdownState, submitApproved, sleeveEquity} = require('./cycle');
 const {openAccountSession} = require('./account-session');
 const {resolveConflicts, blockingBuys, cancelOwnBuys} = require('./conflicts');
 const {recordRejection, clearRejections} = require('./conflict-log');
@@ -31,6 +34,7 @@ const {planText, readPlan, planCheckIn, commitCheckIn, checkInFailed} = require(
 // Longer than the watchdog needs to end a hung holder (180 s, plus its hard exit), so a gate never gives up on a lock that
 // is about to be freed.
 const GATE_LOCK_WAIT_MS = 200000;
+const RECONCILE_FAILED = 'fill reconcile failed';
 const FILLED_FRACTION = 0.95;
 // Plan events journaled once a day, not every run.
 const DAILY_PLAN_EVENTS = new Set(['older_remainder_too_small']);
@@ -132,10 +136,13 @@ function markEntries(plan, snapshot, {stateDir, journal, isDry, limits, today, m
  * @description Ends the run when there is no usable plan.
  * @param {Object} run Run state.
  * @param {{plan: Object, error: string}} read From readPlan.
- * @returns {Object|null} summary, or null when the plan is usable
+ * @returns {Promise<Object|null>} summary, or null when the plan is usable
  */
-function endWithoutPlan(run, {plan, error}) {
+async function endWithoutPlan(run, {plan, error}) {
   const {journal, summary, today} = run;
+  if(error !== null || !plan) {
+    await recordOrderFills(run); // eslint-disable-line no-use-before-define
+  }
   if(error !== null) {
     journal.write('plan_unreadable', {error});
     notifyOnce(
@@ -180,15 +187,18 @@ async function checkAccountConfig(run) {
 /**
  * @description Opens this stage's account session (run.session): fills attributed. (The account is checked when the snapshot
  *   is taken.) Nothing is written in dry runs.
+ *   Its orders are read while the account configuration still is (configRead), but nothing comes of that before it is there.
  * @param {Object} run Run state.
+ * @param {Promise} configRead Of checkAccountConfig. Rejects with what it rejects with.
  * @returns {Promise<Object|null>} a summary when the run ends here: the sync cannot complete, so it has no positions to
  *   trade (the session has alerted)
  */
-async function openSession(run) {
+async function openSession(run, configRead) {
   const {broker, stateDir, logDir, journal, isDry, deps, summary, deadlines} = run;
   const {otherStateDir} = deps;
   const where = {broker, agent: getAgent('swing'), stateDir, otherStateDir, logDir};
-  run.session = await openAccountSession({...where, journal, alertCtx: run, persist: !isDry, deadlines});
+  const opts = {journal, alertCtx: run, persist: !isDry, deadlines, ready: configRead};
+  run.session = await openAccountSession({...where, ...opts});
   if(!run.session.failed) {
     return null;
   }
@@ -212,7 +222,7 @@ async function takeSnapshot(run, symbols) {
     {title: 'Trader halt', thread: 'halt', priority: 'high'},
     {id: `daily_halt:${etDate()}`, durable: true},
   );
-  const snap = await buildSnapshot(session, limits, {...opts, persistHalt: !isDry, beforeDailyHalt});
+  const snap = await buildSnapshot(session, limits, {...opts, deferBars: true, persistHalt: !isDry, beforeDailyHalt});
   session.raiseAlerts(); // its reads may have held back more fills
   if(snap.dayPnlUnknown) {
     alertDaily(run, 'day_pnl_unknown', `Trader: No buys: no recent close (${snap.dayPnlUnknown}).`);
@@ -236,27 +246,76 @@ async function takeSnapshot(run, symbols) {
 const planSymbols = plan => (plan ? plan.entries.filter(e => e.status !== 'superseded').map(e => e.symbol) : []);
 
 /**
+ * @description Halts this stage's buys because fills could not be reconciled, and says so (once).
+ * @param {Object} run Run state (buyHalts is added to).
+ * @param {Error} err Error.
+ * @returns {void}
+ */
+function reconcileFailed(run, err) {
+  // The session says so itself when the booking of a second sync failed.
+  const isKnown = [...run.buyHalts, ...run.session.status().buyHalts].includes(RECONCILE_FAILED);
+  run.buyHalts.push(RECONCILE_FAILED);
+  if(isKnown) {
+    return;
+  }
+  run.journal.write('reconcile_error', {error: redactClip(err.message, 300)});
+  alertDaily(run, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
+    + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
+}
+
+/**
+ * @description Journals order-level fills, once per stage whose fills were reconciled. Part of the reconcile, made after the
+ *   sells: it takes a read. A failure halts the stage's buys like one of the reconcile itself.
+ * @param {Object} run Run state (buyHalts is added to).
+ * @returns {Promise<void>}
+ */
+async function recordOrderFills(run) {
+  if(!run.orderFillsDue) {
+    return;
+  }
+  run.orderFillsDue = false;
+  try {
+    await run.session.recordOrderFills();
+  } catch(err) {
+    reconcileFailed(run, err);
+  }
+}
+
+/**
+ * @description Runs a stage and, however it ends, has the order-level fills journaled.
+ * @param {Object} run Run state.
+ * @param {Function} stage Stage.
+ * @returns {Promise<*>} its result
+ */
+async function withOrderFills(run, stage) {
+  run.orderFillsDue = false;
+  try {
+    return await stage();
+  } finally {
+    await recordOrderFills(run);
+  }
+}
+
+/**
  * @description Reconciles the fill ledger into cost-basis.json (paper runs). A failure halts buys for this stage, as losses
  *   and cooldowns may be missing. A difference between the two that remains halts buys through the session, as does a sync
- *   that was not saved, which is not booked.
+ *   that was not saved, which is not booked. Order-level fills are journaled later (recordOrderFills).
  * @param {Object} run Run state (buyHalts is added to).
  * @returns {Promise<void>}
  */
 async function reconcile(run) {
-  const {session, journal, notify, limits, fixtureFallback, isDry} = run;
+  const {session, notify, limits, fixtureFallback, isDry} = run;
   if(isDry || fixtureFallback) {
     return;
   }
   if(!session.saved) {
     return; // the session halts buys
   }
+  run.orderFillsDue = true;
   try {
-    await session.reconcile({notify, limits});
+    await session.reconcile({notify, limits, orderFills: false});
   } catch(err) {
-    run.buyHalts.push('fill reconcile failed');
-    journal.write('reconcile_error', {error: redactClip(err.message, 300)});
-    alertDaily(run, 'reconcile_error', `Trader: fill reconcile failed (${redactClip(err.message, 100)}); `
-      + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
+    reconcileFailed(run, err);
   }
 }
 
@@ -795,6 +854,27 @@ function endRun({journal, summary, buyHalts}, result) {
 }
 
 /**
+ * @description Gates and submits buys, once the sells are out: first reads what only buys need.
+ * @param {Object} run Run state.
+ * @param {Object[]} intents Intents; those that are not buys are left out.
+ * @param {Object} snapshot Snapshot.
+ * @param {Object} opts See gateAndSubmit, and sentBefore: how many symbols were sent before the snapshot was taken.
+ * @returns {Promise<Object>} gate result
+ */
+async function gateBuys(run, intents, snapshot, opts) {
+  const {session, limits, journal} = run;
+  const buys = intents.filter(i => i.side === 'buy');
+  const [avgDollarVolume20d] = await Promise.all([
+    dollarVolumes(session, snapshot, buys.map(i => i.symbol), limits, journal),
+    recordOrderFills(run),
+  ]);
+  // The sells just sent count toward the day's orders, as they do when the gate sees them in one batch with the buys.
+  const sent = run.ordered.size - run.unsent.size - opts.sentBefore;
+  const after = {...snapshot, avgDollarVolume20d, ordersSubmittedToday: snapshot.ordersSubmittedToday + sent};
+  return gateAndSubmit(run, allowedIntents(run, buys, after), after, opts);
+}
+
+/**
  * @description First stage, under the account lock: books up to date, snapshot, plan. Sells are gated and submitted here,
  *   before Claude is ever asked. With nothing to ask, buys are too and the run is over, all in this one lock hold.
  * @param {Object} run Run state.
@@ -802,7 +882,7 @@ function endRun({journal, summary, buyHalts}, result) {
  * @returns {Promise<{done: Object}|Object>} {done: summary} when the run ends here, else {request, unsent}: the check-in
  *   to make, and the symbols whose sells were not approved
  */
-async function firstStage(run, data) {
+async function runFirstStage(run, data) {
   const {stateDir, journal, isDry, anthropicKey, summary} = run;
   const startedAt = Date.now();
   // The wait for the lock can be long enough for the owner to have pulled the switch.
@@ -810,15 +890,25 @@ async function firstStage(run, data) {
   if(killed) {
     return {done: killed};
   }
+  let configError = null;
+  const configRead = checkAccountConfig(run).then(() => {
+    if(isDry) {
+      journal.write('reconcile_skipped', {reason: 'dry run writes no ledger state'});
+    }
+  }).catch((err) => {
+    configError = err;
+    throw err;
+  });
+  configRead.catch(() => {});
+  let unattributed;
   try {
-    await checkAccountConfig(run);
+    unattributed = await openSession(run, configRead);
   } catch(err) {
+    if(err !== configError) {
+      throw err;
+    }
     return {done: abortRun(run, 'account configuration check failed', 'account config check failed', err)};
   }
-  if(isDry) {
-    journal.write('reconcile_skipped', {reason: 'dry run writes no ledger state'});
-  }
-  const unattributed = await openSession(run);
   if(unattributed) {
     return {done: unattributed};
   }
@@ -851,7 +941,7 @@ async function firstStage(run, data) {
   });
   run.today = snapshot.todayEtDate;
   updateDrawdown(run, snapshot);
-  const noPlan = endWithoutPlan(run, read);
+  const noPlan = await endWithoutPlan(run, read);
   if(noPlan) {
     return {done: noPlan};
   }
@@ -864,7 +954,7 @@ async function firstStage(run, data) {
   const {intents, events} = planIntents(plan, snapshot, run.limits, {today: run.today});
   journalPlanEvents(run, events);
   alertAboutExits(run, plan, snapshot, events);
-  const opts = {startedAt, cycleId: summary.runId, plan};
+  const opts = {startedAt, cycleId: summary.runId, plan, sentBefore: 0};
   const sells = intents.filter(i => i.side === 'sell');
   await gateAndSubmit(run, allowedIntents(run, sells, snapshot), snapshot, opts);
   let request = null;
@@ -874,11 +964,7 @@ async function firstStage(run, data) {
     checkInFailed(run, err);
   }
   if(!request) {
-    // The sells just sent count toward the day's orders, as they do when the gate sees them in one batch with the buys.
-    const sent = run.ordered.size - run.unsent.size;
-    const after = {...snapshot, ordersSubmittedToday: snapshot.ordersSubmittedToday + sent};
-    const buys = allowedIntents(run, intents.filter(i => i.side === 'buy'), after);
-    return {done: endRun(run, await gateAndSubmit(run, buys, after, opts))};
+    return {done: endRun(run, await gateBuys(run, intents, snapshot, opts))};
   }
   const unsent = sells.map(i => i.symbol).filter(s => !run.ordered.has(s));
   return {request: {...request, planOnDisk: planText(stateDir)}, unsent};
@@ -892,7 +978,7 @@ async function firstStage(run, data) {
  * @param {Object} lockInfo {waitedMs}.
  * @returns {Promise<Object>} summary
  */
-async function lastStage(run, pending, {waitedMs}) {
+async function runLastStage(run, pending, {waitedMs}) {
   const {journal, deps, stateDir, summary} = run;
   const startedAt = Date.now();
   const killed = haltIfKilled(run, 'kill switch appeared before the gate');
@@ -910,14 +996,12 @@ async function lastStage(run, pending, {waitedMs}) {
   const {limits, limitsSha256, sourcesSha256} = loaded;
   Object.assign(run, loaded, {buyHalts: []});
   journal.write('account_lock_reacquired', {waitedMs, limitsSha256, sourcesSha256});
-  try {
-    await checkAccountConfig(run);
-  } catch(err) {
+  const configRead = checkAccountConfig(run).catch((err) => {
     // The last known answer stands: an account found unsafe stays unsafe (sells too); otherwise only buys pay for this.
     run.buyHalts.push('account configuration could not be re-read');
     journal.write('context_error', {source: 'account_config', error: redactClip(err.message, 200)});
-  }
-  const unattributed = await openSession(run);
+  });
+  const unattributed = await openSession(run, configRead);
   if(unattributed) {
     return unattributed;
   }
@@ -931,7 +1015,7 @@ async function lastStage(run, pending, {waitedMs}) {
   }
   run.today = snapshot.todayEtDate;
   updateDrawdown(run, snapshot);
-  const noPlan = endWithoutPlan(run, read);
+  const noPlan = await endWithoutPlan(run, read);
   if(noPlan) {
     return noPlan;
   }
@@ -959,9 +1043,26 @@ async function lastStage(run, pending, {waitedMs}) {
     journal.write('plan_recomputed', {intents: intents.length, events: events.length});
   }
   alertAboutExits(run, plan, snapshot, events);
-  const allowed = allowedIntents(run, intents, snapshot);
-  const result = await gateAndSubmit(run, allowed, snapshot, {startedAt, cycleId: `${summary.runId}s2`, plan});
-  return endRun(run, result);
+  const opts = {startedAt, cycleId: `${summary.runId}s2`, plan, sentBefore: run.ordered.size - run.unsent.size};
+  await gateAndSubmit(run, allowedIntents(run, intents.filter(i => i.side === 'sell'), snapshot), snapshot, opts);
+  return endRun(run, await gateBuys(run, intents, snapshot, opts));
 }
+
+/**
+ * @description The first stage, see runFirstStage.
+ * @param {Object} run Run state.
+ * @param {Object} data Trigger data.
+ * @returns {Promise<Object>} see runFirstStage
+ */
+const firstStage = (run, data) => withOrderFills(run, () => runFirstStage(run, data));
+
+/**
+ * @description The last stage, see runLastStage.
+ * @param {Object} run Run state.
+ * @param {Object|null} pending Check-in to apply.
+ * @param {Object} lockInfo {waitedMs}.
+ * @returns {Promise<Object>} summary
+ */
+const lastStage = (run, pending, lockInfo) => withOrderFills(run, () => runLastStage(run, pending, lockInfo));
 
 module.exports = {firstStage, lastStage, abortRun, haltIfKilled, GATE_LOCK_WAIT_MS};

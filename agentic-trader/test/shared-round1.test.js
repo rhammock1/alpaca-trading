@@ -294,7 +294,7 @@ test('a fill that a second sync brings in is booked before anything else, so buy
     return inner();
   };
   await runMonitor(s);
-  assert.equal(n, 2);
+  assert.equal(n, 3, 'the look made alongside the second sync does not count: that sync shows a fill from just then');
   assert.deepEqual(sides(ex), [['NVDA', 'buy']], rejection(s, 'NVDA').join());
   const {book} = JSON.parse(fs.readFileSync(path.join(s.dirs.stateDir, 'cost-basis.json'), 'utf8'));
   assert.ok(book.MSFT);
@@ -606,7 +606,7 @@ test('M1: nothing is read between the positions and the snapshot\'s other reads 
   const ex = both();
   const s = monitorOn(ex);
   const log = [];
-  for(const name of ['getPositions', 'getOrdersSince', 'getClock']) {
+  for(const name of ['getPositions', 'getOrdersSince', 'getClock', 'submitOrder']) {
     const inner = ex[name].bind(ex);
     ex[name] = async (...a) => {
       log.push(name);
@@ -614,8 +614,8 @@ test('M1: nothing is read between the positions and the snapshot\'s other reads 
     };
   }
   await runMonitor(s);
-  const firstPositions = log.indexOf('getPositions');
-  assert.ok(log.slice(firstPositions).filter(n => n === 'getOrdersSince').length <= 1, `${log}: only the snapshot's own`);
+  const seen = log.slice(log.indexOf('getPositions'), log.indexOf('submitOrder'));
+  assert.equal(seen.filter(n => n === 'getOrdersSince').length, 1, `${log}: only the snapshot's own`);
 });
 
 test('M2: settled-cash fills are read in windows, and a failed read is 0 settled cash, never a failed snapshot', async () => {

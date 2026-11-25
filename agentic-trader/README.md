@@ -29,7 +29,9 @@ cli.js monitor
   4. credentials        Alpaca paper keys (.env); Anthropic key from the macOS Keychain
                         no Anthropic key => code-only entries and exits still run, check-ins are skipped
   5. account guard      PATCH /v2/account/configurations -> max_margin_multiplier=1, no_shorting=true
-  6. ledger, snapshot   fills first (step 7), then the snapshot (code): clock, account, positions, open orders, fills, assets, quotes
+                        (the orders are read meanwhile; nothing comes of that before the configuration is there)
+  6. ledger, snapshot   fills first (step 7), then the snapshot (code): clock, account, positions, open orders, fills, assets, quotes,
+                        read together; what only buys need (average volumes) is read once the sells are out
   7. ledger             swing's own fills -> state/ledger.jsonl -> state/cost-basis.json; realized P&L; loss alerts and
                         re-buy cooldowns. Alpaca's positions are compared with both agents' books (a disputed
                         symbol is not bought; one that is short is not sold either)
@@ -132,7 +134,7 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/sleeve.js`, `src/sleeve-close.js` | sleeve cash and equity; the day P&L from the last close |
 | `src/cycle.js`, `src/lock.js` | snapshot building and order submission helpers; exclusive lock |
 | `src/account-lock.js`, `src/account-phase.js`, `src/review-lock.js` | the shared account lock; a stretch of work under it; one planning call per agent |
-| `src/watchdog.js`, `src/deadline.js` | ends a run that holds the account lock too long; bounds planning calls |
+| `src/watchdog.js`, `src/deadline.js`, `src/start-all.js` | ends a run that holds the account lock too long; bounds planning calls; reads started together |
 | `src/alert-queue.js`, `src/pending-alerts.js` | alerts held back until the lock is free; those that must survive a crash |
 | `decision-engine.js`, `data-sources/` | Claude calls (and the offline stub engine); EDGAR, FRED and news clients |
 | `src/spend.js` | Anthropic usage to USD (tokens and web-search fees), monthly cap |

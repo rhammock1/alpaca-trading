@@ -5,8 +5,9 @@
  * check(), called first by buildSnapshot: read Alpaca's positions and open orders once, and compare them with both books
  * (account-check.js). When something does not add up, everything is synced and read once more before it counts: a fill
  * between two reads looks just like a dispute. A second look that fails takes away nothing the first one proved. The
- * snapshot then uses the positions and open orders that were compared, never others, and nothing that could take long is
- * read between them and the snapshot's own reads.
+ * snapshot then uses the positions and open orders that were compared, never others; its own reads are started together with
+ * theirs. The exits wait for all of this, so what does not depend on another read is read in parallel with it (see lookAgain
+ * for the one case where that has to be proved).
  *
  * What it means for trading (status()): a disputed symbol is not bought, and not sold while it is `short`. Anything that
  * cannot be known (a failed sync, the other agent's books, a held-back fill) stops buys. Sells go on from the positions
@@ -21,11 +22,12 @@ const {createAgentView, costBasisDiffs} = require('./agent-view');
 const {checkAccount} = require('./account-check');
 const {accountLockPathFor} = require('./account-lock');
 const {getAgent, agentOfClientOrderId} = require('./agents');
-const {reconcileFillsAndLedger} = require('./ledger');
+const {reconcileFillsAndLedger, recordOrderFills} = require('./ledger');
 const {ACCOUNT_LOCK_PATH} = require('./paths');
 const {readJournal, redactClip} = require('./journal');
 const {alertDaily, notifyOnce} = require('./notify');
 const {deadlinesFor, withDeadline} = require('./deadline');
+const {startAll} = require('./start-all');
 const {etDate} = require('./time');
 
 const OTHER = Object.freeze({swing: 'day', day: 'swing'});
@@ -44,6 +46,8 @@ const DAILY_EVENTS = Object.freeze({
   other_agent_unreadable: [],
   cost_basis_disagrees: [],
 });
+// How far Alpaca's clock and this one may be apart when a fill is dated against a read.
+const CLOCK_MARGIN_MS = 10000;
 const READS_SHARED = new Set(['getPositions', 'getOpenOrders']);
 // Lists read from an instant on, and the field that says when a row happened.
 const LISTS_SHARED = Object.freeze({getOrdersSince: 'submitted_at', getFillActivitiesSince: 'transaction_time'});
@@ -106,14 +110,30 @@ function dailyJournal(journal, logDir) {
  *   request it covers, until refreshAll(). So the settled-cash estimate may use fills that are seconds older than the
  *   account's cash; a sale that filled in between counts as settled for that run, and the sleeve still caps buys.
  * @param {Object} broker Broker.
- * @returns {Object} the broker's methods that views use, and refresh, refreshAll, shareOrders, keep and restore
+ * @returns {Object} the broker's methods that views use, and refresh, refreshAll, shareOrders, keep and restore;
+ *   getOrdersAnew (getOrdersSince, never shared), calls (how many calls were made to the broker), and fillsSince(instant):
+ *   rows of the lists of fills read so far that reach from that instant to the present, or null when there is none
  */
 function sharedReads(broker) {
   let moments = new Map();
   let lists = [];
   let isSharingOrders = false;
+  let calls = 0;
+
+  /**
+   * @description Calls the broker. (On the broker: its transport is bound to that instance.)
+   * @param {string} name Method.
+   * @param {Array} args Arguments.
+   * @returns {*} its answer
+   */
+  const ask = (name, ...args) => {
+    calls += 1;
+    return broker[name](...args);
+  };
   const out = {
     mode: broker.mode,
+    calls: () => calls,
+    getOrdersAnew: (after, until) => ask('getOrdersSince', after, until),
     refresh: () => {
       moments = new Map();
     },
@@ -139,7 +159,7 @@ function sharedReads(broker) {
   const once = async (name) => {
     const cache = moments;
     if(!cache.has(name)) {
-      cache.set(name, (async () => broker[name]())());
+      cache.set(name, (async () => ask(name))());
     }
     const mine = cache.get(name);
     try {
@@ -153,6 +173,24 @@ function sharedReads(broker) {
   };
 
   /**
+   * @description Whether a row of a list is in a stretch of time. One whose time is unreadable is.
+   * @param {string} name Method.
+   * @param {Date} after Exclusive start.
+   * @param {Date} [until] Exclusive end.
+   * @returns {Function} filter for rows
+   */
+  const isBetween = (name, after, until) => (r) => {
+    const at = Date.parse(r && r[LISTS_SHARED[name]]);
+    return !(at <= after.getTime()) && !(until && at >= until.getTime());
+  };
+
+  out.fillsSince = (after) => {
+    const name = 'getFillActivitiesSince';
+    const known = lists.filter(l => l.name === name && l.after <= after.getTime() && l.until === null);
+    return known.length ? known.flatMap(l => l.rows.filter(isBetween(name, after))) : null;
+  };
+
+  /**
    * @description Rows of a list, from one read earlier if it covers the request. Rows whose time is unreadable are always
    *   passed on.
    * @param {string} name Method.
@@ -162,21 +200,17 @@ function sharedReads(broker) {
    */
   const listSince = async (name, after, until) => {
     if(name === 'getOrdersSince' && !isSharingOrders) {
-      return broker[name](after, until);
+      return ask(name, after, until);
     }
     const covers = l => l.name === name && l.after <= after.getTime()
       && (l.until === null || (until !== undefined && until.getTime() <= l.until));
     const known = lists.find(covers);
     if(known) {
-      const isIn = (r) => {
-        const at = Date.parse(r && r[LISTS_SHARED[name]]);
-        return !(at <= after.getTime()) && !(until && at >= until.getTime());
-      };
-      return known.rows.filter(isIn);
+      return known.rows.filter(isBetween(name, after, until));
     }
     // A read that is overtaken by refreshAll must not be found by what comes after it.
     const mine = lists;
-    const rows = await broker[name](after, until);
+    const rows = await ask(name, after, until);
     if(Array.isArray(rows)) {
       mine.push({name, after: after.getTime(), until: until ? until.getTime() : null, rows});
     }
@@ -187,13 +221,12 @@ function sharedReads(broker) {
     Object.getOwnPropertyNames(o).filter(name => /^get[A-Z]/.test(name)).forEach(name => names.add(name));
   }
   names.forEach((name) => {
-    // Called on the broker: its transport is bound to that instance.
     if(READS_SHARED.has(name)) {
       out[name] = () => once(name);
     } else if(LISTS_SHARED[name]) {
       out[name] = (after, until) => listSince(name, after, until);
     } else {
-      out[name] = (...args) => broker[name](...args);
+      out[name] = (...args) => ask(name, ...args);
     }
   });
   return out;
@@ -204,19 +237,20 @@ function sharedReads(broker) {
  *   good, so sells go on.
  * @param {Object} view View.
  * @param {boolean} persist Save it.
+ * @param {Object} hooks {ready, onOrders}: see the view's sync.
  * @returns {Promise<{ok: boolean, saved: boolean, error: (Error|null), newFills: number}>} result
  */
-async function syncOwn(view, persist) {
+async function syncOwn(view, persist, hooks) {
   const failed = error => ({ok: false, saved: false, error, newFills: 0});
   try {
-    const {newFills} = await view.sync({persist});
+    const {newFills} = await view.sync({persist, ...hooks});
     return {ok: true, saved: persist, error: null, newFills};
   } catch(err) {
     if(!err.isSaveFailure) {
       return failed(err);
     }
     try {
-      const {newFills} = await view.sync({persist: false});
+      const {newFills} = await view.sync({persist: false, ...hooks});
       return {ok: true, saved: false, error: err, newFills};
     } catch(again) {
       return failed(again);
@@ -253,8 +287,8 @@ async function readOther({raw, id, stateDir, deadlines}) {
 }
 
 /**
- * @description Opens the session: syncs (see the top of this file). Never throws: what went wrong is in `failed`,
- *   `syncError` and status(). Its check() must run before positions are read; buildSnapshot sees to that.
+ * @description Opens the session: syncs (see the top of this file). What goes wrong is in `failed`, `syncError` and status();
+ *   it throws only what p.ready rejects with. Its check() must run before positions are read; buildSnapshot sees to that.
  * @param {Object} p
  * @param {Object} p.broker Broker.
  * @param {Object} p.agent Profile from getAgent.
@@ -265,11 +299,13 @@ async function readOther({raw, id, stateDir, deadlines}) {
  * @param {Object} p.alertCtx {stateDir, journal, isDry, notify, today?}.
  * @param {boolean} p.persist Save the sync (false in dry runs).
  * @param {Object} [p.deadlines] See deadline.js.
+ * @param {Promise} [p.ready] Something to wait for while the orders are read already. As if the session were opened after it:
+ *   until it resolves nothing is written, journaled or alerted here, and if it rejects nothing ever is.
  * @returns {Promise<Object>} session {view, raw, agent, otherStateDir, takenAt, failed, saved, syncError, check, status,
- *   reconcile, raiseAlerts}. view and takenAt may change during check().
+ *   reconcile, recordOrderFills, raiseAlerts}. view and takenAt may change during check().
  */
 async function openAccountSession(p) {
-  const {broker, agent, stateDir, logDir, journal, alertCtx, persist, deadlines = deadlinesFor()} = p;
+  const {broker, agent, stateDir, logDir, journal, alertCtx, persist, deadlines = deadlinesFor(), ready = null} = p;
   const {otherStateDir = otherStateDirFor(agent, stateDir)} = p;
   const otherId = OTHER[agent.id];
   const daily = dailyJournal(journal, logDir);
@@ -286,18 +322,30 @@ async function openAccountSession(p) {
   let disagrees = false;
   let isBookingFailed = false;
   let booking = null; // the last reconcile's arguments
+  let reads = null; // what the look that counts read for its caller (see check)
+  // What a sync notes before `ready` (about its files, in the first syncs of the session): written once it resolves.
+  let early = ready === null ? null : [];
+  const viewJournal = {write: (event, data) => (early ? early.push([event, data]) : daily.write(event, data))};
+  if(ready) {
+    ready.then(() => {
+      const notes = early;
+      early = null;
+      notes.forEach(note => daily.write(...note));
+    }, () => {});
+  }
 
   /**
    * @description Syncs both agents with a fresh view of this one.
    * @param {Object|null} before The other agent's side so far; kept when reading it was slow.
+   * @param {Object} [hooks] For this agent's sync.
    * @returns {Promise<Object>} {view, own, other}
    */
-  const syncBoth = async (before = null) => {
+  const syncBoth = async (before = null, hooks = {}) => {
     raw.refreshAll();
     raw.shareOrders(true);
     try {
-      const fresh = createAgentView({broker: raw, agent, stateDir, journal: daily, deadlines});
-      const result = await syncOwn(fresh, persist);
+      const fresh = createAgentView({broker: raw, agent, stateDir, journal: viewJournal, deadlines});
+      const result = await syncOwn(fresh, persist, hooks);
       if(!result.ok) {
         return {view: fresh, own: result, other: null};
       }
@@ -337,16 +385,44 @@ async function openAccountSession(p) {
   };
 
   /**
-   * @description Reads the positions and open orders, and compares them. Nothing changes unless both work out.
+   * @description Starts the reads of a look: the positions, the open orders, and what else the caller of check() needs.
+   * @param {Function|null} startReads See check.
+   * @returns {Object} {at (before the first of them), answer (positions and open orders), reads, calls (made so far)}
    */
-  const look = async () => {
+  const startLook = (startReads) => {
     raw.refresh();
     const at = new Date();
-    const [positions] = await Promise.all([raw.getPositions(), raw.getOpenOrders()]);
+    const [answer] = startAll([() => Promise.all([raw.getPositions(), raw.getOpenOrders()])]);
+    const started = startReads ? startReads({at, held: Object.keys(view.book())}) : null;
+    return {at, answer, reads: started, calls: raw.calls()};
+  };
+
+  /**
+   * @description Compares what a look reads. Nothing changes unless that works out.
+   * @param {Object} started From startLook.
+   */
+  const look = async (started) => {
+    const [positions] = await started.answer;
     const result = compare(positions);
-    takenAt = at;
+    takenAt = started.at;
+    ({reads} = started);
     ({rows, isUnreadable, error: checkError} = result);
     isChecked = true;
+  };
+
+  /**
+   * @description Whether a look that was started during a sync, just before its fills were read, is as good as one started
+   *   after it: nothing else was read in between, and Alpaca's list of everyone's fills, which was answered later, has none
+   *   from after the look began. Then the positions are of the same moment as the books. (Without that list: no.)
+   * @param {Object|null} started From startLook; null: none was.
+   * @returns {boolean} whether it counts
+   */
+  const isSameMoment = (started) => {
+    if(!started || raw.calls() !== started.calls + 1) {
+      return false;
+    }
+    const fills = raw.fillsSince(new Date(started.at.getTime() - CLOCK_MARGIN_MS));
+    return fills !== null && !fills.length;
   };
 
   /**
@@ -371,26 +447,35 @@ async function openAccountSession(p) {
    * @description The second look. Its sync is kept even if its read of the positions then fails: the positions of the first
    *   look are then a little older than the ledger. That is safe for sells (a position is the ledger's, capped by what
    *   Alpaca said was available, and what the first look found short stays so), and buys halt.
+   *   Its reads are started alongside the sync's read of the fills, so that the exits wait for one read less; they count only if
+   *   that makes no difference (isSameMoment). Otherwise they are made again, after the sync.
+   * @param {Function|null} startReads See check.
    */
-  const lookAgain = async () => {
+  const lookAgain = async (startReads) => {
     const compared = raw.keep();
     try {
-      const again = await syncBoth(other);
+      let ahead = null;
+      const onOrders = () => {
+        ahead = ahead || startLook(startReads);
+      };
+      const again = await syncBoth(other, {onOrders});
       // A second sync that fails takes away nothing the first one proved.
-      if(again.own.ok && (again.other.state !== 'unreadable' || other.state === 'unreadable')) {
+      const isTaken = again.own.ok && (again.other.state !== 'unreadable' || other.state === 'unreadable');
+      if(isTaken) {
         ({view, own, other} = again);
         if(own.newFills) {
           await bookAgain();
         }
       }
-      await look();
+      await look(isTaken && isSameMoment(ahead) ? ahead : startLook(startReads));
     } catch(err) {
       raw.restore(compared);
       checkError = `the second look failed (${redactClip(err.message, 150)})`;
     }
   };
 
-  ({view, own, other} = await syncBoth());
+  ({view, own, other} = await syncBoth(null, {ready}));
+  await ready;
 
   /**
    * @description What the snapshot needs. Call it after the snapshot's own reads, which may have held back more fills.
@@ -534,12 +619,12 @@ async function openAccountSession(p) {
   /**
    * @description Reconciles the ledger into cost-basis.json and makes sure the two agree; a difference is journaled, alerted
    *   and halts buys (status()). Throws when the reconcile fails.
-   * @param {Object} p {notify, limits}.
+   * @param {Object} p {notify, limits, orderFills (see reconcileFillsAndLedger)}.
    * @returns {Promise<string[]>} differences ([]: they agree)
    */
-  const reconcile = async ({notify, limits}) => {
-    booking = {notify, limits};
-    await reconcileFillsAndLedger({broker: view, journal, stateDir, notify, limits});
+  const reconcile = async ({notify, limits, orderFills = true}) => {
+    booking = {notify, limits, orderFills};
+    await reconcileFillsAndLedger({broker: view, journal, stateDir, notify, limits, orderFills});
     const diffs = costBasisDiffs(stateDir, view.ledgerSummary());
     disagrees = diffs.length > 0;
     if(disagrees) {
@@ -587,25 +672,29 @@ async function openAccountSession(p) {
   /**
    * @description The account check, once per session. Throws when the positions cannot be read (tried twice, unless the
    *   first try took long) or compared: then there is nothing to trade on.
+   * @param {Function} [startReads] Called with {at, held (symbols this agent owns)} each time the positions are about to be
+   *   read, right after the time `at` is taken: starts what the caller wants read at that time, and returns it.
+   * @returns {Promise<*>} what startReads returned for the positions that count; null when the check was made before
    */
-  const check = async () => {
+  const check = async (startReads = null) => {
     if(isChecked) {
-      return;
+      return null;
     }
     const startedMs = Date.now();
     try {
-      await look();
+      await look(startLook(startReads));
     } catch(err) {
       if(Date.now() - startedMs > deadlines.otherSyncMs) {
         throw err;
       }
-      await look();
+      await look(startLook(startReads));
     }
     if(rows.length || isUnreadable) {
-      await lookAgain();
+      await lookAgain(startReads);
     }
     await note();
     raiseAlerts();
+    return reads;
   };
 
   if(own.error) {
@@ -623,6 +712,7 @@ async function openAccountSession(p) {
     check,
     status,
     reconcile,
+    recordOrderFills: () => recordOrderFills({broker: view, journal, stateDir}),
     raiseAlerts,
     get view() {
       return view;

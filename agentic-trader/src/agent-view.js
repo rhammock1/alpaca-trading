@@ -42,6 +42,7 @@ const {agentOfClientOrderId, assertKnownAgent, getAgent} = require('./agents');
 const {BrokerError, NotSentError} = require('./broker');
 const {isGateApproved} = require('./risk-gate');
 const {deadlinesFor, withDeadline} = require('./deadline');
+const {startAll} = require('./start-all');
 const {redactClip} = require('./journal');
 const {loadSleeve, writeFileAtomic} = require('./ledger');
 const {AVG_COST_TOLERANCE, costBasisDiffs} = require('./ledger-agreement');
@@ -820,8 +821,9 @@ function createAgentView(options) {
     const isFinal = TERMINAL_ORDER_STATUSES.has(o.status);
     const filled = unitsOrNull(o.filled_qty);
     const known = orders.get(o.id);
-    if(known && known.isFinal && !isFinal) {
-      return; // an older answer, read later
+    const isFewer = !!known && known.filled !== null && filled !== null && filled < known.filled;
+    if(known && !isFinal && (known.isFinal || isFewer)) {
+      return; // an older answer, read later or at the same time
     }
     orders.set(o.id, {
       side: o.side === 'buy' ? 'buy' : 'sell',
@@ -1028,11 +1030,15 @@ function createAgentView(options) {
    *   tried again however old they are. Throws on a malformed ledger or a failed read of orders or fills, and when there is
    *   no ledger although cost-basis.json has positions (or cannot be read): that state was never migrated, or lost its
    *   ledger, and an empty one must not take its place. With a ledger, an unreadable cost-basis.json does not stop a sync.
+   *   The open orders and the list of orders are read in parallel, both before the fills.
    * @param {Object} opts
    * @param {boolean} opts.persist Required. False (dry runs) keeps everything in memory and writes nothing.
+   * @param {Promise} [opts.ready] Nothing is written, nor any answer used, before this resolves; the first two reads are made
+   *   meanwhile. If it rejects, so does the sync.
+   * @param {Function} [opts.onOrders] Called once the orders are known, before the fills are read.
    * @returns {Promise<{newFills: number, heldBack: number}>} counts
    */
-  async function sync({persist} = {}) {
+  async function sync({persist, ready = null, onOrders = () => {}} = {}) {
     if(typeof persist !== 'boolean') {
       throw new Error('sync needs persist: true or false');
     }
@@ -1079,10 +1085,9 @@ function createAgentView(options) {
         saving(() => writeCache(stateDir, {...cache, answers: attribution.answers}));
       }
     };
-    if(!isIntact && cache.lastSyncMs !== null) {
-      // Before anything is read or written: a rebuild that fails part-way must not look like a finished one.
+    const isRebuild = !isIntact && cache.lastSyncMs !== null;
+    if(isRebuild) {
       cache.lastSyncMs = null;
-      save();
     }
     let sinceMs = floor.getTime();
     if(isIntact && cache.lastSyncMs !== null) {
@@ -1090,14 +1095,25 @@ function createAgentView(options) {
       sinceMs = Math.max(back, sinceMs);
     }
 
-    // Orders before fills: whatever a sell fills from here on, seen or not, is already known to be reserved.
-    const open = ownOpenOrders(await broker.getOpenOrders());
+    // Orders before fills: whatever a sell fills from here on, seen or not, is already known to be reserved. An order that
+    // closes between the two reads of orders is in one of them or is looked up (refreshOrders).
     const ordersSinceMs = sinceMs - ORDER_LEAD_MS;
     const readOrders = (after, until) => broker.getOrdersSince(after, until);
-    const listed = await readWindows(readOrders, ordersSinceMs, startedMs);
+    const [openRead, listRead] = startAll([
+      () => broker.getOpenOrders(),
+      () => readWindows(readOrders, ordersSinceMs, startedMs),
+    ]);
+    await ready;
+    if(isRebuild) {
+      // Before any answer is used: a rebuild that fails part-way must not look like a finished one.
+      save();
+    }
+    const open = ownOpenOrders(await openRead);
+    const listed = await listRead;
     ownOrders(listed);
     await refreshOrders(open);
     save();
+    onOrders();
 
     const readFills = (after, until) => broker.getFillActivitiesSince(after, until);
     const latest = await readWindows(readFills, sinceMs, startedMs);
@@ -1503,10 +1519,11 @@ function createAgentView(options) {
     /**
      * @description This agent's orders since an instant.
      * @param {Date} after Instant.
+     * @param {Promise} [read] The read of everyone's orders since then, if it was started earlier.
      * @returns {Promise<Object[]>} orders
      */
-    async getOrdersSince(after) {
-      return ownOrders(await broker.getOrdersSince(after));
+    async getOrdersSince(after, read = null) {
+      return ownOrders(await (read || broker.getOrdersSince(after)));
     },
 
     /**

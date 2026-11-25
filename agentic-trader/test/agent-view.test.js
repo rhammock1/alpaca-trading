@@ -968,9 +968,9 @@ test('sync reads the orders, from a day before its lookback, before it reads the
   }
   const {view} = viewOf(broker);
   await view.sync({persist: true});
-  assert.deepEqual(calls.map(c => c[0]), ['getOpenOrders', 'getOpenOrders done', 'getOrdersSince', 'getOrdersSince done',
+  assert.deepEqual(calls.map(c => c[0]), ['getOpenOrders', 'getOrdersSince', 'getOpenOrders done', 'getOrdersSince done',
     'getFillActivitiesSince', 'getFillActivitiesSince done']);
-  assert.equal(calls[2][1], '2026-11-18T05:00:00.000Z');
+  assert.equal(calls[1][1], '2026-11-18T05:00:00.000Z');
   broker.getOrdersSince = async () => {
     throw new Error('orders down');
   };

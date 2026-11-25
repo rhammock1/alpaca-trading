@@ -16,6 +16,7 @@ const {computeSleeve} = require('./sleeve');
 const {sleeveDayPnl} = require('./sleeve-close');
 const {featuresForSymbol} = require('./features');
 const {readJournal, redactClip} = require('./journal');
+const {startAll} = require('./start-all');
 const {etDate, etMidnight} = require('./time');
 const {getAgent, activeKillSwitch} = require('./agents');
 const {STATE_DIR, LOG_DIR, AGENT_CONFIG_PATH} = require('./paths');
@@ -130,14 +131,12 @@ function boughtTodayQuantities(view, today) {
 
 /**
  * @description The whole account's settled cash. When its fills cannot be read it is 0: no buys, and nothing else fails.
- * @param {Object} p {broker, account, allOpenOrders, since, now, journal}.
+ * @param {Object} p {fills (promise: everyone's, since the lookback began), account, allOpenOrders, journal}.
  * @returns {Promise<{settledCashUsd: number, detail: Object}>} see estimateSettledCash
  */
-async function settledCash({broker, account, allOpenOrders, since, now, journal}) {
+async function settledCash({fills, account, allOpenOrders, journal}) {
   try {
-    const read = (after, until) => broker.getFillActivitiesSince(after, until);
-    const fills = await readWindows(read, since.getTime(), now.getTime());
-    return estimateSettledCash(account, fills, allOpenOrders);
+    return estimateSettledCash(account, await fills, allOpenOrders);
   } catch(err) {
     const error = redactClip(err.message, 200);
     journal.write('settled_cash_unknown', {error});
@@ -208,6 +207,40 @@ function readDrawdownState(stateDir, equity, limits) {
 }
 
 /**
+ * @description Starts the reads of symbols' assets and quotes.
+ * @param {Object} raw Session's broker.
+ * @param {string[]} symbols Symbols.
+ * @returns {{assets: Map<string, Promise>, snapshots: Promise}} reads
+ */
+function startQuotes(raw, symbols) {
+  const readAssets = symbols.map(s => () => raw.getAsset(s));
+  const [snapshots, ...assets] = startAll([() => raw.getSnapshots(symbols), ...readAssets]);
+  return {assets: new Map(symbols.map((s, i) => [s, assets[i]])), snapshots};
+}
+
+/**
+ * @description Starts what a snapshot reads besides the positions and open orders, none of which depends on another: together
+ *   with those, as one after the other they make the exits wait for half a minute when Alpaca is slow.
+ * @param {Object} raw Session's broker.
+ * @param {string[]} symbols Extra symbols to quote.
+ * @param {Object} limits Frozen limits.
+ * @param {{at: Date, held: string[]}} moment When, and the symbols held then.
+ * @returns {Object} {at, since, symbols, clock, account, week, fills, assets, snapshots}: the last six are reads
+ */
+function startSnapshotReads(raw, symbols, limits, {at, held}) {
+  const since = new Date(at.getTime() - (limits.unsettledLookbackDays * DAY_MS));
+  const all = [...new Set([...symbols, ...held])];
+  const readFills = (after, until) => raw.getFillActivitiesSince(after, until);
+  const [clock, account, week, fills] = startAll([
+    () => raw.getClock(),
+    () => raw.getAccount(),
+    () => raw.getOrdersAnew(etWeekStart(at)),
+    () => readWindows(readFills, since.getTime(), at.getTime()),
+  ]);
+  return {at, since, symbols: all, clock, account, week, fills, ...startQuotes(raw, all)};
+}
+
+/**
  * @description 20-day average dollar volume per symbol from recent daily bars. A failed fetch is journaled and
  *   yields no values (buys of those symbols then fail eligibility: fail closed).
  * @param {Object} broker Broker with getDailyBars.
@@ -260,7 +293,8 @@ function journalWarningsOnce(warnings, today, logDir, journal) {
 /**
  * @description Builds the broker snapshot the risk gate evaluates against. Code only, no LLM input.
  *   takenAt is the time BEFORE the first account read: retried reads can take a minute each, and the gate's age check
- *   must see that.
+ *   must see that. What it reads is read together with the positions (startSnapshotReads), but used in the order written here,
+ *   so that a read that fails does what it would do if they were made one by one.
  *   Positions, orders and fills are the agent's own (a session's view). Cash, margin, account status and settled cash are
  *   facts of the whole account, so those come from the raw account, all its orders and all its fills; allOpenOrders are
  *   everyone's (for conflicts.js). dayPnlUsd is the sleeve's (sleeve-close.js), NaN when unknown.
@@ -279,6 +313,7 @@ function journalWarningsOnce(warnings, today, logDir, journal) {
  * @param {Object} opts.journal Journal.
  * @param {string} [opts.stateDir] State directory.
  * @param {string} [opts.logDir] Journal directory.
+ * @param {boolean} [opts.deferBars] Leave avgDollarVolume20d empty ({}): only buys need it, and it takes a read (dollarVolumes).
  * @param {boolean} [opts.persistHalt] Write the sticky daily-loss halt file (false in dry runs).
  * @param {Function} [opts.beforeDailyHalt] Called with the day P&L just before that file is written, to alert.
  * @param {string|string[]} [opts.killSwitchPath] Kill switch path(s); any that exists is on. Default swing's.
@@ -286,34 +321,38 @@ function journalWarningsOnce(warnings, today, logDir, journal) {
  */
 async function buildSnapshot(session, limits, {
   symbols, accountGuard, journal, stateDir = STATE_DIR, logDir = LOG_DIR, persistHalt = true,
-  killSwitchPath = getAgent('swing').killSwitchPaths, beforeDailyHalt = null,
+  killSwitchPath = getAgent('swing').killSwitchPaths, beforeDailyHalt = null, deferBars = false,
 }) {
-  await session.check();
-  const {view, raw: broker} = session;
-  const now = new Date();
+  const {raw: broker} = session;
+  const startReads = moment => startSnapshotReads(broker, symbols, limits, moment);
+  const reads = await session.check(startReads) || startReads({at: new Date(), held: Object.keys(session.view.book())});
+  const {view} = session;
+  const {at: now, since} = reads;
   const today = etDate(now);
-  const since = new Date(now.getTime() - (limits.unsettledLookbackDays * DAY_MS));
   const [clock, account, positions, openOrders, ordersThisWeek, allOpenOrders] = await Promise.all([
-    broker.getClock(),
-    broker.getAccount(),
+    reads.clock,
+    reads.account,
     view.getPositions(),
     view.getOpenOrders(),
-    view.getOrdersSince(etWeekStart(now)),
+    view.getOrdersSince(etWeekStart(now), reads.week),
     broker.getOpenOrders(),
   ]);
 
   const acct = checkAccount(account, {blockSameDaySells: limits.blockSameDaySells, paper: isPaperMode(limits)});
   journalWarningsOnce(acct.warnings, today, logDir, journal);
   const guardReasons = [...accountGuard.reasons, ...acct.reasons];
-  const settling = {broker, account, allOpenOrders, since, now, journal};
+  const settling = {fills: reads.fills, account, allOpenOrders, journal};
   const {settledCashUsd, detail: cashDetail} = await settledCash(settling);
 
   const heldSymbols = positions.map(p => p.symbol);
   const allSymbols = [...new Set([...symbols, ...heldSymbols])];
+  // A second look may have brought in a position that was not known when the reads were started.
+  const unread = allSymbols.filter(s => !reads.symbols.includes(s));
+  const more = unread.length ? startQuotes(broker, unread) : {assets: new Map(), snapshots: {}};
   const assets = {};
   await Promise.all(allSymbols.map(async (s) => {
     try {
-      const a = await broker.getAsset(s);
+      const a = await (reads.assets.get(s) || more.assets.get(s));
       assets[s] = {
         class: a.class,
         status: a.status,
@@ -327,14 +366,16 @@ async function buildSnapshot(session, limits, {
     }
   }));
 
-  const snapshots = await broker.getSnapshots(allSymbols);
+  const snapshots = {...await reads.snapshots, ...await more.snapshots};
+  // ... or have shown that one is gone.
+  reads.symbols.filter(s => !allSymbols.includes(s)).forEach(s => delete snapshots[s]);
   const quotes = {};
-  for(const [s, snap] of Object.entries(snapshots || {})) {
+  for(const [s, snap] of Object.entries(snapshots)) {
     if(snap && snap.latestTrade && Number.isFinite(snap.latestTrade.p)) {
       quotes[s] = {price: snap.latestTrade.p, timestamp: snap.latestTrade.t};
     }
   }
-  const avgDollarVolume20d = await avgDollarVolumes(broker, Object.keys(quotes), limits, now, journal);
+  const avgDollarVolume20d = deferBars ? {} : await avgDollarVolumes(broker, Object.keys(quotes), limits, now, journal);
 
   const cancelled = conflictCancelledBuys(ordersThisWeek, session, stateDir, journal);
   const countedOrders = ordersThisWeek.filter(o => !cancelled.has(o.id));
@@ -399,6 +440,20 @@ async function buildSnapshot(session, limits, {
     dayPnlUsd,
     dayPnlUnknown,
   };
+}
+
+/**
+ * @description The average dollar volumes of a snapshot taken with deferBars, for the symbols that are to be bought.
+ * @param {Object} session From openAccountSession.
+ * @param {Object} snapshot From buildSnapshot.
+ * @param {string[]} symbols Symbols.
+ * @param {Object} limits Frozen limits.
+ * @param {Object} journal Journal.
+ * @returns {Promise<Object<string, number>>} symbol -> average dollar volume (one that cannot be read has none)
+ */
+function dollarVolumes(session, snapshot, symbols, limits, journal) {
+  const quoted = [...new Set(symbols)].filter(s => Object.prototype.hasOwnProperty.call(snapshot.quotes, s));
+  return avgDollarVolumes(session.raw, quoted, limits, new Date(snapshot.takenAt), journal);
 }
 
 /**
@@ -504,6 +559,7 @@ async function submitApproved({
 
 module.exports = {
   buildSnapshot,
+  dollarVolumes,
   readDrawdownState,
   snapshotSleeve,
   sleeveEquity,

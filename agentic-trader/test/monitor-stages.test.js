@@ -349,29 +349,34 @@ test('a high-water mark write that throws never stops a stop in the first stage'
   assert.deepEqual(broker.sent, [['MSFT', 'stop']]);
 });
 
-test('no broker read but the second look happens between the gate\'s snapshot and its first order', async () => {
+test('no broker read but the second look happens between the snapshot and the gate of the sells', async () => {
   const broker = withTrigger(360);
   const reads = [];
+  const answered = [];
   for(const m of ['getAccountConfigurations', 'getFillActivitiesSince', 'getOrdersSince', 'getSnapshots', 'getDailyBars',
-    'getNews', 'getPositions', 'getAsset', 'getOrder']) {
+    'getNews', 'getPositions', 'getAsset', 'getOrder', 'getAccount', 'getClock', 'getOpenOrders']) {
     const inner = broker[m] ? broker[m].bind(broker) : async () => ({news: []});
     broker[m] = async (...a) => {
-      reads.push(m);
+      reads.push({m, answered: answered.length}); // how many had been answered when it was made
+      await sleep(2);
+      answered.push(m);
       return inner(...a);
     };
   }
   const {submitOrder} = LiveBroker.prototype;
   const tail = [];
   broker.submitOrder = async (a) => {
-    tail.push(reads.slice(reads.lastIndexOf('getPositions')));
+    // Those made together with the positions are the snapshot's own.
+    const i = reads.findLastIndex(r => r.m === 'getPositions');
+    tail.push(reads.slice(i).filter(r => r.answered > reads[i].answered).map(r => r.m).sort());
     return submitOrder.call(broker, a);
   };
   const s = checkInSetup(() => [], {broker, entries: [hold('MSFT', 370, 500), XOM_HOLD, buy('NVDA', 185, 60)]});
   writeLedger(s.dirs, XOM_BOOK);
   await runMonitor(s);
-  // The snapshot itself ends with quotes and bars; only a stop's second look at its price follows it.
-  assert.deepEqual(tail.map(after => after.slice(after.lastIndexOf('getDailyBars') + 1)), [['getSnapshots'], []]);
-  tail.forEach(after => assert.ok(!after.includes('getAccountConfigurations'), after.join()));
+  // A sell: only a stop's second look at its price. A buy waits for what only buys need, read once the sells are out.
+  assert.deepEqual(broker.sent, [['MSFT', 'stop'], ['NVDA', 'entry']]);
+  assert.deepEqual(tail, [['getSnapshots'], ['getDailyBars', 'getOrdersSince']]);
 });
 
 // ---------------------------------------------------------------- I3: filings

@@ -622,7 +622,7 @@ test('N6: a booking that fails after the second sync halts buys and is alerted a
     return inner();
   };
   await runMonitor(s);
-  assert.equal(n, 2);
+  assert.equal(n, 3, 'the look made alongside the second sync does not count: that sync shows a fill from just then');
   assert.deepEqual(ex.sent, []);
   assert.match(rejection(s, 'NVDA').join(), /fill reconcile failed/);
   assert.equal(about(s, /fill reconcile failed/).length, 1);
