@@ -537,4 +537,4 @@ async function buildDayCandidates(args) {
   return {candidates, avgDollarVolume20d: Object.fromEntries(volumes), screenerIssues: issues, pinnedIneligible};
 }
 
-module.exports = {buildCandidates, buildDayCandidates, CORE_ETFS};
+module.exports = {abortable, buildCandidates, buildDayCandidates, CORE_ETFS};

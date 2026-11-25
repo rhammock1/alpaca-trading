@@ -401,6 +401,7 @@ event name and its body is `Journal event <name>`. A test greps every producer (
 | `alert_dry_run` | A dry-run alert that wasn't sent. |
 | `candidates`, `candidate_skipped`, `candidate_cap_exceeded_by_held`, `context` | Weekly review research bookkeeping. |
 | `edgar_seeded`, `edgar_skipped`, `fred_skipped` | Data-source bookkeeping. |
+| `day_session_skipped`, `day_session_failed`, `day_marks_unreadable` | The day agent's planning sessions; swing only here. |
 | `fill_pre_sleeve_ignored` | A fill from before the sleeve started. It isn't the trader's activity. |
 | `gate_approved` | Always followed by `order_submitted` (or `dry_run_not_submitted`). |
 | `monitor_start`, `review_start` | Run bookkeeping. |

@@ -806,6 +806,7 @@ module.exports = {
   planCheckIn,
   askClaude,
   commitCheckIn,
+  staleReason,
   proposedExits,
   checkInFailed,
 };

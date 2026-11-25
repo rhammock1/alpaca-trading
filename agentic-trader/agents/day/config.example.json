@@ -3,6 +3,7 @@
   "llm": {
     "model": "claude-opus-5-5",
     "planningEffort": "medium",
+    "planningMaxTokens": 16000,
     "monthlySpendCapUsd": 30,
     "maxCallsPerDay": 5
   },

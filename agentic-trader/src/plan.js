@@ -2,6 +2,10 @@
  * Turns Claude's untrusted weekly-review / check-in output into a validated plan and persists it
  * (state/plan.json). Nothing here trusts the model: shape, types, dates, price relationships and source
  * grounding are all checked in code, with no coercion.
+ *
+ * The day agent's plans (validatePlanOutput with `day`, saveDayPlan) differ: buy, hold and exit only; every entry has a
+ * `horizon` (a buy's is required); an entry's validUntil is an instant that code sets; a stop is at most 8% under the
+ * entry.
  */
 
 const fs = require('fs');
@@ -10,6 +14,7 @@ const crypto = require('crypto');
 const {checkGrounding} = require('./grounding');
 const {SYMBOL_RE} = require('./limits');
 const {deniedReasons, isDenied} = require('./eligibility');
+const {isHorizon} = require('./market-calendar');
 
 const ACTIONS = ['buy', 'add', 'trim', 'exit', 'hold'];
 const ACTION_KEYS = ['symbol', 'action', 'target_usd', 'entry', 'exit_plan', 'thesis', 'confidence', 'sources'];
@@ -25,6 +30,10 @@ const MAX_MARKET_VIEW = 2000;
 const MAX_SOURCE_VALUE = 500;
 const MAX_SOURCES = 10;
 const PLAN_FILE = 'plan.json';
+const DAY_ACTIONS = ['buy', 'hold', 'exit'];
+const DAY_MAX_STOP_PCT = 0.08;
+const PRICE_EPSILON = 1e-9;
+const INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 
 /**
  * @description Atomic write (temp file + rename). Small duplicate of the helper in ledger.js (not exported there).
@@ -87,6 +96,15 @@ function isDate(s) {
 }
 
 /**
+ * @description True for an ISO instant in UTC.
+ * @param {*} s Candidate.
+ * @returns {boolean} whether it is one
+ */
+function isInstant(s) {
+  return typeof s === 'string' && INSTANT_RE.test(s) && !Number.isNaN(Date.parse(s));
+}
+
+/**
  * @description Adds calendar days to a YYYY-MM-DD date.
  * @param {string} s
  * @param {number} days
@@ -118,14 +136,15 @@ function dateWindowReasons(value, label, today, maxDays) {
 /**
  * @description Shape reasons for one action (strict: exact keys, exact types).
  * @param {*} a
+ * @param {boolean} isDay Whether it may have a horizon (which is checked elsewhere: an exit is not lost for it).
  * @returns {string[]}
  */
-function shapeReasons(a) {
+function shapeReasons(a, isDay) {
   if(!isObj(a)) {
     return ['action is not an object'];
   }
   const reasons = [];
-  const extra = Object.keys(a).filter(k => !ACTION_KEYS.includes(k));
+  const extra = Object.keys(a).filter(k => !ACTION_KEYS.includes(k) && !(isDay && k === 'horizon'));
   const missing = ACTION_KEYS.filter(k => !Object.prototype.hasOwnProperty.call(a, k));
   if(extra.length) {
     reasons.push(`unknown keys: ${extra.join(', ')}`);
@@ -191,6 +210,34 @@ function security(symbol, c) {
 }
 
 /**
+ * @description What the day agent's rules say of a shape-valid action, besides the checks both agents share.
+ * @param {Object} a Action.
+ * @param {boolean} held Whether its symbol is held.
+ * @returns {string[]} reasons
+ */
+function dayReasons(a, held) {
+  const {action, horizon = null} = a;
+  if(!DAY_ACTIONS.includes(action)) {
+    return [`"${action}" is not allowed for the day agent (only ${DAY_ACTIONS.join(', ')})`];
+  }
+  const reasons = [];
+  if(action === 'buy' && held) {
+    reasons.push('already held: the day agent does not add to a position');
+  }
+  const mayBeNull = action !== 'buy';
+  if(action !== 'exit' && !(mayBeNull && horizon === null) && !isHorizon(horizon)) {
+    reasons.push(`horizon must be same_day or two_day${mayBeNull ? ', or null' : ''}`);
+  }
+  if(action === 'buy' && a.entry !== null && a.exit_plan !== null) {
+    const lowest = a.entry.limit_price_max * (1 - DAY_MAX_STOP_PCT);
+    if(a.exit_plan.stop_price < lowest - PRICE_EPSILON) {
+      reasons.push(`stop_price is more than ${DAY_MAX_STOP_PCT * 100}% below limit_price_max`);
+    }
+  }
+  return reasons;
+}
+
+/**
  * @description Semantic checks for a shape-valid action.
  * @param {Object} a
  * @param {Object} c validation context
@@ -225,7 +272,8 @@ function semanticReasons(a, c, held) {
       if(!(a.entry.limit_price_max > 0)) {
         reasons.push('limit_price_max must be > 0');
       }
-      reasons.push(...dateWindowReasons(a.entry.valid_until, 'valid_until', c.today, MAX_ENTRY_DAYS));
+      // The day agent's is set by code.
+      reasons.push(...c.day ? [] : dateWindowReasons(a.entry.valid_until, 'valid_until', c.today, MAX_ENTRY_DAYS));
     }
     if(a.exit_plan === null) {
       reasons.push('exit_plan required');
@@ -281,7 +329,7 @@ function toEntry(a, sources, id, c) {
     action: a.action,
     targetUsd: isBuy || a.action === 'trim' ? a.target_usd : null,
     entry: isBuy
-      ? {limitPriceMax: a.entry.limit_price_max, validUntil: a.entry.valid_until} : null,
+      ? {limitPriceMax: a.entry.limit_price_max, validUntil: c.day ? c.day.validUntil : a.entry.valid_until} : null,
     exitPlan: keepsPlan && a.exit_plan
       ? {stopPrice: a.exit_plan.stop_price, targetPrice: a.exit_plan.target_price, reviewBy: a.exit_plan.review_by}
       : null,
@@ -291,17 +339,38 @@ function toEntry(a, sources, id, c) {
     createdAt: c.now || new Date().toISOString(),
     origin: c.origin || 'review',
     status: 'active',
+    ...c.day ? {horizon: keepsPlan && a.horizon !== undefined ? a.horizon : null} : {},
     ...warnings.length ? {warnings} : {},
   };
+}
+
+/**
+ * @description Leaves out the buys beyond the most that are accepted: those with the lowest confidence, the later ones
+ *   first among equals.
+ * @param {{result: Object, actions: Map<string, Object>}} o validatePlanOutput's result (changed), and the action of
+ *   each accepted entry's id.
+ * @param {number} max The most.
+ */
+function dropExtraBuys({result, actions}, max) {
+  const buys = result.accepted.filter(e => e.action === 'buy');
+  const order = new Map(buys.map((e, i) => [e.id, i]));
+  const ranked = [...buys].sort((x, y) => y.confidence - x.confidence || order.get(x.id) - order.get(y.id));
+  const extra = new Set(ranked.slice(max).map(e => e.id));
+  result.accepted.filter(e => extra.has(e.id)).forEach((e) => {
+    result.rejected.push({action: actions.get(e.id), reasons: [`at most ${max} buys per session`]});
+  });
+  result.accepted = result.accepted.filter(e => !extra.has(e.id));
 }
 
 /**
  * @description Validates Claude's plan output. Untrusted: every action is checked independently. A buy or add of an
  *   excluded symbol or name is rejected and excluded symbols are dropped from researchNext; hold, trim and exit are not
  *   affected. assetNames (symbol -> asset name) is optional: for a symbol missing from it only the symbol is checked.
+ *   day ({validUntil: instant, maxBuys}): the day agent's rules apply, and every entry has a horizon (null: none said).
  * @param {*} output
  * @param {{contextIds: Set<string>, retrievedUrls: Set<string>, domains: string[], limits: Object, today: string,
- *   heldSymbols: Set<string>, assetNames?: Map<string, string>, reviewId?: string, origin?: string, now?: string}} c
+ *   heldSymbols: Set<string>, assetNames?: Map<string, string>, reviewId?: string, origin?: string, now?: string,
+ *   day?: {validUntil: string, maxBuys: number}}} c
  * @returns {{accepted: Object[], rejected: Array<{action: *, reasons: string[]}>, researchNext: string[],
  *   notes: string, marketView: string}}
  */
@@ -321,14 +390,18 @@ function validatePlanOutput(output, c) {
     .slice(0, MAX_RESEARCH);
   const seen = new Set();
   const reviewId = c.reviewId || 'review';
+  const actions = new Map();
   output.actions.forEach((a) => {
-    let reasons = shapeReasons(a);
+    let reasons = shapeReasons(a, !!c.day);
     let sources = [];
     if(!reasons.length) {
       if(seen.has(a.symbol)) {
         reasons = ['duplicate symbol'];
       } else {
-        ({reasons, sources} = semanticReasons(a, c, c.heldSymbols.has(a.symbol)));
+        const held = c.heldSymbols.has(a.symbol);
+        const day = c.day ? dayReasons(a, held) : [];
+        ({reasons, sources} = semanticReasons(a, c, held));
+        reasons = [...day, ...reasons];
       }
     }
     if(reasons.length) {
@@ -336,8 +409,13 @@ function validatePlanOutput(output, c) {
       return;
     }
     seen.add(a.symbol);
-    result.accepted.push(toEntry(a, sources, `${reviewId}-${result.accepted.length + 1}`, c));
+    const entry = toEntry(a, sources, `${reviewId}-${result.accepted.length + 1}`, c);
+    actions.set(entry.id, a);
+    result.accepted.push(entry);
   });
+  if(c.day) {
+    dropExtraBuys({result, actions}, c.day.maxBuys);
+  }
   return result;
 }
 
@@ -350,12 +428,15 @@ function entryOk(e) {
   if(!isObj(e)) {
     return false;
   }
+  const isDay = Object.prototype.hasOwnProperty.call(e, 'horizon');
+  const isUntil = isDay ? isInstant : isDate;
   const entryFieldOk = e.entry === null
-    || (isObj(e.entry) && isNum(e.entry.limitPriceMax) && isDate(e.entry.validUntil));
+    || (isObj(e.entry) && isNum(e.entry.limitPriceMax) && isUntil(e.entry.validUntil));
+  const horizonOk = !isDay || isHorizon(e.horizon) || (e.horizon === null && e.action !== 'buy');
   const exitOk = e.exitPlan === null || (isObj(e.exitPlan) && isNum(e.exitPlan.stopPrice)
     && isNum(e.exitPlan.targetPrice) && isDate(e.exitPlan.reviewBy));
   return typeof e.id === 'string' && typeof e.symbol === 'string' && SYMBOL_RE.test(e.symbol)
-    && ACTIONS.includes(e.action) && STATUSES.includes(e.status) && entryFieldOk && exitOk
+    && ACTIONS.includes(e.action) && STATUSES.includes(e.status) && entryFieldOk && exitOk && horizonOk
     && (e.targetUsd === null || isNum(e.targetUsd)) && typeof e.thesis === 'string'
     && isNum(e.confidence) && e.confidence >= 0 && e.confidence <= 1
     && Array.isArray(e.sources) && e.sources.every(x => isObj(x) && typeof x.type === 'string'
@@ -494,6 +575,56 @@ function savePlan(planInput, stateDir, {heldSymbols = new Set(), previousPlan} =
 }
 
 /**
+ * @description What a day plan keeps of the last one for a held symbol: its exit that was decided, or its hold facts.
+ * @param {Object[]} prevEntries The last plan's entries.
+ * @param {string} symbol Symbol.
+ * @returns {Object|null} entry, null when there is nothing to keep
+ */
+function dayCarried(prevEntries, symbol) {
+  const mine = prevEntries.filter(e => e.symbol === symbol && (e.status === 'active' || e.status === 'filled'));
+  const last = mine.filter(e => e.status === 'active').pop() || mine.pop();
+  if(!last) {
+    return null;
+  }
+  if(last.action === 'exit') {
+    return last.status === 'active' ? last : null;
+  }
+  return {...last, action: 'hold', entry: null, targetUsd: null, status: 'active'};
+}
+
+/**
+ * @description Saves a planning session of the day agent as the whole plan. A held symbol that it does not mention
+ *   keeps its previous hold facts (as a hold, with its id and createdAt), or the exit that was decided. A hold without
+ *   an exit plan or a horizon keeps those of the last entry (its horizon only from a hold: a buy's is on record with
+ *   its order).
+ * @param {Object} planInput As savePlan's; entries from validatePlanOutput with `day`.
+ * @param {string} stateDir
+ * @param {{heldSymbols: Set<string>, previousPlan?: Object|null}} opts previousPlan defaults to loadPlan(stateDir)
+ * @returns {Object} the saved plan
+ */
+function saveDayPlan(planInput, stateDir, {heldSymbols, previousPlan}) {
+  const prev = previousPlan === undefined ? loadPlan(stateDir) : previousPlan;
+  const prevEntries = prev ? prev.entries : [];
+  const entries = withInheritedExitPlans(planInput.entries, prevEntries, heldSymbols).map((e) => {
+    const last = e.action === 'hold' && e.horizon === null ? dayCarried(prevEntries, e.symbol) : null;
+    const wasHold = last && prevEntries.some(p => p.id === last.id && p.action === 'hold');
+    return wasHold ? {...e, horizon: last.horizon} : e;
+  });
+  const mentioned = new Set(entries.map(e => e.symbol));
+  const unmentioned = [...heldSymbols].filter(s => !mentioned.has(s));
+  const carried = unmentioned.map(s => dayCarried(prevEntries, s)).filter(Boolean);
+  return writePlan({
+    version: 1,
+    reviewId: planInput.reviewId,
+    createdAt: planInput.createdAt,
+    marketView: planInput.marketView,
+    notes: planInput.notes,
+    researchNext: planInput.researchNext,
+    entries: [...entries, ...carried],
+  }, stateDir);
+}
+
+/**
  * @description Merges check-in entries: replaces entries for the same symbols only. A hold/trim with no exitPlan
  *   inherits the replaced entry's protecting exitPlan. Inputs are validated and the merged plan must have unique ids
  *   (throws otherwise).
@@ -555,6 +686,7 @@ function updateEntries(plan, updates, stateDir) {
 module.exports = {
   validatePlanOutput,
   savePlan,
+  saveDayPlan,
   mergeCheckIn,
   loadPlan,
   markEntry,

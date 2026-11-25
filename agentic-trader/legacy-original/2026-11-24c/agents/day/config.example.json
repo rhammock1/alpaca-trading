@@ -1,0 +1,23 @@
+{
+  "_comment": "Day trader: non-safety settings only. Copy to config.json (gitignored). All risk limits live in risk-limits.json (read-only).",
+  "llm": {
+    "model": "claude-opus-5-5",
+    "planningEffort": "medium",
+    "monthlySpendCapUsd": 30,
+    "maxCallsPerDay": 5
+  },
+  "web": {
+    "planningSearchMaxUses": 3
+  },
+  "universe": {
+    "maxCandidates": 40,
+    "_pinnedSymbolsComment": "Symbols always offered to Claude; still subject to eligibility and the denylist.",
+    "pinnedSymbols": ["ANT"]
+  },
+  "notify": {
+    "paths": [
+      "/path/to/notify/bin/notify",
+      "/path/to/notify/notify"
+    ]
+  }
+}

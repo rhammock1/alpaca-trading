@@ -941,6 +941,7 @@ module.exports = {
   isGateApproved,
   approveCancel,
   isGateApprovedCancel,
+  buyHaltReasonsFor,
   cooldownReasons,
   shapeReasons,
   maxPositionUsdFor,

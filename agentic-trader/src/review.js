@@ -245,9 +245,12 @@ async function gatherNews(broker, symbols, now, journal, failed = new Set()) {
  * @param {Object} edgar EdgarClient.
  * @param {string[]} symbols Symbols.
  * @param {Object} journal Journal.
+ * @param {Object} [opts] Options.
+ * @param {string[]} [opts.only] The parts that are wanted. Default all.
+ * @param {Set<string>} [opts.failed] Receives the symbols of which something could not be read.
  * @returns {Promise<Object<string, Object>>} symbol -> {filings, insider, fundamentals}
  */
-async function gatherEdgar(edgar, symbols, journal) {
+async function gatherEdgar(edgar, symbols, journal, {only = null, failed = new Set()} = {}) {
   const out = {};
   for(const symbol of symbols) {
     let cik = null;
@@ -255,6 +258,7 @@ async function gatherEdgar(edgar, symbols, journal) {
       // eslint-disable-next-line no-await-in-loop
       cik = await edgar.cikFor(symbol);
     } catch(err) {
+      failed.add(symbol);
       journal.write('edgar_error', {symbol, part: 'cik', error: err.message});
       continue; // eslint-disable-line no-continue
     }
@@ -274,7 +278,7 @@ async function gatherEdgar(edgar, symbols, journal) {
         return f && f.asOf ? f : null;
       }],
     ];
-    for(const [part, fn] of parts) {
+    for(const [part, fn] of parts.filter(([name]) => only === null || only.includes(name))) {
       try {
         // eslint-disable-next-line no-await-in-loop
         const v = await fn();
@@ -282,6 +286,7 @@ async function gatherEdgar(edgar, symbols, journal) {
           entry[part] = v;
         }
       } catch(err) {
+        failed.add(symbol);
         journal.write('edgar_error', {symbol, part, error: err.message});
       }
     }
@@ -1032,9 +1037,11 @@ async function runWeeklyReview(opts = {}) {
 module.exports = {
   runWeeklyReview,
   collectIds,
+  gatherEdgar,
   gatherNews,
   lookupNames,
   positionRows,
+  proposedSymbols,
   alertUnprotected,
   fallbackNotify,
   loadLimitsAndSources,
