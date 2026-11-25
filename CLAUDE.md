@@ -103,7 +103,8 @@ See the README's "The day trader". What holds for swing above holds for it, and:
 - It is `sandboxOnly` and never runs live. Its profile in `src/agents.js` is the only place that says so; nothing else may lift a rule
   for it. Its limits file stays chmod 444 and has swing's denylists.
 - Everything of its own is under `agents/day/` (by its profile). It writes nothing of swing's but the shared account lock, and of
-  swing's files reads only the books for the account check and, in its report, the last close (`day-isolation.test.js`).
+  swing's files reads only the books for the account check, `risk-limits.json` for its denylists (the day agent obeys both agents';
+  without swing's it buys nothing) and, in its report, the last close (`day-isolation.test.js`).
 - Exits come first and are code's: a holding's horizon, stop and target are recorded at the buy (`order-plan.json`) and only ever
   tightened; Claude can shorten a horizon, never extend it. A missing record means same day with a stop 5% under cost. The pending
   exits are in `day-run.json` before any exit is cancelled, and no exit is cancelled whose successor is not sure to be taken.
@@ -112,7 +113,8 @@ See the README's "The day trader". What holds for swing above holds for it, and:
 - A pass must end before the watchdog (180 s): keep the time limits in `day-pass.js` and `day-cancels.js`, and the request budget (both
   agents share 200 requests a minute).
 - Unknown state stops buys, not sells. A run that cannot trade while something is due must say so (`day-failures.js`). Alerts are
-  durable, start with "Day trader", and may never hold up exits; losses are grouped (`loss-alerts.js`).
+  durable, start with "Day trader", and may never hold up exits; losses are grouped (`loss-alerts.js`). For both agents: an alert
+  is marked as said only once it was sent, and given up (journaled) only after 12 failures that count, one in 30 minutes, or 3 days.
 - The report (`day-report.js`) places and cancels nothing, records the sleeve's close by swing's rules and only after the session, and
   says "unknown" rather than a number it cannot prove. Trades and P&L there are FIFO lots; adjustments are in no figure.
 - A dry run writes, sends, cancels and orders nothing, and takes no lock. A rehearsal (`day-session --rehearse`) is one that really asks
