@@ -263,10 +263,10 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}
     if(sold.has(symbol)) {
       return;
     }
-    // A resting order on the symbol (e.g. an unfilled earlier sell above the market) blocks this exit: the risk gate
-    // refuses a second order on a symbol, and the trader cannot cancel orders. Surface it instead of failing quietly.
-    if(openAny.has(symbol)) {
-      event('stop_suppressed_open_order', symbol, {kind, ref, openSell: openSell.has(symbol)});
+    // A resting sell of the symbol (e.g. an unfilled earlier one above the market) blocks this exit: the risk gate refuses a
+    // second sell. Surface it instead of failing quietly. A resting buy does not: it is cancelled first (conflicts.js).
+    if(openSell.has(symbol)) {
+      event('stop_suppressed_open_order', symbol, {kind, ref, openSell: true});
       return;
     }
     // Targets are priced like stops (marketable sell limit) so a target exit fills instead of resting above the market.

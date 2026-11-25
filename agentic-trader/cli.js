@@ -20,7 +20,8 @@
  *   --offline      (dry-run only) use built-in fixture data instead of Alpaca
  * cycle            retired: prints "cycle was replaced by monitor" and exits 2
  * --scheduled     (review, report) launchd runs: do nothing (journal review_/report_skipped_schedule, exit 0) unless in the
- *                  window (review Sun 18:00-23:59 ET and no plan saved today; report Mon-Fri 16:20-23:59 ET and no report today)
+ *                  window (review Sun 18:00-23:59 ET and no plan saved today; report Mon-Fri 16:20-23:59 ET and today's sleeve
+ *                  close not on record yet, at most 4 times)
  * review           weekly review: gathers data, asks Claude for a plan, validates and saves state/plan.json.
  *                  Places NO orders. --dry-run validates but does not save (stub engine unless --llm);
  *                  --offline (dry-run only) uses fixture data and skips EDGAR/FRED
@@ -34,7 +35,8 @@
  */
 
 const {
-  inTradingWindow, etClock, reportDue, reviewDue, reportExistsToday, reviewedToday, scheduledReviewAttempts,
+  inTradingWindow, etClock, reportDue, reviewDue, closeRecordedToday, reviewedToday, scheduledReviewAttempts,
+  scheduledReportAttempts,
 } = require('./src/schedule-window');
 const {getAgent} = require('./src/agents');
 
@@ -180,17 +182,22 @@ async function main(argv) {
     }
     // Gate first: nothing else (trading modules, lock, network) is touched unless the job is due.
     const now = new Date();
-    const verdict = cmd === 'report' ? reportDue(now, reportExistsToday(now)) : reviewDue(now, reviewedToday(now), scheduledReviewAttempts(now));
+    const attempts = cmd === 'report' ? scheduledReportAttempts(now) : scheduledReviewAttempts(now);
+    const verdict = cmd === 'report' ? reportDue(now, closeRecordedToday(now), attempts)
+      : reviewDue(now, reviewedToday(now), attempts);
     if(!verdict.due) {
       const {weekday, time} = etClock(now);
       const {Journal: GateJournal} = require('./src/journal'); // eslint-disable-line global-require
       new GateJournal({cycleId: `cli-${cmd}-schedule`}).write(`${cmd}_skipped_schedule`, {reason: verdict.reason, etWeekday: weekday, etTime: time});
       return;
     }
+    // Marker before the run (and before any lock/trading module) so crashed attempts still count toward the cap.
+    const {Journal: GateJournal} = require('./src/journal'); // eslint-disable-line global-require
+    const marker = new GateJournal({cycleId: `cli-${cmd}-schedule`});
     if(cmd === 'review') {
-      // Marker before the run (and before any lock/trading module) so crashed attempts still count toward the cap.
-      const {Journal: GateJournal} = require('./src/journal'); // eslint-disable-line global-require
-      new GateJournal({cycleId: 'cli-review-schedule'}).write('review_scheduled_attempt', {attempt: scheduledReviewAttempts(now) + 1});
+      marker.write('review_scheduled_attempt', {attempt: attempts + 1});
+    } else {
+      marker.write('report_scheduled_attempt', {attempt: attempts + 1});
     }
   }
   const mods = trading();
@@ -246,9 +253,9 @@ async function main(argv) {
     });
     console.log(`\nSUMMARY ${JSON.stringify(summary)}`);
   } else if(cmd === 'report') {
-    const {md, notified} = await runReport({notify: !flags.has('--no-notify')});
-    console.log(md);
-    console.log(`notify: ${JSON.stringify(notified)}`);
+    const res = await runReport({notify: !flags.has('--no-notify'), scheduled: flags.has('--scheduled')});
+    console.log(res.skipped ? `report skipped: ${res.skipped}` : res.md);
+    console.log(`notify: ${JSON.stringify(res.notified)}`);
   } else if(cmd === 'check') {
     await check(agent);
   } else if(cmd === 'enforce-account') {

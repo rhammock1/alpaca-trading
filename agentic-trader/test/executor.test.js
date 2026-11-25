@@ -250,12 +250,15 @@ test('a stop blocked by a resting sell emits stop_suppressed_open_order', () => 
   assert.equal(ev.detail.kind, 'stop');
 });
 
-test('a target blocked by an open buy emits stop_suppressed_open_order and no sell intent', () => {
+test('an own open buy does not block a target (it is cancelled first); an open sell does', () => {
   const openOrders = [{symbol: 'MSFT', side: 'buy', qty: '1', filled_qty: '0', limit_price: '400'}];
   const r = run([held()], {quotes: quote('MSFT', 490), openOrders});
-  assert.equal(r.intents.length, 0);
+  assert.deepEqual(r.intents.map(i => [i.symbol, i.kind]), [['MSFT', 'target']]);
+  assert.ok(!r.events.some(e => e.type === 'stop_suppressed_open_order'));
+  const blocked = run([held()], {quotes: quote('MSFT', 490), openOrders: [{...openOrders[0], side: 'sell'}]});
+  assert.equal(blocked.intents.length, 0);
   assert.deepEqual(
-    r.events.filter(e => e.type === 'stop_suppressed_open_order').map(e => [e.symbol, e.detail.kind]),
+    blocked.events.filter(e => e.type === 'stop_suppressed_open_order').map(e => [e.symbol, e.detail.kind]),
     [['MSFT', 'target']],
   );
 });

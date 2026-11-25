@@ -791,9 +791,9 @@ test('a stop blocked by a resting sell alerts once per day per symbol', async ()
   await runMonitor({dirs, deps});
   assert.equal(deps.broker.submitted.length, 0);
   assert.ok(events(dirs.logDir).some(e => e.event === 'plan_event' && e.type === 'stop_suppressed_open_order' && e.symbol === 'MSFT'));
-  const alerts = notes.filter(n => /open order/.test(n.message));
+  const alerts = notes.filter(n => /open sell/.test(n.message));
   assert.equal(alerts.length, 1, JSON.stringify(notes));
-  assert.match(alerts[0].message, /^Trader: MSFT stop not sent: an open order is resting/);
+  assert.match(alerts[0].message, /^Trader: MSFT stop not sent: an open sell of it is resting/);
 });
 
 /**

@@ -2,8 +2,8 @@
  * End-of-day report for the swing trader: positions (losers first, with stop/target/thesis), realized P&L,
  * orders, plan status, check-ins, halts, Claude spend and the SPY benchmark.
  * Read-only against the broker. Under state/cycle.lock it syncs swing's view of the shared account, reconciles fills into
- * the ledger and reads swing's positions; then it writes reports/<date>.md + .json and today's sleeve close
- * (sleeve-close.js), and sends a 3-line phone summary.
+ * the ledger and reads swing's positions; then it writes reports/<date>.md + .json and, once the session has ended, today's
+ * sleeve close (sleeve-close.js), and sends a 3-line phone summary: one a day, and one more if that one lacked the close.
  * buildDailyReport() is pure (journal records, plan, positions, cost basis, spend in; text out).
  */
 
@@ -19,13 +19,14 @@ const {STATE_DIR, LOG_DIR, REPORT_DIR} = require('./paths');
 const {loadAgentConfig} = require('./cycle');
 const {loadSleeve, writeFileAtomic} = require('./ledger');
 const {computeSleeve, num} = require('./sleeve');
-const {sleeveDayPnl, writeSleeveClose} = require('./sleeve-close');
+const {hasClose, isHoliday, sessionEnded, sleeveDayPnl, writeSleeveClose} = require('./sleeve-close');
+const {deadlinesFor} = require('./deadline');
 const {openAccountSession} = require('./account-session');
 const {getAgent} = require('./agents');
 const {accountPhase} = require('./account-phase');
 const {createAlertQueue} = require('./alert-queue');
 const {loadLimits} = require('./limits');
-const {sendNotification, alertDaily, NO_NOTIFY} = require('./notify');
+const {sendNotification, alertDaily, notifyOnce, NO_NOTIFY} = require('./notify');
 
 /**
  * @description Current cycle-lock status, for the report.
@@ -489,12 +490,12 @@ function readJsonOrNull(file) {
  *   ledger reconcile, then swing's positions and open orders. If another run still holds the lock, nothing is synced to
  *   disk or reconciled (journaled), and the report is rendered from a sync in memory. A failure is journaled and alerted
  *   once per ET day; the report is then rendered without positions.
- * @param {Object} p {broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts}.
+ * @param {Object} p {broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts, deadlines}.
  * @returns {Promise<{positions: Object[], openOrders: (Object[]|null), disputed: (Object|null), lagging: (string[]|null),
  *   error: (string|null)}>}
  *   positions [] and error set when they are unknown
  */
-async function readAccount({broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts}) {
+async function readAccount({broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts, deadlines}) {
   const {isDry} = alertCtx;
   // --no-notify (isDry): durable alerts are stored for a later run.
   const alerts = createAlertQueue(isDry ? () => NO_NOTIFY : alertCtx.notify, journal, {stateDir});
@@ -507,7 +508,7 @@ async function readAccount({broker, journal, stateDir, logDir, otherStateDir, li
    * @returns {Promise<Object>} see readAccount
    */
   const read = async (isLocked) => {
-    const session = await openAccountSession({...where, alertCtx: {...alertCtx, notify}, persist: isLocked});
+    const session = await openAccountSession({...where, alertCtx: {...alertCtx, notify}, persist: isLocked, deadlines});
     if(session.failed) {
       return {positions: [], openOrders: null, disputed: null, lagging: null, error: session.syncError.message};
     }
@@ -520,6 +521,7 @@ async function readAccount({broker, journal, stateDir, logDir, otherStateDir, li
           + 'P&L, losses and cooldowns may be missing. Check the dashboard.');
       }
     }
+    await session.check();
     const positions = await session.view.getPositions();
     let openOrders = null;
     try {
@@ -565,7 +567,8 @@ function sleeveFigures({stateDir, account}) {
     return {sleeve: unknown('open orders unreadable'), sleeveState};
   }
   if(account.lagging === null || account.lagging.length) {
-    return {sleeve: unknown(`fills not in the ledger yet: ${account.lagging ? account.lagging.join(', ') : 'unknown symbols'}`), sleeveState};
+    const what = account.lagging ? account.lagging.join(', ') : 'unknown symbols';
+    return {sleeve: unknown(`fills not in the ledger yet: ${what}`), sleeveState};
   }
   const {known, reasons, cashUsd, equityUsd} = computeSleeve({
     sleeve: sleeveState || null,
@@ -656,11 +659,40 @@ async function ensureSleeveBaseline({broker, stateDir, sleeveState, spyLast, jou
 }
 
 /**
- * @description Builds and writes the report (see runReport).
- * @param {Object} r {day, journal, stateDir, logDir, reportDir, deps, notify, send}.
- * @returns {Promise<Object>} {md, lines, notified}
+ * @description Records today's close, once, when the session has ended and the sleeve is known.
+ * @param {Object} p {clock, spy, sleeve, stateDir, day, journal}.
+ * @returns {boolean} whether today's close is on record
  */
-async function reportBody({day, journal, stateDir, logDir, reportDir, deps, notify, send}) {
+function recordClose({clock, spy, sleeve, stateDir, day, journal}) {
+  if(!hasClose(stateDir, day) && sleeve.known && sessionEnded(clock, spy, day)) {
+    try {
+      writeSleeveClose(stateDir, {date: day, equityUsd: sleeve.equityUsd});
+    } catch(err) {
+      // Tried again by the next scheduled report.
+      journal.write('sleeve_close_failed', {error: redactClip(err.message, 200)});
+    }
+  }
+  return hasClose(stateDir, day);
+}
+
+/**
+ * @description Whether today's phone summary is still to be sent: none got out yet, or the ones that did lacked the close
+ *   that is on record now.
+ * @param {Object[]} records Today's journal records.
+ * @param {boolean} closeRecorded Whether the close is on record.
+ * @returns {boolean} whether to send it
+ */
+function isPhoneDue(records, closeRecorded) {
+  const sent = records.filter(r => r.event === 'report' && r.notified === true);
+  return !sent.length || (closeRecorded && !sent.some(r => r.closeRecorded === true));
+}
+
+/**
+ * @description Builds and writes the report (see runReport).
+ * @param {Object} r {day, journal, stateDir, logDir, reportDir, deps, notify, send, scheduled}.
+ * @returns {Promise<Object>} {md, lines, notified}, or {skipped, notified: null}
+ */
+async function reportBody({day, journal, stateDir, logDir, reportDir, deps, notify, send, scheduled}) {
   let {broker} = deps;
   if(!broker) {
     const creds = loadAlpacaPaperCredentials();
@@ -673,11 +705,22 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   const config = deps.config || loadAgentConfig();
   const alertCtx = {stateDir, journal, isDry: !notify, notify: send, today: day};
 
+  const clock = await broker.getClock().catch((err) => {
+    journal.write('context_error', {source: 'clock', error: redactClip(err.message, 200)});
+    return null;
+  });
+  const snaps = await broker.getSnapshots(['SPY']);
+  const spy = (snaps || {}).SPY || {};
+  if(scheduled && isHoliday(clock, spy, day)) {
+    journal.write('report_skipped_schedule', {reason: 'no_session'});
+    return {skipped: 'no_session', notified: null};
+  }
   const {otherStateDir, accountLock: lockOpts} = deps;
-  const own = await readAccount({broker, journal, stateDir, logDir, otherStateDir, limits, alertCtx, lockOpts});
+  const deadlines = deadlinesFor(deps.deadlines);
+  const where = {broker, journal, stateDir, logDir, otherStateDir, limits};
+  const own = await readAccount({...where, alertCtx, lockOpts, deadlines});
   const {positions} = own;
-  const [account, snaps] = await Promise.all([broker.getAccount(), broker.getSnapshots(['SPY'])]);
-  const spy = snaps.SPY || {};
+  const account = await broker.getAccount();
   // Latest session's close (or the live price while that session is open) vs the prior session's close.
   const sameSession = spy.latestTrade && spy.dailyBar
     && etDate(new Date(spy.latestTrade.t)) === etDate(new Date(spy.dailyBar.t));
@@ -687,14 +730,7 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   fs.mkdirSync(stateDir, {recursive: true});
   const {sleeve, sleeveState} = sleeveFigures({stateDir, account: own});
   const dayPnl = sleeveDayPnl(stateDir, sleeve, day);
-  if(sleeve.known) {
-    try {
-      writeSleeveClose(stateDir, {date: day, equityUsd: sleeve.equityUsd});
-    } catch(err) {
-      // Tomorrow's day P&L is then unknown, or measured from an older close.
-      journal.write('sleeve_close_failed', {error: redactClip(err.message, 200)});
-    }
-  }
+  const closeRecorded = recordClose({clock, spy, sleeve, stateDir, day, journal});
   const baseline = await ensureSleeveBaseline({broker, stateDir, sleeveState, spyLast, journal, day});
   const perf = sleeve.known && Number.isFinite(spyLast) && Number.isFinite(spyPrevClose) ? computePerformance({
     equity: sleeve.equityUsd,
@@ -745,13 +781,16 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
   fs.writeFileSync(path.join(reportDir, `${day}.json`), JSON.stringify(summary, null, 2));
 
   let notified = null;
-  if(notify) {
+  if(notify && isPhoneDue(records, closeRecorded)) {
     const phoneOpts = {title: 'Swing trader', thread: 'report'};
     notified = deps.notify ? deps.notify(redact(phoneSummary), phoneOpts)
       : sendNotification(phoneSummary, {...phoneOpts, paths: config.notify && config.notify.paths});
     journal.write('notify', notified || {});
   }
-  journal.write('report', {day, perf, approved: j.approved, rejected: j.rejected, submitted: j.submitted.length});
+  // A send that timed out may have arrived: a second copy of a report is worse than none.
+  const isSent = notified !== null && !(notified && notified.sent === false && !notified.timedOut);
+  const counts = {approved: j.approved, rejected: j.rejected, submitted: j.submitted.length};
+  journal.write('report', {day, perf, ...counts, closeRecorded, notified: isSent});
   return {md, lines: phoneSummary.split('\n'), notified};
 }
 
@@ -761,11 +800,12 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
  *   ("Daily report failed: ...", unless notify is false) and rethrown.
  * @param {Object} [opts]
  * @param {boolean} [opts.notify] Send the phone summary and alerts (false: --no-notify).
+ * @param {boolean} [opts.scheduled] A launchd run: does nothing on a weekday without a session.
  * @param {Object} [opts.dirs] {stateDir, logDir, reportDir}; tests only.
  * @param {Object} [opts.deps] Injection for tests: broker, limits ({limits}), config, notify, accountLock, otherStateDir.
- * @returns {Promise<Object>} {md, lines, notified}
+ * @returns {Promise<Object>} {md, lines, notified}, or {skipped, notified: null}
  */
-async function runReport({notify = true, dirs = {}, deps = {}} = {}) {
+async function runReport({notify = true, scheduled = false, dirs = {}, deps = {}} = {}) {
   const {stateDir = STATE_DIR, logDir = LOG_DIR, reportDir = REPORT_DIR} = dirs;
   const day = etDate();
   const journal = new Journal({cycleId: `report-${day}`, dir: logDir, echo: false});
@@ -788,13 +828,15 @@ async function runReport({notify = true, dirs = {}, deps = {}} = {}) {
     return sendNotification(msg, {...o, ...paths ? {paths} : {}});
   };
   try {
-    return await reportBody({day, journal, stateDir, logDir, reportDir, deps, notify, send});
+    return await reportBody({day, journal, stateDir, logDir, reportDir, deps, notify, send, scheduled});
   } catch(err) {
     const message = redactClip(err && err.message ? err.message : err, 150);
     journal.write('report_error', {error: message});
     if(notify) {
       try {
-        send(`Daily report failed: ${message}`, {title: 'Trader', thread: 'ops'});
+        const ctx = {stateDir, journal, isDry: false, notify: send};
+        const text = `Daily report failed: ${message}`;
+        notifyOnce(ctx, `alerts-${day}.json`, 'report_failed', text, 'Trader', {thread: 'ops'});
       } catch(e) {
         journal.write('notify_failed', {error: redactClip(e.message, 200)});
       }

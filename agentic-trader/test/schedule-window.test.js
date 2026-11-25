@@ -10,7 +10,7 @@ const {
   reviewDue,
   REPORT_START,
   REVIEW_START,
-  reportExistsToday,
+  closeRecordedToday,
   reviewedToday,
   scheduledReviewAttempts,
   MAX_SCHEDULED_REVIEW_ATTEMPTS,
@@ -93,12 +93,14 @@ test('report/review gates around DST', () => {
   assert.equal(reportDue(new Date('2026-11-02T21:20:00Z'), false).due, true);
 });
 
-test('reportExistsToday / reviewedToday read files in ET date terms', () => {
+test('closeRecordedToday / reviewedToday read files in ET date terms', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sw-'));
   const now = new Date('2026-11-22T23:30:00Z'); // 18:30 ET Sunday
-  assert.equal(reportExistsToday(now, dir), false);
-  fs.writeFileSync(path.join(dir, '2026-11-22.md'), 'x');
-  assert.equal(reportExistsToday(now, dir), true);
+  assert.equal(closeRecordedToday(now, dir), false);
+  fs.writeFileSync(path.join(dir, '2026-11-22.md'), 'x'); // a report of that day says nothing about its close
+  assert.equal(closeRecordedToday(now, dir), false);
+  fs.writeFileSync(path.join(dir, 'sleeve-close.json'), JSON.stringify({date: '2026-11-22', equityUsd: 1}));
+  assert.equal(closeRecordedToday(now, dir), true);
   assert.equal(reviewedToday(now, dir), false); // no plan.json
   fs.writeFileSync(path.join(dir, 'plan.json'), '{not json');
   assert.equal(reviewedToday(now, dir), false);

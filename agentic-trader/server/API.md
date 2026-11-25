@@ -299,6 +299,9 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `conflict_cancel_dry_run` | info | Dry run · would cancel a buy of SYM |
 | `sell_withheld_conflict` | alert | Sell held back · SYM |
 | `skipped_other_agent_sell` | info | Buy skipped · SYM |
+| `conflict_log_unreadable` | info | Conflict record unreadable |
+| `conflict_log_write_failed` | info | Conflict record not saved |
+| `settled_cash_unknown` | alert | Settled cash unknown |
 | `order_plan_unreadable` | info | Order notes unreadable |
 | `order_plan_write_failed` | info | Order note not saved |
 | `hwm_unreadable` | alert | High-water mark unreadable |
@@ -375,6 +378,7 @@ event name and its body is `Journal event <name>`. A test greps every producer (
 | `monitor_start`, `review_start` | Run bookkeeping. |
 | `monitor_skipped_outside_window` | A scheduled monitor tick outside the 9:40-15:40 ET weekday window. Nothing ran. |
 | `report_skipped_schedule`, `review_skipped_schedule` | A scheduled report/review tick outside its window (report Mon-Fri 16:20-23:59 ET, review Sunday 18:00-23:59 ET) or already done today. Nothing ran. |
+| `report_scheduled_attempt` | Marker written before each scheduled report (max 4 per ET day). |
 | `review_scheduled_attempt` | Marker written before each scheduled review run (max 2 per ET day; later ticks journal `review_skipped_schedule` with reason `attempts_exhausted`). |
 | `monitor_end` | Run bookkeeping. The latest one feeds `overview.status.lastMonitorRun`. |
 | `review_error`, `review_no_output`, `review_malformed_output`, `review_not_saved` | The `review_end` item carries the same error. |
@@ -382,6 +386,7 @@ event name and its body is `Journal event <name>`. A test greps every producer (
 | `notify_flags_unsupported` | A notify CLI capability note. |
 | `plan_accepted` | Accepted entries are on the Plan tab and in the weekly review or check-in item. |
 | `plan_dry_run`, `plan_merge_dry_run` | Dry-run bookkeeping. |
+| `plan_entry_marked` | Plan bookkeeping. The Plan tab shows the entry as it is. |
 | `plan_merged` | Summarized by the check-in item. |
 | `plan_saved` | Summarized by the weekly review item. |
 | `plan_recomputed` | An internal re-run after a check-in. |

@@ -25,8 +25,8 @@
  *     day P&L unknown, orders-today unknown, sleeve unknown, account check unknown, snapshot.buyHalts, or any buy-only
  *     snapshot field missing).
  * - Per symbol (the account is shared, see account-session.js): no buys in a disputed symbol (snapshot.disputed) or one in
- *     snapshot.buyBlocks; no sells in a symbol disputed as `short`. The symbol's own open orders block a second order;
- *     the other agent's are conflicts.js's business.
+ *     snapshot.buyBlocks; no sells in a symbol disputed as `short`. Any open order of the agent's own blocks a buy of its
+ *     symbol, an open sell a second sell; other conflicts are conflicts.js's business.
  *
  * Approved orders are frozen objects registered in a private WeakSet. The broker refuses any order
  * object that isGateApproved() does not recognise, so the only path to the order API goes through here.
@@ -426,6 +426,9 @@ function initialState(snapshot) {
   }
   const openBuyNotionalBySymbol = new Map();
   const openOrderSymbols = new Set();
+  // Symbols with an open order that is not certainly a buy: an own open buy does not stand in a sell's way (conflicts.js
+  // cancels it first), an own open sell does.
+  const openSellSymbols = new Set();
   let openBuyNotional = 0;
   for(const o of snapshot.openOrders) {
     if(!o || typeof o.symbol !== 'string') {
@@ -433,6 +436,9 @@ function initialState(snapshot) {
     } else {
       openOrderSymbols.add(o.symbol);
       // Fail closed: anything that is not explicitly a sell is counted as a buy (shared rule in sleeve.js).
+      if(o.side !== 'buy') {
+        openSellSymbols.add(o.symbol);
+      }
       if(o.side !== 'sell') {
         const n = openBuyNotionalOf(o);
         openBuyNotional += n;
@@ -453,6 +459,7 @@ function initialState(snapshot) {
     deployed: longMarketValue + openBuyNotional,
     openBuyNotionalBySymbol,
     openOrderSymbols,
+    openSellSymbols,
     cashRemaining,
     // Which figure caps buy cash (only names it in the rejection; both shrink by the same buys, so it never changes).
     cashBoundBySleeve: sleeveCash <= settledCash + EPS,
@@ -665,7 +672,7 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
     if(state.symbolsInBatch.has(symbol)) {
       reasons.push('duplicate symbol in this cycle');
     }
-    if(state.openOrderSymbols.has(symbol)) {
+    if((side === 'sell' ? state.openSellSymbols : state.openOrderSymbols).has(symbol)) {
       reasons.push('an open order already exists for this symbol');
     }
     // Sells (stops, targets, exits, trims) are never blocked by the daily order cap; they still count toward it.

@@ -2,8 +2,9 @@
  * The monitor's two stages under the account lock, and what they share. See monitor.js for the whole flow.
  *
  * Rules both stages keep:
- *  - Reconcile and the account configuration come BEFORE the snapshot; after it the only network read until the gate has
- *    decided is the short second look at the prices of stops and targets, so slow reads age nothing the gate looks at.
+ *  - Reconcile and the account configuration come BEFORE the account check, with which the snapshot begins; after the
+ *    snapshot the only network read until the gate has decided is the short second look at the prices of stops and targets.
+ *    So slow reads age nothing the gate looks at.
  *  - What fails along the way (reconcile, high-water mark, a later account configuration read) halts buys, never sells.
  *  - Swing sees only itself: each stage opens one account session (account-session.js) and reads its orders, fills and
  *    positions through it.
@@ -15,6 +16,7 @@ const {enforceAccountConfig} = require('./account-guard');
 const {buildSnapshot, readDrawdownState, submitApproved, sleeveEquity} = require('./cycle');
 const {openAccountSession} = require('./account-session');
 const {resolveConflicts, blockingBuys} = require('./conflicts');
+const {recordRejection} = require('./conflict-log');
 const {updateHighWaterMark} = require('./ledger');
 const {updateEntries} = require('./plan');
 const {planIntents, ceilCents} = require('./executor');
@@ -173,17 +175,17 @@ async function checkAccountConfig(run) {
 }
 
 /**
- * @description Opens this stage's account session (run.session): fills attributed, account checked. Nothing is written in dry
- *   runs.
+ * @description Opens this stage's account session (run.session): fills attributed. (The account is checked when the snapshot
+ *   is taken.) Nothing is written in dry runs.
  * @param {Object} run Run state.
  * @returns {Promise<Object|null>} a summary when the run ends here: the sync cannot complete, so it has no positions to
  *   trade (the session has alerted)
  */
 async function openSession(run) {
-  const {broker, stateDir, logDir, journal, isDry, deps, summary} = run;
+  const {broker, stateDir, logDir, journal, isDry, deps, summary, deadlines} = run;
   const {otherStateDir} = deps;
   const where = {broker, agent: getAgent('swing'), stateDir, otherStateDir, logDir};
-  run.session = await openAccountSession({...where, journal, alertCtx: run, persist: !isDry});
+  run.session = await openAccountSession({...where, journal, alertCtx: run, persist: !isDry, deadlines});
   if(!run.session.failed) {
     return null;
   }
@@ -553,6 +555,29 @@ async function secondLook(run, intents, snapshot, plan) {
 }
 
 /**
+ * @description Closes the plan's buys of symbols whose own resting buy was cancelled for a sell: the position is being sold, so
+ *   they must not be sent again. They become holds, which keep the stop and target until the shares are gone.
+ * @param {Object} run Run state.
+ * @param {Object[]} cancelled From resolveConflicts.
+ * @returns {void}
+ */
+function closeOwnBuys({journal, stateDir, session}, cancelled) {
+  const symbols = new Set(cancelled.filter(c => c.agent === session.agent.id).map(c => c.symbol));
+  const {plan} = readPlan(stateDir);
+  const isBuy = e => e.status === 'active' && (e.action === 'buy' || e.action === 'add') && symbols.has(e.symbol);
+  const updates = (plan ? plan.entries : []).filter(isBuy).map(e => ({...e, action: 'hold', entry: null, targetUsd: null}));
+  if(!updates.length) {
+    return;
+  }
+  try {
+    updateEntries(plan, updates, stateDir);
+    updates.forEach(e => journal.write('plan_entry_marked', {id: e.id, symbol: e.symbol, change: 'converted_to_hold'}));
+  } catch(err) {
+    journal.write('plan_mark_failed', {ids: updates.map(e => e.id), error: redactClip(err.message, 200)});
+  }
+}
+
+/**
  * @description Submits gate-approved orders. Those without a conflict go first; then, one at a time, sells that an open buy
  *   of either agent stands in the way of, once that buy is cancelled. A sell whose conflict cannot be cleared is withheld
  *   (alerted) until the next run; a buy is skipped while the other agent sells its symbol.
@@ -563,17 +588,19 @@ async function secondLook(run, intents, snapshot, plan) {
  * @returns {Promise<void>}
  */
 async function submitWithoutConflicts(run, approved, allOpenOrders, startedAt) {
-  const {journal, summary, isDry, session, killSwitchPath, notify} = run;
+  const {journal, summary, isDry, session, killSwitchPath, notify, stateDir} = run;
   const {agent, view} = session;
   const onSent = a => a.side === 'sell' && run.soldQty.set(a.symbol, a.qty);
   const until = Date.now() + CONFLICT_BUDGET_MS;
-  const submit = async (list) => {
+  const submit = async (list, onRejected = () => {}) => {
     const {errors} = summary;
-    const shared = {broker: view, journal, cycleStartedAt: startedAt, errors, killSwitchPath, notify, onSent};
+    const hooks = {notify, onSent, onRejected};
+    const shared = {broker: view, journal, cycleStartedAt: startedAt, errors, killSwitchPath, ...hooks};
     summary.submitted += (await submitApproved({...shared, approved: list})).length;
   };
   const resolve = async (intents) => {
-    const res = await resolveConflicts({intents, allOpenOrders, broker: view, agent, journal, isDry, until});
+    const res = await resolveConflicts({intents, allOpenOrders, broker: view, agent, journal, stateDir, isDry, until});
+    closeOwnBuys(run, res.cancelled);
     res.skipped.forEach(a => run.unsent.add(a.symbol));
     for(const {intent, reason} of res.withheld) {
       run.unsent.add(intent.symbol);
@@ -581,7 +608,7 @@ async function submitWithoutConflicts(run, approved, allOpenOrders, startedAt) {
         run,
         `exit-alerts-${run.today}.json`,
         `conflict:${intent.symbol}`,
-        `Trader: ${intent.symbol} ${intent.kind} not sent: an open buy of it could not be cancelled (${redactClip(reason, 100)}). `
+        `Trader: ${intent.symbol} ${intent.kind} not sent: an open buy of it is in the way (${redactClip(reason, 120)}). `
           + 'The next run tries again.',
         'Trader alert',
         {thread: 'ops', priority: 'high'},
@@ -606,7 +633,9 @@ async function submitWithoutConflicts(run, approved, allOpenOrders, startedAt) {
       break;
     }
     // eslint-disable-next-line no-await-in-loop
-    await submit(await resolve([a]));
+    const ready = await resolve([a]);
+    // eslint-disable-next-line no-await-in-loop
+    await submit(ready, x => recordRejection(stateDir, x.symbol, {now: new Date(), journal}));
   }
 }
 
@@ -655,8 +684,8 @@ function alertAboutExits(run, plan, snapshot, events) {
       run,
       `alerts-${run.today}.json`,
       `suppressed:${e.symbol}`,
-      `Trader: ${e.symbol} ${e.detail.kind} not sent: an open order is resting on it. `
-      + 'Check the dashboard (the trader cannot cancel orders).',
+      `Trader: ${e.symbol} ${e.detail.kind} not sent: an open sell of it is resting. `
+      + 'It can be cancelled in the dashboard.',
       'Trader alert',
       {thread: 'ops', priority: 'high'},
       true,

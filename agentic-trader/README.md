@@ -13,7 +13,7 @@ positions for days to weeks. Claude is called once a week, plus a few capped che
 |---|---|---|---|
 | `cli.js review` | Sunday 18:00-23:59 ET (launchd `StartInterval` 1800 with `--scheduled`; runs once, skipped if a plan was already saved today) | Yes (deep, `effort: high`) | Gathers data, asks Claude for a plan, validates it in code, saves `state/plan.json`. Places no orders. Writes `reports/review-<date>.md` and a 3-line phone summary. |
 | `cli.js monitor` | every 30 min (launchd `StartInterval` 1800); `--in-window` skips outside Mon-Fri 9:40-15:40 ET | Only on a trigger | Executes the plan in code through the gate and submits approved limit orders. May fire one capped check-in. |
-| `cli.js report` | Mon-Fri 16:20-23:59 ET (`StartInterval` 1800 with `--scheduled`; runs once, skipped if today's report exists) | No | `reports/<date>.md` plus a 3-line phone summary. |
+| `cli.js report` | Mon-Fri 16:20-23:59 ET (`StartInterval` 1800 with `--scheduled`; until today's sleeve close is on record, at most 4 attempts; nothing on a holiday) | No | `reports/<date>.md` plus a 3-line phone summary. |
 
 ```
 cli.js monitor
@@ -42,7 +42,7 @@ cli.js monitor
  11. FRESH snapshot     only after a check-in: kill switch, limits, account, fills and plan re-read, then, for what
                         was not ordered yet,
  12. risk gate          evaluate() in src/risk-gate.js: pure function of (intents, snapshot, frozen limits)
- 13. conflicts          before a sell, an open buy of it by either agent is cancelled (if that can't be confirmed, the
+ 13. conflicts          before a sell, an open buy of it by either agent (its own too) is cancelled (if that can't be confirmed, the
                         sell waits for the next run); a buy is skipped while the other agent sells the symbol
  14. paper broker       submits only gate-approved objects (WeakSet token): limit / day / regular hours
  15. journal            logs/<ET-date>.jsonl
@@ -204,7 +204,7 @@ and SPY's price then, for the benchmark).
     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.report.plist
     ```
     Times are local; this Mac runs US Eastern. Monitor runs every 30 minutes and skips
-    (journals `monitor_skipped_outside_window`) outside 9:40-15:40 ET on weekdays; market holidays are left to the gate. Review and report also tick every 30 minutes with `--scheduled`: review runs only Sunday 18:00-23:59 ET and only if `state/plan.json` was not already saved today (ET), report only Mon-Fri 16:20-23:59 ET and only if `reports/<ET date>.md` does not exist yet; otherwise they journal `review_skipped_schedule` / `report_skipped_schedule` and exit. (A review that fails to save a plan is retried on the next tick, at most 2 scheduled attempts per ET day, counted by `review_scheduled_attempt` journal markers; after that it journals `review_skipped_schedule` with reason `attempts_exhausted`.) A manual non-scheduled `report` earlier in the day writes today's report file and so suppresses that day's scheduled 16:20 report. If the Mac sleeps through Sunday 18:00-23:59 ET, that week's review is skipped: run `npm run agent:review` by hand. The plists pin the Volta node binary
+    (journals `monitor_skipped_outside_window`) outside 9:40-15:40 ET on weekdays; market holidays are left to the gate. Review and report also tick every 30 minutes with `--scheduled`: review runs only Sunday 18:00-23:59 ET and only if `state/plan.json` was not already saved today (ET), report only Mon-Fri 16:20-23:59 ET and only until today's sleeve close is on record (at most 4 attempts, counted by `report_scheduled_attempt` markers); otherwise they journal `review_skipped_schedule` / `report_skipped_schedule` and exit. (A review that fails to save a plan is retried on the next tick, at most 2 scheduled attempts per ET day, counted by `review_scheduled_attempt` journal markers; after that it journals `review_skipped_schedule` with reason `attempts_exhausted`.) A manual `report` during the session records no close, so the scheduled one still runs after it; the phone gets one report a day, and one more if the first lacked the close. If the Mac sleeps through Sunday 18:00-23:59 ET, that week's review is skipped: run `npm run agent:review` by hand. The plists pin the Volta node binary
     `~/.volta/tools/image/node/24.21.0/bin/node`; update them if Node changes. To unload:
     `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.monitor` (and `.review`, `.report`).
     To reload a job after editing its plist (repeat for `monitor`, `report`, `review`):

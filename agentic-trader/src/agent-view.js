@@ -15,10 +15,10 @@
  * nothing. The journal belongs to the caller and is written either way.
  *
  * Attribution: an order's agent comes from its client_order_id, from the order lists (which sync reads first), else from
- * getOrder, at most 20 lookups per sync and none after 3 failures in a row. Only a definitive answer is remembered
- * ('swing', 'day' or 'none'), and it is saved as it comes. A fill whose order cannot be read, or that is malformed, is held
- * back: it is in no ledger and no position, it is listed by heldBackFills() so callers can stop buying its symbol, and it
- * is kept in the cache and tried again every sync, however old it gets.
+ * getOrder, at most 20 lookups per sync, none after 3 failures in a row, and bounded in time (deadline.js). Only a
+ * definitive answer is remembered ('swing', 'day' or 'none'), and it is saved as it comes. A fill whose order cannot be
+ * read, or that is malformed, is held back: it is in no ledger and no position, it is listed by heldBackFills() so callers
+ * can stop buying its symbol, and it is kept in the cache and tried again every sync, however old it gets.
  *
  * Alpaca publishes a fill's activity some time after the fill. What this agent's orders say has filled but the ledger does
  * not have yet (lagging()) is not sellable again, and is not a discrepancy (account-check.js).
@@ -37,6 +37,7 @@ const path = require('path');
 const {agentOfClientOrderId, assertKnownAgent, getAgent} = require('./agents');
 const {BrokerError, NotSentError} = require('./broker');
 const {isGateApproved} = require('./risk-gate');
+const {deadlinesFor, withDeadline} = require('./deadline');
 const {redactClip} = require('./journal');
 const {loadSleeve, QTY_EPSILON, writeFileAtomic} = require('./ledger');
 const {recordOrderPlan, readOrderPlans} = require('./order-plan');
@@ -321,16 +322,18 @@ function takeTurns(ranges, cursor) {
  * @param {Object} p.broker Broker.
  * @param {Object} p.journal Journal.
  * @param {Function} [p.onOrder] Called with every usable order.
+ * @param {Object} p.deadlines {lookupMs, lookupTotalMs}: one lookup, and all of them since reset.
  * @returns {Object} {answers (Map of order id -> 'swing'|'day'|'none'), clientOrderIds (Map), learn, note, lookUp, reset,
  *   tried (Set of order ids looked up since reset), failed (Map of order id -> why)}
  */
-function createAttribution({broker, journal, onOrder = () => {}}) {
+function createAttribution({broker, journal, onOrder = () => {}, deadlines = deadlinesFor()}) {
   const answers = new Map();
   const clientOrderIds = new Map();
   const failed = new Map();
   const tried = new Set();
   // Separate limits for re-reading open orders and for attributing fills, so neither uses up the other's.
   const budgets = {fills: {lookups: 0, failuresInARow: 0}, refresh: {lookups: 0, failuresInARow: 0}};
+  let until = Date.now() + deadlines.lookupTotalMs;
 
   /**
    * @description Learns from an order. Only an order with both ids says anything.
@@ -381,7 +384,8 @@ function createAttribution({broker, journal, onOrder = () => {}}) {
     if(tried.has(orderId)) {
       return false;
     }
-    if(budget.lookups >= MAX_LOOKUPS || budget.failuresInARow >= MAX_FAILURES_IN_A_ROW) {
+    const left = until - Date.now();
+    if(budget.lookups >= MAX_LOOKUPS || budget.failuresInARow >= MAX_FAILURES_IN_A_ROW || left <= 0) {
       failed.set(orderId, 'order not looked up: too many lookups or failures in this run');
       return false;
     }
@@ -389,7 +393,11 @@ function createAttribution({broker, journal, onOrder = () => {}}) {
     budget.lookups += 1;
     let why = 'order lookup returned no usable order';
     try {
-      const o = await broker.getOrder(orderId);
+      const ms = Math.min(deadlines.lookupMs, left);
+      const {expired, value: o} = await withDeadline(ms, 0, () => broker.getOrder(orderId));
+      if(expired) {
+        throw new Error('timed out');
+      }
       // An answer about any other order says nothing about this one.
       if(o && o.id === orderId && learn(o) !== null) {
         onOrder(o);
@@ -412,6 +420,7 @@ function createAttribution({broker, journal, onOrder = () => {}}) {
     failed.clear();
     tried.clear();
     Object.values(budgets).forEach(b => Object.assign(b, {lookups: 0, failuresInARow: 0}));
+    until = Date.now() + deadlines.lookupTotalMs;
   };
   return {answers, clientOrderIds, learn, note, lookUp, reset, tried, failed};
 }
@@ -487,6 +496,18 @@ function lineOf(f, agentId, attribution, plans = new Map()) {
     planEntryId: record ? record.planEntryId : null,
     kind: record ? record.kind : kindOf(clientOrderId),
   };
+}
+
+/**
+ * @description Runs a write of a sync's. Its failure is marked (isSaveFailure): the same sync can still be made in memory.
+ * @param {Function} write Write.
+ */
+function saving(write) {
+  try {
+    write();
+  } catch(err) {
+    throw Object.assign(err, {isSaveFailure: true});
+  }
 }
 
 /**
@@ -689,12 +710,14 @@ const isRejection = err => err instanceof BrokerError
  * @param {string} p.stateDir The agent's state directory.
  * @param {Object} [p.journal] {write(event, data)}.
  * @param {Function} [p.now] Clock, returns a Date.
+ * @param {Object} [p.deadlines] See deadline.js (lookupMs, lookupTotalMs).
  * @returns {Object} Frozen view. The broker's get* methods, with getPositions, getOpenOrders, getOrdersSince and
  *   getFillActivitiesSince narrowed to this agent; mode, patchAccountConfigurations, submitOrder and cancelOrder pass
  *   through; plus sync, book, lots, ledgerFills, ledgerSummary, lagging, unattributed, heldBackFills, inconsistentSymbols
  *   and dropHeldBack.
  */
-function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = () => new Date()}) {
+function createAgentView(options) {
+  const {broker, agent, stateDir, journal = NO_JOURNAL, now = () => new Date(), deadlines = deadlinesFor()} = options;
   assertKnownAgent(agent);
   // This agent's orders seen by this view: order id -> {side, symbol, qty, filled (bigints), isFinal, submittedAt (ms), raw};
   // symbol, qty and filled are null when unreadable; raw holds ORDER_FIELDS.
@@ -742,7 +765,7 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
     });
   };
 
-  const attribution = createAttribution({broker, journal, onOrder: trackOrder});
+  const attribution = createAttribution({broker, journal, onOrder: trackOrder, deadlines});
 
   /**
    * @description Keeps this agent's orders, remembering what they fill.
@@ -924,7 +947,7 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
      */
     const save = () => {
       if(persist) {
-        writeCache(stateDir, {...cache, answers: attribution.answers});
+        saving(() => writeCache(stateDir, {...cache, answers: attribution.answers}));
       }
     };
     if(!isIntact && cache.lastSyncMs !== null) {
@@ -1076,19 +1099,15 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
 
     const summary = summarize(all);
     if(persist) {
-      if(hasLedger) {
-        appendLines(stateDir, fresh, {journal});
-      } else {
-        // Whole or not at all. An empty ledger says "nothing yet"; a missing one means every fill must be read again.
-        createLedger(stateDir, fresh);
-      }
+      // Created whole or not at all. An empty ledger says "nothing yet"; a missing one means every fill must be read again.
+      saving(() => (hasLedger ? appendLines(stateDir, fresh, {journal}) : createLedger(stateDir, fresh)));
       // Kept until resolved. A row with neither id can never be, so it counts only while Alpaca returns it.
       const pending = heldBack.filter(f => (f.owner === null || f.owner === agent.id) && (f.fillId || f.orderId));
       const wasTried = f => attribution.tried.has(f.orderId);
       const position = f => (rank.has(activityKey(f)) ? rank.get(activityKey(f)) : Infinity);
       const queue = [...pending].sort((a, b) =>
         Number(wasTried(a)) - Number(wasTried(b)) || (position(a) === position(b) ? 0 : position(a) - position(b)));
-      writeCache(stateDir, {
+      saving(() => writeCache(stateDir, {
         answers: attribution.answers,
         // While an applied fill is in dispute every sync reads the whole history, so the dispute is never forgotten.
         lastSyncMs: conflicts.length ? null : startedMs,
@@ -1098,7 +1117,7 @@ function createAgentView({broker, agent, stateDir, journal = NO_JOURNAL, now = (
         laggingOrders: current.filter(e => !e[1].isFinal || missing.includes(e)).map(([, o]) => o.raw),
         dropped: cache.dropped,
         oldCursor,
-      });
+      }));
     }
     summary.excess.forEach(e => journal.write('ledger_oversell', e));
     const conflictSymbols = lines.filter(l => conflictIds.has(l.fillId)).map(l => l.symbol);
@@ -1632,4 +1651,4 @@ async function migrateSwing({broker, stateDir, now = () => new Date(), journal =
   return {fills: lines.length, symbols};
 }
 
-module.exports = {createAgentView, costBasisDiffs, migrateSwing};
+module.exports = {createAgentView, costBasisDiffs, migrateSwing, readWindows};

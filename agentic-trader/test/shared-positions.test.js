@@ -11,6 +11,7 @@ const {runReport} = require('../src/report');
 const {runWeeklyReview} = require('../src/review');
 const {openAccountSession, otherStateDirFor} = require('../src/account-session');
 const {resolveConflicts} = require('../src/conflicts');
+const {recordCancel} = require('../src/conflict-log');
 const {sleeveDayPnl, writeSleeveClose} = require('../src/sleeve-close');
 const {evaluate} = require('../src/risk-gate');
 const {getAgent} = require('../src/agents');
@@ -255,13 +256,14 @@ test('a held-back fill stops buys of its symbol only; one without a symbol stops
 
 test('a fill first held back by the snapshot\'s own read is alerted in that run, and stops that run\'s buy', async () => {
   const ex = bothHoldSpy();
-  const s = monitorOn(ex);
+  const young = id => migratedState(ex, id, {startDaysAgo: 3}); // no sync reads as far back as the snapshot does
+  const s = monitorOn(ex, {stateDir: young('swing'), dayDir: young('day')});
   const inner = ex.getFillActivitiesSince.bind(ex);
   let reads = 0;
   ex.getFillActivitiesSince = async (...a) => {
     reads += 1;
     const ghost = {order_id: 'zz', symbol: 'NVDA', side: 'buy', qty: '1', price: '1', transaction_time: new Date().toISOString()};
-    return [...await inner(...a), ...reads > 2 ? [ghost] : []]; // after both syncs; it has no id
+    return [...await inner(...a), ...reads > 1 ? [ghost] : []]; // after both syncs, which share one read; it has no id
   };
   await runMonitor(s);
   assert.equal(events(s, 'attribution')[0].heldBack, 0);
@@ -363,10 +365,10 @@ test('a position row whose symbol is unreadable: no buys at all, sells go', asyn
   await runMonitor(s);
   assert.deepEqual(ex.sent.map(o => o.slice(0, 2)), [['SPY', 'sell']]);
   assert.match(rejection(s, 'NVDA').join(), /positions or fills unreadable/);
-  assert.equal(about(s, /account check could not be made/).length, 0, 'not before a second run sees it');
+  assert.equal(about(s, /account check is incomplete/).length, 0, 'not before a second run sees it');
   await runMonitor(s);
   await runMonitor(s);
-  assert.equal(about(s, /account check could not be made/).length, 1);
+  assert.equal(about(s, /account check is incomplete/).length, 1);
   assert.equal(events(s, 'account_unreadable').length, 1);
 });
 
@@ -379,7 +381,7 @@ test('a run with a check-in looks at the account twice, which is still one run',
   const res = await runMonitor(s);
   assert.equal(res.checkIns, 1);
   assert.equal(events(s, 'attribution').length, 2);
-  assert.deepEqual(about(s, /account check could not be made/), []);
+  assert.deepEqual(about(s, /account check is incomplete/), []);
 });
 
 test('what an own order has filled is unreadable: its symbol is in error, alerted when a second run still sees it', async () => {
@@ -403,7 +405,9 @@ test('a swing buy cancelled for day\'s sell stays in the plan and is sent again 
   await runMonitor(s);
   ex.state.prices.SPY = 600;
   const [o] = ex.open;
-  o.status = 'canceled'; // as the day agent's run does it
+  o.status = 'canceled'; // as the day agent's run does it, having recorded it
+  const record = {orderId: o.id, clientOrderId: o.client_order_id, symbol: 'NVDA'};
+  recordCancel(s.dayDir, record, {now: new Date(), journal: {write: () => {}}});
   const journal = path.join(s.dirs.logDir, `${TODAY}.jsonl`);
   const aged = fs.readFileSync(journal, 'utf8').replace(/"ts":"[^"]+"/g, `"ts":"${new Date(Date.now() - 600e3).toISOString()}"`);
   fs.writeFileSync(journal, aged);
@@ -449,8 +453,8 @@ test('day\'s ledger: missing state is an empty book; an unreadable ledger stops 
     await runMonitor(t);
   }
   assert.deepEqual(ex.sent.map(o => o.slice(0, 4)), [['SPY', 'sell', 'stop', 0.5]]);
-  assert.match(rejection(t, 'NVDA').join(), /the day agent's ledger is unreadable/);
-  assert.equal(about(t, /the day agent's ledger is unreadable/).length, 1);
+  assert.match(rejection(t, 'NVDA').join(), /the day agent's books could not be read/);
+  assert.equal(about(t, /the day agent's books could not be read/).length, 1);
   assert.deepEqual(about(t, /disputed|SHORT/), [], 'with day unknown, shares beyond swing\'s are no dispute');
   assert.deepEqual(fs.readdirSync(t.dayDir).sort(), before, 'swing writes nothing there');
 
@@ -495,34 +499,37 @@ test('a second look that fails keeps what the first one proved', async () => {
   const ex = bothHoldSpy({price: 560});
   ex.extra.SPY = 1;
   const s = monitorOn(ex);
-  const inner = ex.getOrdersSince.bind(ex);
-  let failFrom = 3; // 1 and 2 are swing's and day's first sync
-  const failUntil = 4; // swing's second, and its try without saving
-  let n = 0;
-  ex.getOrdersSince = async (...a) => {
-    n += 1;
-    if(n >= failFrom && n <= failUntil) {
-      throw new BrokerError('down', 503, null);
-    }
-    return inner(...a);
+  /**
+   * @description Makes one order-list read between the two looks at the positions fail.
+   * @param {Exchange} x Exchange.
+   * @param {number} which 1: swing's second sync; 2: day's.
+   */
+  const failSecondSync = (x, which) => {
+    const inner = x.getOrdersSince.bind(x);
+    const positions = x.getPositions.bind(x);
+    let looks = 0;
+    let n = 0;
+    x.getPositions = async () => {
+      looks += 1;
+      return positions();
+    };
+    x.getOrdersSince = async (...a) => {
+      n += looks === 1 ? 1 : 0;
+      if(looks === 1 && n === which) {
+        throw new BrokerError('down', 503, null);
+      }
+      return inner(...a);
+    };
   };
+  failSecondSync(ex, 1);
   await runMonitor(s);
   assert.deepEqual(ex.sent.map(o => o.slice(0, 2)), [['SPY', 'sell'], ['NVDA', 'buy']]);
-  assert.deepEqual(about(s, /could not be attributed|unreadable/), []);
+  assert.deepEqual(about(s, /could not be attributed|could not be read/), []);
 
   const ex2 = bothHoldSpy({price: 560});
   ex2.extra.SPY = 1;
   const t = monitorOn(ex2);
-  const inner2 = Exchange.prototype.getOrdersSince.bind(ex2);
-  n = 0;
-  failFrom = 4; // day's second sync
-  ex2.getOrdersSince = async (...a) => {
-    n += 1;
-    if(n === failFrom) {
-      throw new BrokerError('down', 503, null);
-    }
-    return inner2(...a);
-  };
+  failSecondSync(ex2, 2);
   await runMonitor(t);
   assert.deepEqual(ex2.sent.map(o => o.slice(0, 2)), [['SPY', 'sell'], ['NVDA', 'buy']]);
   assert.equal(events(t, 'attribution')[0].disputed.SPY, 'extra');
@@ -683,7 +690,8 @@ test('resolveConflicts cancels either agent\'s buys for either agent\'s sell, an
   }
   assert.deepEqual(ex.cancelled, []);
   const res = await resolveConflicts({intents: [sell], broker: ex, agent: getAgent('day'), journal, allOpenOrders: await ex.getOpenOrders()});
-  assert.deepEqual(res, {send: [sell], withheld: [], skipped: []});
+  assert.deepEqual([res.send, res.withheld, res.skipped], [[sell], [], []]);
+  assert.deepEqual(res.cancelled.map(x => [x.symbol, x.agent]), [['SPY', 'swing'], ['SPY', 'day']]);
   assert.deepEqual(ex.cancelled.map(x => x.clientOrderId), ['swg-c7-entry-0', 'day-c7-entry-0']);
   const buyAgain = {...sell, side: 'buy', kind: 'add'};
   ex.place({tag: 'swg-c8-trim-0', symbol: 'SPY', side: 'sell', qty: 0.1, limit: 700});
@@ -721,7 +729,7 @@ test('a kill switch that appears before a conflicted sell: nothing is cancelled 
   assert.deepEqual(d.ex.cancelled, []);
 });
 
-test('cancelled buys that filled nothing count toward no limit; partly filled, expired and unreadable ones do', async () => {
+test('buys cancelled for a sell, unfilled, count toward no limit; partly filled, expired and unreadable ones do', async () => {
   const limits = makeLimits({maxOrdersPerDay: 1, maxNewBuysPerWeek: 1});
   const run = async (change) => {
     const ex = bothHoldSpy({day: 0});
@@ -729,6 +737,8 @@ test('cancelled buys that filled nothing count toward no limit; partly filled, e
     const o = ex.place({tag: 'swg-c7-entry-0', symbol: 'MSFT', side: 'buy', qty: 0.1, limit: 100});
     const row = {ts: new Date(Date.now() - 600e3).toISOString(), cycleId: 'mn-other', event: 'order_submitted', orderId: o.id, symbol: 'MSFT', side: 'buy'};
     fs.appendFileSync(path.join(s.dirs.logDir, `${TODAY}.jsonl`), `${JSON.stringify(row)}\n`);
+    const record = {orderId: o.id, clientOrderId: o.client_order_id, symbol: 'MSFT'};
+    recordCancel(s.dirs.stateDir, record, {now: new Date(), journal: {write: () => {}}});
     change(o, ex);
     await runMonitor(s);
     assert.equal(events(s, 'account_snapshot')[0].ordersSubmittedToday, ex.sent.length ? 0 : 1);
@@ -827,6 +837,8 @@ test('the close: written by the report, atomically; a second report the same day
   const s = monitorOn(ex, {stateDir: migratedState(ex, 'swing', {closeUsd: 5004})});
   const spy = {latestTrade: {p: 620, t: new Date().toISOString()}, dailyBar: {c: 620, t: new Date().toISOString()}};
   ex.getSnapshots = async () => ({SPY: {...spy, prevDailyBar: {c: 600}}});
+  const later = new Date(Date.now() + (2 * 86400e3)).toISOString();
+  ex.state.clock = {is_open: false, timestamp: new Date().toISOString(), next_open: later, next_close: later};
   const report = await runReport(s);
   assert.match(report.md, /Sleeve day P&L: \+\$6\.00/, 'swing\'s own, not the account\'s +20');
   const saved = JSON.parse(fs.readFileSync(path.join(s.dirs.stateDir, 'sleeve-close.json'), 'utf8'));
@@ -912,6 +924,8 @@ test('a session is the same for the day agent: swing is then the other one', asy
     persist: false,
   });
   assert.deepEqual((await session.view.getPositions()).map(p => [p.symbol, p.qty]), [['SPY', '2']]);
+  assert.equal(session.status().disputed, null, 'not checked yet');
+  await session.check();
   assert.deepEqual(session.status(), {disputed: {}, buyBlocks: {}, buyHalts: [], lagging: []});
 });
 

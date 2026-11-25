@@ -7,6 +7,8 @@
 const fs = require('fs');
 const path = require('path');
 const {checkAccount, estimateSettledCash, isPaperMode} = require('./account-guard');
+const {readWindows} = require('./agent-view');
+const {readConflictCancels} = require('./conflict-log');
 const {loadCooldowns, loadSleeve} = require('./ledger');
 const {computeSleeve} = require('./sleeve');
 const {sleeveDayPnl} = require('./sleeve-close');
@@ -92,14 +94,57 @@ function snapshotSleeve(stateDir, positions, openOrders, disputed = {}, lagging 
 }
 
 /**
- * @description Buy orders that were cancelled without filling anything (a conflict with the other agent's sell, or the
- *   owner). They count toward no limit. One whose filled quantity cannot be read counts.
+ * @description Buy orders that one of the agents set out to cancel for a sell (conflict-log.js) and that were cancelled
+ *   without filling anything. They count toward no limit. Any other cancelled order does, and so does one whose filled
+ *   quantity cannot be read.
  * @param {Object[]} orders The agent's orders.
+ * @param {Object} session Account session.
+ * @param {string} stateDir The agent's state directory.
+ * @param {Object} journal Journal.
  * @returns {Set<string>} order ids
  */
-function cancelledUnfilledBuys(orders) {
+function conflictCancelledBuys(orders, {otherStateDir}, stateDir, journal) {
+  const dirs = [stateDir, otherStateDir].filter(Boolean);
+  const recorded = new Set(dirs.flatMap(dir => readConflictCancels(dir, journal).cancels.map(c => c.orderId)));
   const isUnfilled = o => o.filled_qty !== null && o.filled_qty !== undefined && o.filled_qty !== '' && Number(o.filled_qty) === 0;
-  return new Set(orders.filter(o => o.side === 'buy' && o.status === 'canceled' && isUnfilled(o)).map(o => o.id));
+  const isCancelled = o => o.side === 'buy' && o.status === 'canceled' && isUnfilled(o) && recorded.has(o.id);
+  return new Set(orders.filter(isCancelled).map(o => o.id));
+}
+
+/**
+ * @description The whole account's settled cash. When its fills cannot be read it is 0: no buys, and nothing else fails.
+ * @param {Object} p {broker, account, allOpenOrders, since, now, journal}.
+ * @returns {Promise<{settledCashUsd: number, detail: Object}>} see estimateSettledCash
+ */
+async function settledCash({broker, account, allOpenOrders, since, now, journal}) {
+  try {
+    const read = (after, until) => broker.getFillActivitiesSince(after, until);
+    const fills = await readWindows(read, since.getTime(), now.getTime());
+    return estimateSettledCash(account, fills, allOpenOrders);
+  } catch(err) {
+    const error = redactClip(err.message, 200);
+    journal.write('settled_cash_unknown', {error});
+    return {settledCashUsd: 0, detail: {error}};
+  }
+}
+
+/**
+ * @description Symbols this agent bought today: from its ledger, the fills published since, and its orders. A failed read of
+ *   the fills leaves the other two.
+ * @param {Object} p {view, orders, since, today, journal}.
+ * @returns {Promise<string[]>} symbols
+ */
+async function boughtToday({view, orders, since, today, journal}) {
+  const isBuyToday = f => f.side === 'buy' && etDate(new Date(f.transaction_time)) === today;
+  let fills = [];
+  try {
+    fills = await view.getFillActivitiesSince(since);
+  } catch(err) {
+    journal.write('context_error', {source: 'own_fills', error: redactClip(err.message, 200)});
+  }
+  const bought = [...view.ledgerFills().filter(f => f.type === 'fill'), ...fills].filter(isBuyToday);
+  const filledOrders = orders.filter(o => o.side === 'buy' && Number(o.filled_qty) > 0);
+  return [...new Set([...bought, ...filledOrders].map(x => x.symbol))];
 }
 
 /**
@@ -202,8 +247,8 @@ function journalWarningsOnce(warnings, today, logDir, journal) {
  *   Positions, orders and fills are the agent's own (a session's view). Cash, margin, account status and settled cash are
  *   facts of the whole account, so those come from the raw account, all its orders and all its fills; allOpenOrders are
  *   everyone's (for conflicts.js). dayPnlUsd is the sleeve's (sleeve-close.js), NaN when unknown.
- *   disputed, buyBlocks and buyHalts are the account check's (account-session.js status); without a session they are
- *   unknown, and the gate stops buys.
+ *   disputed, buyBlocks and buyHalts are the account check's (account-session.js status). The check is made first, and the
+ *   positions here are the ones it compared; when it cannot be made this throws.
  *   Adds the swing-trader fields: sleeve ({known, reasons, cashUsd, equityUsd}, see snapshotSleeve),
  *   drawdownHaltActive (read-only from stored state against sleeve equity; the monitor replaces it with
  *   updateHighWaterMark's result in paper mode), buySymbolsThisWeek (buy orders created since Monday 00:00 ET),
@@ -226,25 +271,25 @@ async function buildSnapshot(session, limits, {
   symbols, accountGuard, journal, stateDir = STATE_DIR, logDir = LOG_DIR, persistHalt = true,
   killSwitchPath = getAgent('swing').killSwitchPaths, beforeDailyHalt = null,
 }) {
+  await session.check();
   const {view, raw: broker} = session;
   const now = new Date();
   const today = etDate(now);
-  const lookback = new Date(now.getTime() - (limits.unsettledLookbackDays * DAY_MS));
-  const [clock, account, positions, openOrders, ordersThisWeek, ownFills, allOpenOrders, allFills] = await Promise.all([
+  const since = new Date(now.getTime() - (limits.unsettledLookbackDays * DAY_MS));
+  const [clock, account, positions, openOrders, ordersThisWeek, allOpenOrders] = await Promise.all([
     broker.getClock(),
     broker.getAccount(),
     view.getPositions(),
     view.getOpenOrders(),
     view.getOrdersSince(etWeekStart(now)),
-    view.getFillActivitiesSince(lookback),
     broker.getOpenOrders(),
-    broker.getFillActivitiesSince(lookback),
   ]);
 
   const acct = checkAccount(account, {blockSameDaySells: limits.blockSameDaySells, paper: isPaperMode(limits)});
   journalWarningsOnce(acct.warnings, today, logDir, journal);
   const guardReasons = [...accountGuard.reasons, ...acct.reasons];
-  const {settledCashUsd, detail: cashDetail} = estimateSettledCash(account, allFills, allOpenOrders);
+  const settling = {broker, account, allOpenOrders, since, now, journal};
+  const {settledCashUsd, detail: cashDetail} = await settledCash(settling);
 
   const heldSymbols = positions.map(p => p.symbol);
   const allSymbols = [...new Set([...symbols, ...heldSymbols])];
@@ -274,11 +319,12 @@ async function buildSnapshot(session, limits, {
   }
   const avgDollarVolume20d = await avgDollarVolumes(broker, Object.keys(quotes), limits, now, journal);
 
-  const cancelled = cancelledUnfilledBuys(ordersThisWeek);
+  const cancelled = conflictCancelledBuys(ordersThisWeek, session, stateDir, journal);
   const countedOrders = ordersThisWeek.filter(o => !cancelled.has(o.id));
   const todays = readJournal(today, logDir);
   const journalSubmitted = todays.filter(r => r.event === 'order_submitted' && !cancelled.has(r.orderId)).length;
   const todayOrders = countedOrders.filter(o => etDate(new Date(o.created_at)) === today);
+  const symbolsBoughtToday = await boughtToday({view, orders: todayOrders, since, today, journal});
   const {disputed, buyBlocks, buyHalts, lagging} = session.status();
   const sleeve = snapshotSleeve(stateDir, positions, openOrders, disputed, lagging);
   const {pnlUsd: dayPnlUsd, reason: dayPnlUnknown} = sleeveDayPnl(stateDir, sleeve, today);
@@ -320,11 +366,7 @@ async function buildSnapshot(session, limits, {
     orderStates: Object.fromEntries([...ordersThisWeek, ...openOrders]
       .map(o => [o.id, {status: o.status, filledQty: Number(o.filled_qty) || 0}])),
     ordersSubmittedToday: Math.max(todayOrders.length, journalSubmitted),
-    // Union of today's buy FILL activities (authoritative) and today's orders with any filled quantity.
-    symbolsBoughtToday: [...new Set([
-      ...ownFills.filter(a => a.side === 'buy' && etDate(new Date(a.transaction_time)) === today).map(a => a.symbol),
-      ...todayOrders.filter(o => o.side === 'buy' && Number(o.filled_qty) > 0).map(o => o.symbol),
-    ])],
+    symbolsBoughtToday,
     buySymbolsThisWeek: [...new Set(countedOrders.filter(o => o.side === 'buy').map(o => o.symbol))],
     lossCooldownUntil: loadCooldowns(stateDir),
     avgDollarVolume20d,
@@ -366,11 +408,12 @@ function mayHaveReached(err) {
  * @param {string|string[]} [p.killSwitchPath] Kill switch path(s); any that exists is on. Default swing's.
  * @param {Function} [p.notify] - (message, {title}); called for every failed sell order
  * @param {Function} [p.onSent] - (approved); called for every order that was, or may have been, submitted
+ * @param {Function} [p.onRejected] - (approved); called for every order that certainly was not
  * @returns {Promise<Object[]>} submitted orders
  */
 async function submitApproved({
   approved, broker, journal, cycleStartedAt, errors = [], deadlineMs = CYCLE_DEADLINE_MS, now = Date.now,
-  killSwitchPath = getAgent('swing').killSwitchPaths, notify = null, onSent = () => {},
+  killSwitchPath = getAgent('swing').killSwitchPaths, notify = null, onSent = () => {}, onRejected = () => {},
 }) {
   const submitted = [];
   for(const a of approved) {
@@ -402,6 +445,8 @@ async function submitApproved({
       errors.push(err.message);
       if(mayHaveReached(err)) {
         onSent(a);
+      } else {
+        onRejected(a);
       }
       journal.write('order_error', {clientOrderId: a.clientOrderId, symbol: a.symbol, side: a.side, kind: a.kind, error: err.message});
       if(a.side === 'sell' && notify) {

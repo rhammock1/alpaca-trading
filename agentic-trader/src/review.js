@@ -459,7 +459,8 @@ async function underLock(run, label, fn) {
 function openSession({broker, stateDir, logDir, journal, alertCtx, deps}) {
   const {otherStateDir} = deps;
   const where = {broker, agent: getAgent('swing'), stateDir, otherStateDir, logDir};
-  return openAccountSession({...where, journal, alertCtx, persist: !alertCtx.isDry});
+  const deadlines = deadlinesFor(deps.deadlines);
+  return openAccountSession({...where, journal, alertCtx, persist: !alertCtx.isDry, deadlines});
 }
 
 /**

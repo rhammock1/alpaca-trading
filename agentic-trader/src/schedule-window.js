@@ -6,12 +6,13 @@
 const fs = require('fs');
 const path = require('path');
 const {ET_TZ, etDate} = require('./time');
-const {STATE_DIR, REPORT_DIR, LOG_DIR} = require('./paths');
+const {STATE_DIR, LOG_DIR} = require('./paths');
 const {readJournal} = require('./journal');
 
 const WINDOW_START = '09:40';
 const WINDOW_END = '15:40';
 const REPORT_START = '16:20'; // Mon-Fri 16:20-23:59 ET
+const MAX_SCHEDULED_REPORT_ATTEMPTS = 4; // per ET day
 const REVIEW_START = '18:00'; // Sunday 18:00-23:59 ET
 const DAY_END = '23:59';
 const MAX_SCHEDULED_REVIEW_ATTEMPTS = 2; // per ET day
@@ -42,17 +43,22 @@ function inTradingWindow(date = new Date()) {
 }
 
 /**
- * @description Whether the scheduled end-of-day report should run now.
+ * @description Whether the scheduled end-of-day report should run now: until today's close is on record, so a report that
+ *   failed, or was made before the close, is made again.
  * @param {Date} date
- * @param {boolean} reportExists Today's (ET) report file already exists.
+ * @param {boolean} closeRecorded See closeRecordedToday.
+ * @param {number} [attempts] Scheduled attempts already started today (ET); capped at MAX_SCHEDULED_REPORT_ATTEMPTS.
  * @returns {{due: boolean, reason?: string}}
  */
-function reportDue(date, reportExists) {
+function reportDue(date, closeRecorded, attempts = 0) {
   const {weekday, time} = etClock(date);
   if(weekday === 'Sat' || weekday === 'Sun' || time < REPORT_START || time > DAY_END) {
     return {due: false, reason: 'outside_window'};
   }
-  return reportExists ? {due: false, reason: 'already_done'} : {due: true};
+  if(closeRecorded) {
+    return {due: false, reason: 'already_done'};
+  }
+  return attempts >= MAX_SCHEDULED_REPORT_ATTEMPTS ? {due: false, reason: 'attempts_exhausted'} : {due: true};
 }
 
 /**
@@ -74,13 +80,28 @@ function reviewDue(date, alreadyReviewed, attempts = 0) {
 }
 
 /**
- * @description True if reports/<ET date>.md exists.
+ * @description True if state/sleeve-close.json holds today's (ET) close, which a report writes only after the session.
+ *   Read here, not through sleeve-close.js: the schedule gate loads no trading module. Unreadable file = false.
  * @param {Date} [date]
- * @param {string} [reportDir]
+ * @param {string} [stateDir]
  * @returns {boolean}
  */
-function reportExistsToday(date = new Date(), reportDir = REPORT_DIR) {
-  return fs.existsSync(path.join(reportDir, `${etDate(date)}.md`));
+function closeRecordedToday(date = new Date(), stateDir = STATE_DIR) {
+  try {
+    return JSON.parse(fs.readFileSync(path.join(stateDir, 'sleeve-close.json'), 'utf8')).date === etDate(date);
+  } catch(err) {
+    return false;
+  }
+}
+
+/**
+ * @description Number of scheduled report attempts in today's (ET) journal. cli.js writes one before each.
+ * @param {Date} [date]
+ * @param {string} [logDir]
+ * @returns {number}
+ */
+function scheduledReportAttempts(date = new Date(), logDir = LOG_DIR) {
+  return readJournal(etDate(date), logDir).filter(r => r.event === 'report_scheduled_attempt').length;
 }
 
 /**
@@ -116,10 +137,12 @@ module.exports = {
   etClock,
   reportDue,
   reviewDue,
-  reportExistsToday,
+  closeRecordedToday,
+  scheduledReportAttempts,
   reviewedToday,
   scheduledReviewAttempts,
   MAX_SCHEDULED_REVIEW_ATTEMPTS,
+  MAX_SCHEDULED_REPORT_ATTEMPTS,
   WINDOW_START,
   WINDOW_END,
   REPORT_START,

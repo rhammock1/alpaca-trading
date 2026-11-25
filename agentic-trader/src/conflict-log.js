@@ -1,0 +1,79 @@
+/*
+ * What conflicts.js did: state/conflict-cancels.json of the agent that did it, {cancels, rejections}. The buys it set out to
+ * cancel (recorded before the cancel is sent) count toward no limit of their agent's if they end up cancelled unfilled; both
+ * agents' files are read for that. A rejected sell limits further cancels for its symbol that day.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const {writeFileAtomic} = require('./ledger');
+const {redactClip} = require('./journal');
+const {etDate} = require('./time');
+
+const CONFLICT_FILE = 'conflict-cancels.json';
+const KEEP_MS = 14 * 86400e3; // longer than any limit looks back
+
+/**
+ * @description Reads the records. A file that cannot be read counts as empty, journaled: then every order counts.
+ * @param {string} stateDir State directory.
+ * @param {Object} journal Journal.
+ * @returns {{cancels: Object[], rejections: Object[]}} {orderId, clientOrderId, symbol, date, at} and {symbol, date, at}
+ */
+function readConflictCancels(stateDir, journal) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(stateDir, CONFLICT_FILE), 'utf8'));
+    const isRow = r => !!r && typeof r === 'object' && typeof r.symbol === 'string' && !Number.isNaN(Date.parse(r.at));
+    const isList = v => Array.isArray(v) && v.every(isRow);
+    if(!raw || !isList(raw.cancels) || !isList(raw.rejections)) {
+      throw new Error('malformed');
+    }
+    return {cancels: raw.cancels, rejections: raw.rejections};
+  } catch(err) {
+    if(err.code !== 'ENOENT') {
+      journal.write('conflict_log_unreadable', {error: redactClip(err.message, 120)});
+    }
+    return {cancels: [], rejections: []};
+  }
+}
+
+/**
+ * @description Adds a record, atomically, and forgets old ones. A failed write is journaled: the order then counts.
+ * @param {string} stateDir State directory.
+ * @param {string} list 'cancels' or 'rejections'.
+ * @param {Object} row Record.
+ * @param {{now: Date, journal: Object}} o Clock reading and journal.
+ */
+function add(stateDir, list, row, {now, journal}) {
+  const log = readConflictCancels(stateDir, journal);
+  const isFresh = r => now.getTime() - Date.parse(r.at) < KEEP_MS;
+  const next = {cancels: log.cancels.filter(isFresh), rejections: log.rejections.filter(isFresh)};
+  next[list].push({...row, date: etDate(now), at: now.toISOString()});
+  try {
+    fs.mkdirSync(stateDir, {recursive: true});
+    writeFileAtomic(path.join(stateDir, CONFLICT_FILE), `${JSON.stringify(next)}\n`);
+  } catch(err) {
+    journal.write('conflict_log_write_failed', {error: redactClip(err.message, 120)});
+  }
+}
+
+/**
+ * @description Records a cancel that is about to be sent.
+ * @param {string} stateDir The cancelling agent's state directory.
+ * @param {Object} cancel {orderId, clientOrderId, symbol}.
+ * @param {{now: Date, journal: Object}} o Clock reading and journal.
+ */
+function recordCancel(stateDir, {orderId, clientOrderId, symbol}, o) {
+  add(stateDir, 'cancels', {orderId, clientOrderId, symbol}, o);
+}
+
+/**
+ * @description Records that the sell a conflict was cleared for was rejected.
+ * @param {string} stateDir State directory.
+ * @param {string} symbol Symbol.
+ * @param {{now: Date, journal: Object}} o Clock reading and journal.
+ */
+function recordRejection(stateDir, symbol, o) {
+  add(stateDir, 'rejections', {symbol}, o);
+}
+
+module.exports = {CONFLICT_FILE, readConflictCancels, recordCancel, recordRejection};

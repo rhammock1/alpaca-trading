@@ -1,18 +1,24 @@
 /*
  * Wash-trade conflicts between the two agents. Alpaca can refuse a sell while a buy in the same stock is open anywhere in
- * the account, so before a sell every open buy of it by either agent is cancelled (wash_conflict). A buy is skipped while
- * the other agent has a sell of it open. Runs under the account lock, after the gate and before the submit.
+ * the account, so before a sell every open buy of it by either agent, the seller's own included, is cancelled
+ * (wash_conflict). A buy is skipped while the other agent has a sell of it open. Runs under the account lock, after the gate
+ * and before the submit.
  *
  * Nothing else is ever cancelled here, and never an order without an agent's tag. Neither agent's kill switch matters for a
- * cancel: it only withdraws an order this system placed. A cancelled entry stays active in its agent's plan and is sent
- * again by that agent's next run.
+ * cancel: it only withdraws an order this system placed. The other agent's cancelled entry stays active in its plan and is
+ * sent again by its next run; the seller's own is closed by the caller (`cancelled`), since the position is being sold.
+ * Each cancel is on record first (conflict-log.js). Once a sell of a symbol was rejected after its conflict was cleared,
+ * the symbol gets at most 2 cancels that day.
  */
 
 const {approveCancel} = require('./risk-gate');
 const {agentOfClientOrderId, assertKnownAgent} = require('./agents');
+const {readConflictCancels, recordCancel} = require('./conflict-log');
 const {redactClip} = require('./journal');
+const {etDate} = require('./time');
 
 // What ends an order for good. (A replaced one lives on under another id.)
+const MAX_CANCELS_AFTER_REJECTION = 2;
 const CLOSED_STATUSES = new Set(['filled', 'canceled', 'expired', 'rejected']);
 
 /**
@@ -34,16 +40,19 @@ const blockingBuys = (intent, allOpenOrders) => (intent.side === 'sell'
 /**
  * @description Cancels one open buy and makes sure of it.
  * @param {Object} order Open order.
- * @param {Object} p {allOpenOrders, broker, journal}.
+ * @param {Object} p {allOpenOrders, broker, journal, stateDir}.
  * @returns {Promise<string|null>} null when the order is certainly closed, else why it is not
  */
-async function cancelBuy(order, {allOpenOrders, broker, journal}) {
+async function cancelBuy(order, {allOpenOrders, broker, journal, stateDir}) {
   const {cancel, reasons} = approveCancel({order, reason: 'wash_conflict', openOrders: allOpenOrders});
   if(!cancel) {
     return `cancel refused: ${reasons.join('; ')}`;
   }
   const {orderId, clientOrderId, symbol} = cancel;
   const note = {orderId, clientOrderId, symbol, agent: agentOfClientOrderId(clientOrderId)};
+  if(stateDir) {
+    recordCancel(stateDir, cancel, {now: new Date(), journal});
+  }
   try {
     // Re-read by cancelOrder: it may have filled first, or still be open.
     const after = await broker.cancelOrder(cancel);
@@ -63,6 +72,20 @@ async function cancelBuy(order, {allOpenOrders, broker, journal}) {
 }
 
 /**
+ * @description Whether a symbol has had the cancels it may have today: its sell was rejected after a conflict was cleared.
+ * @param {string|null} stateDir The selling agent's state directory.
+ * @param {string} symbol Symbol.
+ * @param {Object} journal Journal.
+ * @returns {boolean} whether no further cancel is made for it today
+ */
+function isCancelledOut(stateDir, symbol, journal) {
+  const {cancels, rejections} = stateDir ? readConflictCancels(stateDir, journal) : {cancels: [], rejections: []};
+  const today = etDate();
+  const isOfToday = r => r.symbol === symbol && r.date === today;
+  return rejections.some(isOfToday) && cancels.filter(isOfToday).length >= MAX_CANCELS_AFTER_REJECTION;
+}
+
+/**
  * @description Decides what of a list of gate-approved orders may be sent now.
  * @param {Object} p
  * @param {Object[]} p.intents Gate-approved orders.
@@ -70,17 +93,20 @@ async function cancelBuy(order, {allOpenOrders, broker, journal}) {
  * @param {Object} p.broker Broker (or view) with cancelOrder.
  * @param {Object} p.agent Profile from getAgent: whose orders these are.
  * @param {Object} p.journal Journal.
+ * @param {string} [p.stateDir] The agent's state directory, for the record of cancels.
  * @param {boolean} [p.isDry] Cancel nothing; say what would be cancelled.
  * @param {number} [p.until] Time (ms) after which no further cancel is started.
  * @param {Function} [p.now] Clock, ms.
- * @returns {Promise<{send: Object[], withheld: {intent: Object, reason: string}[], skipped: Object[]}>} withheld: sells
- *   whose conflict could not be cleared (the next run tries again); skipped: buys
+ * @returns {Promise<{send: Object[], withheld: {intent: Object, reason: string}[], skipped: Object[],
+ *   cancelled: Object[]}>} withheld: sells whose conflict could not be cleared (the next run tries again); skipped: buys;
+ *   cancelled: {symbol, orderId, clientOrderId, agent} of every buy that is now closed
  */
 async function resolveConflicts(p) {
-  const {intents, allOpenOrders, broker, agent, journal, isDry = false, until = Infinity, now = Date.now} = p;
+  const {intents, allOpenOrders, broker, agent, journal, stateDir = null} = p;
+  const {isDry = false, until = Infinity, now = Date.now} = p;
   assertKnownAgent(agent);
   const open = Array.isArray(allOpenOrders) ? allOpenOrders : [];
-  const out = {send: [], withheld: [], skipped: []};
+  const out = {send: [], withheld: [], skipped: [], cancelled: []};
   for(const intent of intents) {
     const {symbol, side, kind} = intent;
     // Anything the other agent has open that is not certainly a buy counts as a sell.
@@ -91,9 +117,15 @@ async function resolveConflicts(p) {
       if(isDry) {
         const {id: orderId, client_order_id: clientOrderId} = order;
         journal.write('conflict_cancel_dry_run', {symbol, orderId, clientOrderId, agent: ownerOf(order)});
+      } else if(why === null && isCancelledOut(stateDir, symbol, journal)) {
+        why = `its sell was rejected today and ${MAX_CANCELS_AFTER_REJECTION} buys were cancelled for it`;
       } else if(why === null) {
+        const cancel = () => cancelBuy(order, {allOpenOrders: open, broker, journal, stateDir});
         // eslint-disable-next-line no-await-in-loop
-        why = now() >= until ? 'no time left to cancel it' : await cancelBuy(order, {allOpenOrders: open, broker, journal});
+        why = now() >= until ? 'no time left to cancel it' : await cancel();
+        if(why === null) {
+          out.cancelled.push({symbol, orderId: order.id, clientOrderId: order.client_order_id, agent: ownerOf(order)});
+        }
       }
     }
     if(otherSell) {

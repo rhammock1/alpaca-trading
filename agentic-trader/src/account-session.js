@@ -1,13 +1,15 @@
 /*
  * One agent's picture of the shared account for one account-lock hold: its AgentView, synced, and the account check.
  *
- * open: sync this agent's view (and, in memory only, the other agent's), read Alpaca's positions and open orders once, and
- * compare them with both books (account-check.js). When something does not add up, everything is read once more before it
- * counts: a fill between two reads looks just like a dispute. The snapshot then uses those same positions and open orders,
- * so what the gate sees is what was checked.
+ * open: sync this agent's view (and, in memory only and within a deadline, the other agent's). reconcile(): book the fills.
+ * check(), called first by buildSnapshot: read Alpaca's positions and open orders once, and compare them with both books
+ * (account-check.js). When something does not add up, everything is synced and read once more before it counts: a fill
+ * between two reads looks just like a dispute. A second look that fails takes away nothing the first one proved. The
+ * snapshot then uses the positions and open orders that were compared, never others, and nothing that could take long is
+ * read between them and the snapshot's own reads.
  *
  * What it means for trading (status()): a disputed symbol is not bought, and not sold while it is `short`. Anything that
- * cannot be known (a failed sync, the other agent's ledger, a held-back fill) stops buys. Sells go on from the positions
+ * cannot be known (a failed sync, the other agent's books, a held-back fill) stops buys. Sells go on from the positions
  * the view can prove; when the sync cannot complete at all there are none, so nothing can be sold.
  *
  * Alerts and the journal: each held-back fill, lost line and so on at most once a day. What lagging fills cause is not
@@ -23,6 +25,7 @@ const {reconcileFillsAndLedger} = require('./ledger');
 const {ACCOUNT_LOCK_PATH} = require('./paths');
 const {readJournal, redactClip} = require('./journal');
 const {alertDaily, notifyOnce} = require('./notify');
+const {deadlinesFor, withDeadline} = require('./deadline');
 const {etDate} = require('./time');
 
 const OTHER = Object.freeze({swing: 'day', day: 'swing'});
@@ -41,6 +44,8 @@ const DAILY_EVENTS = Object.freeze({
   cost_basis_disagrees: [],
 });
 const READS_SHARED = new Set(['getPositions', 'getOpenOrders']);
+// Lists read from an instant on, and the field that says when a row happened.
+const LISTS_SHARED = Object.freeze({getOrdersSince: 'submitted_at', getFillActivitiesSince: 'transaction_time'});
 
 /**
  * @description The state directory of the other agent: the profile's for this program's own directories; for a directory
@@ -95,14 +100,33 @@ function dailyJournal(journal, logDir) {
 }
 
 /**
- * @description The broker, with the reads that describe the account at one moment made once until refresh(): the check, the
- *   views and the snapshot then look at the same positions and open orders.
+ * @description The broker, with reads shared: positions and open orders are read once until refresh(), so the check, the
+ *   views and the snapshot look at the same ones; and a list of fills, or (while a sync runs) of orders, serves every later
+ *   request it covers.
  * @param {Object} broker Broker.
- * @returns {Object} the broker's methods that views use, and refresh()
+ * @returns {Object} the broker's methods that views use, and refresh, refreshAll, shareOrders, keep and restore
  */
 function sharedReads(broker) {
-  const cache = new Map();
-  const out = {mode: broker.mode, refresh: () => cache.clear()};
+  let moments = new Map();
+  let lists = [];
+  let isSharingOrders = false;
+  const out = {
+    mode: broker.mode,
+    refresh: () => {
+      moments = new Map();
+    },
+    refreshAll: () => {
+      moments = new Map();
+      lists = [];
+    },
+    shareOrders: (on) => {
+      isSharingOrders = on;
+    },
+    keep: () => moments,
+    restore: (kept) => {
+      moments = kept;
+    },
+  };
   const names = new Set(['patchAccountConfigurations', 'submitOrder', 'cancelOrder']);
 
   /**
@@ -111,6 +135,7 @@ function sharedReads(broker) {
    * @returns {Promise<*>} answer
    */
   const once = async (name) => {
+    const cache = moments;
     if(!cache.has(name)) {
       cache.set(name, (async () => broker[name]())());
     }
@@ -124,62 +149,108 @@ function sharedReads(broker) {
       throw err;
     }
   };
+
+  /**
+   * @description Rows of a list, from one read earlier if it covers the request. Rows whose time is unreadable are always
+   *   passed on.
+   * @param {string} name Method.
+   * @param {Date} after Exclusive start.
+   * @param {Date} [until] Exclusive end.
+   * @returns {Promise<Object[]>} rows
+   */
+  const listSince = async (name, after, until) => {
+    if(name === 'getOrdersSince' && !isSharingOrders) {
+      return broker[name](after, until);
+    }
+    const covers = l => l.name === name && l.after <= after.getTime()
+      && (l.until === null || (until !== undefined && until.getTime() <= l.until));
+    const known = lists.find(covers);
+    if(known) {
+      const isIn = (r) => {
+        const at = Date.parse(r && r[LISTS_SHARED[name]]);
+        return !(at <= after.getTime()) && !(until && at >= until.getTime());
+      };
+      return known.rows.filter(isIn);
+    }
+    const rows = await broker[name](after, until);
+    if(Array.isArray(rows)) {
+      lists.push({name, after: after.getTime(), until: until ? until.getTime() : null, rows});
+    }
+    return rows;
+  };
+
   for(let o = broker; o && o !== Object.prototype; o = Object.getPrototypeOf(o)) {
     Object.getOwnPropertyNames(o).filter(name => /^get[A-Z]/.test(name)).forEach(name => names.add(name));
   }
   names.forEach((name) => {
     // Called on the broker: its transport is bound to that instance.
-    out[name] = READS_SHARED.has(name) ? () => once(name) : (...args) => broker[name](...args);
+    if(READS_SHARED.has(name)) {
+      out[name] = () => once(name);
+    } else if(LISTS_SHARED[name]) {
+      out[name] = (after, until) => listSince(name, after, until);
+    } else {
+      out[name] = (...args) => broker[name](...args);
+    }
   });
   return out;
 }
 
 /**
- * @description Syncs this agent's view. When it cannot be saved, the sync is made in memory instead: its positions are as
+ * @description Syncs this agent's view. When only its saving failed, the sync is made again in memory: its positions are as
  *   good, so sells go on.
  * @param {Object} view View.
  * @param {boolean} persist Save it.
  * @returns {Promise<{ok: boolean, saved: boolean, error: (Error|null), newFills: number}>} result
  */
 async function syncOwn(view, persist) {
-  let error;
+  const failed = error => ({ok: false, saved: false, error, newFills: 0});
   try {
     const {newFills} = await view.sync({persist});
     return {ok: true, saved: persist, error: null, newFills};
   } catch(err) {
-    error = err;
-  }
-  try {
-    const {newFills} = persist ? await view.sync({persist: false}) : {newFills: null};
-    return {ok: persist, saved: false, error, newFills};
-  } catch(err) {
-    return {ok: false, saved: false, error, newFills: 0};
+    if(!err.isSaveFailure) {
+      return failed(err);
+    }
+    try {
+      const {newFills} = await view.sync({persist: false});
+      return {ok: true, saved: false, error: err, newFills};
+    } catch(again) {
+      return failed(again);
+    }
   }
 }
 
 /**
- * @description The other agent's side of the account check, read without writing anything.
- * @param {Object} p {raw, id, stateDir (null: none)}.
- * @returns {Promise<{state: string, book: Object, lagging: (Object|null), newFills: number, error: (string|null)}>} state:
- *   'none' (no state directory: it owns nothing), 'ok' or 'unreadable'
+ * @description The other agent's side of the account check, read without writing anything, within a deadline (this agent's
+ *   sells wait for it). Its orders are not looked up one by one: what its cache and the order lists say has to do.
+ * @param {Object} p {raw, id, stateDir (null: none), deadlines}.
+ * @returns {Promise<{state: string, book: Object, lagging: (Object|null), newFills: number, error: (string|null),
+ *   tookMs: number}>} state: 'none' (no state directory: it owns nothing), 'ok' or 'unreadable'
  */
-async function readOther({raw, id, stateDir}) {
-  const empty = {book: {}, lagging: {}, newFills: 0, error: null};
+async function readOther({raw, id, stateDir, deadlines}) {
+  const startedMs = Date.now();
+  const result = rest => ({book: {}, lagging: {}, newFills: 0, error: null, tookMs: Date.now() - startedMs, ...rest});
   if(!stateDir || !fs.existsSync(stateDir)) {
-    return {...empty, state: 'none'};
+    return result({state: 'none'});
   }
+  const getOrder = async () => {
+    throw new Error('not looked up for the other agent');
+  };
   try {
-    const view = createAgentView({broker: raw, agent: getAgent(id), stateDir});
-    const {newFills} = await view.sync({persist: false});
-    return {state: 'ok', book: view.book(), lagging: view.lagging(), newFills, error: null};
+    const view = createAgentView({broker: {...raw, getOrder}, agent: getAgent(id), stateDir, deadlines});
+    const {expired, value} = await withDeadline(deadlines.otherSyncMs, 0, () => view.sync({persist: false}));
+    if(expired) {
+      return result({state: 'unreadable', error: `not read within ${deadlines.otherSyncMs / 1000} s`});
+    }
+    return result({state: 'ok', book: view.book(), lagging: view.lagging(), newFills: value.newFills});
   } catch(err) {
-    return {...empty, state: 'unreadable', error: redactClip(err.message, 200)};
+    return result({state: 'unreadable', error: redactClip(err.message, 200)});
   }
 }
 
 /**
- * @description Opens the session (see the top of this file). Never throws: what went wrong is in `failed`, `syncError` and
- *   status().
+ * @description Opens the session: syncs (see the top of this file). Never throws: what went wrong is in `failed`,
+ *   `syncError` and status(). Its check() must run before positions are read; buildSnapshot sees to that.
  * @param {Object} p
  * @param {Object} p.broker Broker.
  * @param {Object} p.agent Profile from getAgent.
@@ -189,10 +260,12 @@ async function readOther({raw, id, stateDir}) {
  * @param {Object} p.journal Journal.
  * @param {Object} p.alertCtx {stateDir, journal, isDry, notify, today?}.
  * @param {boolean} p.persist Save the sync (false in dry runs).
- * @returns {Promise<Object>} session {view, raw, agent, takenAt, failed, saved, syncError, status, reconcile, raiseAlerts}
+ * @param {Object} [p.deadlines] See deadline.js.
+ * @returns {Promise<Object>} session {view, raw, agent, otherStateDir, takenAt, failed, saved, syncError, check, status,
+ *   reconcile, raiseAlerts}. view and takenAt may change during check().
  */
 async function openAccountSession(p) {
-  const {broker, agent, stateDir, logDir, journal, alertCtx, persist} = p;
+  const {broker, agent, stateDir, logDir, journal, alertCtx, persist, deadlines = deadlinesFor()} = p;
   const {otherStateDir = otherStateDirFor(agent, stateDir)} = p;
   const otherId = OTHER[agent.id];
   const daily = dailyJournal(journal, logDir);
@@ -204,59 +277,110 @@ async function openAccountSession(p) {
   let takenAt = new Date();
   let rows = [];
   let isUnreadable = false;
+  let isChecked = false;
   let checkError = null;
   let disagrees = false;
+  let booking = null; // the last reconcile's arguments
 
   /**
    * @description Syncs both agents with a fresh view of this one.
+   * @param {Object|null} before The other agent's side so far; kept when reading it was slow.
    * @returns {Promise<Object>} {view, own, other}
    */
-  const syncBoth = async () => {
-    raw.refresh();
-    const fresh = createAgentView({broker: raw, agent, stateDir, journal: daily});
-    const result = await syncOwn(fresh, persist);
-    const theirs = result.ok ? await readOther({raw, id: otherId, stateDir: otherStateDir}) : null;
-    return {view: fresh, own: result, other: theirs};
+  const syncBoth = async (before = null) => {
+    raw.refreshAll();
+    raw.shareOrders(true);
+    try {
+      const fresh = createAgentView({broker: raw, agent, stateDir, journal: daily, deadlines});
+      const result = await syncOwn(fresh, persist);
+      if(!result.ok) {
+        return {view: fresh, own: result, other: null};
+      }
+      const isSlow = before && before.tookMs > deadlines.otherSlowMs;
+      const theirs = isSlow ? before : await readOther({raw, id: otherId, stateDir: otherStateDir, deadlines});
+      return {view: fresh, own: result, other: theirs};
+    } finally {
+      raw.shareOrders(false);
+    }
   };
 
   /**
-   * @description Reads the positions and open orders, and checks them against both books. While the other agent's ledger is
-   *   unreadable it counts as owning nothing: what is short even so is certainly short.
+   * @description Compares positions with both books. Where the other agent's are unknown, or cannot be compared, it counts
+   *   as owning nothing, and only what is short even so is reported: that follows from this agent's own book alone.
+   * @param {Object[]} alpacaPositions Alpaca's positions.
+   * @returns {{rows: Object[], isUnreadable: boolean, error: (string|null)}} symbols that do not add up
    */
-  const check = async () => {
+  const compare = (alpacaPositions) => {
+    const pair = (mine, theirs) => ({[agent.id]: mine, [otherId]: theirs});
+    const checkWith = theirs => checkAccount({
+      alpacaPositions,
+      books: pair(view.book(), theirs.book),
+      lagging: pair(view.lagging(), theirs.lagging),
+      unattributed: view.unattributed(),
+    });
+    let error = null;
+    if(other.state !== 'unreadable') {
+      try {
+        const result = checkWith(other);
+        return {rows: result.symbols.filter(s => s.status !== 'ok'), isUnreadable: result.unreadable, error};
+      } catch(err) {
+        error = redactClip(err.message, 200);
+      }
+    }
+    const result = checkWith({book: {}, lagging: {}});
+    return {rows: result.symbols.filter(s => s.status === 'short'), isUnreadable: result.unreadable, error};
+  };
+
+  /**
+   * @description Reads the positions and open orders, and compares them. Nothing changes unless both work out.
+   */
+  const look = async () => {
     raw.refresh();
-    takenAt = new Date();
+    const at = new Date();
+    const [positions] = await Promise.all([raw.getPositions(), raw.getOpenOrders()]);
+    const result = compare(positions);
+    takenAt = at;
+    ({rows, isUnreadable, error: checkError} = result);
+    isChecked = true;
+  };
+
+  /**
+   * @description Books fills that a second sync brought in, like the caller's reconcile before it.
+   */
+  const bookAgain = async () => {
+    if(!booking || !own.saved) {
+      return;
+    }
     try {
-      const [alpacaPositions] = await Promise.all([raw.getPositions(), raw.getOpenOrders()]);
-      const pair = (mine, theirs) => ({[agent.id]: mine, [otherId]: theirs});
-      const result = checkAccount({
-        alpacaPositions,
-        books: pair(view.book(), other.book),
-        lagging: pair(view.lagging(), other.lagging),
-        unattributed: view.unattributed(),
-      });
-      const bad = result.symbols.filter(s => s.status !== 'ok');
-      rows = other.state === 'unreadable' ? bad.filter(s => s.status === 'short') : bad;
-      isUnreadable = result.unreadable;
-      checkError = null;
+      await reconcile(booking); // eslint-disable-line no-use-before-define
     } catch(err) {
-      rows = [];
-      checkError = redactClip(err.message, 200);
+      disagrees = true;
+      journal.write('reconcile_error', {error: redactClip(err.message, 300)});
+    }
+  };
+
+  /**
+   * @description The second look.
+   */
+  const lookAgain = async () => {
+    const compared = raw.keep();
+    try {
+      const again = await syncBoth(other);
+      // A second sync that fails takes away nothing the first one proved.
+      if(again.own.ok && (again.other.state !== 'unreadable' || other.state === 'unreadable')) {
+        ({view, own, other} = again);
+        if(own.newFills) {
+          await bookAgain();
+        }
+      }
+      await look();
+    } catch(err) {
+      raw.restore(compared);
+      checkError = `the second look failed (${redactClip(err.message, 150)})`;
     }
   };
 
   ({view, own, other} = await syncBoth());
-  if(own.ok) {
-    await check();
-    if(rows.length || isUnreadable) {
-      const again = await syncBoth();
-      // A second look that fails takes away nothing the first one proved.
-      if(again.own.ok && (again.other.state !== 'unreadable' || other.state === 'unreadable')) {
-        ({view, own, other} = again);
-      }
-      await check();
-    }
-  }
 
   /**
    * @description What the snapshot needs. Call it after the snapshot's own reads, which may have held back more fills.
@@ -282,13 +406,13 @@ async function openAccountSession(p) {
     });
     const buyHalts = [
       ...own.error ? ['fills could not be saved (sync failed)'] : [],
-      ...checkError ? [`account check failed: ${checkError}`] : [],
+      ...checkError ? [`account check: ${checkError}`] : [],
       ...isUnreadable ? ['account check: positions or fills unreadable'] : [],
-      ...other.state === 'unreadable' ? [`account check: the ${otherId} agent's ledger is unreadable`] : [],
+      ...other.state === 'unreadable' ? [`account check: the ${otherId} agent's books could not be read`] : [],
       ...held.some(f => f.stopsAllBuys) ? ['a fill of an unknown symbol is held back'] : [],
       ...disagrees ? ['cost-basis.json and ledger.jsonl disagree'] : [],
     ];
-    const disputed = checkError ? null : Object.fromEntries(rows.map(r => [r.symbol, r.status]));
+    const disputed = isChecked ? Object.fromEntries(rows.map(r => [r.symbol, r.status])) : null;
     return {disputed, buyBlocks, buyHalts, lagging: lagging && Object.keys(lagging).sort()};
   };
 
@@ -365,7 +489,7 @@ async function openAccountSession(p) {
         alert(
           `account_short:${r.symbol}`,
           `Trader: ${r.symbol} is SHORT: Alpaca holds fewer shares than the agents own (${owned}). `
-          + 'Neither agent buys or sells it until you settle it.',
+          + 'Neither agent buys or sells it until it adds up again.',
           HIGH,
           true,
         );
@@ -377,10 +501,16 @@ async function openAccountSession(p) {
     });
     if(other.state === 'unreadable') {
       const why = redactClip(other.error, 100);
-      alert('other_agent_unreadable', `Trader: the ${otherId} agent's ledger is unreadable (${why}). No buys; sells continue.`, HIGH);
+      const what = `the ${otherId} agent's books could not be read (${why})`;
+      alert('other_agent_unreadable', `Trader: ${what}. No buys; sells continue.`, HIGH);
     }
-    if(checkError || (isUnreadable && daily.wasWritten('account_unreadable'))) {
-      alert('account_check_failed', 'Trader: the account check could not be made. No buys; sells continue.', HIGH);
+    if(checkError) {
+      alert('account_check_failed', `Trader: account check: ${checkError}. No buys this run; sells continue, except of disputed `
+        + 'shares.', HIGH);
+    }
+    if(isUnreadable && daily.wasWritten('account_unreadable')) {
+      alert('account_unreadable', 'Trader: the account check is incomplete: a position, or what an agent has filled, cannot be '
+        + 'read. No buys; sells continue, except of disputed shares.', HIGH);
     }
   };
 
@@ -391,6 +521,7 @@ async function openAccountSession(p) {
    * @returns {Promise<string[]>} differences ([]: they agree)
    */
   const reconcile = async ({notify, limits}) => {
+    booking = {notify, limits};
     await reconcileFillsAndLedger({broker: view, journal, stateDir, notify, limits});
     const diffs = costBasisDiffs(stateDir, view.ledgerSummary());
     disagrees = diffs.length > 0;
@@ -403,13 +534,10 @@ async function openAccountSession(p) {
     return diffs;
   };
 
-  if(own.error) {
-    daily.write('attribution_sync_failed', {
-      error: redactClip(own.error.message, 300),
-      sells: own.ok ? 'from proven positions' : 'none possible',
-    });
-  }
-  if(own.ok) {
+  /**
+   * @description The journal's note about the run, and what disputes there are.
+   */
+  const note = async () => {
     rows.forEach(r => daily.write('account_disputed', r));
     if(isUnreadable) {
       daily.write('account_unreadable', {reason: 'a position or what an agent has filled cannot be read'});
@@ -437,19 +565,60 @@ async function openAccountSession(p) {
       disputed: Object.fromEntries(rows.map(r => [r.symbol, r.status])),
       ...checkError ? {checkError} : {},
     });
+  };
+
+  /**
+   * @description The account check, once per session. Throws when the positions cannot be read (tried twice, unless the
+   *   first try took long) or compared: then there is nothing to trade on.
+   */
+  const check = async () => {
+    if(isChecked) {
+      return;
+    }
+    const startedMs = Date.now();
+    try {
+      await look();
+    } catch(err) {
+      if(Date.now() - startedMs > deadlines.otherSyncMs) {
+        throw err;
+      }
+      await look();
+    }
+    if(rows.length || isUnreadable) {
+      await lookAgain();
+    }
+    await note();
+    raiseAlerts();
+  };
+
+  if(own.error) {
+    daily.write('attribution_sync_failed', {
+      error: redactClip(own.error.message, 300),
+      sells: own.ok ? 'from proven positions' : 'none possible',
+    });
   }
   raiseAlerts();
   return Object.freeze({
     agent,
-    view,
     raw,
-    takenAt,
+    otherStateDir,
     failed: !own.ok,
-    saved: own.saved,
-    syncError: own.error,
+    check,
     status,
     reconcile,
     raiseAlerts,
+    get view() {
+      return view;
+    },
+    get takenAt() {
+      return takenAt;
+    },
+    get saved() {
+      return own.saved;
+    },
+    get syncError() {
+      return own.error;
+    },
   });
 }
 

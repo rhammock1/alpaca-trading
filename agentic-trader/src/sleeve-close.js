@@ -2,13 +2,14 @@
  * The sleeve's equity at the last close (state/sleeve-close.json, written by the daily report), and the day P&L measured
  * from it. Both agents trade one account, so the account's own day change says nothing about one of them.
  *
- * The file is {date, equityUsd, previous}: the last report's entry, and the one of the trading day before it, so a report
- * that runs during the day, or twice, does not take away the close that day is measured from.
+ * The file is {date, equityUsd, previous}: the last close, and the one before it, so a run in the evening still has the
+ * close its day is measured from. A close is recorded once per day, and only after that day's session has ended.
  */
 
 const fs = require('fs');
 const path = require('path');
 const {loadSleeve, writeFileAtomic} = require('./ledger');
+const {etDate} = require('./time');
 
 const CLOSE_FILE = 'sleeve-close.json';
 const MAX_AGE_DAYS = 5;
@@ -44,6 +45,48 @@ function readCloses(stateDir) {
   }
   const rest = isEntry(raw.previous) ? [raw.previous] : [];
   return [raw, ...rest].map(({date, equityUsd}) => ({date, equityUsd}));
+}
+
+/**
+ * @description Whether a close is on record for a day.
+ * @param {string} stateDir State directory.
+ * @param {string} day ET date.
+ * @returns {boolean} whether it is
+ */
+function hasClose(stateDir, day) {
+  try {
+    return readCloses(stateDir)[0].date === day;
+  } catch(err) {
+    return false;
+  }
+}
+
+/**
+ * @description Whether a session took place on a day and has ended: the market is closed, opens next on a later day (so this
+ *   is after the close, not before the open; a half day needs nothing special), and SPY traded that day (so it was no
+ *   holiday). Anything unreadable is "no".
+ * @param {Object} clock Alpaca's clock.
+ * @param {Object} spy SPY's snapshot.
+ * @param {string} day ET date.
+ * @returns {boolean} whether that day's close can be recorded
+ */
+function sessionEnded(clock, spy, day) {
+  const dayOf = t => (Number.isNaN(Date.parse(t)) ? '' : etDate(new Date(t)));
+  const isClosed = !!clock && clock.is_open === false && dayOf(clock.timestamp) === day && dayOf(clock.next_open) > day;
+  return isClosed && !!spy && !!spy.dailyBar && dayOf(spy.dailyBar.t) === day;
+}
+
+/**
+ * @description Whether a weekday certainly had no session: closed, opening on a later day, and SPY last traded before it.
+ * @param {Object} clock Alpaca's clock.
+ * @param {Object} spy SPY's snapshot.
+ * @param {string} day ET date.
+ * @returns {boolean} whether it was a holiday
+ */
+function isHoliday(clock, spy, day) {
+  const dayOf = t => (Number.isNaN(Date.parse(t)) ? '' : etDate(new Date(t)));
+  const last = spy && spy.dailyBar ? dayOf(spy.dailyBar.t) : '';
+  return !!clock && clock.is_open === false && dayOf(clock.next_open) > day && last !== '' && last < day;
 }
 
 /**
@@ -114,4 +157,4 @@ function sleeveDayPnl(stateDir, sleeve, today) {
     : {pnlUsd: Math.round((sleeve.equityUsd - close.equityUsd) * 100) / 100, reason: null};
 }
 
-module.exports = {CLOSE_FILE, sleeveDayPnl, writeSleeveClose};
+module.exports = {CLOSE_FILE, hasClose, isHoliday, sessionEnded, sleeveDayPnl, writeSleeveClose};

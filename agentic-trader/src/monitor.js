@@ -6,7 +6,8 @@
  * Flow: limits + sources (hashes journaled) -> kill switch (before any network) -> config / credentials -> alerts left
  * by an earlier run -> EDGAR and news for the triggers (bounded), then
  *   1. ACCOUNT LOCK (firstStage): kill switch -> account guard (read-only in dry-run, tighten otherwise) -> account session
- *      (fills attributed to agents, both agents' books compared with Alpaca) -> ledger reconcile -> plan file -> snapshot -> high-water mark -> mark expired / filled entries -> planIntents.
+ *      (fills attributed to agents) -> ledger reconcile -> plan file -> snapshot (begins with the account check: both agents'
+ *      books against Alpaca) -> high-water mark -> mark expired / filled entries -> planIntents.
  *      SELLS go through the gate and are submitted now, before Claude is ever asked; stops and targets first get a second
  *      look at the price. Then the triggers are judged (not for positions that are being sold completely). With nothing to
  *      ask Claude, buys go too, and the run is over without releasing the lock in between.

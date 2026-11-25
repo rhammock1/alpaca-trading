@@ -145,15 +145,16 @@ test('takenAt is set before the first account read, so slow reads make the snaps
       return inner(...a);
     };
   };
-  ['getClock', 'getAccount', 'getPositions'].forEach(slow); // orders and fills are also read before, by the sync
+  const dirs = {stateDir: tmp(), logDir: tmp()};
+  const session = await sessionFor(broker, dirs); // the sync, before anything is slow
+  ['getClock', 'getAccount', 'getPositions', 'getOpenOrders', 'getOrdersSince', 'getFillActivitiesSince'].forEach(slow);
   global.Date = SlowDate;
   let snapshot;
   let result;
   try {
     const journal = {write: () => {}};
-    const dirs = {stateDir: tmp(), logDir: tmp()};
     const opts = {symbols: [], accountGuard: {reasons: []}, journal, ...dirs, killSwitchPath: path.join(dirs.stateDir, 'KS')};
-    snapshot = await buildSnapshot(await sessionFor(broker, dirs), limits, opts);
+    snapshot = await buildSnapshot(session, limits, opts);
     result = evaluate({intents: []}, snapshot, limits, {now: new Date()});
   } finally {
     global.Date = real;

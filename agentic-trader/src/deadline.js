@@ -16,6 +16,12 @@ const DEADLINES = Object.freeze({
   secondLookMs: 5000,
   secondLookWaitMs: 2000,
   secondLookTotalMs: 15000,
+  // Under the account lock, before the sells: one order lookup of a sync (agent-view.js) and all of them; the other agent's
+  // sync, and how long its first one may take for it to be made again.
+  lookupMs: 5000,
+  lookupTotalMs: 20000,
+  otherSyncMs: 20000,
+  otherSlowMs: 5000,
 });
 
 /**
