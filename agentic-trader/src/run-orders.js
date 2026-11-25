@@ -100,6 +100,21 @@ function allowedIntents(run, intents, snapshot) {
 }
 
 /**
+ * @description Says that an exit could not be sent: once per key and day, or as the run collects them (run.exitFailed).
+ * @param {Object} run Run state (exitFailed: called with the symbol and why, instead of an alert).
+ * @param {Object} p {symbol, key, message, why}.
+ * @returns {void}
+ */
+function alertExit(run, {symbol, key, message, why}) {
+  if(run.exitFailed) {
+    run.exitFailed(symbol, why);
+    return;
+  }
+  const high = {thread: 'ops', priority: 'high'};
+  notifyOnce(run, `exit-alerts-${run.today}.json`, key, message, 'Trader alert', high, true);
+}
+
+/**
  * @description Journals a refused intent and, for an exit, alerts once per symbol and day.
  * @param {Object} run Run state.
  * @param {Object} intent Intent.
@@ -113,15 +128,8 @@ function refuse(run, intent, reasons, alertKey) {
   const i = intent || {};
   if(i.side === 'sell' && EXIT_KINDS.has(i.kind)) {
     const reason = reasons.find(x => x !== 'batch halted') || reasons[0] || 'unknown';
-    notifyOnce(
-      run,
-      `exit-alerts-${run.today}.json`,
-      alertKey || i.symbol,
-      `Couldn't sell ${i.symbol}: ${reason}`,
-      'Trader alert',
-      {thread: 'ops', priority: 'high'},
-      true,
-    );
+    const message = `Couldn't sell ${i.symbol}: ${reason}`;
+    alertExit(run, {symbol: i.symbol, key: alertKey || i.symbol, message, why: reason});
   }
 }
 
@@ -302,7 +310,8 @@ function closeOwnBuys({journal, stateDir, session}, cancelled) {
  *   (alerted) until the next run; one whose symbol has had its cancels for today goes out beside the buy (alerted); a buy is
  *   skipped while the other agent sells its symbol. Nothing is cancelled for a sell that comes too late in the session.
  * @param {Object} run Run state (prepareView: called with the view the orders go through, before the first is sent; conflictUntil:
- *   time after which no cancel is started, if it is the run's own).
+ *   time after which no cancel is started, if it is the run's own; clockNow: the time (ms) the close and startedAt go by;
+ *   submitDeadlineMs: how long after startedAt orders may be started, if it is the run's own).
  * @param {Object[]} approved Gate-approved orders.
  * @param {Object} snapshot Snapshot they were approved with (allOpenOrders: everyone's).
  * @param {number} startedAt When this stage began.
@@ -314,7 +323,7 @@ async function submitWithoutConflicts(run, approved, snapshot, startedAt) {
   const closing = {snapshot, limits};
   const onNotSent = a => run.unsent.add(a.symbol);
   const isInTime = a => a.side !== 'sell'
-    || stopNearClose(a, {closing, nowMs: Date.now(), journal, notify: isDry ? null : notify, onNotSent}) === null;
+    || stopNearClose(a, {closing, nowMs: run.clockNow(), journal, notify: isDry ? null : notify, onNotSent}) === null;
   const {agent, view} = session;
   if(run.prepareView) {
     run.prepareView(view);
@@ -323,7 +332,10 @@ async function submitWithoutConflicts(run, approved, snapshot, startedAt) {
   const until = run.conflictUntil || Date.now() + CONFLICT_BUDGET_MS;
   const submit = async (list, onRejected = () => {}) => {
     const {errors} = summary;
-    const hooks = {notify, onSent, onRejected, onNotSent, closing};
+    const hooks = {notify, onSent, onRejected, onNotSent, closing, now: run.clockNow};
+    if(run.submitDeadlineMs) {
+      hooks.deadlineMs = run.submitDeadlineMs;
+    }
     const shared = {broker: view, journal, cycleStartedAt: startedAt, errors, killSwitchPath, ...hooks};
     const submitted = await submitApproved({...shared, approved: list});
     summary.submitted += submitted.length;
@@ -337,16 +349,9 @@ async function submitWithoutConflicts(run, approved, snapshot, startedAt) {
     res.skipped.forEach(a => run.unsent.add(a.symbol));
     for(const {intent, reason} of res.withheld) {
       run.unsent.add(intent.symbol);
-      notifyOnce(
-        run,
-        `exit-alerts-${run.today}.json`,
-        `conflict:${intent.symbol}`,
-        `Trader: ${intent.symbol} ${intent.kind} not sent: an open buy of it is in the way (${redactClip(reason, 120)}). `
-          + 'The next run tries again.',
-        'Trader alert',
-        {thread: 'ops', priority: 'high'},
-        true,
-      );
+      const why = `an open buy of it is in the way (${redactClip(reason, 120)})`;
+      const message = `Trader: ${intent.symbol} ${intent.kind} not sent: ${why}. The next run tries again.`;
+      alertExit(run, {symbol: intent.symbol, key: `conflict:${intent.symbol}`, message, why});
     }
     for(const intent of res.capped) {
       notifyOnce(
@@ -425,13 +430,16 @@ async function cancelBuysOfRefusedExits(run, rejected, allOpenOrders) {
  * @param {Object} taken Fresh snapshot.
  * @param {{startedAt: number, cycleId: string, plan: Object}} opts When this stage began (the submit deadline counts from
  *   here), the id its client order ids carry (different per stage, so they never repeat), and the plan of the intents. afterGate:
- *   called with the gate's result before anything is sent.
+ *   called with the gate's result before anything is sent. isConfirmed: these exits need no second look at the price (they are
+ *   only sent again).
  * @returns {Promise<Object>} gate result
  */
-async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan, afterGate = () => {}}) {
+async function gateAndSubmit(run, wanted, taken, opts) {
+  const {startedAt, cycleId, plan, afterGate = () => {}, isConfirmed = false} = opts;
   const {journal, summary, limits, session: {agent}} = run;
-  const {intents, snapshot} = await secondLook(run, wanted, taken, plan);
-  const result = evaluate({intents}, snapshot, limits, {now: new Date(), cycleId, agent});
+  const looked = isConfirmed ? {intents: wanted, snapshot: taken} : await secondLook(run, wanted, taken, plan);
+  const {intents, snapshot} = looked;
+  const result = evaluate({intents}, snapshot, limits, {now: new Date(run.clockNow()), cycleId, agent});
   for(const r of result.rejected) {
     refuse(run, r.intent, r.reasons);
   }

@@ -273,8 +273,8 @@ async function readOther({raw, id, stateDir, deadlines}) {
  * @param {Object} [p.deadlines] See deadline.js.
  * @param {Promise} [p.ready] Something to wait for while the orders are read already. As if the session were opened after it:
  *   until it resolves nothing is written, journaled or alerted here, and if it rejects nothing ever is.
- * @returns {Promise<Object>} session {view, raw, agent, otherStateDir, takenAt, failed, saved, syncError, check, status,
- *   reconcile, recordOrderFills, raiseAlerts}. view and takenAt may change during check().
+ * @returns {Promise<Object>} session {view, raw, agent, otherStateDir, takenAt, failed, saved, syncError, check, recheck,
+ *   status, reconcile, recordOrderFills, raiseAlerts}. view and takenAt may change during check().
  */
 async function openAccountSession(p) {
   const {broker, agent, stateDir, logDir, journal, alertCtx, persist, deadlines = deadlinesFor(), ready = null} = p;
@@ -656,6 +656,16 @@ async function openAccountSession(p) {
     return reads;
   };
 
+  /**
+   * @description Compares Alpaca's positions, read anew with the open orders, with the books as they are. Nothing is synced: a
+   *   fill since the last sync looks like a dispute.
+   * @returns {Promise<Object>} {[symbol]: status} of the symbols that do not add up. Rejects when they cannot be read.
+   */
+  const recheck = async () => {
+    const [positions] = await startLook(null).answer;
+    return Object.fromEntries(compare(positions).rows.map(r => [r.symbol, r.status]));
+  };
+
   if(own.error) {
     daily.write('attribution_sync_failed', {
       error: redactClip(own.error.message, 300),
@@ -669,6 +679,7 @@ async function openAccountSession(p) {
     otherStateDir,
     failed: !own.ok,
     check,
+    recheck,
     status,
     reconcile,
     recordOrderFills: () => recordOrderFills({broker: view, journal, stateDir}),

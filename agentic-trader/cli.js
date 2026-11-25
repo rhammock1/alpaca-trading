@@ -33,8 +33,9 @@
  * day-run          one trading pass of the day agent (sandbox only): its exits and entries, through the risk gate, to Alpaca
  *                  PAPER; then starts the planning session that is due, if one is, as a process of its own (day-session)
  *   --in-window    scheduled runs: do nothing at all (exit 0) unless Mon-Fri 09:28-16:02 ET, on a day with a session, and not
- *                  more than 2 minutes after its close (from the calendar the last run read)
- *   --dry-run      read the account and print the intents, cancels and orders it would make; writes, sends and cancels nothing
+ *                  more than 2 minutes after its close (as far as a calendar was read today); the journal is not printed
+ *   --dry-run      read the account and print the intents, cancels and orders it would make; writes, sends and cancels nothing,
+ *                  and takes no lock
  *   --offline      (dry-run only) use built-in fixture data instead of Alpaca
  * day-session      the planning session that is due, if one is: one Claude call, then one trading pass. Started by day-run;
  *                  --dry-run asks the stub and saves nothing
@@ -164,7 +165,8 @@ async function dayCommand(cmd, flags) {
     throw new Error('--offline requires --dry-run');
   }
   // Gate first: outside the window do nothing else (no journal, no lock, no network, no trading module).
-  if(flags.has('--in-window') && !dayRunDue(new Date(), getAgent('day').stateDir).due) {
+  const inWindow = flags.has('--in-window');
+  if(inWindow && !dayRunDue(new Date(), getAgent('day').stateDir).due) {
     return;
   }
   /* eslint-disable global-require */
@@ -173,7 +175,7 @@ async function dayCommand(cmd, flags) {
   const {run} = cmd === 'day-run' ? {run: require('./src/day-runner').runDay}
     : {run: require('./src/day-planning').runDayPlanning};
   /* eslint-enable global-require */
-  console.log(`\nSUMMARY ${JSON.stringify(await run({dryRun, offline, deps}))}`);
+  console.log(`\nSUMMARY ${JSON.stringify(await run({dryRun, offline, inWindow, deps}))}`);
 }
 
 /**

@@ -6,8 +6,8 @@
  * Only one runner runs at a time (day-run.lock): a second one ends at once. It waits up to 90 s for the account lock; under it
  * the watchdog ends a hung run after 180 s. The whole run has a limit, too: launchd does not start the next one before.
  *
- * Dry run: reads the account and prints what it would do. Writes nothing (the account lock is taken and given back), sends
- * nothing, cancels nothing, orders nothing.
+ * Dry run: reads the account and prints what it would do. Writes nothing, sends nothing, cancels nothing, orders nothing. It
+ * does not take the account lock either, so it may see a run of either agent half done; it says so.
  */
 
 const path = require('path');
@@ -15,13 +15,15 @@ const {getAgent} = require('./agents');
 const {Journal, redactClip} = require('./journal');
 const {acquireLock} = require('./lock');
 const {alertDaily} = require('./notify');
-const {HIGH, couldNotStart, createDayRun} = require('./day-run');
+const {HIGH, couldNotStart, createDayRun, drainAlerts} = require('./day-run');
+const {tellAtRisk} = require('./day-failures');
 const {tradingPass} = require('./day-pass');
 const {startPlanning} = require('./day-planning');
 const {underLock} = require('./run-lock');
 const {dayRunDue} = require('./schedule-window');
 const {startWatchdog} = require('./watchdog');
 
+const NO_LOCK_NOTE = 'dry run: account lock not taken';
 const LOCK_FILE = 'day-run.lock';
 const LOCK_WAIT_MS = 90e3;
 // Waiting for the lock and a pass that the watchdog ends take 279 s; the rest is for alerts.
@@ -34,24 +36,25 @@ const RUN_LIMIT_MS = 8 * 60e3;
  */
 async function runOnce(run) {
   const {summary, isDry} = run;
-  run.alerts.drain();
+  if(isDry) {
+    const out = await tradingPass(run);
+    return {...out, note: NO_LOCK_NOTE, planning: run.read ? await startPlanning(run, run.read.calendar) : null};
+  }
+  drainAlerts(run);
   const traded = await underLock(run, 'day runner', LOCK_WAIT_MS, () => tradingPass(run));
   const out = traded.lockTimeout ? {...summary, halted: 'locked'} : traded.out;
   // Whatever becomes of it, the trading is done.
-  const planning = run.read ? startPlanning(run, run.read.calendar) : null;
-  if(!isDry) {
-    run.losses.flush();
-  }
+  const planning = run.read ? await startPlanning(run, run.read.calendar) : null;
   return {...out, planning};
 }
 
 /**
  * @description A run, while no other one is. Never throws once it has begun.
- * @param {Object} opts {dryRun, offline, dirs, deps}.
+ * @param {Object} opts {dryRun, offline, inWindow, dirs, deps}.
  * @returns {Promise<Object>} summary
  */
-async function runLocked({dryRun, offline, dirs, deps}) {
-  const p = {job: 'run', idPrefix: 'dr', dryRun, offline, dirs, deps};
+async function runLocked({dryRun, offline, inWindow, dirs, deps}) {
+  const p = {job: 'run', idPrefix: 'dr', dryRun, offline, dirs, deps, isQuiet: inWindow};
   let created;
   try {
     created = createDayRun(p);
@@ -64,7 +67,9 @@ async function runLocked({dryRun, offline, dirs, deps}) {
   const stop = dryRun ? () => {} : startWatchdog({ms: deps.runLimitMs || RUN_LIMIT_MS, onExpire, exit: deps.exit});
   let out = ended;
   try {
-    if(!out) {
+    if(out) {
+      drainAlerts(run); // the kill switch stops trading, not what there is to tell
+    } else {
       out = await runOnce(run);
     }
   } catch(err) {
@@ -75,6 +80,10 @@ async function runLocked({dryRun, offline, dirs, deps}) {
   } finally {
     stop();
   }
+  if(!dryRun) {
+    tellAtRisk({...run, halted: out.halted, id: summary.runId});
+    run.losses.flush();
+  }
   journal.write('day_run_end', {job, ...out});
   return out;
 }
@@ -84,7 +93,8 @@ async function runLocked({dryRun, offline, dirs, deps}) {
  * @param {Object} [opts] Options.
  * @param {boolean} [opts.dryRun] Read and print; write, send, cancel and order nothing.
  * @param {boolean} [opts.offline] Dry-run only: fixture broker.
- * @param {boolean} [opts.inWindow] Do nothing outside the schedule (schedule-window.js dayRunDue).
+ * @param {boolean} [opts.inWindow] A scheduled run: do nothing outside the schedule (schedule-window.js dayRunDue), and do not
+ *   print the journal.
  * @param {Object} [opts.dirs] {stateDir, logDir}; tests only.
  * @param {Object} [opts.deps] Injection for tests: broker, limits ({limits, sha256}), sources ({domains}), config, notify,
  *   killSwitchPath (one path or a list), otherStateDir (swing's state directory), accountLock ({waitMs, now, sleep, watchdogMs,
@@ -110,12 +120,13 @@ async function runDay({dryRun = false, offline = false, inWindow = false, dirs =
   if(!lock.acquired) {
     const {logDir = getAgent('day').logDir} = dirs;
     const {pid, label, startedAt} = lock.holder || {};
-    const {echo = true} = deps;
-    new Journal({cycleId: 'day-run-busy', dir: logDir, echo}).write('day_run_skipped', {reason: 'busy', holder: {pid, label, startedAt}});
+    const {echo = !inWindow} = deps;
+    const journal = new Journal({cycleId: 'day-run-busy', dir: logDir, echo});
+    journal.write('day_run_skipped', {reason: 'busy', holder: {pid, label, startedAt}});
     return {skipped: 'busy'};
   }
   try {
-    return await runLocked({dryRun, offline, dirs, deps});
+    return await runLocked({dryRun, offline, inWindow, dirs, deps});
   } finally {
     lock.release();
   }

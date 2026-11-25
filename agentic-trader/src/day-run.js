@@ -4,7 +4,8 @@
  * file, config and kill switches. Of swing's, only the account lock is used, and its ledger is read for the account check.
  *
  * Alerts of the day agent start with "Day trader", and one with an id is durable: it survives a crash before it is sent.
- * Losses are grouped (loss-alerts.js). A dry run writes nothing, its journal included, and sends nothing.
+ * Losses are grouped (loss-alerts.js), and so are failed exits (day-failures.js). What alerts may take is limited: 5 s before the
+ * exits, 30 s after the lock; what does not get out stays pending for the next run. A dry run writes nothing, its journal included, and sends nothing.
  */
 
 const fs = require('fs');
@@ -17,10 +18,18 @@ const {deadlinesFor} = require('./deadline');
 const {FixtureBroker} = require('./fixture-broker');
 const {Journal, redact, redactClip} = require('./journal');
 const {createLossAlerts} = require('./loss-alerts');
-const {alertDaily, sendNotification, titleFor} = require('./notify');
+const {alertDaily, sendNotification, titleFor, NO_NOTIFY} = require('./notify');
+const {createAssets} = require('./day-state');
+const {tellAtRisk} = require('./day-failures');
 const {abortRun, haltIfKilled} = require('./run-account');
 
 const HIGH = Object.freeze({thread: 'ops', priority: 'high'});
+const DRAIN_MS = 5000;
+const ALERTS_MS = 30e3;
+// With less time than this nothing is sent at all.
+const MIN_SEND_MS = 2000;
+const SEND_MS = 60e3;
+const PROBE_MS = 5000;
 
 /**
  * @description A journal that is printed and kept in memory, not written.
@@ -68,46 +77,93 @@ function loadDayConfig({agent, deps}) {
 const dayText = message => `Day trader: ${message.replace(/^(Day trader|Trader): /, '')}`;
 
 /**
- * @description The function that sends one alert of the day agent.
+ * @description Time for alerts: begins with the first one after begin().
+ * @returns {{begin: Function, left: Function}} begin(ms); left() ms
+ */
+function createBudget() {
+  let total = ALERTS_MS;
+  let until = null;
+  return {
+    begin: (ms) => {
+      total = ms;
+      until = null;
+    },
+    left: () => {
+      until = until === null ? Date.now() + total : until;
+      return Math.max(until - Date.now(), 0);
+    },
+  };
+}
+
+/**
+ * @description The function that sends one alert of the day agent, in the time there is. Without any it is as if it were muted:
+ *   no attempt, so that it stays pending.
  * @param {Object} deps notify: instead of the phone.
  * @param {Object} config Config.
+ * @param {Object} budget From createBudget.
  * @returns {Function} (message, opts) => notify result
  */
-function sender(deps, config) {
+function sender(deps, config, budget) {
   const {paths} = config.notify || {};
   const where = Array.isArray(paths) ? {paths} : {};
   const phone = deps.notify || ((message, opts) => sendNotification(message, {...opts, ...where}));
-  return (message, opts = {}) => phone(dayText(redact(String(message))), {...opts, title: titleFor('day', opts.title)});
+  return (message, opts = {}) => {
+    const left = budget.left();
+    if(left < MIN_SEND_MS) {
+      return NO_NOTIFY;
+    }
+    // The probe of the CLI comes first, and takes its own time.
+    const probeTimeoutMs = Math.min(PROBE_MS, Math.floor(left / 4));
+    const timeoutMs = Math.min(opts.timeoutMs || SEND_MS, left - probeTimeoutMs);
+    const times = {timeoutMs, probeTimeoutMs};
+    return phone(dayText(redact(String(message))), {...opts, ...times, title: titleFor('day', opts.title)});
+  };
 }
 
 /**
- * @description The broker, with what it says about assets kept for the run: a run that reads the account more than once asks
- *   once for each.
+ * @description The broker, its requests counted, and what it says about assets kept for the day.
  * @param {Object} broker Broker.
+ * @param {Object} run Run state {assets, requests}.
  * @returns {Object} broker
  */
-function withAssets(broker) {
-  const known = new Map();
-  const getAsset = async (symbol) => {
-    if(!known.has(symbol)) {
-      known.set(symbol, await broker.getAsset(symbol));
-    }
-    return known.get(symbol);
+function counted(broker, {assets, requests}) {
+  const ask = (symbol) => {
+    requests.n += 1;
+    return broker.getAsset(symbol);
   };
-  // Its other methods are called on the broker itself: its transport is bound to that instance.
-  const get = (target, name) => {
-    const value = target[name];
-    return typeof value === 'function' ? value.bind(target) : value;
-  };
-  return new Proxy(broker, {get: (target, name) => (name === 'getAsset' ? getAsset : get(target, name))});
+  const wrapped = new Map([['getAsset', symbol => assets.get(symbol, ask)]]);
+  return new Proxy(broker, {
+    get: (target, name) => {
+      const value = target[name];
+      if(typeof value !== 'function') {
+        return value;
+      }
+      if(!wrapped.has(name)) {
+        // Called on the broker itself: its transport is bound to that instance.
+        wrapped.set(name, (...args) => {
+          requests.n += name === 'cancelOrder' ? 2 : 1;
+          return value.apply(target, args);
+        });
+      }
+      return wrapped.get(name);
+    },
+  });
 }
 
+// Tells the alerts of this process apart that have no id of their own.
+let noteCount = 0;
+
 /**
- * @description The notify function of a run: losses are grouped, what has an id is durable.
- * @param {Object} run Run state {alerts, losses, journal}.
+ * @description The notify function of a run: losses and failed exits are collected, and everything else is durable, so that
+ *   what there is no time for is sent later.
+ * @param {Object} run Run state {alerts, losses, journal, exitFailed, summary}.
  * @returns {Function} (message, opts, meta) => result
  */
-const notifier = ({alerts, losses, journal}) => (message, opts, meta = {}) => {
+const notifier = ({alerts, losses, journal, exitFailed, summary}) => (message, opts, meta = {}) => {
+  if(meta.exit) {
+    exitFailed(meta.exit.symbol, meta.exit.why);
+    return {deferred: true};
+  }
   if(meta.loss) {
     try {
       losses.record(meta.id, meta.loss);
@@ -117,7 +173,9 @@ const notifier = ({alerts, losses, journal}) => (message, opts, meta = {}) => {
       journal.write('loss_alert_failed', {error: redactClip(err.message, 200)});
     }
   }
-  return alerts.notify(message, opts, meta.id === undefined ? meta : {...meta, durable: true});
+  noteCount += 1;
+  const {id = `note:${summary.runId}:${noteCount}`} = meta;
+  return alerts.notify(message, opts, {...meta, id, durable: true});
 };
 
 /**
@@ -150,6 +208,8 @@ function brokerFor(run) {
  * @returns {Object} fields of the run state
  */
 const freshPass = () => ({
+  clockNow: () => Date.now(),
+  failedExits: new Map(),
   buyHalts: [],
   ordered: new Set(),
   unsent: new Set(),
@@ -168,14 +228,15 @@ const freshPass = () => ({
  * @param {boolean} p.dryRun Write and send nothing.
  * @param {boolean} p.offline Fixture broker (dry runs).
  * @param {Object} p.dirs {stateDir, logDir}; default: the day agent's.
+ * @param {boolean} [p.isQuiet] Do not print the journal.
  * @param {Object} p.deps See day-runner.js runDay.
  * @returns {{run: Object, ended: (Object|null)}} ended: the summary of a run that ends before it begins (kill switch, no keys)
  */
-function createDayRun({job, idPrefix, dryRun, offline, dirs, deps}) {
+function createDayRun({job, idPrefix, dryRun, offline, dirs, deps, isQuiet = false}) {
   const agent = getAgent('day');
   const {stateDir = agent.stateDir, logDir = agent.logDir} = dirs;
   const runId = newId(idPrefix, new Date());
-  const {echo = true} = deps;
+  const {echo = !isQuiet} = deps;
   const journal = dryRun ? dryJournal(runId, echo) : new Journal({cycleId: runId, dir: logDir, echo});
   const summary = {runId, mode: dryRun ? 'dry-run' : 'paper', submitted: 0, approved: 0, rejected: 0, cancelled: 0, errors: []};
   const isOffline = offline || false;
@@ -195,10 +256,19 @@ function createDayRun({job, idPrefix, dryRun, offline, dirs, deps}) {
     simulateOpen: false,
     newsKnown: null,
     seenEvents: new Set(),
+    requests: {n: 0},
+    budget: createBudget(),
+    assets: createAssets({stateDir, journal, isDry: dryRun}),
     ...freshPass(),
   };
+  // The first reason counts, unless a later one says more.
+  run.exitFailed = (symbol, why, saysMore = /^its answer was lost/.test(why)) => {
+    if(saysMore || !run.failedExits.has(symbol)) {
+      run.failedExits.set(symbol, why);
+    }
+  };
   const {config, error} = loadDayConfig(run);
-  const send = dryRun ? () => ({sent: false, reason: 'dry run'}) : sender(deps, config);
+  const send = dryRun ? () => ({sent: false, reason: 'dry run'}) : sender(deps, config, run.budget);
   run.config = config;
   run.configError = error;
   run.alerts = createAlertQueue(send, journal, {stateDir, isDry: dryRun});
@@ -217,8 +287,19 @@ function createDayRun({job, idPrefix, dryRun, offline, dirs, deps}) {
   if(!broker) {
     return {run, ended: abortRun(run, 'Alpaca paper credentials not found', 'no alpaca credentials')};
   }
-  run.broker = withAssets(broker);
+  run.broker = counted(broker, run);
   return {run, ended: null};
+}
+
+/**
+ * @description Sends what earlier runs could not, in the little time there is before the exits; then begins the time for the
+ *   alerts of this one.
+ * @param {Object} run Run state.
+ */
+function drainAlerts({alerts, budget}) {
+  budget.begin(DRAIN_MS);
+  alerts.drain();
+  budget.begin(ALERTS_MS);
 }
 
 /**
@@ -232,11 +313,16 @@ function couldNotStart({job, dirs, deps, dryRun}, err) {
   const {stateDir = getAgent('day').stateDir} = dirs;
   console.error(`day trader: the ${job} could not start: ${error}`);
   if(!dryRun) {
-    const send = sender(deps, {});
+    const send = sender(deps, {}, createBudget());
     const ctx = {stateDir, journal: {write: () => {}}, isDry: false, notify: send};
     alertDaily(ctx, `day_run_start:${job}`, `Trader: the ${job} could not start: ${error}. No exits until it can.`, HIGH);
+    try {
+      tellAtRisk({...ctx, halted: 'error', id: 'start'});
+    } catch(e) {
+      // said above
+    }
   }
   return {halted: 'error', error};
 }
 
-module.exports = {HIGH, couldNotStart, createDayRun, freshPass};
+module.exports = {HIGH, couldNotStart, createDayRun, drainAlerts, freshPass};

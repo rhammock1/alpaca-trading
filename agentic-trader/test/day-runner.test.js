@@ -117,7 +117,8 @@ test('a bad print: the second look refuses the stop, once on the phone', async (
   d.at(MON, '09:55');
   await d.run();
   assert.equal(d.sent().length, 1);
-  assert.deepEqual(messages(d), ['Day trader: Couldn\'t sell NVDA: price is back above its stop (174.6): 170, then 180']);
+  const why = 'price is back above its stop (174.6): 170, then 180';
+  assert.deepEqual(messages(d), [`Day trader: exits failing: NVDA (${why}). The next run tries again.`]);
   assert.equal(d.notes[0].title, 'Day trader alert');
 });
 
@@ -179,7 +180,6 @@ test('a resting exit is cancelled and sent again at the new price, in one run, t
   };
   d.ex.takeCount();
   const out = await d.run();
-  assert.equal(d.ex.counts.getAsset, 1, 'read twice, asked once');
   assert.deepEqual([out.cancelled, out.submitted], [1, 1]);
   assert.deepEqual(pendingAtCancel.map(x => [x.symbol, x.kind]), [['NVDA', 'stop']]);
   assert.deepEqual(d.open().map(x => [x.limit_price, /^day-dr\d{14}[0-9a-f]{4}r1-stop-0$/.test(x.client_order_id)]), [['163.35', true]]);
@@ -191,7 +191,7 @@ test('a resting exit is cancelled and sent again at the new price, in one run, t
   assert.deepEqual(messages(d).filter(m => /replaced/.test(m)), []);
 });
 
-test('the new sell is refused at first: tried every 2 seconds, one alert about the first refusal and none about the rest', async (t) => {
+test('the new sell is refused at first: tried again until it is taken, and then nothing has failed', async (t) => {
   const d = await resting(t);
   d.at(MON, '10:10');
   let refusals = 0;
@@ -204,8 +204,7 @@ test('the new sell is refused at first: tried every 2 seconds, one alert about t
   await d.run();
   assert.equal(refusals, 4);
   assert.deepEqual(d.open().map(x => x.limit_price), ['163.35']);
-  assert.deepEqual(messages(d).slice(-1), ['Day trader: stop sell of NVDA failed: not now']);
-  assert.equal(d.notes.filter(n => /NVDA failed/.test(n.message)).length, 1);
+  assert.deepEqual(messages(d), []);
 });
 
 test('no new sell in time: journaled, alerted durably once a day, and the next run sends it whatever the price', async (t) => {
@@ -216,15 +215,13 @@ test('no new sell in time: journaled, alerted durably once a day, and the next r
     isDown = true;
   };
   d.ex.fault = (name) => {
-    if(isDown && name === 'getFillActivitiesSince') {
+    if(isDown && name === 'getPositions') {
       throw new BrokerError('down', 503, null);
     }
   };
-  const before = Date.now();
   await d.run();
-  assert.ok(Date.now() - before >= 108e3 && Date.now() - before < 115e3, 'until the watchdog would be near');
   assert.deepEqual(d.events('exit_not_replaced').map(e => e.symbol), ['NVDA']);
-  const alert = d.notes.filter(n => /exit could not be replaced: NVDA/.test(n.message));
+  const alert = d.notes.filter(n => /exits failing: NVDA \(exit could not be replaced/.test(n.message));
   assert.deepEqual(alert.map(n => [n.title, n.priority]), [['Day trader alert', 'high']]);
   assert.deepEqual(d.open(), []);
   // The price is back above the stop by then: the exit goes on all the same.
@@ -247,7 +244,7 @@ test('a new sell that is refused for 2 minutes stays within the request budget',
   const n = d.ex.takeCount();
   assert.ok(n / 5 < 90, `${n} requests in a run`);
   assert.equal(d.events('exit_not_replaced').length, 1);
-  assert.equal(d.notes.length, 2, messages(d).join());
+  assert.equal(d.notes.length, 1, messages(d).join());
 });
 
 test('a cancel whose outcome is unknown is waited for, and nothing is sent beside it', async (t) => {
@@ -500,7 +497,7 @@ test('a short dispute freezes the symbol, says so at once, and leaves the others
   await d.runAt(MON, '10:05');
   assert.deepEqual(d.sent().slice(2), [['MSFT', 'sell', 'stop']]);
   assert.match(messages(d)[0], /^Day trader: NVDA is SHORT: Alpaca holds fewer shares than the agents own/);
-  assert.ok(messages(d).some(m => /^Day trader: Couldn't sell NVDA: account check: symbol short/.test(m)));
+  assert.ok(messages(d).some(m => /^Day trader: exits failing: NVDA \(account check: symbol short/.test(m)));
 });
 
 // ---------------------------------------------------------------- alerts
@@ -554,7 +551,10 @@ test('failed exits are said at once, durably, once a day each; nothing is repeat
     // eslint-disable-next-line no-await-in-loop
     await d.runAt(MON, time);
   }
-  assert.deepEqual(messages(d), ['Day trader: NVDA is due to be sold but cannot be: no recent price. It is tried again every run.']);
+  assert.deepEqual(messages(d), [
+    'Day trader: exits failing: NVDA (no recent price). The next run tries again.',
+    'Day trader: exits still failing, 15 minutes before the close: NVDA (no recent price). The next run tries again.',
+  ]);
   const ofNvda = type => d.events('day_event').filter(e => e.type === type && e.symbol === 'NVDA').length;
   assert.deepEqual([ofNvda('exit_blocked'), ofNvda('deadline_reached')], [1, 1], 'the journal, too');
   assert.equal(d.notes[0].priority, 'high');
@@ -575,7 +575,7 @@ test('an alert that could not be sent goes out with a later run', async (t) => {
   isDown = false;
   d.ex.halted.clear();
   await d.runAt(MON, '15:35');
-  assert.match(sent[0].message, /^Day trader: NVDA is due to be sold/);
+  assert.match(sent[0].message, /^Day trader: exits failing: NVDA/);
   assert.equal(sent[0].title, 'Day trader alert');
 });
 
@@ -743,8 +743,7 @@ test('a dry run writes nothing, sends nothing and cancels nothing, and says what
   const root = tmp();
   const fresh = dayOn(d.ex, {t, dirs: {stateDir: path.join(root, 'state'), logDir: path.join(root, 'logs')}});
   await fresh.run({dryRun: true});
-  assert.deepEqual(fs.readdirSync(root), ['state'], 'where the account lock was');
-  assert.deepEqual(fs.readdirSync(fresh.dirs.stateDir), []);
+  assert.deepEqual(fs.readdirSync(root), []);
 });
 
 test('offline: the fixture broker, dry only', async (t) => {

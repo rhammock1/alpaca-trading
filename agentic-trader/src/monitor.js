@@ -224,6 +224,7 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
   const run = {
     agent: getAgent('swing'),
     job: 'monitor',
+    clockNow: () => Date.now(),
     // A sell goes as far under the price as the gate allows.
     sellLimit: (price, limits) => ceilCents(price * (1 - limits.maxSellDeviationPct)),
     dryRun,

@@ -908,7 +908,8 @@ async function conduct(run, session, engine) {
   const label = 'day planning session (save)';
   const p = {session, context, decision, offered, before, answeredAt, endAt};
   const save = () => saveAnswer(run, p);
-  return accountPhase({label, stateDir, journal, alerts, isDry, opts}, save);
+  // A dry run writes nothing, and takes no account lock for it.
+  return isDry ? save() : accountPhase({label, stateDir, journal, alerts, isDry, opts}, save);
 }
 
 /**
@@ -1042,4 +1043,4 @@ async function runDaySession(args) {
   }
 }
 
-module.exports = {contextFor, dayConfig, dueSession, pacedUsd, readMarks, runDaySession, sessionsFor};
+module.exports = {contextFor, dayConfig, dueSession, pacedUsd, readMarks, runDaySession, sellByOf, sessionsFor};

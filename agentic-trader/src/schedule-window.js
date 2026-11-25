@@ -3,7 +3,7 @@
  * Mon-Fri 09:40-15:40 ET inclusive. Market holidays are not handled here: the risk gate halts orders when the market is closed.
  *
  * The day runner's (`cli.js day-run --in-window`, dayRunDue) is Mon-Fri 09:28-16:02 ET, less what its cached calendar says: no
- * session, or an early close. What the calendar cannot say does not stop it.
+ * session, or an early close. Only a calendar read today counts: else the run goes ahead, and reads it.
  */
 
 const fs = require('fs');
@@ -78,8 +78,8 @@ function dayRunDue(date, stateDir) {
     return {due: false, reason: 'outside_window'};
   }
   const today = etDate(date);
-  const {rows} = readDayCalendar(stateDir);
-  if(!coversDay(today, rows)) {
+  const {fetchedOn, rows} = readDayCalendar(stateDir);
+  if(fetchedOn !== today || !coversDay(today, rows)) {
     return {due: true};
   }
   const close = closeOf(today, rows);

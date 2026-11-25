@@ -44,7 +44,8 @@ fs.renameSync = (...args) => {
 const sleep = async (ms) => {
   mock.timers.setTime(Date.now() + ms);
 };
-const spawn = () => ({pid: 1, on() {}, unref() {}});
+const once = (event, fn) => event === 'spawn' && setImmediate(fn);
+const spawn = () => ({pid: 1, on: once, once, unref() {}});
 runDay({dirs: o.dirs, deps: {...CHILD_DEPS(), broker: ex, sleep, spawn}}).then((out) => {
   fs.writeFileSync(o.calls, JSON.stringify({out, calls, renames}));
   process.exit(0);

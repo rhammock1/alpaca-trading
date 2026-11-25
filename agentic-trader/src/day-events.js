@@ -6,7 +6,7 @@
 const fs = require('fs');
 const path = require('path');
 const {readJournal} = require('./journal');
-const {notifyOnce} = require('./notify');
+const {markAlertSent, notifyOnce} = require('./notify');
 const {etDate} = require('./time');
 
 // Alerts about a holding are kept apart from the day's, so that they are not repeated the next day.
@@ -43,23 +43,6 @@ function alertFor({type, symbol, detail}) {
       return {
         message: `Trader: what is left of ${symbol} (${detail.qty} shares) is worth less than Alpaca's smallest order. It stays.`,
         extra: QUIET,
-      };
-    case 'holding_overdue':
-      return {
-        message: `Trader: ${symbol} is past its deadline (${detail.deadline}) and is being sold now.`,
-        extra: HIGH,
-      };
-    case 'exit_blocked':
-      return {
-        message: `Trader: ${symbol} is due to be sold but cannot be: ${detail.reason}${detail.isResting ? ' (its sell is open)' : ''}. `
-          + 'It is tried again every run.',
-        extra: HIGH,
-      };
-    case 'exit_resting':
-      return {
-        message: `Trader: ${symbol}'s sell is still open in the last 10 minutes of its last day. If it does not fill, it is sold `
-          + 'first thing next session.',
-        extra: HIGH,
       };
     case 'suspected_split_or_bad_tick':
       return {
@@ -102,9 +85,52 @@ function pruneHoldingAlerts(stateDir) {
 }
 
 /**
+ * @description Why an exit fails, for the events that say so.
+ * @param {Object} e Event.
+ * @returns {string|null} why; null for other events
+ */
+function failureOf({type, detail, alertKey}) {
+  if(!alertKey || (type !== 'exit_blocked' && type !== 'exit_resting')) {
+    return null;
+  }
+  return type === 'exit_resting' ? 'its sell is still open in the last 10 minutes of its last day'
+    : `${detail.reason}${detail.isResting ? ', and its sell is open' : ''}`;
+}
+
+/**
+ * @description Says which holdings are past their deadline: each once a day, all of a call's in one message.
+ * @param {Object} run Run state.
+ * @param {Object[]} events Events of that type.
+ */
+function tellOverdue(run, events) {
+  const {journal, stateDir, isDry, notify, today = etDate(), summary} = run;
+  const name = `alerts-${today}.json`;
+  let marks = {};
+  try {
+    marks = JSON.parse(fs.readFileSync(path.join(stateDir, name), 'utf8')) || {};
+  } catch(err) {
+    // none yet, or unreadable: said again
+  }
+  const fresh = events.filter(e => !marks[e.alertKey] && !run.seenEvents.has(e.alertKey));
+  if(!fresh.length) {
+    return;
+  }
+  fresh.forEach(e => run.seenEvents.add(e.alertKey));
+  const message = `Trader: past the deadline, being sold now: ${fresh.map(e => e.symbol).join(', ')}.`;
+  if(isDry) {
+    journal.write('alert_dry_run', {key: 'overdue', message});
+    return;
+  }
+  const opts = {title: 'Trader alert', ...HIGH};
+  notify(message, opts, {id: `overdue:${summary.runId}:${fresh[0].symbol}`, durable: true});
+  fresh.forEach(e => markAlertSent(stateDir, name, e.alertKey, journal));
+}
+
+/**
  * @description Journals the events of a call, each once a day, and alerts about those that need it. Called under the account
  *   lock.
- * @param {Object} run Run state {journal, logDir, stateDir, isDry, notify, today, seenEvents}.
+ * @param {Object} run Run state {journal, logDir, stateDir, isDry, notify, today, seenEvents, summary, exitFailed (collects the
+ *   exits that fail)}.
  * @param {Object[]} events From dayIntents.
  */
 function noteEvents(run, events) {
@@ -122,6 +148,10 @@ function noteEvents(run, events) {
       seenEvents.add(key);
       journal.write('day_event', {type, symbol, detail});
     }
+    const why = failureOf({type, detail, alertKey});
+    if(why !== null) {
+      run.exitFailed(symbol, why);
+    }
     const isSplit = type === 'suspected_split_or_bad_tick';
     const said = alertKey || isSplit ? alertFor({type, symbol, detail}) : null;
     if(said) {
@@ -129,6 +159,7 @@ function noteEvents(run, events) {
       notifyOnce(run, file, alertKey || `split:${symbol}`, said.message, 'Trader alert', said.extra, true);
     }
   }
+  tellOverdue(run, events.filter(e => e.type === 'holding_overdue' && e.alertKey));
 }
 
 module.exports = {HOLDING_ALERTS_FILE, alertFor, noteEvents};

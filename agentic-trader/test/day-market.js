@@ -44,12 +44,27 @@ class DayMarket extends Exchange {
     this.halted = new Map(); // symbol -> when its last trade was
     this.frozen = new Set(); // symbols that are quoted but whose orders do not fill
     this.counts = {};
+    this.stamps = []; // [when, name] of every request
+    this.skewMs = 0; // how far Alpaca's clock is ahead of the Mac's
+    this.tradeAgeMs = 60e3;
+    this.latency = () => 0; // (name) => how long a request takes; the test's clock moves by it (setTime)
+    this.setTime = () => {};
     this.fault = () => {}; // (name, args, nth) => throws, or returns 'lost' for a submit whose answer gets lost
     this.fillFraction = 1; // how much of what is left of an order fills per step
     for(const name of API) {
       const inner = this[name].bind(this);
       this[name] = async (...args) => {
         this.counts[name] = (this.counts[name] || 0) + 1;
+        const startedMs = Date.now();
+        this.stamps.push([startedMs, name]);
+        const ms = this.latency(name);
+        if(ms > 0) {
+          // Requests made together end together.
+          await new Promise((resolve) => {
+            setImmediate(resolve);
+          });
+          this.setTime(Math.max(Date.now(), startedMs + ms));
+        }
         const verdict = await this.fault(name, args, this.counts[name]);
         const out = await inner(...args);
         if(verdict === 'lost') {
@@ -67,9 +82,34 @@ class DayMarket extends Exchange {
     return n;
   }
 
+  /** @returns {Date} Alpaca's time */
+  get time() {
+    return new Date(Date.now() + this.skewMs);
+  }
+
+  /**
+   * @description The most HTTP requests in any 60 seconds: a cancel is two (and its polls).
+   * @returns {number} requests
+   */
+  worstMinute() {
+    const weight = name => (name === 'cancelOrder' ? 2 : 1);
+    const within = from => this.stamps.filter(([ms]) => ms >= from && ms < from + 60e3);
+    return Math.max(0, ...this.stamps.map(([ms]) => within(ms).reduce((n, [, name]) => n + weight(name), 0)));
+  }
+
+  /** @inheritdoc */
+  place(o) {
+    return super.place({at: this.time, ...o});
+  }
+
+  /** @inheritdoc */
+  fill(order, o = {}) {
+    return super.fill(order, {at: this.time, ...o});
+  }
+
   /** @returns {boolean} whether the market is open now */
   get isOpen() {
-    const now = new Date();
+    const now = this.time;
     const day = etDate(now);
     const [open, close] = [openOf(day, this.calendarRows), closeOf(day, this.calendarRows)];
     return !!open && now >= open && now < close;
@@ -77,7 +117,7 @@ class DayMarket extends Exchange {
 
   /** @inheritdoc */
   async getClock() {
-    const now = new Date();
+    const now = this.time;
     const days = tradingDays(this.calendarRows).filter(d => d >= etDate(now));
     const next = of => days.map(d => of(d, this.calendarRows)).find(d => d > now);
     const [open, close] = [next(openOf), next(closeOf)];
@@ -93,6 +133,11 @@ class DayMarket extends Exchange {
   /** @inheritdoc */
   async getSnapshots(symbols) {
     const out = await super.getSnapshots(symbols);
+    Object.values(out).forEach((row) => {
+      // The fixture's last trade is a minute old.
+      const t = Date.parse(row.latestTrade.t) + 60e3 - this.tradeAgeMs;
+      row.latestTrade.t = new Date(t + this.skewMs).toISOString();
+    });
     for(const [symbol, at] of this.halted) {
       if(out[symbol]) {
         out[symbol].latestTrade.t = at;
@@ -137,11 +182,11 @@ class DayMarket extends Exchange {
 
   /** @description What the market does with the open orders at the prices of now. */
   step() {
-    const day = etDate();
+    const day = etDate(this.time);
     const close = closeOf(day, this.calendarRows);
     for(const o of this.open) {
       const placedOn = etDate(new Date(o.submitted_at));
-      const isOver = placedOn < day || (close && placedOn === day && new Date() >= close);
+      const isOver = placedOn < day || (close && placedOn === day && this.time >= close);
       const price = this.state.prices[o.symbol];
       const isMarketable = o.side === 'buy' ? price <= Number(o.limit_price) : price >= Number(o.limit_price);
       if(isOver) {
@@ -210,6 +255,7 @@ function dayOn(ex, {t, swingDir = null, dirs = {stateDir: tmp(), logDir: tmp()},
   const spawned = [];
   const contexts = [];
   const setTime = ms => t.mock.timers.setTime(ms);
+  ex.setTime = setTime;
   const engine = {
     kind: 'claude',
     planDay: async (context) => {
@@ -233,7 +279,8 @@ function dayOn(ex, {t, swingDir = null, dirs = {stateDir: tmp(), logDir: tmp()},
       ex.step();
     },
     spawn: (...args) => {
-      const child = {pid: 1, on: () => {}, unref: () => args.push('unref')};
+      const once = (event, fn) => event === 'spawn' && setImmediate(fn);
+      const child = {pid: 1, on: once, once, removeListener: () => {}, unref: () => args.push('unref')};
       spawned.push(args);
       return child;
     },

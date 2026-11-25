@@ -268,13 +268,15 @@ function startQuotes(raw, symbols) {
 }
 
 /**
- * @description Reads Alpaca's clock, and when its answer arrived here: a slow read's time is in its timestamp already.
+ * @description Reads Alpaca's clock, and when it was asked and its answer arrived here: a slow read's time is in its timestamp
+ *   already.
  * @param {Object} raw Session's broker.
- * @returns {Promise<{answer: Object, at: string}>} the clock and the time (ISO)
+ * @returns {Promise<{answer: Object, askedAt: string, at: string}>} the clock and the times (ISO)
  */
 async function readClock(raw) {
+  const askedAt = new Date().toISOString();
   const answer = await raw.getClock();
-  return {answer, at: new Date().toISOString()};
+  return {answer, askedAt, at: new Date().toISOString()};
 }
 
 /**
@@ -478,6 +480,7 @@ async function buildSnapshot(session, limits, {
     drawdownHaltActive: readDrawdownState(stateDir, sleeveEquity(sleeve), limits),
     accountGuard: {ok: guardReasons.length === 0, reasons: guardReasons, warnings: acct.warnings},
     clock: clockRead.answer,
+    clockAskedAt: clockRead.askedAt,
     clockReadAt: clockRead.at,
     account,
     positions,
@@ -591,7 +594,7 @@ function stopNearClose(order, {closing, nowMs, journal, notify, onNotSent}) {
       notify(
         `Trader: ${kind} sell of ${symbol} not sent: ${reason}. It is tried again in the next session.`,
         {title: 'Trader alert', thread: 'ops', priority: 'high'},
-        {id: `near_close:${clientOrderId}`, durable: true},
+        {id: `near_close:${clientOrderId}`, durable: true, exit: {symbol, why: reason}},
       );
     } catch(e) {
       journal.write('notify_failed', {symbol, error: redactClip(e.message, 200)});
@@ -616,7 +619,8 @@ function stopNearClose(order, {closing, nowMs, journal, notify, onNotSent}) {
  * @param {number} [p.deadlineMs]
  * @param {Function} [p.now]
  * @param {string|string[]} [p.killSwitchPath] Kill switch path(s); any that exists is on. Default swing's.
- * @param {Function} [p.notify] - (message, {title}); called for every sell order that failed, or whose answer was lost
+ * @param {Function} [p.notify] - (message, {title}, meta); called for every sell order that failed, or whose answer was lost
+ *   (meta.exit: {symbol, why})
  * @param {Function} [p.onSent] - (approved); called for every order that was, or may have been, submitted
  * @param {Function} [p.onRejected] - (approved); called for every order that Alpaca refused
  * @param {Function} [p.onNotSent] - (approved); called for every order left out because of the close
@@ -682,7 +686,11 @@ async function submitApproved({
               maybeSent ? `Trader: ${kind} sell of ${symbol} was sent but Alpaca's answer was lost (${why}); checking next run.`
                 : `Trader: ${kind} sell of ${symbol} failed: ${why}`,
               {title: 'Trader alert', thread: 'ops', priority: 'high'},
-              {id: `sell_failed:${a.clientOrderId}`, durable: true},
+              {
+                id: `sell_failed:${a.clientOrderId}`,
+                durable: true,
+                exit: {symbol, why: maybeSent ? `its answer was lost: ${why}` : why},
+              },
             );
           } catch(e) {
             journal.write('notify_failed', {symbol: a.symbol, error: redactClip(e.message, 200)});

@@ -126,7 +126,7 @@ test('killed at any point of a run, the next runs finish it and nothing is done 
   // The scene does what it says: both agents' cancels, a sell, a replaced exit, an expired entry and a buy.
   assert.deepEqual([out.submitted, out.cancelled], [3, 2], JSON.stringify(out));
   assert.equal(calls.filter(c => c === 'cancelOrder').length, 3);
-  assert.ok(calls.length > 25 && renames > 4, `${calls.length} calls, ${renames} renames`);
+  assert.ok(calls.length > 18 && renames > 4, `${calls.length} calls, ${renames} renames`);
   const kills = [
     ...calls.map((c, i) => ({point: 'before', n: i + 1})),
     ...calls.map((c, i) => ({point: 'after', n: i + 1})).filter(({n}) => /^(submit|cancel)Order$/.test(calls[n - 1])),

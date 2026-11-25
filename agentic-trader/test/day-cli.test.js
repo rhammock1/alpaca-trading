@@ -20,44 +20,48 @@ const LAUNCHD = path.join(AGENT_DIR, 'launchd');
 /**
  * @description A state directory with a cached calendar.
  * @param {*} rows Rows; a string is written as it is.
+ * @param {string} [fetchedOn] When they were read.
  * @returns {string} directory
  */
-function withCalendar(rows) {
+function withCalendar(rows, fetchedOn = '2026-11-23') {
   const dir = tmp();
-  const text = typeof rows === 'string' ? rows : JSON.stringify({fetchedOn: '2026-11-20', rows});
+  const text = typeof rows === 'string' ? rows : JSON.stringify({fetchedOn, rows});
   fs.writeFileSync(path.join(dir, DAY_CALENDAR_FILE), text);
   return dir;
 }
 
 test('the window: weekdays 9:28 to 16:02 New York time', () => {
-  const dir = withCalendar(rowsFor('2026-10-01', '2027-01-15'));
-  const due = (day, time) => dayRunDue(est(day, time), dir).due;
+  const rows = rowsFor('2026-10-01', '2027-01-15');
+  const due = (day, time) => dayRunDue(est(day, time), withCalendar(rows, day)).due;
   for(const day of ['2026-11-23', '2026-11-24']) {
     assert.deepEqual(['09:27', '09:28', '12:00', '16:02', '16:03', '03:00', '23:59'].map(x => due(day, x)), [
       false, true, true, true, false, false, false]);
   }
   assert.deepEqual([due('2026-11-21', '12:00'), due('2026-11-22', '12:00')], [false, false]);
   // In summer, too.
-  const summer = withCalendar([{date: '2027-07-01', open: '09:30', close: '16:00'}]);
+  const summer = withCalendar([{date: '2027-07-01', open: '09:30', close: '16:00'}], '2027-07-01');
   const edt = hhmm => dayRunDue(new Date(`2027-07-01T${hhmm}:00-04:00`), summer).due;
   assert.deepEqual([edt('09:27'), edt('09:28'), edt('16:02'), edt('16:03')], [false, true, true, false]);
 });
 
-test('no run on a holiday, or more than 2 minutes after an early close; whatever the calendar cannot say is no reason', () => {
+test('no run on a holiday, or more than 2 minutes after an early close; what the calendar cannot say is no reason', () => {
   const rows = rowsFor('2026-10-01', '2027-01-15');
-  const dir = withCalendar(rows);
-  const of = (day, time, where = dir) => dayRunDue(est(day, time), where);
+  const of = (day, time, where = withCalendar(rows, day)) => dayRunDue(est(day, time), where);
   assert.deepEqual(of('2026-11-26', '12:00'), {due: false, reason: 'no_session'});
   assert.deepEqual([of('2026-11-27', '13:02').due, of('2026-11-27', '13:03')], [true, {due: false, reason: 'after_close'}]);
-  for(const bad of ['{', 'null', '[]', '{"rows":5}', JSON.stringify({rows: [{date: 'x'}]}), JSON.stringify({rows: rows.slice(0, 20)})]) {
+  const fetchedOn = '2026-11-26';
+  for(const bad of ['{', 'null', '[]', '{"rows":5}', JSON.stringify({fetchedOn, rows: [{date: 'x'}]}),
+    JSON.stringify({fetchedOn, rows: rows.slice(0, 20)})]) {
     assert.deepEqual(of('2026-11-26', '12:00', withCalendar(bad)), {due: true}, bad);
   }
-  assert.deepEqual(of('2026-11-26', '12:00', path.join(dir, 'none')), {due: true});
+  assert.deepEqual(of('2026-11-26', '12:00', path.join(tmp(), 'none')), {due: true});
 });
 
 test('outside its window the scheduled run does nothing at all, quickly and silently', () => {
   const preload = path.join(__dirname, 'fixtures', 'day-gate-preload.js');
-  const run = (now, ...args) => spawnSync(process.execPath, ['--require', preload, path.join(AGENT_DIR, 'cli.js'), ...args], {env: {...process.env, DAY_GATE_NOW: now}, encoding: 'utf8', timeout: 20000});
+  const command = ['--require', preload, path.join(AGENT_DIR, 'cli.js')];
+  const opts = now => ({env: {...process.env, DAY_GATE_NOW: now}, encoding: 'utf8', timeout: 20000});
+  const run = (now, ...args) => spawnSync(process.execPath, [...command, ...args], opts(now));
   const startedAt = Date.now();
   for(const now of ['2026-11-21T17:00:00Z', '2026-11-23T14:27:00Z', '2026-11-23T21:03:00Z']) {
     const res = run(now, 'day-run', '--in-window');
@@ -104,9 +108,10 @@ async function cli(...argv) {
 }
 
 test('the commands: their flags, and nothing else', async () => {
-  assert.deepEqual(await cli('day-run'), [['run', {dryRun: false, offline: false, deps: {}}]]);
-  assert.deepEqual(await cli('day-run', '--dry-run', '--offline'), [['run', {dryRun: true, offline: true, deps: {}}]]);
-  assert.deepEqual(await cli('day-session', '--dry-run'), [['session', {dryRun: true, offline: false, deps: {}}]]);
+  const opts = over => ({dryRun: false, offline: false, inWindow: false, deps: {}, ...over});
+  assert.deepEqual(await cli('day-run'), [['run', opts()]]);
+  assert.deepEqual(await cli('day-run', '--dry-run', '--offline'), [['run', opts({dryRun: true, offline: true})]]);
+  assert.deepEqual(await cli('day-session', '--dry-run'), [['session', opts({dryRun: true})]]);
   for(const cmd of ['day-run', 'day-session']) {
     // eslint-disable-next-line no-await-in-loop
     const [[, {deps}]] = await cli(cmd, '--no-notify');

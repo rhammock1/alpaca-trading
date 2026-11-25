@@ -98,7 +98,7 @@ test('a session that cannot be started, and marks or a config that cannot be rea
   // A config that is there and is none may hold a cap the owner set.
   const where = {logDir: d.dirs.logDir, stateDir: d.dirs.stateDir};
   const run = {...d.deps, ...where, configError: 'not JSON', deps: d.deps};
-  assert.equal(startPlanning({...run, journal: {write: () => {}}}, d.ex.calendarRows), null);
+  assert.equal(await startPlanning({...run, journal: {write: () => {}}}, d.ex.calendarRows), null);
   assert.equal(d.spawned.length, 0);
 });
 
@@ -228,7 +228,7 @@ test('a detached child outlives the runner\'s process group', async (t) => {
     mock.timers.enable({apis: ['Date'], now: ${Date.now()}});
     const run = {stateDir: ${JSON.stringify(d.dirs.stateDir)}, logDir: ${JSON.stringify(d.dirs.logDir)}, config: {}, isDry: false,
       journal: {write: (e, x) => console.log(e, JSON.stringify(x))}, configError: null, deps: {planningArgs: ${JSON.stringify([CHILD, file])}}};
-    console.log('started', startPlanning(run, rowsFor('2026-10-01', '2026-12-31')));
+    startPlanning(run, rowsFor('2026-10-01', '2026-12-31')).then(x => console.log('started', x));
     setTimeout(() => {}, 30000);`;
   const parent = spawn(process.execPath, ['-e', script], {detached: true, stdio: ['ignore', 'pipe', 'inherit']});
   t.after(() => parent.exitCode === null && parent.signalCode === null && parent.kill('SIGKILL'));

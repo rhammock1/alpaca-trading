@@ -7,7 +7,8 @@
  * the lock, plans without it (day-session.js: holding the day agent's review.lock, so a second child finds it busy), and after a
  * session was held makes one trading pass in a new lock hold, so that new entries go out at once.
  *
- * A child that dies leaves its mark (the session does not run again), its reserved cost and a dead process's review.lock, which
+ * A session that a child skipped gets no second child (day-session-skips.json); one whose child found another busy, or died
+ * before it began, does. A child that dies leaves its mark (the session does not run again), its reserved cost and a dead process's review.lock, which
  * the next session breaks.
  */
 
@@ -19,7 +20,9 @@ const {redactClip} = require('./journal');
 const {alertDaily} = require('./notify');
 const {loadSources} = require('./sources');
 const {dayConfig, dueSession, readMarks, runDaySession} = require('./day-session');
-const {couldNotStart, createDayRun, freshPass} = require('./day-run');
+const {couldNotStart, createDayRun, drainAlerts, freshPass} = require('./day-run');
+const {tellAtRisk} = require('./day-failures');
+const {writeFileAtomic} = require('./ledger');
 const {loadDayCalendar} = require('./day-state');
 const {loadDayLimits, readAccount, readDayPlan, tradingPass} = require('./day-pass');
 const {abortRun, haltIfKilled} = require('./run-account');
@@ -31,6 +34,10 @@ const LOCK_WAIT_MS = 90e3;
 // A session has 4 minutes; around it the account is read once and traded on once, each with its wait for the lock.
 const CHILD_LIMIT_MS = 14 * 60e3;
 const CLI_PATH = path.join(AGENT_DIR, 'cli.js');
+// How long a process is waited for to say that it was started, or that it could not be.
+const SPAWN_MS = 2000;
+// Sessions a child has skipped (buys halted, no key, ahead of its pace, ...): no other one is started for them.
+const SKIPS_FILE = 'day-session-skips.json';
 
 /**
  * @description The session that is due, as far as its marks say.
@@ -46,13 +53,62 @@ function sessionDue({config, stateDir}, calendar) {
 }
 
 /**
- * @description Starts the planning session that is due, if one is, in a process of its own. Never throws, and waits for nothing.
+ * @description The sessions of today that children have skipped.
+ * @param {string} stateDir State directory.
+ * @returns {Object} {[session]: reason}; {} when there are none, or they cannot be read
+ */
+function readSkips(stateDir) {
+  try {
+    const {date, sessions} = JSON.parse(fs.readFileSync(path.join(stateDir, SKIPS_FILE), 'utf8'));
+    return date === etDate() && sessions && typeof sessions === 'object' ? sessions : {};
+  } catch(err) {
+    return {};
+  }
+}
+
+/**
+ * @description Remembers that a session was skipped, so that no other child is started for it.
+ * @param {Object} run Run state.
+ * @param {{status: string, session: string, reason: string}} planned runDaySession's result.
+ */
+function noteSkip({stateDir, journal, isDry}, {status, session, reason}) {
+  // A child that found another one busy says nothing about the session.
+  if(isDry || status !== 'skipped' || reason === 'busy') {
+    return;
+  }
+  try {
+    const sessions = {...readSkips(stateDir), [session]: reason};
+    fs.mkdirSync(stateDir, {recursive: true});
+    writeFileAtomic(path.join(stateDir, SKIPS_FILE), `${JSON.stringify({date: etDate(), sessions})}\n`);
+  } catch(err) {
+    journal.write('day_marks_unreadable', {error: redactClip(err.message, 150)});
+  }
+}
+
+/**
+ * @description Waits until a process was started, or could not be.
+ * @param {Object} child Child process.
+ * @returns {Promise<Error|null>} why it could not be started; null: it was, or does not say
+ */
+const started = child => new Promise((resolve) => {
+  const timer = setTimeout(() => resolve(null), SPAWN_MS);
+  const settle = (value) => {
+    clearTimeout(timer);
+    resolve(value);
+  };
+  child.on('error', settle); // stays: a later one must not end this process
+  child.once('spawn', () => settle(null));
+});
+
+/**
+ * @description Starts the planning session that is due, if one is, in a process of its own. Never throws, and waits only until
+ *   the process has started.
  * @param {Object} run Run state of a runner that has traded.
  * @param {*} calendar Calendar rows.
- * @returns {string|null} the session started
+ * @returns {Promise<string|null>} the session started
  */
-function startPlanning(run, calendar) {
-  const {logDir, journal, isDry, deps, configError} = run;
+async function startPlanning(run, calendar) {
+  const {logDir, stateDir, journal, isDry, deps, configError} = run;
   if(configError) {
     return null;
   }
@@ -60,7 +116,10 @@ function startPlanning(run, calendar) {
   const fds = [];
   try {
     session = sessionDue(run, calendar);
-    if(session === null || isDry) {
+    if(session === null || Object.prototype.hasOwnProperty.call(readSkips(stateDir), session)) {
+      return null;
+    }
+    if(isDry) {
       return session;
     }
     const {spawn = childProcess.spawn, planningArgs = [CLI_PATH, 'day-session'], isMuted = false} = deps;
@@ -68,7 +127,10 @@ function startPlanning(run, calendar) {
     fds.push(...['out', 'err'].map(x => fs.openSync(path.join(logDir, `day-session.${x}.log`), 'a')));
     const options = {detached: true, stdio: ['ignore', ...fds]};
     const child = spawn(process.execPath, [...planningArgs, ...isMuted ? ['--no-notify'] : []], options);
-    child.on('error', err => journal.write('day_session_spawn_failed', {session, error: redactClip(err.message, 200)}));
+    const error = await started(child);
+    if(error) {
+      throw error;
+    }
     child.unref();
     journal.write('day_session_started', {session, pid: child.pid === undefined ? null : child.pid});
     return session;
@@ -120,7 +182,9 @@ async function planAndTrade(run) {
   } catch(err) {
     return abortRun(run, 'sources failed to load', 'sources unreadable', err);
   }
-  const first = await underLock(run, 'day planning session (read)', LOCK_WAIT_MS, () => look(run));
+  // A dry run takes no lock: it may see a run of either agent half done.
+  const inLock = (label, fn) => (isDry ? fn().then(out => ({out})) : underLock(run, label, LOCK_WAIT_MS, fn));
+  const first = await inLock('day planning session (read)', () => look(run));
   if(first.lockTimeout) {
     return {...summary, halted: 'locked'};
   }
@@ -146,11 +210,13 @@ async function planAndTrade(run) {
     deps,
   });
   journal.write('day_session_end', planned);
+  noteSkip(run, planned);
+  run.assets.save();
   if(planned.status !== 'saved' && planned.status !== 'failed') {
     return {...summary, planned};
   }
   Object.assign(run, freshPass());
-  const traded = await underLock(run, 'day runner', LOCK_WAIT_MS, () => tradingPass(run));
+  const traded = await inLock('day runner', () => tradingPass(run));
   const out = traded.lockTimeout ? {...summary, halted: 'locked'} : traded.out;
   return {...out, planned};
 }
@@ -177,9 +243,10 @@ async function runDayPlanning({dryRun = false, offline = false, dirs = {}, deps 
   const stop = dryRun ? () => {} : startWatchdog({ms: deps.childLimitMs || CHILD_LIMIT_MS, onExpire, exit: deps.exit});
   let out = ended;
   try {
-    if(!out) {
-      out = await planAndTrade(run);
+    if(!out && !dryRun) {
+      drainAlerts(run);
     }
+    out = out || await planAndTrade(run);
   } catch(err) {
     const error = redactClip(err && err.message ? err.message : err, 150);
     journal.write('day_run_error', {job: run.job, error});
@@ -189,6 +256,7 @@ async function runDayPlanning({dryRun = false, offline = false, dirs = {}, deps 
     stop();
   }
   if(!dryRun) {
+    tellAtRisk({...run, halted: out.halted, id: summary.runId});
     run.losses.flush();
   }
   journal.write('day_run_end', {job: run.job, ...out});

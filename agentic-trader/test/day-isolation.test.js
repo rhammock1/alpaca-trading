@@ -136,7 +136,8 @@ test('a whole day, and a dry run, by the profile alone: nothing of swing\'s is w
     echo: false,
     spawn: (...args) => {
       spawned.push(args);
-      return {pid: 1, on: () => {}, unref: () => {}};
+      const once = (event, fn) => event === 'spawn' && setImmediate(fn);
+      return {pid: 1, on: once, once, unref: () => {}};
     },
   };
   const go = async (time, fn, opts = {}) => {

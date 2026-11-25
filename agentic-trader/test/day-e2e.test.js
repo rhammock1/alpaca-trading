@@ -10,14 +10,11 @@ const {BrokerError} = require('../src/broker');
 const {agentOfClientOrderId} = require('../src/agents');
 const {readLedger, formatQty, parseQty} = require('../src/lots');
 const {closeOf, deadlineFor, tradingDays} = require('../src/market-calendar');
-const {runMonitor} = require('../src/monitor');
 const {readJournal} = require('../src/journal');
 const {etDate} = require('../src/time');
-const {StubDecisionEngine} = require('../decision-engine');
-const {migratedState, tmp} = require('./exchange');
 const {API, DayMarket, buyOf, dayOn, et, runTimes} = require('./day-market');
-const {buy, hold, writePlan} = require('./account-run-helpers');
-const {makeLimits} = require('./helpers');
+const {swingBeside: swingOn, swingHolds} = require('./day-swing');
+const {buy, hold} = require('./account-run-helpers');
 
 const [MON, TUE, WED, FRI, NEXT_MON] = ['2026-11-23', '2026-11-24', '2026-11-25', '2026-11-27', '2026-11-30'];
 const MINUTE = 60e3;
@@ -160,11 +157,12 @@ test('a stock that is halted at its deadline is sold first thing when it trades 
   assert.deepEqual(d.sent()[1], ['NVDA', 'sell', 'exit']);
   await d.runAt(TUE, '09:40');
   assert.deepEqual([d.ex.net('NVDA'), readLedger(d.dirs.stateDir).pop().exitReason], [0n, 'overdue']);
-  const blocked = 'Day trader: NVDA is due to be sold but cannot be: no recent price. It is tried again every run.';
+  const blocked = 'Day trader: exits failing: NVDA (no recent price). The next run tries again.';
   const said = d.notes.map(n => n.message);
   assert.deepEqual(said.filter(m => m === blocked).length, 2, 'once each day');
-  assert.equal(said.filter(m => /^Day trader: NVDA is past its deadline/.test(m)).length, 1);
-  assert.equal(said.length, 3, said.join());
+  assert.equal(said.filter(m => /^Day trader: past the deadline, being sold now: NVDA/.test(m)).length, 1);
+  assert.equal(said.filter(m => /still failing, 15 minutes/.test(m)).length, 1);
+  assert.equal(said.length, 4, said.join());
 });
 
 test('a sell that will not fill is priced down every run, 2% under in the last 10 minutes, and gone by the close', async (t) => {
@@ -202,7 +200,7 @@ test('the Mac asleep for hours, and for a day: what is due is sold by the first 
   assert.deepEqual(d.sent()[5], ['MSFT', 'sell', 'exit']);
   assert.equal(d.ex.net('MSFT'), 0n);
   assertSound(d.ex);
-  assert.ok(d.notes.some(n => /MSFT is past its deadline/.test(n.message)));
+  assert.ok(d.notes.some(n => /past the deadline, being sold now: MSFT/.test(n.message)));
 });
 
 test('a run that is cut short by sleep for hours submits nothing stale when it wakes', async (t) => {
@@ -311,49 +309,6 @@ test('a sell or a buy whose answer was lost is never sent again', async (t) => {
 });
 
 // ---------------------------------------------------------------- both agents
-
-/**
- * @description Swing on the same exchange.
- * @param {Exchange} ex Exchange.
- * @param {Object} o {dayDir, entries}.
- * @returns {Object} {dirs, notes, run, sent}
- */
-function swingOn(ex, {dayDir = null, entries}) {
-  const dirs = {stateDir: migratedState(ex, 'swing'), logDir: tmp()};
-  const notes = [];
-  writePlan(dirs, entries);
-  const deps = {
-    broker: ex,
-    engine: new StubDecisionEngine(),
-    anthropicKey: null,
-    dataSourceConfig: {secUserAgent: null, fredApiKey: null},
-    limits: {limits: makeLimits(), sha256: 'x'},
-    sources: {domains: ['sec.gov'], sha256: 'y'},
-    config: {llm: {}, web: {}, notify: {paths: []}},
-    notify: (message, opts) => {
-      notes.push({message, ...opts});
-    },
-    killSwitchPath: path.join(tmp(), 'KILL_SWITCH'),
-    accountLock: {waitMs: 0},
-    otherStateDir: dayDir,
-  };
-  return {
-    dirs,
-    notes,
-    run: () => runMonitor({dirs, deps}),
-    sent: () => ex.submitted.filter(o => o.clientOrderId.startsWith('swg-')).map(o => [o.symbol, o.side, o.kind, o.qty, o.limitPrice]),
-  };
-}
-
-/**
- * @description Swing buying MSFT and NVDA two days ago.
- * @param {Exchange} ex Exchange.
- */
-function swingHolds(ex) {
-  const at = new Date(Date.now() - (3 * 86400e3));
-  ex.trade({tag: 'swg-a-entry-0', symbol: 'MSFT', side: 'buy', qty: 1, price: 400, at});
-  ex.trade({tag: 'swg-a-entry-1', symbol: 'NVDA', side: 'buy', qty: 2, price: 180, at});
-}
 
 test('conflicts, both ways: the other\'s buy is cancelled for a sell, stays planned, and is sent again; nothing else is touched', async (t) => {
   const d = start(t);
@@ -515,7 +470,7 @@ function random(seed) {
   };
 }
 
-test('at random: over a week of both agents with drops, lost answers, sleep, halts and partial fills', async (t) => {
+test('at random: over a week of both agents with drops (also in the last half hour), lost answers, sleep, halts', async (t) => {
   // More seeds by hand: DAY_E2E_SEEDS=20.
   const seeds = Number(process.env.DAY_E2E_SEEDS) || 1;
   for(let seed = 1; seed <= seeds; seed += 1) {
@@ -536,13 +491,14 @@ test('at random: over a week of both agents with drops, lost answers, sleep, hal
         for(const s of symbols) {
           d.ex.state.prices[s] = Number((d.ex.state.prices[s] * (1 + ((rnd() - 0.5) * 0.012))).toFixed(2));
         }
-        // The last half hour is kind: whatever is due must be gone by the close.
+        // In the last half hour a read or write fails more often, but the market takes what is sent, and the Mac is awake:
+        // whatever is due must be gone by the close.
         d.ex.fillFraction = isLate ? 1 : pick([1, 1, 0.4]);
         d.ex.halted.clear();
         if(!isLate && rnd() < 0.05) {
           d.ex.halted.set(pick(symbols), new Date(Date.now() - (30 * MINUTE)).toISOString());
         }
-        const down = !isLate && rnd() < 0.1 ? pick(API) : null;
+        const down = rnd() < (isLate ? 0.25 : 0.1) ? pick(API) : null;
         const isLost = rnd() < 0.5;
         d.ex.fault = (name) => {
           if(name !== down) {

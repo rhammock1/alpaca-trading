@@ -6,6 +6,8 @@
  * that the exit was decided. What cannot be read counts as nothing, and is said; that can only leave a holding with the
  * facts on record, which are never looser than they were.
  *
+ * day-assets.json: what Alpaca said today about assets. No sell depends on it (the gate takes a sell without asset data).
+ *
  * day-calendar.json: Alpaca's calendar as it was read today. The schedule gate reads it, too (schedule-window.js).
  */
 
@@ -21,6 +23,9 @@ const {DAY_CALENDAR_FILE, readDayCalendar} = require('./schedule-window');
 const {etDate} = require('./time');
 
 const DAY_RUN_FILE = 'day-run.json';
+const ASSETS_FILE = 'day-assets.json';
+const ALERT_FILE_RE = /^(?:exit-)?alerts-(\d{4}-\d{2}-\d{2})\.json$/;
+const KEEP_ALERT_DAYS = 60;
 const CALENDAR_BACK_DAYS = 40;
 const CALENDAR_AHEAD_DAYS = 5;
 const DAY_MS = 86400e3;
@@ -196,4 +201,79 @@ async function loadDayCalendar({broker, stateDir, journal, isDry, deadlines}) {
   return rows;
 }
 
-module.exports = {DAY_RUN_FILE, calendarRange, loadDayCalendar, readDayRun, writeDayRun};
+/**
+ * @description Removes the once-a-day alert marks of long ago. Only files with exactly these names, in this directory.
+ * @param {string} stateDir State directory.
+ * @param {string} today ET date.
+ */
+function pruneAlertFiles(stateDir, today) {
+  const oldest = new Date(Date.parse(`${today}T12:00:00Z`) - (KEEP_ALERT_DAYS * DAY_MS)).toISOString().slice(0, 10);
+  for(const name of fs.readdirSync(stateDir)) {
+    const [, date = oldest] = ALERT_FILE_RE.exec(name) || [];
+    if(date < oldest) {
+      fs.unlinkSync(path.join(stateDir, name));
+    }
+  }
+}
+
+/**
+ * @description What Alpaca says about assets, kept for the ET day on disk: asked once a day for each. Kept only for an asset
+ *   that can be traded: what says otherwise is asked again. Nothing here ever throws but the request itself.
+ * @param {Object} p {stateDir, journal, isDry}.
+ * @returns {{get: Function, save: Function}} get(symbol, ask); save(): writes what is new (not dry)
+ */
+function createAssets({stateDir, journal, isDry}) {
+  const file = path.join(stateDir, ASSETS_FILE);
+  const today = etDate();
+  const isUsable = (a, symbol) => isObj(a) && a.symbol === symbol && a.tradable === true && a.status === 'active';
+  const kept = new Map(); // on disk, or to be
+  const asked = new Map(); // in this run, whatever they say
+  let isChanged = false;
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if(raw.date === today && isObj(raw.assets)) {
+      const usable = Object.entries(raw.assets).filter(([symbol, a]) => isUsable(a, symbol));
+      usable.forEach(([symbol, a]) => kept.set(symbol, a));
+    }
+  } catch(err) {
+    // none yet, or damaged: they are asked for
+  }
+  return {
+    get: async (symbol, ask) => {
+      if(kept.has(symbol)) {
+        return kept.get(symbol);
+      }
+      if(!asked.has(symbol)) {
+        asked.set(symbol, await ask(symbol));
+      }
+      const asset = asked.get(symbol);
+      if(isUsable(asset, symbol)) {
+        kept.set(symbol, asset);
+        isChanged = true;
+      }
+      return asset;
+    },
+    save: () => {
+      if(isDry || !isChanged) {
+        return;
+      }
+      isChanged = false;
+      try {
+        fs.mkdirSync(stateDir, {recursive: true});
+        writeFileAtomic(file, `${JSON.stringify({date: today, assets: Object.fromEntries(kept)})}\n`);
+      } catch(err) {
+        journal.write('day_assets_not_kept', {error: redactClip(err.message, 150)});
+      }
+    },
+  };
+}
+
+module.exports = {
+  DAY_RUN_FILE,
+  calendarRange,
+  createAssets,
+  loadDayCalendar,
+  pruneAlertFiles,
+  readDayRun,
+  writeDayRun,
+};
