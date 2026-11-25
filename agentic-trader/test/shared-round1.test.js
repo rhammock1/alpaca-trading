@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const {runMonitor} = require('../src/monitor');
-const {runReport} = require('../src/report');
+const {buildDailyReport, runReport} = require('../src/report');
 const {snapshotSleeve} = require('../src/cycle');
 const {reportDue, closeRecordedToday, scheduledReportAttempts, MAX_SCHEDULED_REPORT_ATTEMPTS} = require('../src/schedule-window');
 const {recordCancel, recordRejection, readConflictCancels} = require('../src/conflict-log');
@@ -513,6 +513,38 @@ test('I3: the report\'s sleeve is unknown while own fills lag, and while a symbo
   const t = monitorOn(short);
   market(short, 'after');
   assert.match((await runReport(t)).md, /Sleeve: unknown \(account check: SPY short\)/);
+});
+
+test('I-1: the report says of which symbols fills are not booked yet, and states nothing that depends on them', async () => {
+  const ex = both(600);
+  const s = monitorOn(ex);
+  const whole = await runReport(s);
+  assert.doesNotMatch(whole.md + whole.lines.join(), /not booked/);
+  ex.trade({tag: 'swg-c2-stop-0', symbol: 'SPY', side: 'sell', qty: 0.5, price: 590, hidden: true});
+  ex.trade({tag: 'swg-c3-entry-0', symbol: 'MSFT', side: 'buy', qty: 0.1, price: 400, hidden: true});
+  const {md, lines} = await runReport(s);
+  assert.match(md, /^- SPY: .* \| \*\*its latest fills are not booked yet\*\*$/m);
+  assert.match(md, /^- MSFT: its latest fills are not booked yet$/m);
+  const realized = md.slice(md.indexOf('## Realized today'), md.indexOf('## Orders'));
+  assert.match(realized, /- The latest fills of MSFT, SPY are not booked yet: what they realized is missing/);
+  assert.doesNotMatch(realized, /- none/);
+  assert.match(lines[0], /the latest fills of MSFT, SPY are not booked yet/);
+  assert.doesNotMatch(lines[0], /realized/);
+  assert.match(lines[1], /^Losses unknown: the latest fills of MSFT, SPY are not booked yet$/);
+  const [file] = fs.readdirSync(s.dirs.reportDir).filter(x => x.endsWith('.json'));
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(s.dirs.reportDir, file), 'utf8')).laggingFills, ['MSFT', 'SPY']);
+  ex.hidden.clear();
+  const booked = await runReport(s);
+  assert.doesNotMatch(booked.md + booked.lines.join(), /not booked/);
+  // Of unknown symbols: every position, and the rest, says so.
+  const figures = {qty: '1', current_price: '1', unrealized_pl: '1', unrealized_plpc: '1', avg_entry_price: '1'};
+  const positions = [{symbol: 'SPY', ...figures}];
+  const loss = {event: 'realized_pnl', symbol: 'XOM', qty: 1, pnlUsd: -5, pnlPct: -5, avgCost: 100, price: 95};
+  const rest = {plan: null, costBasis: null, spend: null, date: TODAY};
+  const all = buildDailyReport({...rest, records: [loss], positions, lagging: null});
+  assert.match(all.md, /- SPY: .*its latest fills are not booked yet/);
+  assert.match(all.md, /- The latest fills of unknown symbols are not booked yet/);
+  assert.match(all.phoneSummary, /Losses: XOM .*; the latest fills of unknown symbols are not booked yet/);
 });
 
 test('I3: unknown lagging fills make the snapshot\'s sleeve unknown', () => {

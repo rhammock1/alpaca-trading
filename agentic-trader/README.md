@@ -587,7 +587,7 @@ up (`alert_given_up` in the journal and the report).
 | `the trading calendar could not be read` | No buys; holdings are sold by the earliest time they could be due. |
 | `price ... far below previous close (split or bad tick?)` | Its stop and target are suspended, its time exit is not. Look at it. |
 | `what is left of X ... It stays.` | Dust worth under $1.05 cannot be sold. X is not bought again. |
-| `the Mac's clock is N s behind/ahead` | Exits go by Alpaca's time, but none is sent once the Mac's says that the session is over. Set the Mac's clock (buys need it within 5 s). |
+| `the Mac's clock is N s behind/ahead` | Exits go by Alpaca's time all the same. Set the Mac's clock (buys need it within 5 s). |
 | `Alpaca's clock answer looked old` | Trades of two symbols (or of the only one) are newer than Alpaca's clock said; the Mac's is used in such a run. If it repeats, check the Mac's time. |
 | `daily report failed` | See the reason; the schedule tries again, 4 times in all. |
 

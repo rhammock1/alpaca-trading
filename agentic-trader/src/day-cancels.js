@@ -256,7 +256,7 @@ async function isClear(run, pending) {
  * @param {Object} p {startedAt, snapshot, spent (requests so far), cost (of the attempt), n}.
  * @returns {string|null} reason
  */
-function noAttempt({killSwitchPath, limits}, {startedAt, snapshot, spent, cost, n}) {
+function noAttempt({killSwitchPath, limits, clockNow}, {startedAt, snapshot, spent, cost, n}) {
   if(activeKillSwitch(killSwitchPath)) {
     return 'kill switch';
   }
@@ -266,7 +266,7 @@ function noAttempt({killSwitchPath, limits}, {startedAt, snapshot, spent, cost, 
   if(n > 1 && spent + cost > RESELL_REQUESTS) {
     return 'request budget of this run spent';
   }
-  return nearCloseReason('sell', {snapshot, limits}, Date.now());
+  return nearCloseReason('sell', {snapshot, limits}, clockNow());
 }
 
 /**

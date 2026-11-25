@@ -105,8 +105,7 @@ function noteTime(run, {offsetMs, saidMs, trades, isContradicted}) {
     alertDaily(run, 'alpaca_clock_contradicted', message, high);
   } else if(Math.abs(offsetMs) > TOLERANCE_MS) {
     const than = `${seconds(offsetMs)} s ${offsetMs > 0 ? 'behind' : 'ahead of'} Alpaca's`;
-    alertDaily(run, 'mac_clock_off', `Trader: the Mac's clock is ${than}. Exits go by Alpaca's, but none is sent `
-      + 'once the Mac\'s says that the session is over. Set the Mac\'s time.', high);
+    alertDaily(run, 'mac_clock_off', `Trader: the Mac's clock is ${than}. Exits go by Alpaca's. Set the Mac's time.`, high);
   }
 }
 

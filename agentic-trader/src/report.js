@@ -285,11 +285,23 @@ function planEntryFor(plan, symbol) {
 }
 
 /**
+ * @description Whose latest fills are not booked yet.
+ * @param {string[]|null} lagging Symbols; null: not known.
+ * @returns {string|null} symbols; null when every fill is booked
+ */
+function laggingText(lagging) {
+  if(lagging === null) {
+    return 'unknown symbols';
+  }
+  return lagging.length ? [...lagging].sort().join(', ') : null;
+}
+
+/**
  * @description Positions section lines, losers first.
  * @param {Object} p
  * @returns {string[]}
  */
-function positionLines({positions, plan, costBasis, unknownBasis}) {
+function positionLines({positions, plan, costBasis, unknownBasis, lagging}) {
   const book = costBasis && costBasis.book;
   const pnlOf = p => (p.unrealized_pl === null ? NaN : Number(p.unrealized_pl));
   const rows = [...positions].sort((a, b) => (pnlOf(a) || 0) - (pnlOf(b) || 0));
@@ -310,7 +322,9 @@ function positionLines({positions, plan, costBasis, unknownBasis}) {
       ep ? `stop ${ep.stopPrice}, target ${ep.targetPrice}, review by ${ep.reviewBy}` : 'no stop/target in plan',
     ];
     const thesis = e ? ` | ${clip(e.thesis, MAX_THESIS_CHARS)}` : '';
-    return `- ${parts.join(', ')}${thesis}${unknown ? ' | **UNKNOWN COST BASIS**' : ''}`;
+    const isLate = lagging === null || lagging.includes(p.symbol);
+    const late = isLate ? ' | **its latest fills are not booked yet**' : '';
+    return `- ${parts.join(', ')}${thesis}${unknown ? ' | **UNKNOWN COST BASIS**' : ''}${late}`;
   });
 }
 
@@ -360,6 +374,7 @@ function performanceLines({perf, sleeve, equity}) {
  * @param {number} [input.equity] - paper account equity (shown as not the trader's money)
  * @param {Object} [input.sleeve] - {known, reasons, equityUsd} from computeSleeve (null: not computed)
  * @param {number} [input.spendCapUsd] - monthly cap
+ * @param {string[]|null} [input.lagging] - symbols with own fills that are not in the books yet (null: unknown symbols)
  * @param {string[]} [input.lockLines] - extra lines for "Halts and alerts"
  * @param {string} [input.lockPhone] - short lock note for the phone summary
  * @param {string|null} [input.reviewFile] - this week's review report file name, if one exists
@@ -368,7 +383,7 @@ function performanceLines({perf, sleeve, equity}) {
 function buildDailyReport({
   records, plan, positions, costBasis, spend, date, perf = null, equity = null, sleeve = null,
   spendCapUsd = SPEND_CAP_DEFAULT_USD,
-  lockLines = [], lockPhone = '', reviewFile = null,
+  lockLines = [], lockPhone = '', reviewFile = null, lagging = [],
 }) {
   const j = summariseJournal(records || []);
   const book = costBasis && costBasis.book;
@@ -381,6 +396,13 @@ function buildDailyReport({
   const expired = uniq([...entries.filter(e => e.status === 'expired').map(e => e.symbol), ...j.expiredToday]);
   const spendMonth = spend ? Number(spend.totalUsd) || 0 : 0;
 
+  const late = laggingText(lagging);
+  const notBooked = `latest fills of ${late} are not booked yet`;
+  const held = new Set((positions || []).map(p => p.symbol));
+  const unheld = (lagging || []).filter(s => !held.has(s)).sort().map(s => `- ${s}: its latest fills are not booked yet`);
+  const noPositions = unheld.length ? [] : ['- none'];
+  const noSales = late ? [] : ['- none'];
+
   const sleeveAlert = sleeve && sleeve.known === false
     ? [`- Sleeve unknown: ${clip((sleeve.reasons || []).join('; ') || 'no reason given', 200)} (buys are blocked)`] : [];
 
@@ -388,13 +410,15 @@ function buildDailyReport({
     `# Swing trader report ${date} (PAPER)`,
     '',
     '## Positions (losers first)',
-    ...positions && positions.length ? positionLines({positions, plan, costBasis, unknownBasis}) : ['- none'],
+    ...positions && positions.length ? positionLines({positions, plan, costBasis, unknownBasis, lagging}) : noPositions,
+    ...unheld,
     unknownBasis.length ? `- Unknown cost basis: ${unknownBasis.join(', ')} (sells of these realize no P&L)` : null,
     '',
     '## Realized today',
     ...j.realized.length ? j.realized.map(r => `- ${Number(r.pnlUsd) < 0 ? 'LOSS ' : ''}${r.symbol}: sold ${r.qty} @ ${usd(r.price)}, `
       + `avg cost ${usd(r.avgCost)}, ${Number(r.pnlUsd) >= 0 ? '+' : '-'}${usd(Math.abs(r.pnlUsd))} (${pctUnits(r.pnlPct)})`
-      + `${r.kind ? `, ${r.kind}` : ''}`) : ['- none'],
+      + `${r.kind ? `, ${r.kind}` : ''}`) : noSales,
+    late ? `- The ${notBooked}: what they realized is missing` : null,
     j.realized.length ? `- Total realized: ${realizedTotal >= 0 ? '+' : '-'}${usd(Math.abs(realizedTotal))}` : null,
     '',
     '## Orders',
@@ -431,7 +455,8 @@ function buildDailyReport({
   let line1 = `Paper ${date}: day P&L ${fmt(dayPnl)}${perf && Number.isFinite(perf.dayRet)
     ? ` (${pct(perf.dayRet)}) vs SPY ${pct(perf.spyDayRet)}` : ' (realized)'}`;
   if(sleeve && sleeve.known === false) {
-    line1 = `Sleeve ${date}: unknown (${(sleeve.reasons || [])[0] || 'no reason'}); realized ${fmt(realizedTotal)}`;
+    line1 = `Sleeve ${date}: unknown (${(sleeve.reasons || [])[0] || 'no reason'}); ${late ? `the ${notBooked}`
+      : `realized ${fmt(realizedTotal)}`}`;
   } else if(sleeve && sleeve.known) {
     const parts = [
       perf && Number.isFinite(perf.dayPnl) ? `day ${fmt(perf.dayPnl)} (${pct(perf.dayRet)})` : null,
@@ -443,7 +468,8 @@ function buildDailyReport({
   }
   const shown = losses.slice(0, 3).map(r => `${r.symbol} ${fmt(r.pnlUsd)} ${pctUnits(r.pnlPct)}${r.kind ? ` ${r.kind}` : ''}`);
   const more = losses.length > shown.length ? ` +${losses.length - shown.length} more` : '';
-  const line2 = losses.length ? `Losses: ${shown.join('; ')}${more}` : 'No realized losses';
+  const line2 = losses.length ? `Losses: ${shown.join('; ')}${more}${late ? `; the ${notBooked}` : ''}`
+    : (late && `Losses unknown: the ${notBooked}`) || 'No realized losses';
   const flags = [
     j.alerts.some(a => ['daily_halt', 'drawdown_halt', 'halt'].includes(a.event)) ? 'HALT' : null,
     unknownBasis.length ? `unknown basis ${unknownBasis.length}` : null,
@@ -808,6 +834,7 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
     lockLines: lock.mdLines,
     lockPhone: lock.phone,
     reviewFile: latestReviewFile(day, reportDir),
+    lagging: own.lagging,
   });
 
   fs.mkdirSync(reportDir, {recursive: true});
@@ -821,6 +848,7 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
     submitted: j.submitted.length,
     fills: j.fills.length,
     rejected: j.rejected,
+    ...own.lagging === null || own.lagging.length ? {laggingFills: own.lagging && [...own.lagging].sort()} : {},
   };
   fs.writeFileSync(path.join(reportDir, `${day}.json`), JSON.stringify(summary, null, 2));
 

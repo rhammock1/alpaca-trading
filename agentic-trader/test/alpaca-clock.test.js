@@ -144,24 +144,25 @@ test('a run that goes by the Mac\'s clock does so to its end', async (t) => {
   t.mock.timers.reset();
 });
 
-test('M-2: what is left of the session goes by Alpaca\'s clock or the Mac\'s, whichever is later', (t) => {
+test('what is left of the session goes by the clock the run goes by', (t) => {
   t.mock.timers.enable({apis: ['Date'], now: NOW});
   const limits = {noSellsMinutesBeforeClose: 1, noNewBuysMinutesBeforeClose: 15};
   const left = (saidMs, closeMs, trades = {}) => {
     const run = {time: {offsetMs: 0}, journal: {write: () => {}}, isDry: true, notify: () => {}};
     const raw = taken({said: saidMs, trades});
     const snapshot = adoptTime(run, {...raw, clock: {...raw.clock, is_open: true, next_close: iso(NOW + closeMs)}});
-    return [0, 30e3].map(passed => nearCloseReason('sell', {snapshot, limits}, NOW + passed));
+    const now = NOW + run.time.offsetMs;
+    return [0, 30e3].map(passed => nearCloseReason('sell', {snapshot, limits}, now + passed));
   };
   const within = 'within 1 minutes of market close';
-  const over = 'the market has closed';
   assert.deepEqual(left(0, 100e3), [null, null]);
   assert.deepEqual(left(0, 80e3), [null, within]);
-  assert.deepEqual(left(60e3, 100e3), [within, within], 'Alpaca\'s is later');
+  assert.deepEqual(left(60e3, 100e3), [within, within]);
   assert.deepEqual(left(60e3, 160e3), [null, null]);
-  assert.deepEqual(left(-20 * 60e3, 80e3), [null, within], 'the Mac\'s is later: Alpaca\'s would leave 21 minutes');
-  assert.deepEqual(left(-20 * 60e3, -1000), [over, over]);
-  assert.deepEqual(left(-20 * 60e3, 80e3, {NVDA: -1000, MSFT: -1000}), [null, within], 'and so it is when Alpaca\'s looked old');
+  assert.deepEqual(left(-20 * 60e3, -1000), [null, null], 'the Mac\'s is ahead, and is not asked');
+  const fresh = {NVDA: -1000, MSFT: -1000};
+  assert.deepEqual(left(-20 * 60e3, 80e3, fresh), [null, within], 'the Mac\'s decides when Alpaca\'s answer is old');
+  assert.deepEqual(left(-20 * 60e3, -1000, fresh), ['the market has closed', 'the market has closed']);
   t.mock.timers.reset();
 });
 
@@ -208,7 +209,7 @@ test('swing: a Mac clock that is off refuses no stop, whichever way, and is jour
       const said = s.notes.filter(n => /clock/.test(n.message));
       assert.equal(said.length, Math.abs(skewMs) > 5000 ? 1 : 0, `${skewMs}`);
       if(said.length) {
-        const text = /^Trader: the Mac's clock is \d+ s \w+( of)? Alpaca's. Exits .* Set the Mac's time.$/;
+        const text = /^Trader: the Mac's clock is \d+ s \w+( of)? Alpaca's. Exits go by Alpaca's. Set the Mac's time.$/;
         assert.match(said[0].message, text);
       }
     }
@@ -223,7 +224,7 @@ test('a full read for an exit sent again goes by Alpaca\'s clock; a trade a mome
     return {...c, timestamp: iso(Date.parse(c.timestamp) - 500)};
   };
   await s.run();
-  assert.match(s.notes[0].message, /10 s behind Alpaca's\. Exits go by Alpaca's, but none is sent/);
+  assert.match(s.notes[0].message, /10 s behind Alpaca's\. Exits go by Alpaca's\. Set/);
   // 20 minutes ahead; an exit's cancel has an unknown outcome, so the whole account is read again.
   const d = await lied(t, 0);
   d.ex.skewMs = 20 * 60e3;
@@ -259,15 +260,16 @@ test('swing: the age limits are as they were, by Alpaca\'s time', async (t) => {
       }
     }
   }
-  // Nothing is sold within noSellsMinutesBeforeClose (15) of the close by Alpaca's clock, nor by the Mac's when that is later.
-  for(const [skewMs, time, isSold] of [[0, '15:44', true], [0, '15:46', false], [10 * 60e3, '15:44', true], [10 * 60e3, '15:46', false],
-    [-10 * 60e3, '15:34', true], [-10 * 60e3, '15:36', false]]) {
-    const s = swing(t, skewMs);
-    t.mock.timers.setTime(et(MON, time) - skewMs);
-    s.ex.state.prices.MSFT = 340;
-    // eslint-disable-next-line no-await-in-loop
-    await s.run();
-    assert.equal(s.sent().length, isSold ? 1 : 0, `${skewMs} ${time}`);
+  // Nothing is sold within noSellsMinutesBeforeClose (15) of the close by Alpaca's clock, whatever the Mac says; until then it is.
+  for(const skewMs of [0, 10 * 60e3, -10 * 60e3]) {
+    for(const [time, isSold] of [['15:44', true], ['15:46', false]]) {
+      const s = swing(t, skewMs);
+      t.mock.timers.setTime(et(MON, time) - skewMs);
+      s.ex.state.prices.MSFT = 340;
+      // eslint-disable-next-line no-await-in-loop
+      await s.run();
+      assert.equal(s.sent().length, isSold ? 1 : 0, `${skewMs} ${time}`);
+    }
   }
 });
 

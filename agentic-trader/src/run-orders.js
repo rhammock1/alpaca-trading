@@ -311,8 +311,8 @@ function closeOwnBuys({journal, stateDir, session}, cancelled) {
  *   (alerted) until the next run; one whose symbol has had its cancels for today goes out beside the buy (alerted); a buy is
  *   skipped while the other agent sells its symbol. Nothing is cancelled for a sell that comes too late in the session.
  * @param {Object} run Run state (prepareView: called with the view the orders go through, before the first is sent; conflictUntil:
- *   time after which no cancel is started, if it is the run's own;
- *   submitDeadlineMs: how long after startedAt orders may be started, if it is the run's own).
+ *   time after which no cancel is started, if it is the run's own; clockNow: the time (ms) the close goes by;
+ *   submitDeadlineMs: how long after startedAt orders may be started, if it is the run's own; time: {offsetMs}).
  * @param {Object[]} approved Gate-approved orders.
  * @param {Object} snapshot Snapshot they were approved with (allOpenOrders: everyone's).
  * @param {number} startedAt When this stage began, by the Mac's clock.
@@ -324,7 +324,7 @@ async function submitWithoutConflicts(run, approved, snapshot, startedAt) {
   const closing = {snapshot, limits};
   const onNotSent = a => run.unsent.add(a.symbol);
   const isInTime = a => a.side !== 'sell'
-    || stopNearClose(a, {closing, nowMs: Date.now(), journal, notify: isDry ? null : notify, onNotSent}) === null;
+    || stopNearClose(a, {closing, nowMs: run.clockNow(), journal, notify: isDry ? null : notify, onNotSent}) === null;
   const {agent, view} = session;
   if(run.prepareView) {
     run.prepareView(view);
@@ -333,11 +333,12 @@ async function submitWithoutConflicts(run, approved, snapshot, startedAt) {
   const until = run.conflictUntil || Date.now() + CONFLICT_BUDGET_MS;
   const submit = async (list, onRejected = () => {}) => {
     const {errors} = summary;
-    const hooks = {notify, onSent, onRejected, onNotSent, closing};
+    const hooks = {notify, onSent, onRejected, onNotSent, closing, now: run.clockNow};
     if(run.submitDeadlineMs) {
       hooks.deadlineMs = run.submitDeadlineMs;
     }
-    const shared = {broker: view, journal, cycleStartedAt: startedAt, errors, killSwitchPath, ...hooks};
+    const cycleStartedAt = startedAt + run.time.offsetMs;
+    const shared = {broker: view, journal, cycleStartedAt, errors, killSwitchPath, ...hooks};
     const submitted = await submitApproved({...shared, approved: list});
     summary.submitted += submitted.length;
     const accepted = new Set(submitted.map(o => o.client_order_id));
