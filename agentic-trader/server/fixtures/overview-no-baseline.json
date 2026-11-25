@@ -9,11 +9,13 @@
     "equityUsd": 1008.15,
     "cashUsd": 88.49,
     "investedUsd": 919.66,
-    "openBuyUsd": 0
+    "openBuyUsd": 0,
+    "unknownReason": null
   },
   "today": {
     "changeUsd": 6.4,
-    "changePct": 0.64
+    "changePct": 0.64,
+    "unknownReason": null
   },
   "sinceStart": {
     "state": "pending",
@@ -40,7 +42,8 @@
   "invested": {
     "valueUsd": 919.66,
     "positions": 5,
-    "maxPositions": 6
+    "maxPositions": 6,
+    "unknownReason": null
   },
   "cash": {
     "sleeveCashUsd": 88.49,
@@ -60,7 +63,8 @@
       "COST",
       "NVDA"
     ],
-    "weekStart": "2026-11-30"
+    "weekStart": "2026-11-30",
+    "unknownReason": null
   },
   "allocation": [
     {
@@ -100,5 +104,11 @@
       "pct": 8.78
     }
   ],
-  "paperAccountEquity": 418342.55
+  "paperAccountEquity": 418342.55,
+  "disputedSymbols": [],
+  "heldBackFills": 0,
+  "killSwitches": {
+    "swing": false,
+    "day": false
+  }
 }

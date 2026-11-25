@@ -1,11 +1,12 @@
 /*
- * GET /v1/holdings: positions (losers first) merged with each symbol's plan entry, plus pending buy entries.
+ * GET /v1/holdings: swing's positions (losers first) merged with each symbol's plan entry, plus pending buy entries.
  * See server/API.md.
  */
 
 const {etDate} = require('../../src/time');
 const {numOrNull, readPlan, entryFor, readCikMap} = require('../state-read');
 const {sourceView, headlinesFor, positionView, namesFor} = require('../state-read');
+const {readSwing} = require('../swing-state');
 
 const QUOTE_TTL_MS = 30e3;
 
@@ -52,16 +53,16 @@ function rowPlan(e, srcCtx) {
 /**
  * @description Handler.
  * @param {Object} ctx Request context.
- * @param {Object} deps {cache, upstream}
+ * @param {Object} deps {cache, journals, upstream}
  * @returns {Promise<{status: number, body: Object}>}
  */
-async function holdings(ctx, {cache, upstream}) {
-  const {stateDir, alpaca} = ctx;
+async function holdings(ctx, {cache, journals, upstream}) {
+  const {stateDir, logDir, alpaca} = ctx;
   const now = ctx.now();
   const today = etDate(now);
   const up = upstream.session(ctx.now);
-  const positions = await up.get('positions', 0, () => alpaca.getPositions());
-  const posList = Array.isArray(positions) ? positions.filter(p => p && typeof p.symbol === 'string') : [];
+  const alpacaPositions = await up.get('positions', 0, () => alpaca.getPositions());
+  const {positions: posList, problem} = readSwing({cache, journals, stateDir, logDir, today, alpacaPositions});
   const {plan} = readPlan(cache, stateDir);
   const held = new Set(posList.map(p => p.symbol));
   const pendingEntries = (plan ? plan.entries : []).filter(e => e.status === 'active' && (e.action === 'buy'
@@ -115,7 +116,14 @@ async function holdings(ctx, {cache, upstream}) {
   });
   return {
     status: 200,
-    body: {asOf: now.toISOString(), stale: up.stale, sortedBy: 'unrealizedPct', positions: rows, pending},
+    body: {
+      asOf: now.toISOString(),
+      stale: up.stale,
+      sortedBy: 'unrealizedPct',
+      positions: rows,
+      pending,
+      unknownReason: problem,
+    },
   };
 }
 

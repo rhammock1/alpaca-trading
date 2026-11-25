@@ -10,12 +10,14 @@
     "startingCapitalUsd": 1000,
     "equityUsd": null,
     "cashUsd": null,
-    "investedUsd": 919.66,
-    "openBuyUsd": 0
+    "investedUsd": null,
+    "openBuyUsd": 0,
+    "unknownReason": "cost-basis.json and ledger.jsonl disagree (XLE quantity: cost-basis 0, ledger 1.4703)"
   },
   "today": {
     "changeUsd": null,
-    "changePct": null
+    "changePct": null,
+    "unknownReason": "cost-basis.json and ledger.jsonl disagree (XLE quantity: cost-basis 0, ledger 1.4703)"
   },
   "sinceStart": {
     "state": "unknown",
@@ -128,12 +130,12 @@
     },
     {
       "date": "2026-12-01",
-      "traderPct": 0.77,
+      "traderPct": 0.17,
       "spyPct": 4.7
     },
     {
       "date": "2026-12-02",
-      "traderPct": 0.81,
+      "traderPct": null,
       "spyPct": 4.6
     }
   ],
@@ -151,9 +153,10 @@
     }
   },
   "invested": {
-    "valueUsd": 919.66,
-    "positions": 5,
-    "maxPositions": 6
+    "valueUsd": null,
+    "positions": null,
+    "maxPositions": 6,
+    "unknownReason": "cost-basis.json and ledger.jsonl disagree (XLE quantity: cost-basis 0, ledger 1.4703)"
   },
   "cash": {
     "sleeveCashUsd": null,
@@ -167,14 +170,18 @@
     "unreadable": false
   },
   "buysThisWeek": {
-    "count": 2,
+    "count": null,
     "cap": 10,
-    "symbols": [
-      "COST",
-      "NVDA"
-    ],
-    "weekStart": "2026-11-30"
+    "symbols": [],
+    "weekStart": "2026-11-30",
+    "unknownReason": "cost-basis.json and ledger.jsonl disagree (XLE quantity: cost-basis 0, ledger 1.4703)"
   },
   "allocation": [],
-  "paperAccountEquity": 418342.55
+  "paperAccountEquity": 418342.55,
+  "disputedSymbols": [],
+  "heldBackFills": 0,
+  "killSwitches": {
+    "swing": false,
+    "day": false
+  }
 }

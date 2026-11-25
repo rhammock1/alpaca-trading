@@ -1,8 +1,9 @@
 /*
- * GET /v1/symbols/:symbol: the symbol's plan entry and position (either may be null), its fills from the journal
+ * GET /v1/symbols/:symbol: the symbol's plan entry and swing's position (either may be null), swing's fills from the journal
  * (chart markers) and its source links. See server/API.md.
  */
 
+const {agentOfClientOrderId} = require('../../src/agents');
 const {SYMBOL_RE} = require('../../src/limits');
 const {num} = require('../../src/sleeve');
 const {etDate} = require('../../src/time');
@@ -10,11 +11,12 @@ const {clientError} = require('../app');
 const {orderKind} = require('../activity-text');
 const {numOrNull, addDays, journalDay, journalDaysSince, readPlan, entryFor} = require('../state-read');
 const {readCikMap, headlinesFor, entryView, positionView, namesFor, readSleeveRecord} = require('../state-read');
+const {readSwing} = require('../swing-state');
 
 const FILL_LOOKBACK_DAYS = 366;
 
 /**
- * @description The symbol's fills from the journal, oldest first: the last year, but never before the sleeve started
+ * @description Swing's fills of the symbol from the journal, oldest first: the last year, but never before the sleeve started
  *   (earlier fills are not the sleeve's). A fill journaled again after a partial fill keeps only its latest record
  *   (same orderId).
  * @param {Object} journals Journal-day cache.
@@ -31,7 +33,7 @@ function fillsFor(journals, logDir, today, symbol, sleeveStart) {
   const loose = [];
   for(const day of journalDaysSince(logDir, from)) {
     for(const r of journalDay(journals, logDir, day)) {
-      if(r.event === 'fill' && r.symbol === symbol) {
+      if(r.event === 'fill' && r.symbol === symbol && agentOfClientOrderId(r.clientOrderId) === 'swing') {
         const fill = {
           time: typeof r.filledAt === 'string' && r.filledAt ? r.filledAt : String(r.ts),
           side: r.side === 'sell' ? 'sell' : 'buy',
@@ -65,8 +67,10 @@ async function symbolDetail(ctx, {cache, journals, upstream}) {
   const {stateDir, logDir, alpaca} = ctx;
   const now = ctx.now();
   const up = upstream.session(ctx.now);
-  const positions = await up.get('positions', 0, () => alpaca.getPositions());
-  const pos = (Array.isArray(positions) ? positions : []).find(p => p && p.symbol === symbol) || null;
+  const today = etDate(now);
+  const alpacaPositions = await up.get('positions', 0, () => alpaca.getPositions());
+  const swing = readSwing({cache, journals, stateDir, logDir, today, alpacaPositions});
+  const pos = swing.positions.find(p => p.symbol === symbol) || null;
   const {plan} = readPlan(cache, stateDir);
   const e = entryFor(plan, symbol);
   const [names, headlines] = await Promise.all([namesFor(up, alpaca, [symbol]), headlinesFor(up, alpaca, e)]);
@@ -82,8 +86,9 @@ async function symbolDetail(ctx, {cache, journals, upstream}) {
       name: names[symbol],
       position: pos ? positionView(pos, names[symbol]) : null,
       plan: planView,
-      fills: fillsFor(journals, logDir, etDate(now), symbol, sleeveStart),
+      fills: fillsFor(journals, logDir, today, symbol, sleeveStart),
       sources: planView ? planView.sources : [],
+      unknownReason: swing.problem,
     },
   };
 }

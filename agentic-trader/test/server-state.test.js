@@ -129,7 +129,8 @@ test('overview with unknown sleeve', async () => {
     assert.deepEqual(o.sleeve.reasons, ['position XLE has no cost-basis entry']);
     assert.equal(o.sleeve.equityUsd, null);
     assert.equal(o.sleeve.message, 'Sleeve unknown (position XLE has no cost-basis entry)');
-    assert.deepEqual(o.today, {changeUsd: null, changePct: null});
+    assert.deepEqual([o.today.changeUsd, o.today.changePct], [null, null]);
+    assert.match(o.today.unknownReason, /XLE/);
     assert.equal(o.sinceStart.state, 'unknown');
     assert.equal(o.sinceStart.traderPct, null);
     assert.equal(o.cash.sleeveCashUsd, null);

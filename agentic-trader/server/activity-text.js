@@ -104,6 +104,21 @@ const sentence = s => (s ? s[0].toUpperCase() + s.slice(1) : s);
 const sym = r => text(r && r.symbol, 'unknown symbol');
 
 /**
+ * @description Whether a record's symbol is one of swing's (ctx.isOurs; everything is without it). Other symbols in swing's
+ *   journal are the day agent's or the owner's and are not named.
+ * @param {Object} r Journal record.
+ * @param {Object} ctx {isOurs}.
+ * @returns {boolean} whether it has one, and it is
+ */
+const isOurSymbol = (r, ctx) => typeof r.symbol === 'string' && r.symbol !== '' && (!ctx || !ctx.isOurs || ctx.isOurs(r.symbol));
+
+// What the account check found (account-check.js), without anybody else's share counts.
+const DISPUTES = Object.freeze({
+  short: 'Alpaca holds fewer shares than the agents own',
+  extra: 'Alpaca holds more shares than the agents own',
+});
+
+/**
  * @description Joins a list of reason strings into one sentence-cased line.
  * @param {*} reasons
  * @returns {string}
@@ -492,15 +507,17 @@ const EVENT_TEXT = Object.freeze({
     body: `Side ${text(r.side, '?')}, `
     + `qty ${text(r.qty, '?')}, price ${text(r.price, '?')}`,
   }),
-  fill_held_back: r => ({
+  // The fill may be the day agent's or the owner's: named only when it is of a symbol of swing's.
+  fill_held_back: (r, ctx) => ({
     kind: 'alert',
-    title: r.symbol ? `Fill held back · ${sym(r)}` : 'Fill held back',
-    body: `${detail(r, 'Its order could not be read')}. Not counted until it can be`,
+    title: isOurSymbol(r, ctx) ? `Fill held back · ${sym(r)}` : 'Fill held back',
+    body: `${isOurSymbol(r, ctx) ? detail(r, 'Its order could not be read') : 'Its order could not be read'}. `
+      + 'Not counted until it can be',
   }),
-  fill_held_back_dropped: r => ({
+  fill_held_back_dropped: (r, ctx) => ({
     kind: 'info',
-    title: r.symbol ? `Held-back fill dropped · ${sym(r)}` : 'Held-back fill dropped',
-    body: detail(r, 'By the owner'),
+    title: isOurSymbol(r, ctx) ? `Held-back fill dropped · ${sym(r)}` : 'Held-back fill dropped',
+    body: isOurSymbol(r, ctx) ? detail(r, 'By the owner') : 'By the owner',
   }),
   fill_covered_by_adjustment: r => ({
     kind: 'info',
@@ -551,27 +568,27 @@ const EVENT_TEXT = Object.freeze({
   }),
   order_malformed: () => ({kind: 'info', title: 'Unusable order from Alpaca', body: 'Left out'}),
   order_refresh_failed: r => ({kind: 'info', title: 'Order could not be re-read', body: detail(r, 'Its shares stay reserved')}),
-  position_malformed: r => ({
+  position_malformed: (r, ctx) => ({
     kind: 'info',
     title: 'Unusable position from Alpaca',
-    body: r.symbol ? `${sym(r)}: ${detail(r, 'left out')}` : 'Left out',
+    body: isOurSymbol(r, ctx) ? `${sym(r)}: ${detail(r, 'left out')}` : 'Left out',
   }),
   attribution_sync_failed: r => ({
     kind: 'alert',
     title: 'Fills could not be attributed',
     body: `${detail(r, 'Unknown error')}. No buys; sells: ${text(r.sells, 'unknown')}`,
   }),
-  account_disputed: r => ({
+  account_disputed: (r, ctx) => (r.symbol && !isOurSymbol(r, ctx) ? null : {
     kind: 'alert',
     title: `Disputed shares · ${sym(r)}`,
-    body: `${text(r.status, 'disputed')}: swing ${text(r.swing, '?')}, day ${text(r.day, '?')}, Alpaca ${text(r.alpaca, '?')}. `
+    body: `${DISPUTES[r.status] || 'The account check could not be made'}; swing has ${text(r.swing, '?')}. `
       + `${r.status === 'short' ? 'Neither bought nor sold' : 'Not bought'} until it adds up`,
   }),
   account_unreadable: r => ({kind: 'alert', title: 'Account check incomplete', body: `${detail(r, 'Unknown')}. No buys`}),
-  other_agent_unreadable: r => ({
+  other_agent_unreadable: () => ({
     kind: 'alert',
     title: 'The other agent\'s ledger is unreadable',
-    body: `${detail(r, 'Unknown error')}. No buys`,
+    body: 'No buys until it can be read',
   }),
   cost_basis_disagrees: r => ({
     kind: 'alert',
@@ -585,10 +602,11 @@ const EVENT_TEXT = Object.freeze({
     title: `Realized P&L restated · ${sym(r)}`,
     body: `${signedUsd(r.wasUsd)} is now ${signedUsd(r.pnlUsd)}: a late fill changed its cost`,
   }),
+  // Swing's own buys: records about another's order are left out (routes/activity.js).
   order_cancelled: r => ({
     kind: 'order',
     title: `Buy cancelled · ${sym(r)}`,
-    body: `The ${text(r.agent, '?')} agent's open buy stood in the way of a sell`,
+    body: 'An open buy stood in the way of a sell',
   }),
   order_cancel_failed: r => ({
     kind: 'alert',
@@ -598,7 +616,7 @@ const EVENT_TEXT = Object.freeze({
   conflict_cancel_dry_run: r => ({
     kind: 'info',
     title: `Dry run · would cancel a buy of ${sym(r)}`,
-    body: `The ${text(r.agent, '?')} agent's open buy stands in the way of a sell`,
+    body: 'An open buy stands in the way of a sell',
   }),
   sell_withheld_conflict: r => ({
     kind: 'alert',
@@ -608,7 +626,7 @@ const EVENT_TEXT = Object.freeze({
   skipped_other_agent_sell: r => ({
     kind: 'info',
     title: `Buy skipped · ${sym(r)}`,
-    body: `The ${text(r.agent, 'other')} agent is selling it`,
+    body: 'An open sell of it is in the way',
   }),
   conflict_cancel_capped: r => ({
     kind: 'alert',
@@ -792,7 +810,8 @@ const FILTERED_EVENTS = Object.freeze({
  * @description Maps one journal record to an item's {kind, title, body}, or null when it is filtered or covered by
  *   another item.
  * @param {Object} record Journal record ({ts, cycleId, event, ...}).
- * @param {{cycleRecords?: Object[], cooldowns?: Object, trades?: Object}} ctx (trades: tradeContext(dayRecords))
+ * @param {{cycleRecords?: Object[], cooldowns?: Object, trades?: Object, isOurs?: Function}} ctx (trades:
+ *   tradeContext(dayRecords); isOurs: whether a symbol is one of swing's)
  * @returns {({kind: string, title: string, body: string}|null)}
  */
 function describeRecord(record, ctx = {}) {

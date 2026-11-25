@@ -9,7 +9,7 @@ const path = require('path');
 const {readJournal} = require('../src/journal');
 const {loadSleeve} = require('../src/ledger');
 const {loadPlan} = require('../src/plan');
-const {computeSleeve, num} = require('../src/sleeve');
+const {num} = require('../src/sleeve');
 const {SpendTracker} = require('../src/spend');
 const {SYMBOL_RE} = require('../src/limits');
 const {etDate, etMonth} = require('../src/time');
@@ -126,32 +126,6 @@ function readSleeveRecord(cache, stateDir) {
 }
 
 /**
- * @description The sleeve, never throwing: a corrupt cost-basis.json makes it unknown with the reason.
- * @param {Object} cache
- * @param {string} stateDir
- * @param {Object[]} positions
- * @param {Object[]} openOrders
- * @returns {Object} computeSleeve result
- */
-function readSleeve(cache, stateDir, positions, openOrders) {
-  let state;
-  try {
-    state = cache.read(path.join(stateDir, 'cost-basis.json'), () => loadSleeve(stateDir));
-  } catch(err) {
-    return {
-      known: false,
-      reasons: [`cost-basis.json unreadable (${err.message})`],
-      cashUsd: null,
-      equityUsd: null,
-      investedCostUsd: 0,
-      openBuyUsd: 0,
-      marketValueUsd: 0,
-    };
-  }
-  return computeSleeve({sleeve: state ? state.sleeve : null, book: state ? state.book : {}, positions, openOrders});
-}
-
-/**
  * @description state/baseline.json, only when it is the sleeve's: well formed, and its date and equity equal the
  *   sleeve's startDate and startingCapitalUsd (the test src/report.js ensureSleeveBaseline uses). An older,
  *   account-sized baseline, or any baseline before the sleeve has started, reads as null ("pending").
@@ -263,27 +237,6 @@ function lastMonitorRun(journals, logDir, today) {
     }
   }
   return null;
-}
-
-/**
- * @description Distinct symbols with a buy order submitted since Monday 00:00 ET (the gate counts buy orders created
- *   this week; the journal's order_submitted records are the server's read-only view of the same orders).
- * @param {Object} journals Journal-day cache.
- * @param {string} logDir
- * @param {string} today
- * @returns {{weekStart: string, symbols: string[]}}
- */
-function buysThisWeek(journals, logDir, today) {
-  const weekStart = weekStartDate(today);
-  const symbols = new Set();
-  for(const day of journalDaysSince(logDir, weekStart).filter(d => d <= today)) {
-    for(const r of journalDay(journals, logDir, day)) {
-      if(r.event === 'order_submitted' && r.side === 'buy' && typeof r.symbol === 'string') {
-        symbols.add(r.symbol);
-      }
-    }
-  }
-  return {weekStart, symbols: [...symbols].sort()};
 }
 
 /**
@@ -499,7 +452,7 @@ function entryView(e, srcCtx) {
 }
 
 /**
- * @description An Alpaca position as the app shows it (no plan fields).
+ * @description A position of swing's (swing-state.js) as the app shows it (no plan fields).
  * @param {Object} p
  * @param {(string|null)} name
  * @returns {Object}
@@ -553,12 +506,10 @@ module.exports = {
   weekStartDate,
   journalDay,
   journalDaysSince,
-  readSleeve,
   readSleeveRecord,
   readBaseline,
   readHalts,
   lastMonitorRun,
-  buysThisWeek,
   readSpend,
   readCooldowns,
   readPlan,

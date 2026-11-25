@@ -19,11 +19,12 @@ const TOKEN = 'fixture-token-0123456789abcdef0123456789abcdef';
 
 /**
  * @description Starts the app over a sample-state variant on an ephemeral 127.0.0.1 port.
- * @param {Object} [opts] {variant, planted, alpaca, limits}
+ * @param {Object} [opts] {variant, planted, alpaca, limits, prepare (called with the dirs, before the server starts)}
  * @returns {Promise<{get: Function, post: Function, close: Function, dirs: Object, calls: Object[]}>}
  */
-async function startSample({variant = 'ok', planted = '', alpaca, limits} = {}) {
+async function startSample({variant = 'ok', planted = '', alpaca, limits, prepare = () => {}} = {}) {
   const dirs = writeSampleState({variant, planted});
+  prepare(dirs);
   const fake = fakeAlpaca({planted});
   const app = createApp({
     stateDir: dirs.stateDir,
@@ -36,7 +37,14 @@ async function startSample({variant = 'ok', planted = '', alpaca, limits} = {}) 
     now: () => NOW,
     devicesFile: path.join(dirs.root, 'devices.json'),
     journal: {write: () => {}},
-    routes: {...createStateRoutes({killSwitchPath: dirs.killSwitchPath}), ...createMarketRoutes()},
+    routes: {
+      ...createStateRoutes({
+        killSwitchPath: dirs.killSwitchPath,
+        dayKillSwitchPath: path.join(dirs.root, 'KILL_SWITCH_day'),
+        dayStateDir: path.join(dirs.root, 'day-state'),
+      }),
+      ...createMarketRoutes(),
+    },
   });
   const server = http.createServer(app);
   await new Promise((resolve) => {

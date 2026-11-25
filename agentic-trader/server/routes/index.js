@@ -20,15 +20,22 @@ const JOURNAL_CACHE_DAYS = 64;
 
 /**
  * @description Builds the state route handlers.
- * @param {{killSwitchPath?: (string|string[])}} [opts] killSwitchPath for tests; defaults to swing's (shared and own).
+ * @param {Object} [opts] For tests: killSwitchPath and dayKillSwitchPath (a path or a list; default: each agent's, the shared
+ *   one included), and dayStateDir (the day agent's, or null; of it only its record of cancelled buys is read, for swing's).
  * @returns {Object<string, Function>} handlers keyed by route name
  */
-function createStateRoutes({killSwitchPath = getAgent('swing').killSwitchPaths} = {}) {
+function createStateRoutes({
+  killSwitchPath = getAgent('swing').killSwitchPaths,
+  dayKillSwitchPath = getAgent('day').killSwitchPaths,
+  dayStateDir = getAgent('day').stateDir,
+} = {}) {
   const deps = Object.freeze({
     cache: new StateCache(),
     journals: new StateCache({maxEntries: JOURNAL_CACHE_DAYS}),
     upstream: createUpstream(),
     killSwitchPath,
+    dayKillSwitchPath,
+    dayStateDir,
   });
   return {
     overview: ctx => overview(ctx, deps),

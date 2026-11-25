@@ -7,6 +7,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const {createLedger} = require('../src/lots');
 
 const NOW = new Date('2026-12-02T15:47:00.000Z'); // Wednesday 10:47 ET
 const REVIEW_ID = 'rv20261129230400a1b2';
@@ -23,6 +24,12 @@ const POSITIONS = [
 ];
 
 const cents = v => Math.round(v * 100) / 100;
+
+const ACCOUNT_EQUITY = 418342.55;
+const SLEEVE_CASH = 1000 - 9.84 - POSITIONS.reduce((a, p) => a + (p.qty * p.avg), 0);
+const SLEEVE_EQUITY = cents(SLEEVE_CASH + POSITIONS.reduce((a, p) => a + (p.qty * p.price), 0));
+const FINAL_GAIN = cents(SLEEVE_EQUITY - 1000);
+const DAY_CHANGE = 6.4;
 
 /**
  * @description Alpaca-shaped position (string numbers) from a sample row.
@@ -69,6 +76,18 @@ function tradingDays(from, to) {
     }
   }
   return out;
+}
+
+/**
+ * @description The sleeve's gain at the close of a sample trading day.
+ * @param {string[]} days Trading days from the start of the sample.
+ * @param {number} i Index of the day.
+ * @returns {number} dollars since 2026-11-02
+ */
+function gainOn(days, i) {
+  const anchor = days.indexOf('2026-11-02');
+  const frac = (i - anchor) / (days.length - 1 - anchor);
+  return cents((FINAL_GAIN * frac) + (Math.sin(i) * 4 * (1 - frac)));
 }
 
 /**
@@ -120,18 +139,9 @@ function msftBars({timeframe, start, end}) {
 function fakeAlpaca({planted = ''} = {}) {
   const calls = [];
   const positions = POSITIONS.map(alpacaPosition);
-  const sleeveMv = positions.reduce((a, p) => a + Number(p.market_value), 0);
-  const accountEquity = 418342.55;
   const days = tradingDays('2026-10-26', '2026-12-02');
-  const anchorIdx = days.indexOf('2026-11-02');
-  const finalGain = cents(1000 - 9.84 - POSITIONS.reduce((a, p) => a + (p.qty * p.avg), 0) + sleeveMv) - 1000;
-  const equity = days.map((d, i) => {
-    if(i <= anchorIdx) {
-      return cents(accountEquity - finalGain - ((anchorIdx - i) * 3.5));
-    }
-    const frac = (i - anchorIdx) / (days.length - 1 - anchorIdx);
-    return cents(accountEquity - finalGain + (finalGain * frac) + (Math.sin(i) * 4 * (1 - frac)));
-  });
+  // The account's own history: it has nothing to do with the sleeve's.
+  const equity = days.map((d, i) => cents(ACCOUNT_EQUITY - ((days.length - 1 - i) * 350) - (Math.cos(i) * 900)));
   const spyDays = tradingDays('2026-11-02', '2026-12-02');
   const spyBars = spyDays.map((d, i) => ({
     t: `${d}T05:00:00Z`,
@@ -147,7 +157,7 @@ function fakeAlpaca({planted = ''} = {}) {
   const client = Object.freeze({
     getAccount: async () => {
       record('getAccount');
-      return {id: 'acct-fake', status: 'ACTIVE', equity: String(accountEquity), last_equity: '418336.15', cash: '417422.89'};
+      return {id: 'acct-fake', status: 'ACTIVE', equity: String(ACCOUNT_EQUITY), last_equity: '418336.15', cash: '417422.89'};
     },
     getPositions: async () => {
       record('getPositions');
@@ -554,8 +564,58 @@ function sampleJournal(planted) {
         checkIns: 1,
         errors: [],
       }),
+      line('2026-12-02T15:46:41.000Z', MONITOR_RUN, 'attribution', {
+        agents: {swing: {newFills: 1, symbols: 5, openOrders: 0}, day: {state: 'none', newFills: 0, symbols: 0, openOrders: 0}},
+        heldBack: 0,
+        lagging: 0,
+        disputed: {},
+      }),
     ].join(''),
   };
+}
+
+/**
+ * @description Swing's fill ledger: what its positions and realized P&L came from.
+ * @returns {Object[]} ledger lines
+ */
+function sampleLedger() {
+  const fill = (order, symbol, side, qty, price, time) => ({
+    v: 1,
+    type: 'fill',
+    fillId: `f-${order}`,
+    orderId: order,
+    clientOrderId: `swg-sample-${side === 'buy' ? 'entry' : 'stop'}-1`,
+    agent: 'swing',
+    symbol,
+    side,
+    qty,
+    price,
+    time,
+    planEntryId: null,
+    kind: side === 'buy' ? 'entry' : 'stop',
+  });
+  return [
+    fill('o-msft', 'MSFT', 'buy', '0.4012', '420.05', '2026-11-03T14:45:39Z'),
+    fill('o-spy', 'SPY', 'buy', '0.36', '599.5', '2026-11-04T15:15:10Z'),
+    fill('o-xle-buy', 'XLE', 'buy', '2.8703', '93.13', '2026-11-05T15:15:11Z'),
+    fill('o-nvda', 'NVDA', 'buy', '1.09', '182.4', '2026-11-30T14:45:29Z'),
+    fill('o-cost', 'COST', 'buy', '0.195', '931.2', '2026-12-02T14:46:39Z'),
+    fill('o-xle', 'XLE', 'sell', '1.4', '86.1', '2026-12-02T15:45:59Z'),
+  ];
+}
+
+/**
+ * @description Writes the daily reports' JSON files, as report.js does.
+ * @param {string} reportsDir Directory.
+ */
+function writeSampleReports(reportsDir) {
+  const days = tradingDays('2026-10-26', '2026-12-02');
+  days.forEach((day, i) => {
+    if(day >= '2026-11-02' && day < '2026-12-02') {
+      const sleeveEquityUsd = cents(1000 + gainOn(days, i));
+      fs.writeFileSync(path.join(reportsDir, `${day}.json`), JSON.stringify({day, perf: null, sleeveEquityUsd}));
+    }
+  });
 }
 
 /**
@@ -588,6 +648,16 @@ function writeSampleState({variant = 'ok', planted = ''} = {}) {
   if(variant !== 'no-baseline') {
     write('baseline.json', {date: '2026-11-02', equity: 1000, spyPrice: 580});
   }
+  createLedger(stateDir, sampleLedger());
+  write('sleeve-close.json', {date: '2026-12-01', equityUsd: cents(SLEEVE_EQUITY - DAY_CHANGE)});
+  write('order-agent.json', {
+    lastSyncAt: '2026-12-02T15:46:00.500Z',
+    heldBack: [],
+    laggingOrders: [],
+    dropped: [],
+    oldCursor: {fills: null, orders: null},
+  });
+  writeSampleReports(reportsDir);
   write('plan.json', samplePlan());
   write('anthropic-usage-2026-12.json', {month: '2026-12', totalUsd: 6.2, calls: 9, inputTokens: 1, outputTokens: 1});
   write('loss-sales.json', {XLE: '2027-01-02'});
@@ -619,4 +689,17 @@ function sampleConfig(planted = '') {
   };
 }
 
-module.exports = {NOW, REVIEW_ID, CHECKIN_ID, POSITIONS, fakeAlpaca, writeSampleState, sampleConfig, samplePlan};
+module.exports = {
+  NOW,
+  REVIEW_ID,
+  CHECKIN_ID,
+  MONITOR_RUN,
+  POSITIONS,
+  SLEEVE_EQUITY,
+  alpacaPosition,
+  fakeAlpaca,
+  sampleLedger,
+  writeSampleState,
+  sampleConfig,
+  samplePlan,
+};

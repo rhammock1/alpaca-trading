@@ -1,0 +1,360 @@
+/*
+ * Swing's part of the shared account, for the app: positions, open orders and the sleeve, from the files swing's runs write
+ * (ledger.jsonl, cost-basis.json, order-agent.json, the journal). The day agent and the owner trade the same account, so
+ * Alpaca's quantities, costs and P&L say nothing about swing: Alpaca supplies prices, and the open orders that carry swing's
+ * prefix. Nothing here writes, syncs a view or asks Alpaca about fills: between runs the figures are those of the last run.
+ *
+ * A figure that cannot be relied on is null, with the reason: never zero, and never the account's.
+ */
+
+const fs = require('fs');
+const path = require('path');
+const {agentOfClientOrderId} = require('../src/agents');
+const {redactClip} = require('../src/journal');
+const {costBasisDiffs} = require('../src/ledger-agreement');
+const {loadSleeve} = require('../src/ledger');
+const {readConflictCancels} = require('../src/conflict-log');
+const {LEDGER_FILE, formatQty, loadLedger, matchLots, parsePrice, parseQty, summarize, valueOf} = require('../src/lots');
+const {computeSleeve, num} = require('../src/sleeve');
+const {etDate} = require('../src/time');
+const {journalDay, journalDaysSince, lastDays, readPlan} = require('./state-read');
+
+const RUN_LOOKBACK_DAYS = 7;
+const FINAL_STATUSES = new Set(['filled', 'canceled', 'expired', 'rejected', 'replaced']);
+const RUN_STARTS = new Set(['monitor_start', 'review_start']);
+const QUIET = Object.freeze({write() {}});
+
+/**
+ * @description True for an order of swing's.
+ * @param {*} o Order, untrusted.
+ * @returns {boolean} whether its client order id has swing's prefix
+ */
+const isSwingOrder = o => !!o && agentOfClientOrderId(o.client_order_id) === 'swing';
+
+/**
+ * @description Units of a quantity, or null when it is unreadable.
+ * @param {*} v Quantity.
+ * @returns {bigint|null} units of 1e-9 shares
+ */
+function unitsOrNull(v) {
+  try {
+    return parseQty(v);
+  } catch(err) {
+    return null;
+  }
+}
+
+/**
+ * @description A price as Alpaca writes it, or null when there is none.
+ * @param {*} v Price.
+ * @returns {string|null} price
+ */
+function priceOrNull(v) {
+  try {
+    return parsePrice(v) > 0n ? v : null;
+  } catch(err) {
+    return null;
+  }
+}
+
+/**
+ * @description Swing's ledger and what it adds up to, read again only when the file changed.
+ * @param {Object} cache State cache.
+ * @param {string} stateDir State directory.
+ * @returns {{lines: Object[], summary: Object|null, lots: Object[], problem: (string|null)}} lots: the open ones
+ */
+function readLedgerState(cache, stateDir) {
+  const bad = problem => ({lines: [], summary: null, lots: [], problem});
+  try {
+    const loaded = cache.read(path.join(stateDir, LEDGER_FILE), () => {
+      const {lines} = loadLedger(stateDir);
+      if(lines.some(l => l.agent !== 'swing')) {
+        throw new Error('it belongs to another agent');
+      }
+      return {lines, summary: summarize(lines), lots: matchLots(lines).open};
+    });
+    return loaded ? {...loaded, problem: null} : bad(`${LEDGER_FILE} is missing (see ledger migrate)`);
+  } catch(err) {
+    return bad(`${LEDGER_FILE} is unreadable (${redactClip(err.message, 120)})`);
+  }
+}
+
+/**
+ * @description Swing's books: the ledger, cost-basis.json, and whether they agree.
+ * @param {Object} cache State cache.
+ * @param {string} stateDir State directory.
+ * @returns {Object} {lines, summary, lots, record (the sleeve's, or null), book, problem (null: the two agree), isPartial
+ *   (one of the two could not be read)}
+ */
+function readBooks(cache, stateDir) {
+  const ledger = readLedgerState(cache, stateDir);
+  let basis = null;
+  try {
+    basis = loadSleeve(stateDir);
+  } catch(err) {
+    const problem = `cost-basis.json is unreadable (${redactClip(err.message, 120)})`;
+    return {...ledger, record: null, book: {}, problem, isPartial: true};
+  }
+  const {sleeve: record, book} = basis || {sleeve: null, book: {}};
+  const books = {...ledger, record, book, isPartial: ledger.problem !== null};
+  if(ledger.problem) {
+    return books;
+  }
+  const diffs = costBasisDiffs(stateDir, ledger.summary);
+  return diffs.length
+    ? {...books, problem: `cost-basis.json and ${LEDGER_FILE} disagree (${redactClip(diffs.join('; '), 200)})`} : books;
+}
+
+/**
+ * @description What swing's shares of a symbol gained today: those held since before today since the previous close, those
+ *   bought today since they were bought.
+ * @param {Object[]} lots Open lots of the symbol.
+ * @param {number} price Price now.
+ * @param {number} lastClose Previous close.
+ * @param {string} today ET date.
+ * @returns {number} dollars, NaN when unknown
+ */
+const dayGain = (lots, price, lastClose, today) => lots.reduce((sum, lot) => {
+  const from = etDate(new Date(lot.time)) === today ? num(lot.price) : lastClose;
+  return sum + (num(lot.qty) * (price - from));
+}, 0);
+
+/**
+ * @description One position of swing's, in the shape of Alpaca's (see positionView): own quantity, cost and lots, Alpaca's
+ *   prices. Without books every figure but those prices is null.
+ * @param {Object} p {symbol, books (null: unknown), theirs (Alpaca's row of the symbol, or {}), today}.
+ * @returns {Object} position
+ */
+function ownPosition({symbol, books, theirs, today}) {
+  const price = priceOrNull(theirs.current_price);
+  const out = {symbol, side: 'long', asset_class: 'us_equity', current_price: price, change_today: theirs.change_today};
+  if(books === null) {
+    return {
+      ...out,
+      qty: null,
+      avg_entry_price: null,
+      market_value: null,
+      cost_basis: null,
+      unrealized_pl: null,
+      unrealized_plpc: null,
+      unrealized_intraday_pl: null,
+    };
+  }
+  const units = books.summary.units.get(symbol);
+  const avg = books.summary.avgCost.get(symbol);
+  const cost = num(formatQty(units)) * avg;
+  const value = price === null ? null : valueOf(units, price);
+  const gain = value === null ? null : num(value) - cost;
+  const lots = books.lots.filter(l => l.symbol === symbol);
+  return {
+    ...out,
+    qty: formatQty(units),
+    avg_entry_price: Number(avg.toFixed(6)), // without the noise of the moving average
+    market_value: value,
+    cost_basis: cost,
+    unrealized_pl: gain,
+    unrealized_plpc: gain === null ? null : gain / cost,
+    unrealized_intraday_pl: price === null ? null : dayGain(lots, num(price), num(theirs.lastday_price), today),
+  };
+}
+
+/**
+ * @description Swing's positions by its ledger, and as they may be shown: while the books have a problem, every symbol that
+ *   the ledger or the cost basis has, without figures.
+ * @param {Object} books From readBooks.
+ * @param {*} rows Alpaca's positions, untrusted.
+ * @param {string} today ET date.
+ * @returns {{ledger: Object[], shown: Object[]}} positions, each sorted by symbol
+ */
+function ownPositions(books, rows, today) {
+  const bySymbol = new Map((Array.isArray(rows) ? rows : []).filter(Boolean).map(r => [r.symbol, r]));
+  const list = (symbols, from) => [...symbols].sort()
+    .map(symbol => ownPosition({symbol, books: from, theirs: bySymbol.get(symbol) || {}, today}));
+  const held = books.summary ? [...books.summary.units.keys()] : [];
+  const ledger = list(held, books);
+  return {ledger, shown: books.problem ? list(new Set([...held, ...Object.keys(books.book)]), null) : ledger};
+}
+
+/**
+ * @description state/order-agent.json, where each run leaves what its sync knew; null when missing or unusable.
+ * @param {Object} cache State cache.
+ * @param {string} stateDir State directory.
+ * @returns {Object|null} contents
+ */
+function readSyncState(cache, stateDir) {
+  try {
+    const v = cache.json(path.join(stateDir, 'order-agent.json'));
+    return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
+  } catch(err) {
+    return null;
+  }
+}
+
+/**
+ * @description Swing's order_submitted records from an ET date on.
+ * @param {Object} journals Journal-day cache.
+ * @param {string} logDir Journal directory.
+ * @param {string} from First day.
+ * @param {string} today Last day.
+ * @returns {Object[]} records
+ */
+const submittedSince = (journals, logDir, from, today) => journalDaysSince(logDir, from).filter(d => d <= today)
+  .flatMap(day => journalDay(journals, logDir, day))
+  .filter(r => r.event === 'order_submitted' && agentOfClientOrderId(r.clientOrderId) === 'swing');
+
+/**
+ * @description Symbols whose orders may have filled shares that are not in the ledger yet: until the next run books them,
+ *   their cost and proceeds are in no figure. An order that was open at the last sync, or was sent after it, and is no
+ *   longer listed as open counts, unless the ledger has all of it.
+ * @param {Object} p {lines, open (swing's open orders), sync (order-agent.json, or null), submitted (order_submitted
+ *   records), today}.
+ * @returns {string[]} symbols
+ */
+function unbookedSymbols({lines, open, sync, submitted, today}) {
+  const units = new Map();
+  lines.filter(l => l.orderId).forEach(l => units.set(l.orderId, (units.get(l.orderId) || 0n) + parseQty(l.qty)));
+  const has = id => units.get(id) || 0n;
+  const isShort = (id, qty) => {
+    const want = unitsOrNull(qty);
+    return want === null || want > has(id);
+  };
+  const listed = new Set(open.map(o => o.id));
+  const fromOpen = open.filter(o => isShort(o.id, o.filled_qty));
+  const known = sync && Array.isArray(sync.laggingOrders) ? sync.laggingOrders.filter(isSwingOrder) : [];
+  const gone = known.filter(o => !listed.has(o.id)).filter((o) => {
+    if(!FINAL_STATUSES.has(o.status)) {
+      return isShort(o.id, o.qty);
+    }
+    if(unitsOrNull(o.filled_qty) === null) {
+      // Nothing was filled by a rejected order; for another, an adjustment in the ledger settles it.
+      return o.status !== 'rejected' && has(o.id) === 0n;
+    }
+    return isShort(o.id, o.filled_qty);
+  });
+  const knownIds = new Set(known.map(o => o.id));
+  const lastSync = Date.parse(sync && sync.lastSyncAt);
+  const isLater = r => (Number.isNaN(lastSync) ? etDate(new Date(r.ts)) === today : Date.parse(r.ts) > lastSync);
+  const sent = submitted.filter(r => isLater(r) && !listed.has(r.orderId) && !knownIds.has(r.orderId)
+    && isShort(r.orderId, String(r.qty)));
+  const symbols = [...fromOpen, ...gone, ...sent].map(x => (typeof x.symbol === 'string' ? x.symbol : 'an unknown symbol'));
+  return [...new Set(symbols)].sort();
+}
+
+/**
+ * @description What the last real run's account check found, among everybody's symbols.
+ * @param {Object} journals Journal-day cache.
+ * @param {string} logDir Journal directory.
+ * @param {string} today ET date.
+ * @returns {Object|null} symbol -> status; null when no run of the last week says. A dry run's account may be a fixture.
+ */
+function lastDisputes(journals, logDir, today) {
+  for(const day of lastDays(today, RUN_LOOKBACK_DAYS)) {
+    const records = journalDay(journals, logDir, day);
+    const dry = new Set(records.filter(r => RUN_STARTS.has(r.event) && r.mode !== 'paper').map(r => r.cycleId));
+    const notes = records.filter(r => r.event === 'attribution' && !dry.has(r.cycleId));
+    const last = notes[notes.length - 1];
+    if(last) {
+      return last.disputed && typeof last.disputed === 'object' ? last.disputed : {};
+    }
+  }
+  return null;
+}
+
+/**
+ * @description Symbols swing has anything to do with: in its ledger, cost basis or plan. Another symbol in its journal is
+ *   the day agent's or the owner's.
+ * @param {Object} books From readBooks.
+ * @param {Object|null} plan Plan.
+ * @returns {Set<string>} symbols
+ */
+const swingSymbols = (books, plan) => new Set([
+  ...books.lines.map(l => l.symbol), ...Object.keys(books.book), ...(plan ? plan.entries : []).map(e => e.symbol),
+]);
+
+/**
+ * @description Whether a symbol is swing's, for the activity feed.
+ * @param {Object} cache State cache.
+ * @param {string} stateDir State directory.
+ * @returns {Function} symbol => boolean
+ */
+function ourSymbols(cache, stateDir) {
+  const symbols = swingSymbols(readBooks(cache, stateDir), readPlan(cache, stateDir).plan);
+  return symbol => symbols.has(symbol);
+}
+
+/**
+ * @description Swing's sleeve, unknown (with the reasons) while the books have a problem or fills are not booked yet.
+ * @param {Object} p {books, positions (by the ledger), open, disputed, unbooked}.
+ * @returns {Object} computeSleeve result
+ */
+function sleeveOf({books, positions, open, disputed, unbooked}) {
+  const sleeve = computeSleeve({sleeve: books.record, book: books.book, positions, openOrders: open, disputed});
+  let {reasons} = sleeve;
+  if(books.problem && (books.isPartial || !reasons.length)) {
+    reasons = [books.problem];
+  } else if(unbooked.length) {
+    reasons = [...reasons, `fills not in the ledger yet: ${unbooked.join(', ')}`];
+  }
+  return reasons.length ? {...sleeve, known: false, reasons, cashUsd: null, equityUsd: null} : sleeve;
+}
+
+/**
+ * @description Swing's part of the account.
+ * @param {Object} p
+ * @param {Object} p.cache State cache.
+ * @param {Object} p.journals Journal-day cache.
+ * @param {string} p.stateDir Swing's state directory.
+ * @param {string} p.logDir Swing's journal directory.
+ * @param {string} p.today ET date.
+ * @param {*} p.alpacaPositions Alpaca's positions, for their prices.
+ * @param {*} [p.openOrders] Alpaca's open orders. Without them only the positions are usable.
+ * @returns {Object} {books, positions, problem (why the figures of the positions are unknown, or null), sleeve,
+ *   unknownReason (why the sleeve is unknown, or null), disputed (symbol -> status of swing's symbols, or null), heldBack
+ *   (count, or null)}
+ */
+function readSwing({cache, journals, stateDir, logDir, today, alpacaPositions, openOrders = []}) {
+  const books = readBooks(cache, stateDir);
+  const {ledger, shown} = ownPositions(books, alpacaPositions, today);
+  const open = (Array.isArray(openOrders) ? openOrders : []).filter(isSwingOrder);
+  const sync = readSyncState(cache, stateDir);
+  const submitted = submittedSince(journals, logDir, lastDays(today, RUN_LOOKBACK_DAYS).pop(), today);
+  const unbooked = books.problem ? [] : unbookedSymbols({lines: books.lines, open, sync, submitted, today});
+  const all = lastDisputes(journals, logDir, today);
+  const ours = swingSymbols(books, readPlan(cache, stateDir).plan);
+  const disputed = all && Object.fromEntries(Object.entries(all).filter(([symbol]) => ours.has(symbol)));
+  const sleeve = sleeveOf({books, positions: ledger, open, disputed: disputed || {}, unbooked});
+  return {
+    books,
+    positions: shown,
+    problem: books.problem,
+    sleeve,
+    unknownReason: sleeve.known ? null : books.problem || sleeve.reasons.join('; '),
+    disputed,
+    heldBack: sync && Array.isArray(sync.heldBack) ? sync.heldBack.length : null,
+  };
+}
+
+/**
+ * @description Distinct symbols swing set out to buy since Monday 00:00 ET, as the gate counts them: its orders (from its
+ *   journal) and fills (from its ledger), without buys that a sell had cancelled before they filled anything.
+ * @param {Object} p {books, journals, stateDir, dayStateDir (or null), logDir, weekStart, today}.
+ * @returns {{count: (number|null), symbols: string[], unknownReason: (string|null)}} count is null when the books have a
+ *   problem: what filled cannot be known
+ */
+function buysThisWeek({books, journals, stateDir, dayStateDir, logDir, weekStart, today}) {
+  if(books.problem) {
+    return {count: null, symbols: [], unknownReason: books.problem};
+  }
+  const dirs = [stateDir, dayStateDir].filter(d => d && fs.existsSync(d));
+  // Either agent may have cancelled them; only swing's own order ids are looked for.
+  const cancels = dirs.flatMap(dir => readConflictCancels(dir, QUIET).cancels.filter(c => c.doneAt));
+  const cancelled = new Set(cancels.map(c => c.orderId));
+  const orders = submittedSince(journals, logDir, weekStart, today)
+    .filter(r => r.side === 'buy' && typeof r.symbol === 'string' && !cancelled.has(r.orderId));
+  // What a cancelled one filled all the same counts here.
+  const fills = books.lines.filter(l => l.type === 'fill' && l.side === 'buy' && etDate(new Date(l.time)) >= weekStart);
+  const symbols = [...new Set([...orders, ...fills].map(x => x.symbol))].sort();
+  return {count: symbols.length, symbols, unknownReason: null};
+}
+
+module.exports = {readSwing, buysThisWeek, ourSymbols, isSwingOrder};

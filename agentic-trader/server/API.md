@@ -48,8 +48,18 @@ disagree.
   shows 0.
 - **`asOf`** is the server's clock when it built the response.
 - **`stale: true`** means Alpaca failed and the response uses the last good Alpaca data the server cached.
-- **Sleeve money only.** Every money figure is the trader's $1,000 sleeve. The one exception is
-  `overview.paperAccountEquity`, the raw paper-account equity, which appears only on the Settings "Paper account" line.
+- **Swing only.** The paper account is shared: the day agent and the owner trade it too. Every figure here is the swing
+  trader's, from the files its runs write (`state/ledger.jsonl`, `cost-basis.json`, `sleeve-close.json`,
+  `order-agent.json`, `conflict-cancels.json`, the journal, the daily reports' JSON) and its own open orders (client order
+  ids starting with `swg-`). Alpaca's positions supply prices only. Nobody else's shares, orders or symbols appear. Between
+  runs the figures are those of the last run: the server never asks Alpaca about fills and never syncs the ledger. The one
+  exception is `overview.paperAccountEquity`, the raw paper-account equity, which appears only on the Settings "Paper
+  account" line.
+- **Unknown figures.** When `ledger.jsonl` is missing, unreadable or disagrees with `cost-basis.json`, the figures that
+  depend on them are `null` (a list that can't be known is `[]`), never 0 and never the account's. `unknownReason` (optional
+  string, `null` when everything is known) says why: in `overview`'s `sleeve`, `today`, `invested` and `buysThisWeek`, and at
+  the top level of `holdings` and `symbols`. The sleeve is also unknown while one of its orders has filled, or may have, and
+  the fills aren't in the ledger yet (until the next run, at most 30 minutes).
 - **Redaction.** Every body passes through the journal's `redact()`. Registered secret values become `[REDACTED]`,
   and keys that look like secrets are replaced. No response key matches `token`, `key_id` or `secret`. Responses never
   include `config.json` notify paths or raw journal lines.
@@ -57,7 +67,6 @@ disagree.
   only write is the APNs devices file (`POST /v1/devices`).
   - State-file reads are cached by mtime. Journal days are kept in a 64-day least-recently-used cache.
   - Alpaca reads are cached as follows:
-    - portfolio history: 5 min
     - SPY daily bars: 1 h
     - latest trades: 30 s
     - asset names: 1 h
@@ -77,30 +86,35 @@ disagree.
 | `sleeve.reasons[]`, `sleeve.message` | Why the sleeve is unknown. `message` is `"Sleeve unknown (<reasons>)"`, or `null` when the state is `ok`. |
 | `sleeve.equityUsd` | **Sleeve value (hero number).** Sleeve equity = sleeve cash + open buys + market value of held positions. `null` when unknown. |
 | `sleeve.startingCapitalUsd` | `sleeveStartingCapitalUsd` from the risk limits. |
-| `sleeve.cashUsd`, `sleeve.investedUsd`, `sleeve.openBuyUsd` | The sleeve's parts. `investedUsd` is the market value of the positions. |
-| `today.changeUsd`, `today.changePct` | **Day line.** The $ change is account equity − `last_equity`; only the trader trades the account. The % is of the sleeve's prior value (equity − day change). Both are `null` when the sleeve is unknown. |
+| `sleeve.cashUsd`, `sleeve.investedUsd`, `sleeve.openBuyUsd` | The sleeve's parts. `investedUsd` is the market value of the positions. `openBuyUsd` counts swing's own open buys only. |
+| `sleeve.unknownReason` | Optional. Why the sleeve is unknown (the books' problem, else its reasons), or `null`. |
+| `today.changeUsd`, `today.changePct` | **Day line.** The sleeve's equity now − its equity at the last close before today (`state/sleeve-close.json`, at most 5 days old; on the sleeve's first day, its starting capital): the risk gate's rule. The % is of that close. Both are `null`, with `today.unknownReason`, when the sleeve or the close is unknown. |
 | `sinceStart.state` | One of: <ul><li>`ok`</li><li>`unknown`: sleeve unknown; `message` says why.</li><li>`pending`: there's no usable baseline yet; `message` is `"Starts after the first daily report"`.</li></ul>`state/baseline.json` is used only when it's the sleeve's: its `date` equals the sleeve's `startDate` and its `equity` equals the sleeve's `startingCapitalUsd` (the same test as `ensureSleeveBaseline` in `src/report.js`). An older, account-sized baseline, or any baseline before the sleeve has started, reads as `pending`. |
 | `sinceStart.startDate` | Baseline date (`state/baseline.json` `date`). `null` when `pending`. |
 | `sinceStart.spyPriceApprox` | `true` when the baseline SPY price is still the approximate latest price, not the start date's close (the daily report refines it). |
 | `sinceStart.traderPct` | Sleeve equity ÷ baseline equity − 1. |
 | `sinceStart.spyPct` | Latest SPY price ÷ baseline `spyPrice` − 1. |
-| `series[]` | **Chart.** `{date, traderPct, spyPct}`, one point per trading day from the baseline date, oldest first. The first point is 0/0. Either value can be `null` on a day only one source has.<ul><li>Trader: Alpaca daily portfolio history. Sleeve equity_t = starting capital + (account equity_t − account equity on the baseline date), as % of starting capital.</li><li>SPY: daily closes (IEX feed) vs `spyPrice`, with today's point from the latest trade.</li></ul>`[]` when `pending`. |
+| `series[]` | **Chart.** `{date, traderPct, spyPct}`, one point per trading day from the baseline date, oldest first. The first point is 0/0. Either value can be `null` on a day only one source has.<ul><li>Trader: the sleeve equity each daily report recorded (`reports/<date>.json`), or that day's recorded close, as % of starting capital; today's point is the sleeve now, once SPY has traded today. The baseline date is 0. `null` on a day without a report.</li><li>SPY: daily closes (IEX feed) vs `spyPrice`, with today's point from the latest trade.</li></ul>`[]` when `pending`. |
 | `status.mode` | `paper` (from the risk limits). |
-| `status.killSwitch` | `true` when `agentic-trader/KILL_SWITCH` (stops both agents) or `agentic-trader/KILL_SWITCH_swing` exists. |
+| `status.killSwitch` | Swing's. `true` when `agentic-trader/KILL_SWITCH` (stops both agents) or `agentic-trader/KILL_SWITCH_swing` exists. |
 | `status.halts[]` | `{kind, since, reason}`, in this order:<ul><li>`kill_switch`</li><li>`daily_loss` (`state/halt-<today ET>.json`)</li><li>`drawdown` (`state/drawdown-halt.json`)</li></ul>`[]` means "No halts". |
 | `status.lastMonitorRun` | The latest `monitor_end` in the last 7 days: `{at, mode, ok, halted, error, submitted}`, or `null`. |
-| `invested` | `{valueUsd, positions, maxPositions}`. Example: "$905 · 5 positions · max 6". |
+| `invested` | `{valueUsd, positions, maxPositions, unknownReason}`. Example: "$905 · 5 positions · max 6". |
 | `cash` | `{sleeveCashUsd, reserveUsd, availableUsd}`. `availableUsd` = max(sleeve cash − reserve, 0). Example: "$137 · after $10 reserve". |
 | `spend` | `{month, spentUsd, capUsd, unreadable}`. This ET month's Claude spend and the cap from `config.json` `llm.monthlySpendCapUsd`. `unreadable: true` means the usage file is corrupt; the trader treats that as cap reached. |
-| `buysThisWeek` | `{count, cap, symbols, weekStart}`. Distinct symbols with a buy order submitted since Monday 00:00 ET (journal `order_submitted`), against `maxNewBuysPerWeek`. |
+| `buysThisWeek` | `{count, cap, symbols, weekStart, unknownReason}`. Distinct symbols swing set out to buy since Monday 00:00 ET, as the gate counts them, against `maxNewBuysPerWeek`: its buy orders (journal `order_submitted`) and fills (ledger), without buys that were cancelled unfilled for a sell (`conflict-cancels.json`). `count` is `null` while the books have a problem. |
 | `allocation[]` | `{label, kind: position\|cash, valueUsd, pct}`. Positions largest first, then `Cash` (sleeve equity − positions). `pct` is of sleeve equity. `[]` when the sleeve is unknown. The app colors the slots in order with the five series colors, and cash with `#4a4a46`. |
 | `paperAccountEquity` | Raw paper-account equity, for Settings only. |
+| `disputedSymbols` | Optional. Symbols swing holds, held or plans that the account check of the last real run found in dispute (Alpaca's shares don't add up with both agents' books), sorted. `[]`: none. `null`: no run of the last 7 days says. |
+| `heldBackFills` | Optional. Number of fills swing's last sync could not attribute and keeps trying. `null` when unknown. |
+| `killSwitches` | Optional. `{swing, day}`: whether each agent is stopped, by the shared switch or its own. |
 
 ## `GET /v1/holdings`
 
-`{asOf, stale, sortedBy: "unrealizedPct", positions[], pending[]}`
+`{asOf, stale, sortedBy: "unrealizedPct", positions[], pending[], unknownReason}`
 
-- **`positions[]`** are sorted by `unrealizedPct`, losers first. Each row has:
+- **`positions[]`** are swing's, from its ledger, sorted by `unrealizedPct`, losers first. While the books have a problem,
+  every symbol that the ledger or the cost basis has is listed with its price and plan, and `null` figures. Each row has:
   - `symbol`
   - `name`: the Alpaca asset name, or `null`.
   - `qty`
@@ -110,8 +124,8 @@ disagree.
   - `costUsd`
   - `unrealizedUsd`
   - `unrealizedPct`
-  - `dayChangeUsd`
-  - `dayChangePct`
+  - `dayChangeUsd`: shares held since before today count from the previous close, shares bought today from their price.
+  - `dayChangePct`: the symbol's change today.
   - `plan`: `null` when no plan entry covers the symbol. Otherwise:
     - `entryId`
     - `action`
@@ -150,7 +164,7 @@ The symbol must match the trader's symbol rule (`^[A-Z]{1,5}(\.[A-Z])?$`); other
 that's neither held nor in the plan still returns 200, with `position: null`, `plan: null`, `fills: []` and
 `sources: []`.
 
-`{asOf, stale, symbol, name, position, plan, fills[], sources[]}`
+`{asOf, stale, symbol, name, position, plan, fills[], sources[], unknownReason}`
 
 - **`position`** has the same fields as a holdings row, without `plan` and `range`.
 - **`plan`** is the full plan entry:
@@ -166,7 +180,7 @@ that's neither held nor in the plan still returns 200, with `position: null`, `p
   - `entry`: `{limitPrice, validUntil}` or `null`.
   - `exitPlan`: `{stop, target, reviewBy}` or `null`.
   - `sources[]`
-- **`fills[]`** come from the journal's `fill` events, oldest first, for the chart markers. The scan covers the last 366
+- **`fills[]`** come from the journal's `fill` events of swing's own orders, oldest first, for the chart markers. The scan covers the last 366
   days, but never days before the sleeve's start date, because earlier fills aren't the sleeve's. Each fill has:
   - `time`
   - `side` (`buy` or `sell`)
@@ -206,6 +220,9 @@ that's neither held nor in the plan still returns 200, with `position: null`, `p
 The response is `{asOf, days, kind, items[]}`. Each item is `{id, time, kind, title, body}`.
 
 - Items are newest first.
+- Swing's journal also says what concerned its runs of the day agent's and the owner's orders. Records about an order that
+  isn't swing's are left out, and so are disputes of symbols that aren't in swing's ledger, cost basis or plan. Other records
+  don't name such a symbol.
 - `id` is `<ET date>-<line index>`. It's stable while the journal file only grows.
 - `plan_event` records repeat on every monitor run. Records with the same type and symbol collapse to the latest one
   per day.
@@ -269,7 +286,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `cost_basis_unknown` | alert | Cost basis unknown · SYM |
 | `sell_exceeds_book` | alert | Sell larger than the book · SYM |
 | `fill_invalid` | alert | Unusable fill · SYM |
-| `fill_held_back` | alert | Fill held back · SYM |
+| `fill_held_back` | alert | Fill held back · SYM (no symbol when it isn't swing's) |
 | `fill_held_back_dropped` | info | Held-back fill dropped · SYM |
 | `fill_covered_by_adjustment` | info | Late fill already adjusted · SYM |
 | `adjustment_mismatch` | alert | Adjustment ignored for its order · SYM |
@@ -287,14 +304,14 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `position_malformed` | info | Unusable position from Alpaca |
 | `position_price_missing` | info | No Alpaca price · SYM |
 | `attribution_sync_failed` | alert | Fills could not be attributed (once a day; body: whether sells can go on) |
-| `account_disputed` | alert | Disputed shares · SYM (once a day per status; body: short, extra or error, and the quantities) |
+| `account_disputed` | alert | Disputed shares · SYM (once a day per status; body: what is wrong, and swing's quantity. Swing's symbols only) |
 | `account_unreadable` | alert | Account check incomplete (once a day) |
 | `other_agent_unreadable` | alert | The other agent's ledger is unreadable |
 | `cost_basis_disagrees` | alert | Cost basis and ledger disagree |
 | `day_pnl_unknown` | alert | Day P&L unknown (once a day) |
 | `sleeve_close_failed` | alert | Sleeve close not saved |
 | `realized_restated` | alert | Realized P&L restated · SYM |
-| `order_cancelled` | order | Buy cancelled · SYM (by either agent, before a sell) |
+| `order_cancelled` | order | Buy cancelled · SYM (swing's own, before a sell) |
 | `order_cancel_failed` | alert | Buy not cancelled · SYM |
 | `conflict_cancel_dry_run` | info | Dry run · would cancel a buy of SYM |
 | `sell_withheld_conflict` | alert | Sell held back · SYM |

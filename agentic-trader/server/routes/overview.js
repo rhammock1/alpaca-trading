@@ -1,43 +1,75 @@
 /*
  * GET /v1/overview: the sleeve's value, day change, since-start return vs SPY with the daily series, status, tiles and
- * allocation. Money is the trader's sleeve; `paperAccountEquity` is the only raw-account figure. See server/API.md.
+ * allocation. Money is swing's sleeve (swing-state.js); `paperAccountEquity` is the only raw-account figure. See
+ * server/API.md.
  */
 
+const fs = require('fs');
+const path = require('path');
+const {activeKillSwitch} = require('../../src/agents');
 const {num} = require('../../src/sleeve');
+const {readCloses, sleeveDayPnl} = require('../../src/sleeve-close');
 const {etDate} = require('../../src/time');
-const {cents, pct, numOrNull, addDays, readSleeve} = require('../state-read');
-const {readBaseline, readSleeveRecord, readHalts, lastMonitorRun, buysThisWeek, readSpend} = require('../state-read');
+const {cents, pct, numOrNull, weekStartDate} = require('../state-read');
+const {readBaseline, readSleeveRecord, readHalts, lastMonitorRun, readSpend} = require('../state-read');
+const {readSwing, buysThisWeek} = require('../swing-state');
 
-const HISTORY_TTL_MS = 5 * 60e3;
+const REPORT_FILE_RE = /^(\d{4}-\d{2}-\d{2})\.json$/;
 const DAILY_BARS_TTL_MS = 3600e3;
 const QUOTE_TTL_MS = 30e3;
 const NO_BASELINE_MESSAGE = 'Starts after the first daily report';
 
 /**
- * @description Trader % series by ET date from Alpaca daily portfolio history. Sleeve equity_t = startingCapital +
- *   (account equity_t - account equity at the baseline date), because only the trader trades the account. The anchor
- *   is the last point on or before the baseline date (the first point when there is none).
- * @param {Object} history Alpaca portfolio history.
- * @param {{date: string, equity: number}} baseline
- * @returns {Map<string, number>}
+ * @description The sleeve's recorded equity by ET date: what the daily reports wrote, and the recorded closes, which are
+ *   better. A file that cannot be read says nothing.
+ * @param {Object} cache State cache.
+ * @param {string} reportsDir Reports directory.
+ * @param {string} stateDir State directory.
+ * @returns {Map<string, number>} equity by date
  */
-function traderSeries(history, baseline) {
-  const ts = Array.isArray(history && history.timestamp) ? history.timestamp : [];
-  const eq = Array.isArray(history && history.equity) ? history.equity : [];
-  const points = ts.map((t, i) => ({date: etDate(new Date(num(t) * 1000)), equity: num(eq[i])}))
-    .filter(p => Number.isFinite(p.equity) && p.equity > 0 && /^\d{4}-\d{2}-\d{2}$/.test(p.date));
+function recordedEquity(cache, reportsDir, stateDir) {
   const out = new Map();
-  if(!points.length) {
-    return out;
+  let names = [];
+  try {
+    names = fs.readdirSync(reportsDir);
+  } catch(err) {
+    // no reports yet
   }
-  const before = points.filter(p => p.date <= baseline.date);
-  const anchor = before.length ? before[before.length - 1] : points[0];
-  for(const p of points) {
-    if(p.date >= baseline.date) {
-      out.set(p.date, pct((baseline.equity + (p.equity - anchor.equity)) / baseline.equity - 1));
+  for(const [name, day] of names.map(n => REPORT_FILE_RE.exec(n)).filter(Boolean)) {
+    let report = null;
+    try {
+      report = cache.json(path.join(reportsDir, name));
+    } catch(err) {
+      // half written, or damaged
+    }
+    if(report && report.day === day && num(report.sleeveEquityUsd) > 0) {
+      out.set(day, num(report.sleeveEquityUsd));
     }
   }
+  try {
+    readCloses(stateDir).forEach(c => out.set(c.date, c.equityUsd));
+  } catch(err) {
+    // the day P&L says so
+  }
   return out;
+}
+
+/**
+ * @description Trader % series by ET date: the sleeve's recorded equity since the baseline date (which is 0%), and its equity
+ *   now as today's point.
+ * @param {Map<string, number>} recorded From recordedEquity.
+ * @param {{date: string, equity: number}} baseline Baseline.
+ * @param {string} today ET date.
+ * @param {(number|null)} equityNow Sleeve equity; null when unknown, or when today has no point.
+ * @returns {Map<string, number>} percent by date
+ */
+function traderSeries(recorded, baseline, today, equityNow) {
+  const out = new Map([...recorded].filter(([date]) => date > baseline.date && date <= today)
+    .map(([date, equity]) => [date, pct(equity / baseline.equity - 1)]));
+  if(equityNow !== null) {
+    out.set(today, pct(equityNow / baseline.equity - 1));
+  }
+  return out.set(baseline.date, 0);
 }
 
 /**
@@ -69,10 +101,10 @@ function spySeries(bars, trade, baseline) {
 
 /**
  * @description Builds the since-start block and daily series.
- * @param {Object} p {up, alpaca, baseline, sleeve, now, today}
+ * @param {Object} p {up, alpaca, baseline, sleeve, recorded, today}
  * @returns {Promise<{sinceStart: Object, series: Object[]}>}
  */
-async function performance({up, alpaca, baseline, sleeve, now, today}) {
+async function performance({up, alpaca, baseline, sleeve, recorded, today}) {
   if(!baseline) {
     return {
       sinceStart: {
@@ -86,23 +118,18 @@ async function performance({up, alpaca, baseline, sleeve, now, today}) {
       series: [],
     };
   }
-  const [history, bars, trades] = await Promise.all([
-    up.get(`history:${baseline.date}:${today}`, HISTORY_TTL_MS, () => alpaca.getPortfolioHistory({
-      timeframe: '1D',
-      start: `${addDays(baseline.date, -7)}T00:00:00Z`,
-      end: now.toISOString(),
-      intraday_reporting: 'market_hours',
-      pnl_reset: 'no_reset',
-    })),
+  const [bars, trades] = await Promise.all([
     up.get(
-      `spy-daily:${baseline.date}:${today}`, 
+      `spy-daily:${baseline.date}:${today}`,
       DAILY_BARS_TTL_MS,
       () => alpaca.getBars(['SPY'], {timeframe: '1Day', start: `${baseline.date}T00:00:00Z`, feed: 'iex'}),
     ),
     up.get('latest:SPY', QUOTE_TTL_MS, () => alpaca.getLatestTrades(['SPY'])),
   ]);
-  const trader = traderSeries(history, baseline);
   const spy = spySeries(bars && bars.SPY, trades && trades.trades && trades.trades.SPY, baseline);
+  // Today has a point once SPY has traded: none on a weekend, or before the open.
+  const equityNow = sleeve.known && spy.series.has(today) ? sleeve.equityUsd : null;
+  const trader = traderSeries(recorded, baseline, today, equityNow);
   const dates = [...new Set([...trader.keys(), ...spy.series.keys()])].sort();
   const series = dates.map(date => ({
     date,
@@ -143,30 +170,33 @@ function allocation(positions, sleeve) {
 /**
  * @description Handler.
  * @param {Object} ctx Request context from server/app.js.
- * @param {Object} deps {cache, journals, upstream, killSwitchPath}
+ * @param {Object} deps {cache, journals, upstream, killSwitchPath, dayKillSwitchPath, dayStateDir}
  * @returns {Promise<{status: number, body: Object}>}
  */
-async function overview(ctx, {cache, journals, upstream, killSwitchPath}) {
-  const {stateDir, logDir, limits, config} = ctx;
-  const {alpaca} = ctx;
+async function overview(ctx, {cache, journals, upstream, killSwitchPath, dayKillSwitchPath, dayStateDir}) {
+  const {stateDir, logDir, reportsDir, limits, config, alpaca} = ctx;
   const now = ctx.now();
   const today = etDate(now);
   const up = upstream.session(ctx.now);
-  const [account, positions, openOrders] = await Promise.all([
+  const [account, alpacaPositions, openOrders] = await Promise.all([
     up.get('account', 0, () => alpaca.getAccount()),
     up.get('positions', 0, () => alpaca.getPositions()),
     up.get('open-orders', 0, () => alpaca.getOpenOrders()),
   ]);
-  const posList = Array.isArray(positions) ? positions : [];
-  const sleeve = readSleeve(cache, stateDir, posList, Array.isArray(openOrders) ? openOrders : []);
+  const swing = readSwing({cache, journals, stateDir, logDir, today, alpacaPositions, openOrders});
+  const {books, positions, problem, sleeve, unknownReason} = swing;
   const baseline = readBaseline(cache, stateDir, readSleeveRecord(cache, stateDir));
-  const {sinceStart, series} = await performance({up, alpaca, baseline, sleeve, now, today});
-  const dayChange = num(account && account.equity) - num(account && account.last_equity);
-  const priorEquity = sleeve.known ? sleeve.equityUsd - dayChange : NaN;
-  const dayKnown = sleeve.known && Number.isFinite(dayChange);
+  const recorded = recordedEquity(cache, reportsDir, stateDir);
+  const {sinceStart, series} = await performance({up, alpaca, baseline, sleeve, recorded, today});
+  const day = sleeveDayPnl(stateDir, sleeve, today);
+  const dayKnown = Number.isFinite(day.pnlUsd);
+  const priorEquity = dayKnown ? sleeve.equityUsd - day.pnlUsd : NaN;
   const reserve = numOrNull(limits.cashReserveUsd) || 0;
   const {killSwitch, halts} = readHalts(cache, stateDir, today, killSwitchPath);
-  const week = buysThisWeek(journals, logDir, today);
+  const weekStart = weekStartDate(today);
+  const week = buysThisWeek({books, journals, stateDir, dayStateDir, logDir, weekStart, today});
+  const isValued = !problem && positions.every(p => p.market_value !== null);
+  const investedUsd = isValued ? cents(sleeve.marketValueUsd) : null;
   const body = {
     asOf: now.toISOString(),
     stale: false,
@@ -177,12 +207,14 @@ async function overview(ctx, {cache, journals, upstream, killSwitchPath}) {
       startingCapitalUsd: numOrNull(limits.sleeveStartingCapitalUsd),
       equityUsd: sleeve.known ? cents(sleeve.equityUsd) : null,
       cashUsd: sleeve.known ? cents(sleeve.cashUsd) : null,
-      investedUsd: cents(sleeve.marketValueUsd),
+      investedUsd,
       openBuyUsd: Number.isFinite(sleeve.openBuyUsd) ? cents(sleeve.openBuyUsd) : null,
+      unknownReason,
     },
     today: {
-      changeUsd: dayKnown ? cents(dayChange) : null,
-      changePct: dayKnown && priorEquity > 0 ? pct(dayChange / priorEquity) : null,
+      changeUsd: dayKnown ? cents(day.pnlUsd) : null,
+      changePct: dayKnown && priorEquity > 0 ? pct(day.pnlUsd / priorEquity) : null,
+      unknownReason: unknownReason || day.reason,
     },
     sinceStart,
     series,
@@ -193,9 +225,10 @@ async function overview(ctx, {cache, journals, upstream, killSwitchPath}) {
       lastMonitorRun: lastMonitorRun(journals, logDir, today),
     },
     invested: {
-      valueUsd: cents(sleeve.marketValueUsd),
-      positions: posList.length,
+      valueUsd: investedUsd,
+      positions: problem ? null : positions.length,
       maxPositions: numOrNull(limits.maxOpenPositions),
+      unknownReason: problem || (isValued ? null : 'a position has no Alpaca price'),
     },
     cash: {
       sleeveCashUsd: sleeve.known ? cents(sleeve.cashUsd) : null,
@@ -204,13 +237,20 @@ async function overview(ctx, {cache, journals, upstream, killSwitchPath}) {
     },
     spend: readSpend(cache, stateDir, now, config && config.llm && config.llm.monthlySpendCapUsd),
     buysThisWeek: {
-      count: week.symbols.length,
+      count: week.count,
       cap: numOrNull(limits.maxNewBuysPerWeek),
       symbols: week.symbols,
-      weekStart: week.weekStart,
+      weekStart,
+      unknownReason: week.unknownReason,
     },
-    allocation: allocation(posList, sleeve),
+    allocation: allocation(positions, sleeve),
     paperAccountEquity: cents(account && account.equity),
+    disputedSymbols: swing.disputed && Object.keys(swing.disputed).sort(),
+    heldBackFills: swing.heldBack,
+    killSwitches: {
+      swing: activeKillSwitch(killSwitchPath) !== null,
+      day: activeKillSwitch(dayKillSwitchPath) !== null,
+    },
   };
   body.stale = up.stale;
   return {status: 200, body};

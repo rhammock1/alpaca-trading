@@ -51,7 +51,7 @@
       "costUsd": 181.58,
       "unrealizedUsd": 0.53,
       "unrealizedPct": 0.29,
-      "dayChangeUsd": -0.21,
+      "dayChangeUsd": 0.53,
       "dayChangePct": -0.12,
       "plan": {
         "entryId": "rv20261129230400a1b2-1",
@@ -243,5 +243,6 @@
       "confidence": 0.64,
       "thesis": "Net interest income guide raised."
     }
-  ]
+  ],
+  "unknownReason": null
 }

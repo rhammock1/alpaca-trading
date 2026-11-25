@@ -192,4 +192,4 @@ function sleeveDayPnl(stateDir, sleeve, today) {
     : {pnlUsd: Math.round((sleeve.equityUsd - close.equityUsd) * 100) / 100, reason: null};
 }
 
-module.exports = {CLOSE_FILE, hasClose, isHoliday, sessionEnded, sleeveDayPnl, writeSleeveClose};
+module.exports = {CLOSE_FILE, readCloses, hasClose, isHoliday, sessionEnded, sleeveDayPnl, writeSleeveClose};
