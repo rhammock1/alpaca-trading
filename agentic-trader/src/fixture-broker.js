@@ -8,6 +8,8 @@ const {isGateApproved, isGateApprovedCancel} = require('./risk-gate');
 const {BrokerError, NotSentError, assertCancellable, assertSubmittableQty, clampTop} = require('./broker');
 
 const FIXTURE_BAR_COUNT = 280;
+// A full day's 5-minute bars.
+const FIXTURE_INTRADAY_COUNT = 78;
 
 /**
  * @description Copies a row, so callers cannot change the fixture. Anything that is not an object is returned as it is.
@@ -212,6 +214,35 @@ class FixtureBroker {
           };
         });
       }
+    }
+    return out;
+  }
+
+  /**
+   * @description Deterministic 5-minute bars: FIXTURE_INTRADAY_COUNT of them from `start` on, whatever the time is now,
+   *   around the fixture price.
+   * @param {string[]} symbols Symbols.
+   * @param {Date} start When the first one starts.
+   * @returns {Promise<Object>} map symbol -> bars (oldest first)
+   */
+  async getIntradayBars(symbols, start) {
+    const out = {};
+    const round = x => Number(x.toFixed(2));
+    for(const s of symbols.filter(x => this.state.prices[x])) {
+      const p = this.state.prices[s];
+      const closeAt = i => round(p * (1 + (0.005 * Math.sin(i / 8))));
+      out[s] = Array.from({length: FIXTURE_INTRADAY_COUNT}, (_, i) => {
+        const [o, c] = [closeAt(i - 1), closeAt(i)];
+        return {
+          t: new Date(start.getTime() + (i * 300e3)).toISOString(),
+          o,
+          h: round(Math.max(o, c) * 1.001),
+          l: round(Math.min(o, c) * 0.999),
+          c,
+          v: 70000 + ((i % 5) * 1000),
+          vw: round((o + c) / 2),
+        };
+      });
     }
     return out;
   }

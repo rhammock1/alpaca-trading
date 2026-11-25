@@ -41,6 +41,8 @@ const ACTIVITIES_PAGE_SIZE = 100;
 const ACTIVITIES_MAX_PAGES = 20;
 const ORDERS_PAGE_SIZE = 500;
 const ORDERS_MAX_PAGES = 20;
+const BARS_MAX_PAGES = 10;
+const BARS_MAX_SYMBOLS = 50;
 const REQUEST_TIMEOUT_MS = 20000;
 // Waits before the 2nd and 3rd attempt of a GET (except cancel polls), and those after a 429 without a usable Retry-After.
 const READ_RETRY_DELAYS_MS = Object.freeze([500, 1500]);
@@ -601,6 +603,38 @@ class PaperBroker {
       token = res.next_page_token;
       if(!token) {
         break;
+      }
+    }
+    return out;
+  }
+
+  /**
+   * @description 5-minute IEX bars, extended hours included. At most 50 symbols a request; every page is read.
+   * @param {string[]} symbols
+   * @param {Date} start The first bar's earliest start.
+   * @returns {Promise<Object>} map symbol -> bars {t, o, h, l, c, v, vw}, oldest first; only symbols that were asked for and
+   *   have some. Rejects with code TOO_MANY_ROWS rather than return a truncated list.
+   */
+  async getIntradayBars(symbols, start) {
+    const out = {};
+    const from = encodeURIComponent(start.toISOString());
+    for(let i = 0; i < symbols.length; i += BARS_MAX_SYMBOLS) {
+      const chunk = symbols.slice(i, i + BARS_MAX_SYMBOLS);
+      const q = `/v2/stocks/bars?feed=iex&timeframe=5Min&limit=10000&adjustment=split&symbols=${encodeURIComponent(chunk.join(','))}`
+        + `&start=${from}`;
+      let token = null;
+      for(let page = 0; page === 0 || token; page += 1) {
+        if(page >= BARS_MAX_PAGES) {
+          throw tooManyRows(`more than ${BARS_MAX_PAGES} pages of 5-minute bars; refusing to use a truncated list`);
+        }
+        // eslint-disable-next-line no-await-in-loop
+        const res = await this.data(`${q}${token ? `&page_token=${encodeURIComponent(token)}` : ''}`);
+        for(const [sym, bars] of Object.entries(res.bars || {})) {
+          if(chunk.includes(sym) && Array.isArray(bars)) {
+            out[sym] = (out[sym] || []).concat(bars);
+          }
+        }
+        token = res.next_page_token;
       }
     }
     return out;

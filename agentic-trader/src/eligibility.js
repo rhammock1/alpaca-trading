@@ -142,6 +142,27 @@ function deniedReasons({symbol, name}, limits) {
 const isDenied = (security, limits) => deniedReasons(security, limits).length > 0;
 
 /**
+ * @description Why a price and dollar volume are not enough (empty: they are).
+ * @param {{price: number, avgDollarVolume20d: number}} values Unknown unless finite.
+ * @param {Object} limits Frozen limits.
+ * @returns {string[]} reasons
+ */
+function valueReasons({price, avgDollarVolume20d}, limits) {
+  const reasons = [];
+  if(!Number.isFinite(price)) {
+    reasons.push('price unknown');
+  } else if(price < limits.minSharePriceUsd) {
+    reasons.push(`price ${price} below minimum ${limits.minSharePriceUsd}`);
+  }
+  if(!Number.isFinite(avgDollarVolume20d)) {
+    reasons.push('average dollar volume unknown');
+  } else if(avgDollarVolume20d < limits.minAvgDollarVolumeUsd) {
+    reasons.push(`average dollar volume ${avgDollarVolume20d} below minimum ${limits.minAvgDollarVolumeUsd}`);
+  }
+  return reasons;
+}
+
+/**
  * @description All reasons a security is ineligible; an empty array means eligible.
  * @param {{symbol: string, asset: object, price: number, avgDollarVolume20d: number}} candidate Candidate data.
  * @param {object} limits Frozen limits from validateLimits.
@@ -162,16 +183,7 @@ function eligibilityReasons({symbol, asset, price, avgDollarVolume20d}, limits) 
   if(!ALLOWED_EXCHANGES.includes(a.exchange)) {
     reasons.push(`exchange not allowed (${a.exchange})`);
   }
-  if(!Number.isFinite(price)) {
-    reasons.push('price unknown');
-  } else if(price < limits.minSharePriceUsd) {
-    reasons.push(`price ${price} below minimum ${limits.minSharePriceUsd}`);
-  }
-  if(!Number.isFinite(avgDollarVolume20d)) {
-    reasons.push('average dollar volume unknown');
-  } else if(avgDollarVolume20d < limits.minAvgDollarVolumeUsd) {
-    reasons.push(`average dollar volume ${avgDollarVolume20d} below minimum ${limits.minAvgDollarVolumeUsd}`);
-  }
+  reasons.push(...valueReasons({price, avgDollarVolume20d}, limits));
   if(!hasAssetName(a.name)) {
     reasons.push('asset name unknown');
   }
@@ -184,6 +196,7 @@ function eligibilityReasons({symbol, asset, price, avgDollarVolume20d}, limits) 
 
 module.exports = {
   eligibilityReasons,
+  valueReasons,
   deniedReasons,
   isDenied,
   hasAssetName,

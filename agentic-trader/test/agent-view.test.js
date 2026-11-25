@@ -309,7 +309,7 @@ test('reads that depend on attribution throw until sync has completed in this in
 test('everything else passes through, including submit and cancel', async () => {
   const broker = shared();
   const calls = [];
-  for(const name of ['getAccount', 'getClock', 'getAsset', 'getSnapshots', 'getDailyBars', 'getNews', 'getMostActives', 'getMovers',
+  for(const name of ['getAccount', 'getClock', 'getAsset', 'getSnapshots', 'getDailyBars', 'getIntradayBars', 'getNews', 'getMostActives', 'getMovers',
     'getOrder', 'getAccountConfigurations', 'patchAccountConfigurations', 'submitOrder', 'cancelOrder']) {
     broker[name] = async (...args) => {
       calls.push([name, ...args]);
@@ -317,7 +317,7 @@ test('everything else passes through, including submit and cancel', async () => 
     };
   }
   const {view} = viewOf(broker, 'swing');
-  for(const name of ['getAccount', 'getClock', 'getAsset', 'getSnapshots', 'getDailyBars', 'getNews', 'getMostActives', 'getMovers',
+  for(const name of ['getAccount', 'getClock', 'getAsset', 'getSnapshots', 'getDailyBars', 'getIntradayBars', 'getNews', 'getMostActives', 'getMovers',
     'getOrder', 'getAccountConfigurations', 'patchAccountConfigurations', 'submitOrder', 'cancelOrder']) {
     // eslint-disable-next-line no-await-in-loop
     assert.deepEqual(await view[name]('x', 7), {from: name});
