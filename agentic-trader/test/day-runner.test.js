@@ -11,6 +11,7 @@ const {acquireLock} = require('../src/lock');
 const {readLedger} = require('../src/lots');
 const {readLosses} = require('../src/loss-alerts');
 const {getAgent} = require('../src/agents');
+const {noteEvents} = require('../src/day-events');
 const {writeSleeveClose} = require('../src/sleeve-close');
 const {tmp} = require('./exchange');
 const {DayMarket, buyOf, dayOn, et} = require('./day-market');
@@ -176,7 +177,9 @@ test('a resting exit is cancelled and sent again at the new price, in one run, t
   d.ex.onCancel = () => {
     pendingAtCancel = d.state('day-run.json').pendingExits;
   };
+  d.ex.takeCount();
   const out = await d.run();
+  assert.equal(d.ex.counts.getAsset, 1, 'read twice, asked once');
   assert.deepEqual([out.cancelled, out.submitted], [1, 1]);
   assert.deepEqual(pendingAtCancel.map(x => [x.symbol, x.kind]), [['NVDA', 'stop']]);
   assert.deepEqual(d.open().map(x => [x.limit_price, /^day-dr\d{14}[0-9a-f]{4}r1-stop-0$/.test(x.client_order_id)]), [['163.35', true]]);
@@ -284,6 +287,31 @@ test('a cancel that did nothing leaves the old exit resting; one that filled fir
   await d.run();
   assert.deepEqual([d.open(), d.ex.net('NVDA')], [[], 0n]);
   assert.equal(d.events('exit_not_replaced').length, 0);
+});
+
+test('no false alarm: an exit that filled as it was cancelled, its fill not published yet, or whose rest is dust', async (t) => {
+  const lagging = await resting(t);
+  lagging.at(MON, '10:10');
+  const [order] = lagging.open();
+  lagging.ex.onCancel = () => {
+    lagging.ex.fill(order, {price: 172.26, hidden: true});
+    return 'unknown';
+  };
+  await lagging.run();
+  assert.equal(lagging.events('exit_not_replaced').length, 0);
+  assert.equal(lagging.ex.submitted.length, 2);
+  t.mock.timers.reset();
+  const dust = await resting(t);
+  dust.at(MON, '10:10');
+  const [sell] = dust.open();
+  dust.ex.onCancel = () => {
+    dust.ex.fill(sell, {price: 172.26, qty: (Number(sell.qty) - 0.005).toFixed(9)});
+    sell.status = 'canceled';
+    return {...sell};
+  };
+  await dust.run();
+  assert.deepEqual([dust.events('exit_not_replaced').length, dust.open()], [0, []]);
+  assert.ok(messages(dust).some(m => /what is left of NVDA \(0\.005 shares\)/.test(m)));
 });
 
 test('nothing is cancelled for a new price when the pending exit cannot be kept, or the run is late', async (t) => {
@@ -527,6 +555,8 @@ test('failed exits are said at once, durably, once a day each; nothing is repeat
     await d.runAt(MON, time);
   }
   assert.deepEqual(messages(d), ['Day trader: NVDA is due to be sold but cannot be: no recent price. It is tried again every run.']);
+  const ofNvda = type => d.events('day_event').filter(e => e.type === type && e.symbol === 'NVDA').length;
+  assert.deepEqual([ofNvda('exit_blocked'), ofNvda('deadline_reached')], [1, 1], 'the journal, too');
   assert.equal(d.notes[0].priority, 'high');
 });
 
@@ -549,7 +579,86 @@ test('an alert that could not be sent goes out with a later run', async (t) => {
   assert.equal(sent[0].title, 'Day trader alert');
 });
 
+test('every once-a-day alert is durable, also one that shared code raises: it goes out when the phone is back', async (t) => {
+  const sent = [];
+  let isDown = true;
+  const notify = (message) => {
+    if(!isDown) {
+      sent.push(message);
+    }
+    return isDown ? {sent: false, reason: 'down'} : {sent: true};
+  };
+  const d = await holding(t, {notify});
+  d.ex.fault = (name) => {
+    if(name === 'getPositions') {
+      throw new BrokerError('down', 503, null);
+    }
+  };
+  await d.runAt(MON, '10:05');
+  isDown = false;
+  d.ex.fault = () => {};
+  await d.runAt(MON, '10:10');
+  assert.match(sent[0], /^Day trader: run stopped: snapshot failed/);
+  await d.runAt(MON, '10:15');
+  assert.equal(sent.length, 1);
+});
+
+test('what is said of a holding is said once, however many days it lasts, and forgotten in the end', (t) => {
+  t.mock.timers.enable({apis: ['Date'], now: et(MON, '10:00')});
+  const dirs = {stateDir: tmp(), logDir: tmp()};
+  const notes = [];
+  const note = (day) => {
+    const run = {...dirs, journal: {write: () => {}}, isDry: false, today: day, seenEvents: new Set()};
+    const event = {type: 'dust', symbol: 'NVDA', detail: {qty: '0.001'}, alertKey: 'dust:NVDA:2026-11-23T15:00:00Z'};
+    noteEvents({...run, notify: m => notes.push(m) && {sent: true}}, [event]);
+  };
+  [MON, TUE, '2026-11-25'].forEach(note);
+  assert.equal(notes.length, 1);
+  const file = path.join(dirs.stateDir, 'day-alerts.json');
+  fs.writeFileSync(file, JSON.stringify({...JSON.parse(fs.readFileSync(file, 'utf8')), old: '2026-09-01T00:00:00Z'}));
+  note('2026-11-27');
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8'))), ['dust:NVDA:2026-11-23T15:00:00Z']);
+});
+
 // ---------------------------------------------------------------- what is kept between runs
+
+test('an entry is marked by its fills\' record, by symbol and time without one, and before its fills are published', async (t) => {
+  const marked = d => d.plan().entries[0].status;
+  const planned = async (change) => {
+    const d = await monday(t);
+    await d.runAt(MON, '09:40');
+    d.ex.frozen.add('NVDA');
+    await d.sessionAt(MON, '09:46', [buyOf(d.ex, 'NVDA')]);
+    assert.equal(marked(d), 'active');
+    const [order] = d.ex.state.orders;
+    change(d, order);
+    d.at(MON, '09:50');
+    await d.run();
+    const status = marked(d);
+    t.mock.timers.reset();
+    return status;
+  };
+  const back = new Date(et(MON, '09:40'));
+  assert.equal(await planned((d, order) => d.ex.fill(order, {price: 180, at: back})), 'filled', 'a clock that differs');
+  assert.equal(await planned((d, order) => {
+    d.ex.fill(order, {price: 180, at: new Date(et(MON, '09:47'))});
+    fs.writeFileSync(path.join(d.dirs.stateDir, 'order-plan.json'), '{}');
+  }), 'filled', 'no record');
+  assert.equal(await planned((d, order) => d.ex.fill(order, {price: 180, qty: '0.1', hidden: true})), 'filled', 'not published yet');
+  assert.equal(await planned(() => {}), 'active');
+});
+
+test('day-run.json is written when it changes, and a part that is damaged is said', async (t) => {
+  const d = await holding(t);
+  const file = path.join(d.dirs.stateDir, 'day-run.json');
+  const {ino} = fs.statSync(file);
+  await d.runAt(MON, '09:55');
+  assert.equal(fs.statSync(file).ino, ino);
+  fs.writeFileSync(file, JSON.stringify({v: 1, pendingExits: [{symbol: 'X'}], tightened: []}));
+  await d.runAt(MON, '10:00');
+  assert.deepEqual(messages(d).map(m => /day-run\.json is damaged in part/.test(m)), [true]);
+});
+
 
 test('day-run.json that is damaged counts as nothing, is kept aside and said; stops and deadlines go on', async (t) => {
   const d = await holding(t);

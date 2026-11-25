@@ -165,6 +165,12 @@ test('a whole day, and a dry run, by the profile alone: nothing of swing\'s is w
   assert.equal((await go('15:30', runDay)).submitted, 2);
   await go('15:35', runDay);
   assert.deepEqual(await go('16:03', runDay, {inWindow: true}), {skipped: 'outside_window'});
+  // A config that cannot be read may hold a cap: nothing that costs money is done, and the trading goes on.
+  fs.writeFileSync(at('agents', 'day', 'config.json'), '{');
+  assert.equal((await go('12:16', runDayPlanning)).session, 'config unreadable');
+  const without = await go('12:20', runDay);
+  assert.deepEqual([without.halted, without.planning], [undefined, null]);
+  fs.writeFileSync(at('agents', 'day', 'config.json'), JSON.stringify({...example, notify: {paths: []}}));
   // The shared kill switch stops it, swing's own does not.
   fs.writeFileSync(at('KILL_SWITCH_swing'), '');
   assert.equal((await go('15:40', runDay)).halted, undefined);

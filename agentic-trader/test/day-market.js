@@ -233,8 +233,9 @@ function dayOn(ex, {t, swingDir = null, dirs = {stateDir: tmp(), logDir: tmp()},
       ex.step();
     },
     spawn: (...args) => {
+      const child = {pid: 1, on: () => {}, unref: () => args.push('unref')};
       spawned.push(args);
-      return {pid: 1, on: () => {}, unref: () => {}};
+      return child;
     },
     ...over,
   };

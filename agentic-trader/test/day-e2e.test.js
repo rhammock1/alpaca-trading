@@ -630,7 +630,7 @@ test('requests: with 25 holdings and nothing to do, with 10 exits, and beside sw
   await d.session();
   const planning = ex.takeCount();
   const perMinute = (runner + monitor + planning) / 5;
-  console.log(JSON.stringify({idle, exits, repriced, runner, monitor, planning, perMinute}));
+  t.diagnostic(JSON.stringify({idle, exits, repriced, runner, monitor, planning, perMinute}));
   assert.ok(idle <= 45, `idle ${idle}`);
   assert.ok(exits <= 60, `exits ${exits}`);
   assert.ok(repriced <= 120, `repriced ${repriced}`);

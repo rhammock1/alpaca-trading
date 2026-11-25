@@ -61,7 +61,8 @@ test('the runner starts the session that is due: detached, with its own logs, an
   assert.equal((await d.runAt(MON, '09:44')).planning, null);
   assert.equal(d.spawned.length, 0);
   assert.equal((await d.runAt(MON, '09:46')).planning, '09:45');
-  const [[command, args, options]] = d.spawned;
+  const [[command, args, options, unref]] = d.spawned;
+  assert.equal(unref, 'unref', 'it does not keep the runner alive');
   assert.deepEqual([command, args[args.length - 1], path.basename(args[0])], [process.execPath, 'day-session', 'cli.js']);
   assert.deepEqual([options.detached, options.stdio[0], options.stdio.length], [true, 'ignore', 3]);
   assert.deepEqual(fs.readdirSync(d.dirs.logDir).filter(f => f.endsWith('.log')), ['day-session.err.log', 'day-session.out.log']);
@@ -136,6 +137,28 @@ test('what is shown to Claude is the day agent\'s own, and buys halted by the re
   await d.sessionAt(MON, '09:46', []);
   assert.deepEqual(d.contexts[0].holdings, []);
   assert.equal(JSON.stringify(d.contexts[0]).includes('1000000'), false, 'nothing of the account');
+});
+
+test('what went wrong while the child looked does not halt what it buys after the session', async (t) => {
+  const d = monday(t);
+  await d.runAt(MON, '09:40');
+  await d.sessionAt(MON, '09:46', [buyOf(d.ex, 'MSFT', {horizon: 'two_day'})]);
+  const {renameSync} = fs;
+  let hwm = 0;
+  fs.rmSync(path.join(d.dirs.stateDir, 'equity-hwm.json'));
+  const rename = t.mock.method(fs, 'renameSync', (from, to) => {
+    if(String(to).endsWith('equity-hwm.json')) {
+      hwm += 1;
+      if(hwm === 1) {
+        throw new Error('disk busy');
+      }
+    }
+    return renameSync.call(fs, from, to);
+  });
+  const res = await d.sessionAt(MON, '11:01', [buyOf(d.ex, 'NVDA')]);
+  assert.equal(d.contexts[1].buying.halted, true, 'Claude was told');
+  rename.mock.restore();
+  assert.deepEqual([hwm, res.planned.status, res.submitted], [2, 'saved', 1]);
 });
 
 test('a second child is refused by review.lock and does not trade', async (t) => {

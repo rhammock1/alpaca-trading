@@ -143,7 +143,7 @@ test('killed at any point of a run, the next runs finish it and nothing is done 
     }
   }));
   const killed = copies.filter(c => signals.get(c) === 'SIGKILL');
-  console.log(`${killed.length} of ${copies.length} killed: ${calls.length} requests, ${renames} renames`);
+  t.diagnostic(`${killed.length} of ${copies.length} killed: ${calls.length} requests, ${renames} renames`);
   assert.ok(killed.length >= copies.length - 3, `${killed.length} of ${copies.length} were killed`);
   for(const c of killed) {
     d.at(MON, '12:22');

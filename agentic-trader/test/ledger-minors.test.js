@@ -311,6 +311,6 @@ test('a held-back row without an id, seen after the sync, stops buys at once', a
   const {session} = await reconciled(ex, dir);
   assert.deepEqual(session.status().buyHalts, []);
   ex.state.fills.push({side: 'sell', qty: '1', price: '1', transaction_time: new Date().toISOString()});
-  await session.view.getFillActivitiesSince(new Date(Date.now() - (30 * DAY_MS))); // further back than the sync has read
+  await session.view.getFillActivitiesSince(new Date(Date.now() - (29 * DAY_MS))); // further back than the sync has read, in one window
   assert.deepEqual(session.status().buyHalts, ['a fill of an unknown symbol is held back']);
 });
