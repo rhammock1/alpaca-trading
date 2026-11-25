@@ -629,6 +629,11 @@ const EVENT_TEXT = Object.freeze({
     title: 'Cost basis and ledger disagree',
     body: `${detail(r, 'They differ')}. No buys`,
   }),
+  sale_waits_for_purchase: r => ({
+    kind: 'alert',
+    title: `Sale not booked yet · ${sym(r)}`,
+    body: 'Its purchase has not been published. No buys until both are booked',
+  }),
   day_pnl_unknown: r => ({kind: 'alert', title: 'Day P&L unknown', body: `${detail(r, 'No earlier close')}. No buys`}),
   sleeve_close_failed: r => ({kind: 'alert', title: 'Sleeve close not saved', body: detail(r, 'Unknown error')}),
   realized_restated: r => ({

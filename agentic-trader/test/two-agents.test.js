@@ -69,7 +69,7 @@ const isAccountKey = k => /^(account_|fill_held_back)/.test(k);
 const isAccountLine = l => /Paper account|^- (account_|fill_held_back)|^- none$/.test(l);
 const isAccountNote = m => /is disputed|cannot be attributed/.test(m);
 // order-agent.json remembers whose every order is, and what is held back of others'.
-const isSwingAnswer = ([k, v]) => v !== 'day' && v !== 'none' && k !== 'heldBack' && k !== 'oldCursor';
+const isSwingAnswer = ([k, v]) => v !== 'day' && v !== 'none' && k !== 'heldBack' && k !== 'oldCursor' && k !== 'answeredOn';
 
 /**
  * @description An agent's state files, normalized, without what they say about others.

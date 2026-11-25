@@ -27,8 +27,10 @@
  * order (orderId) covers it too.
  *
  * state/order-agent.json: {[order id]: 'swing'|'day'|'none'} plus reserved keys: lastSyncAt (last successful sync),
- * ledger (fingerprint of the ledger then), heldBack, laggingOrders, dropped (from before ledger-drops.js; moved there) and
- * oldCursor (where reading old history goes on). A ledger that lost or changed lines since, or is missing, and a cache
+ * ledger (fingerprint of the ledger then), heldBack, laggingOrders, dropped (from before ledger-drops.js; moved there),
+ * oldCursor (where reading old history goes on) and answeredOn (the day each order not in the ledger was first answered
+ * about). An answer is forgotten after 400 days, unless the order has an open lot, lags, or has a fill that is held back: what
+ * is seen again is learnt again. A ledger that lost or changed lines since, or is missing, and a cache
  * that cannot be read, make sync read every fill since the sleeve started.
  *
  * What the owner decided about held-back fills and orders is kept apart (ledger-drops.js), so that losing the cache forgets
@@ -57,7 +59,9 @@ const {
 
 const CACHE_FILE = 'order-agent.json';
 // Reserved keys in the cache file, beside the order ids (which are UUIDs).
-const RESERVED_KEYS = new Set(['lastSyncAt', 'ledger', 'heldBack', 'laggingOrders', 'dropped', 'oldCursor']);
+const RESERVED_KEYS = new Set([
+  'lastSyncAt', 'ledger', 'heldBack', 'laggingOrders', 'dropped', 'oldCursor', 'answeredOn',
+]);
 const OWNERS = new Set(['swing', 'day', 'none']);
 const DAY_MS = 24 * 60 * 60 * 1000;
 const LOOKBACK_DAYS = 5;
@@ -76,6 +80,10 @@ const ORDER_LIFE_MS = 5 * DAY_MS;
 const GRACE_MS = DAY_MS;
 // Most separate stretches of old history read per sync, beyond the routine lookback.
 const MAX_OLD_RANGES = 10;
+// How far past an empty stretch the orders are read on for the first one after it.
+const MAX_FORWARD_WINDOWS = 14;
+// Answers about older orders are forgotten.
+const KEEP_ANSWERS_MS = 400 * DAY_MS;
 const MAX_LOOKUPS = 20;
 const MAX_FAILURES_IN_A_ROW = 3;
 const NS_PER_MS = 1000000n;
@@ -91,6 +99,13 @@ const NO_JOURNAL = Object.freeze({write() {}});
  * @returns {boolean} whether it is one
  */
 const isText = v => typeof v === 'string' && v !== '';
+
+/**
+ * @description The UTC day of an instant.
+ * @param {number} ms Instant.
+ * @returns {string} YYYY-MM-DD
+ */
+const dayOf = ms => new Date(ms).toISOString().slice(0, 10);
 
 /**
  * @description Short, redacted text of an untrusted value, for the journal. Never throws.
@@ -570,17 +585,29 @@ function syncFloor({stateDir, hasLedger, lines, now}) {
 const notBefore = floor => f => f.at === null || f.at >= BigInt(floor.getTime()) * NS_PER_MS;
 
 /**
+ * @description When orders were first answered about, as the cache has it. What is not a day says nothing.
+ * @param {*} raw The cache's answeredOn, untrusted.
+ * @returns {Map<string, string>} order id -> YYYY-MM-DD
+ */
+function readAnsweredOn(raw) {
+  const entries = raw && typeof raw === 'object' && !Array.isArray(raw) ? Object.entries(raw) : [];
+  return new Map(entries.filter(([, v]) => /^\d{4}-\d{2}-\d{2}$/.test(v)));
+}
+
+/**
  * @description Reads the attribution cache. Anything malformed discards all of it (it can be rebuilt by looking up again
  *   from the sleeve start), journaled.
  * @param {string} stateDir State directory.
  * @param {Object} journal Journal.
  * @returns {Object} cache {answers (Map of order id -> owner), lastSyncMs (null when unknown), ledger (its fingerprint then,
  *   or null), heldBack ({row, isConflict, isNotOurs}), laggingOrders (Alpaca orders, the fields of ORDER_FIELDS),
- *   dropped ({key, reason, at}), oldCursor ({fills, orders}: start in ms of the old stretch read last, or null)}
+ *   dropped ({key, reason, at}), oldCursor ({fills, orders}: start in ms of the old stretch read last, or null),
+ *   answeredOn (Map of order id -> day)}
  */
 function readCache(stateDir, journal) {
   const empty = {answers: new Map(), lastSyncMs: null, ledger: null, heldBack: [], laggingOrders: [], dropped: []};
   empty.oldCursor = {...NO_CURSOR};
+  empty.answeredOn = new Map();
   let text;
   try {
     text = fs.readFileSync(path.join(stateDir, CACHE_FILE), 'utf8');
@@ -616,7 +643,9 @@ function readCache(stateDir, journal) {
     check(isObject(oldCursor) && isCursor(oldCursor.fills) && isCursor(oldCursor.orders), 'malformed cursor');
     const rows = heldBack.map(h => ({row: h.row, isConflict: h.isConflict === true, isNotOurs: h.isNotOurs === true}));
     const {fills, orders} = oldCursor;
-    return {answers, lastSyncMs, ledger, heldBack: rows, laggingOrders, dropped, oldCursor: {fills, orders}};
+    const answeredOn = readAnsweredOn(raw.answeredOn);
+    const kept = {heldBack: rows, laggingOrders, dropped, oldCursor: {fills, orders}};
+    return {answers, answeredOn, lastSyncMs, ledger, ...kept};
   } catch(err) {
     journal.write('order_agent_cache_unreadable', {error: clip(err.message)});
     return empty;
@@ -628,7 +657,8 @@ function readCache(stateDir, journal) {
  * @param {string} stateDir State directory.
  * @param {Object} cache As readCache returns it.
  */
-function writeCache(stateDir, {answers, lastSyncMs, ledger, heldBack, laggingOrders, dropped, oldCursor}) {
+function writeCache(stateDir, {answers, lastSyncMs, ledger, answeredOn, ...rest}) {
+  const {heldBack, laggingOrders, dropped, oldCursor} = rest;
   const out = Object.fromEntries(answers);
   if(lastSyncMs !== null) {
     out.lastSyncAt = new Date(lastSyncMs).toISOString();
@@ -636,7 +666,7 @@ function writeCache(stateDir, {answers, lastSyncMs, ledger, heldBack, laggingOrd
   if(ledger !== null) {
     out.ledger = ledger;
   }
-  Object.assign(out, {heldBack, laggingOrders, dropped, oldCursor});
+  Object.assign(out, {heldBack, laggingOrders, dropped, oldCursor, answeredOn: Object.fromEntries(answeredOn)});
   fs.mkdirSync(stateDir, {recursive: true});
   writeFileAtomic(path.join(stateDir, CACHE_FILE), `${JSON.stringify(out)}\n`);
 }
@@ -1036,6 +1066,30 @@ function createAgentView(options) {
   };
 
   /**
+   * @description Reads on from the end of a stretch without any order until one is listed.
+   * @param {Function} read Called with (after, until).
+   * @param {Object} stretch {start, end} in ms.
+   * @param {number} nowMs Clock reading.
+   * @returns {Promise<Object|null>} {start, end, rows} as far as it was read; null when a read failed
+   */
+  const readOnward = async (read, {start, end}, nowMs) => {
+    let reached = end;
+    let rows = [];
+    try {
+      for(let n = 0; n < MAX_FORWARD_WINDOWS && !rows.length && reached < nowMs; n += 1) {
+        const from = reached - WINDOW_OVERLAP_MS;
+        reached = Math.min(reached + WINDOW_MS, nowMs);
+        // eslint-disable-next-line no-await-in-loop
+        rows = await readWindows(read, from, nowMs, reached);
+      }
+    } catch(err) {
+      journal.write('history_unread', {from: new Date(reached).toISOString(), error: clip(String(err && err.message))});
+      return null;
+    }
+    return {start, end: reached, rows};
+  };
+
+  /**
    * @description Reads orders and new fills, attributes the fills, and (persist true) appends this agent's to its ledger.
    *   Looks back to min(now - 5 days, last successful sync - 1 day), never before the sleeve start; all the way to it when
    *   there is no known last sync, or the ledger is missing or has lost or changed lines since. Held-back fills are
@@ -1088,12 +1142,22 @@ function createAgentView(options) {
     if(cache.ledger !== null && !isIntact) {
       journal.write('ledger_incomplete', {expectedLines: cache.ledger.lines, lines: rows.length, exists: hasLedger});
     }
+    const inLedgerIds = new Set(lines.filter(l => l.type === 'fill').map(l => l.orderId));
+    /**
+     * @description Notes when the orders that the ledger says nothing about were first answered about.
+     * @returns {Map<string, string>} cache.answeredOn
+     */
+    const dated = () => {
+      [...attribution.answers.keys()].filter(id => !inLedgerIds.has(id) && !cache.answeredOn.has(id))
+        .forEach(id => cache.answeredOn.set(id, dayOf(startedMs)));
+      return cache.answeredOn;
+    };
     /**
      * @description Saves what is known so far (persist true only).
      */
     const save = () => {
       if(persist) {
-        saving(() => writeCache(stateDir, {...cache, answers: attribution.answers}));
+        saving(() => writeCache(stateDir, {...cache, answers: attribution.answers, answeredOn: dated()}));
       }
     };
     const isRebuild = !isIntact && cache.lastSyncMs !== null;
@@ -1191,7 +1255,14 @@ function createAgentView(options) {
     const history = await readOld(readOrders, due, startedMs, oldCursor, 'orders');
     history.forEach(r => ownOrders(r.rows));
     save();
-    const proofs = [routine, ...history].filter(isProof);
+    // Where no order is listed at all, the list is read on to the first later one: it is a list of orders, then.
+    const emptyStretch = history.find(r => r.rows.length === 0);
+    const onward = emptyStretch ? await readOnward(readOrders, emptyStretch, startedMs) : null;
+    if(onward) {
+      ownOrders(onward.rows);
+      save();
+    }
+    const proofs = [routine, ...history, ...onward ? [onward] : []].filter(isProof);
     fills.forEach((f) => {
       const isProven = isDue(f) && proofs.some(r => covers(r, f));
       // Never remembered as an answer about the order: only this fill stops blocking sells.
@@ -1288,14 +1359,26 @@ function createAgentView(options) {
       const position = f => (rank.has(activityKey(f)) ? rank.get(activityKey(f)) : Infinity);
       const queue = [...pending].sort((a, b) =>
         Number(wasTried(a)) - Number(wasTried(b)) || (position(a) === position(b) ? 0 : position(a) - position(b)));
+      const laggingOrders = current.filter(e => !e[1].isFinal || missing.includes(e)).map(([, o]) => o.raw);
+      // The last day each of the ledger's orders filled; the others are dated by when they were answered about.
+      const filledOn = new Map(orderedLines(all).filter(l => l.type === 'fill')
+        .map(l => [l.orderId, dayOf(Number(parseTime(l.time) / NS_PER_MS))]));
+      const inUse = new Set([
+        ...summary.open.map(l => l.orderId), ...laggingOrders.map(o => o.id), ...pending.map(f => f.orderId),
+      ]);
+      const oldest = dayOf(startedMs - KEEP_ANSWERS_MS);
+      const answeredOn = dated();
+      const isKept = id => inUse.has(id) || !((filledOn.get(id) || answeredOn.get(id)) < oldest);
       saving(() => writeCache(stateDir, {
-        answers: attribution.answers,
+        answers: new Map([...attribution.answers].filter(([id]) => isKept(id))),
+        answeredOn: new Map([...answeredOn].filter(([id]) => isKept(id) && attribution.answers.has(id)
+          && !filledOn.has(id))),
         // While an applied fill is in dispute every sync reads the whole history, so the dispute is never forgotten.
         lastSyncMs: conflicts.length ? null : startedMs,
         ledger: conflicts.length ? null : fingerprint(loadLedger(stateDir).rows),
         heldBack: queue.map(f => ({row: f.raw, isConflict: !!f.isConflict, isNotOurs: f.isNotOurs})),
         // Until the ledger covers it. An open order may still fill.
-        laggingOrders: current.filter(e => !e[1].isFinal || missing.includes(e)).map(([, o]) => o.raw),
+        laggingOrders,
         dropped: [],
         oldCursor,
       }));

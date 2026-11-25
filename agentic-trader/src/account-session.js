@@ -45,6 +45,7 @@ const DAILY_EVENTS = Object.freeze({
   attribution_sync_failed: ['sells'],
   other_agent_unreadable: [],
   cost_basis_disagrees: [],
+  sale_waits_for_purchase: ['symbol'],
 });
 const READS_SHARED = new Set(['getPositions', 'getOpenOrders']);
 // Lists read from an instant on, and the field that says when a row happened.
@@ -291,6 +292,7 @@ async function openAccountSession(p) {
   let isChecked = false;
   let checkError = null;
   let disagrees = false;
+  let waiting = []; // symbols with a sale that is not booked until its purchase is
   let isBookingFailed = false;
   let booking = null; // the last reconcile's arguments
   let reads = null; // what the look that counts read for its caller (see check)
@@ -441,7 +443,8 @@ async function openAccountSession(p) {
       return {disputed: null, buyBlocks: {}, buyHalts: ['fills could not be attributed (sync failed)'], lagging: null};
     }
     const held = view.heldBackFills();
-    const unbooked = view.unbooked();
+    const late = view.unbooked();
+    const unbooked = late && [...new Set([...late, ...waiting])].sort();
     const buyBlocks = {};
     (unbooked || []).forEach((s) => {
       buyBlocks[s] = 'its latest fills are not in the ledger yet';
@@ -577,8 +580,11 @@ async function openAccountSession(p) {
    */
   const reconcile = async ({notify, limits, orderFills = true}) => {
     booking = {notify, limits, orderFills};
-    await reconcileFillsAndLedger({broker: view, journal, stateDir, notify, limits, orderFills});
-    const diffs = costBasisDiffs(stateDir, view.ledgerSummary());
+    ({waiting} = await reconcileFillsAndLedger({broker: view, journal, stateDir, notify, limits, orderFills}));
+    waiting.forEach(symbol => daily.write('sale_waits_for_purchase', {symbol}));
+    // What waits is in the ledger and not in cost-basis.json; the sleeve is unknown meanwhile (status().lagging).
+    const isWaiting = diff => waiting.some(symbol => diff.startsWith(`${symbol} `)) || diff.startsWith('realized P&L');
+    const diffs = costBasisDiffs(stateDir, view.ledgerSummary()).filter(diff => !waiting.length || !isWaiting(diff));
     disagrees = diffs.length > 0;
     if(disagrees) {
       const text = redactClip(diffs.join('; '), 300);

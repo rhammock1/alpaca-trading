@@ -314,6 +314,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `account_unreadable` | alert | Account check incomplete (once a day) |
 | `other_agent_unreadable` | alert | The other agent's ledger is unreadable |
 | `cost_basis_disagrees` | alert | Cost basis and ledger disagree |
+| `sale_waits_for_purchase` | alert | Sale not booked yet · SYMBOL (once a day each; its purchase is not published) |
 | `day_pnl_unknown` | alert | Day P&L unknown (once a day) |
 | `sleeve_close_failed` | alert | Sleeve close not saved |
 | `realized_restated` | alert | Realized P&L restated · SYM |

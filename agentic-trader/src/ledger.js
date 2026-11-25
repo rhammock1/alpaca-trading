@@ -402,6 +402,8 @@ function lateSymbols(lines, applied, book) {
  *   The fills are the agent's whole ledger (a synced AgentView's): every line not applied yet is applied exactly once, in
  *   (time, id) order, however old it is. A line that belongs before applied ones of its symbol makes that symbol's average
  *   cost be worked out again; sales whose P&L that changes are journaled (realized_restated).
+ *   A sale can be published before its purchase. One of more than is booked, in a symbol that the view calls inconsistent,
+ *   waits with what follows it in that symbol: booked now, its P&L would be unknown for good.
  * @param {Object} p
  * @param {Object} p.broker A synced AgentView.
  * @param {Object} p.journal
@@ -411,7 +413,8 @@ function lateSymbols(lines, applied, book) {
  * @param {Function} [p.now]
  * @param {boolean} [p.orderFills] Journal order-level fills too, which takes a read of the orders. False: the caller does it
  *   later (recordOrderFills), and this reads nothing from Alpaca (but the order of a sale whose kind is not on record).
- * @returns {Promise<{newFills: number, losses: Object[]}>}
+ * @returns {Promise<{newFills: number, losses: Object[], waiting: string[]}>} waiting: symbols with sales that are not booked
+ *   until their purchases are
  */
 async function reconcileFillsAndLedger(p) {
   const {broker, journal, stateDir, notify, limits, now = () => new Date(), orderFills = true} = p;
@@ -445,6 +448,8 @@ async function reconcileFillsAndLedger(p) {
   const ledger = broker.ledgerFills().filter(f => f && f.id !== undefined);
   const valid = ledger.filter(isValidFill);
   const late = sleeveStartsNow ? new Set() : lateSymbols(valid, applied, book);
+  const inconsistent = new Set(typeof broker.inconsistentSymbols === 'function' ? broker.inconsistentSymbols() : []);
+  const waiting = new Set();
 
   /**
    * @description Adds to the sleeve's realized P&L.
@@ -473,6 +478,15 @@ async function reconcileFillsAndLedger(p) {
       {id: alertId, durable: true},
     );
   };
+
+  /**
+   * @description Whether a line is a sale that cannot be booked until its purchase has been published.
+   * @param {Object} f Ledger line.
+   * @param {Object|undefined} known The symbol's book entry before it.
+   * @returns {boolean} whether it is
+   */
+  const isAhead = (f, known) => f.side === 'sell' && inconsistent.has(f.symbol)
+    && (!known || Number(f.qty) - known.qty > QTY_EPSILON);
 
   /**
    * @description Records what a newly applied line did. Adds nothing to the sleeve.
@@ -541,6 +555,13 @@ async function reconcileFillsAndLedger(p) {
     }
   };
 
+  for(const symbol of [...late].filter(x => inconsistent.has(x))) {
+    const lines = valid.filter(f => f.symbol === symbol);
+    const {steps} = replaySymbol(lines);
+    if(lines.some(f => !applied[appliedKey(f)] && isAhead(f, steps.get(appliedKey(f)).known))) {
+      waiting.add(symbol);
+    }
+  }
   const postponed = new Map(); // late symbol -> its lines applied now
   for(const f of ledger.filter(x => !applied[appliedKey(x)])) {
     const key = appliedKey(f);
@@ -550,6 +571,12 @@ async function reconcileFillsAndLedger(p) {
         invalid[key] = true;
         notify(`Trader: unreadable fill for ${f.symbol}, check the dashboard`, {title: 'Trader', thread: 'ops'});
       }
+      continue; // eslint-disable-line no-continue
+    }
+    if(!late.has(f.symbol) && isAhead(f, book[f.symbol])) {
+      waiting.add(f.symbol);
+    }
+    if(waiting.has(f.symbol)) {
       continue; // eslint-disable-line no-continue
     }
     applied[key] = true;
@@ -601,7 +628,7 @@ async function reconcileFillsAndLedger(p) {
   if(orderFills) {
     writeJsonState(seenFile, seen);
   }
-  return {newFills, losses};
+  return {newFills, losses, waiting: [...waiting].sort()};
 }
 
 /**

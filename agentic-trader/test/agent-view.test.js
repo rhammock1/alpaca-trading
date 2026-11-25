@@ -242,6 +242,7 @@ test('ledger lines carry the order, and positions survive a new view without loo
     laggingOrders: [],
     dropped: [],
     oldCursor: {fills: null, orders: null},
+    answeredOn: {d1: '2026-11-24', d2: '2026-11-24'},
   });
   broker.getOrder = async () => {
     throw new Error('must not be looked up again');
