@@ -5,6 +5,10 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
+const {spawn} = require('child_process');
+const {runMonitor} = require('../src/monitor');
+const {acquireLock, cachedProcessStart, parseProcessStart, readProcessStart} = require('../src/lock');
+const {readPending} = require('../src/pending-alerts');
 const {runReport} = require('../src/report');
 const {readJournal} = require('../src/journal');
 const {etDate} = require('../src/time');
@@ -80,4 +84,167 @@ test('I1: with no report of the day yet, a sync that fails writes none either', 
   await assert.rejects(runReport(s), /could not be attributed \(orders down\)/);
   assert.deepEqual(fs.readdirSync(s.dirs.reportDir), []);
   assert.equal(JSON.parse(fs.readFileSync(path.join(s.dirs.stateDir, 'sleeve-close.json'), 'utf8')).date, etDaysAgo(1));
+});
+
+// ---------------------------------------------------------------- I3: a lock whose pid is alive
+
+const MINUTE = 60e3;
+const ago = ms => new Date(Date.now() - ms);
+
+/**
+ * @description Writes a lock of this (live) process.
+ * @param {string} lockPath Path.
+ * @param {Date|string} startedAt Its startedAt.
+ * @returns {Object} the lock's contents
+ */
+function liveLock(lockPath, startedAt) {
+  const holder = {pid: process.pid, startedAt: startedAt instanceof Date ? startedAt.toISOString() : startedAt, label: 'swing monitor'};
+  fs.writeFileSync(lockPath, JSON.stringify(holder));
+  return holder;
+}
+
+test('I3: ps\'s start time is parsed strictly', () => {
+  assert.equal(parseProcessStart('Wed Nov 25 04:33:19 2026    \n').toISOString(), '2026-11-25T04:33:19.000Z');
+  assert.equal(parseProcessStart('Sun Feb  1 00:00:00 2026\n').toISOString(), '2026-02-01T00:00:00.000Z');
+  const bad = ['', '\n', 'STARTED\n', 'Mi. 16 Sep. 21:32:21 2026', 'Wed Nov 25 04:33:19', 'Wed Foo 25 04:33:19 2026', 'Wed Nov 31 04:33:19 2026',
+    'Wed Nov 25 24:33:19 2026', 'Tue Nov 25 04:33:19 2026', 'Wed Nov 25 04:33:19 2026\nWed Nov 25 04:33:19 2026\n', null, undefined, 7,
+    '2026-11-25T04:33:19Z'];
+  bad.forEach(text => assert.equal(parseProcessStart(text), null, JSON.stringify(text)));
+});
+
+test('I3: ps says when this process started; what it cannot say is null', () => {
+  const started = Date.now() - (process.uptime() * 1000);
+  const off = readProcessStart(process.pid).getTime() - started;
+  assert.ok(Math.abs(off) < 3000, `${off} ms off`);
+  const asked = [];
+  const run = out => (...args) => {
+    asked.push(args);
+    if(out instanceof Error) {
+      throw out;
+    }
+    return out;
+  };
+  assert.equal(readProcessStart(4242, {run: run(new Error('ETIMEDOUT'))}), null);
+  assert.equal(readProcessStart(4242, {run: run('garbage')}), null);
+  assert.equal(readProcessStart('4242; rm', {run: run('Wed Nov 25 04:33:19 2026')}), null, 'only a pid is asked about');
+  assert.equal(asked.length, 2);
+  const [[file, args, opts]] = asked;
+  assert.deepEqual([file, args], ['/bin/ps', ['-o', 'lstart=', '-p', '4242']]);
+  assert.ok(opts.timeout > 0 && opts.timeout <= 2000 && !opts.shell);
+  assert.deepEqual(opts.env, {LC_ALL: 'C', TZ: 'UTC0'});
+});
+
+test('I3: a lock older than its live pid\'s process is stale; anything less certain is live', () => {
+  const lockPath = path.join(h.tmp(), 'cycle.lock');
+  const at = ago(60 * MINUTE);
+  const take = (startedAt, processStartedAt) => {
+    fs.rmSync(lockPath, {force: true});
+    const holder = liveLock(lockPath, startedAt);
+    const lock = acquireLock(lockPath, {processStartedAt});
+    if(lock.acquired) {
+      lock.release();
+    }
+    return {...lock, holder};
+  };
+  const reused = new Date(at.getTime() + (10 * MINUTE));
+  const broken = take(at, () => reused);
+  assert.equal(broken.acquired, true);
+  assert.deepEqual(broken.staleRemoved, {...broken.holder, pidReused: reused.toISOString()});
+  const live = [
+    ['started before the lock', at, () => new Date(at.getTime() - 1)],
+    ['at the same time', at, () => at],
+    ['a moment after it: the clock may have been set', at, () => new Date(at.getTime() + (59 * 1000))],
+    ['unknown', at, () => null],
+    ['not a date', at, () => new Date(NaN)],
+    ['in the future', at, () => new Date(Date.now() + (10 * MINUTE))],
+    ['the question fails', at, () => {
+      throw new Error('ps is gone');
+    }],
+    ['a young lock', ago(4 * MINUTE), () => ago(MINUTE)],
+    ['no startedAt', 'soon', () => reused],
+  ];
+  for(const [why, startedAt, processStartedAt] of live) {
+    const r = take(startedAt, processStartedAt);
+    assert.equal(r.acquired, false, why);
+    assert.equal(fs.existsSync(lockPath), true, why);
+  }
+});
+
+test('I3: ps is not asked about a young lock, nor every time about the same one', () => {
+  const lockPath = path.join(h.tmp(), 'cycle.lock');
+  liveLock(lockPath, new Date());
+  const never = () => assert.fail('asked');
+  assert.equal(acquireLock(lockPath, {processStartedAt: never}).acquired, false);
+  let asked = 0;
+  const run = () => {
+    asked += 1;
+    return 'garbage';
+  };
+  for(let i = 0; i < 5; i += 1) {
+    assert.equal(cachedProcessStart(7777, {run, now: 1000 + i}), null);
+  }
+  assert.equal(asked, 1);
+  cachedProcessStart(7777, {run, now: 1000 + (40 * 1000)});
+  assert.equal(asked, 2, 'asked again later');
+});
+
+test('I3: a monitor goes on past a lock that another process\'s reused pid left behind, and journals it', async () => {
+  const s = monitorOn(holdSpy());
+  // A child that started after the lock's time, alive while the monitor runs.
+  const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {stdio: 'ignore'});
+  try {
+    const holder = {pid: child.pid, startedAt: ago(60 * MINUTE).toISOString(), label: 'swing monitor'};
+    fs.writeFileSync(h.cycleLock(s.dirs), JSON.stringify(holder));
+    await runMonitor(s);
+    assert.deepEqual(s.deps.broker.sent.map(o => o.slice(0, 2)), [['SPY', 'sell']]);
+    const [note] = events(s, 'stale_lock_removed');
+    assert.equal(note.holder.pid, child.pid);
+    assert.ok(Date.parse(note.holder.pidReused) > ago(MINUTE).getTime());
+  } finally {
+    child.kill();
+  }
+});
+
+test('I3: a live lock held for over 5 minutes is never broken, and says that exits are not being sent, once a day', async () => {
+  const s = monitorOn(holdSpy());
+  // pid 1 is alive, and started before the lock was taken.
+  const at = ago(6 * MINUTE).toISOString();
+  const lockPath = h.cycleLock(s.dirs);
+  const holder = {pid: 1, startedAt: at, label: 'day runner'};
+  fs.writeFileSync(lockPath, JSON.stringify(holder));
+  for(let i = 0; i < 2; i += 1) {
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal((await runMonitor(s)).halted, 'locked');
+  }
+  assert.deepEqual(JSON.parse(fs.readFileSync(lockPath, 'utf8')), holder);
+  assert.deepEqual(s.deps.broker.sent, []);
+  const alerts = about(s, /exits are not being sent/);
+  assert.equal(alerts.length, 1, JSON.stringify(s.notes));
+  assert.equal(alerts[0].priority, 'high');
+  assert.ok(alerts[0].message.includes(`${lockPath} held by pid 1 since ${at}`), alerts[0].message);
+  assert.equal(events(s, 'skip_locked').length, 2);
+  const noted = events(s, 'exits_blocked_by_lock').map(e => [e.lockPath, e.holder.pid, e.holder.startedAt]);
+  assert.deepEqual(noted, [[lockPath, 1, at], [lockPath, 1, at]]);
+  assert.equal(s.notes.length, 1, 'not the quiet alert as well');
+});
+
+test('I3: the alert about a held lock is durable; a lock held for less, or of unknown age, only gets the quiet one', async () => {
+  const s = monitorOn(holdSpy());
+  fs.writeFileSync(h.cycleLock(s.dirs), JSON.stringify({pid: 1, startedAt: ago(6 * MINUTE).toISOString()}));
+  const {notify} = s.deps;
+  s.deps.notify = () => ({sent: false, reason: 'phone out of reach'});
+  await runMonitor(s);
+  assert.equal(readPending(s.dirs.stateDir).length, 1);
+  s.deps.notify = notify;
+  await runMonitor(s);
+  assert.equal(about(s, /exits are not being sent/).length, 1);
+
+  for(const startedAt of [ago(4 * MINUTE).toISOString(), 'soon', undefined]) {
+    const t = monitorOn(holdSpy());
+    fs.writeFileSync(h.cycleLock(t.dirs), JSON.stringify({pid: 1, startedAt}));
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal((await runMonitor(t)).halted, 'locked');
+    assert.equal(about(t, /exits are not being sent/).length, 0, startedAt);
+    assert.equal(about(t, /another run holds state\/cycle\.lock/).length, 1);
+  }
 });

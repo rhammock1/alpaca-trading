@@ -95,7 +95,9 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 - Only one run touches the account at a time: `state/cycle.lock` is created with O_EXCL and shared by both
   agents. It is held for snapshot, reconcile, gate and submit, never during a Claude call; a run waits for
   it (90 s; the monitor 200 s, longer than the watchdog), then skips (`skip_locked`). A lock whose pid is alive is never broken; a lock with a dead pid, or
-  with no readable pid and over 15 minutes old, is. A run that holds it for 3 minutes is ended (exit 70,
+  with no readable pid and over 15 minutes old, is, and so is one over 5 minutes old whose pid now belongs to a process
+  that started (by `ps`) more than a minute after the lock was taken (`stale_lock_removed` with `pidReused`). A monitor that
+  can't get a lock over 5 minutes old alerts, once a day and durably: "exits are not being sent: <lock> held by pid N". A run that holds it for 3 minutes is ended (exit 70,
   `watchdog_expired`, one alert), which frees it. Alerts raised under the lock are sent once it is released;
   losses, halts and failed exits are first written to `state/pending-alerts.jsonl`, and a later run sends what a
   crash left there.

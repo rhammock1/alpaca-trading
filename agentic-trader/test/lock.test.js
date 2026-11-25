@@ -102,9 +102,11 @@ test('stale lock: dead pid is broken', () => {
 
 test('OLD lock whose holder pid is still ALIVE is never broken', () => {
   const p = path.join(tmp(), 'cycle.lock');
-  fs.writeFileSync(p, JSON.stringify({pid: process.pid, startedAt: new Date(0).toISOString()}));
+  const startedAt = new Date(Date.now() - (30 * 86400e3));
+  fs.writeFileSync(p, JSON.stringify({pid: process.pid, startedAt: startedAt.toISOString()}));
   fs.utimesSync(p, new Date(0), new Date(0));
-  const r = acquireLock(p);
+  // The process that holds it started before it was taken. (For one that started later see foundation-fixes.test.js.)
+  const r = acquireLock(p, {processStartedAt: () => new Date(startedAt.getTime() - 1000)});
   assert.equal(r.acquired, false);
   assert.equal(fs.existsSync(p), true);
 });
