@@ -204,4 +204,4 @@ function tightenOrderPlan(stateDir, {clientOrderIds, shortenedAt, ...tighter}, {
   }
 }
 
-module.exports = {ORDER_PLAN_FILE, loadOrderPlans, readOrderPlans, recordOrderPlan, tightenOrderPlan};
+module.exports = {ORDER_PLAN_FILE, loadOrderPlans, readOrderPlans, readText, recordOrderPlan, tightenOrderPlan};

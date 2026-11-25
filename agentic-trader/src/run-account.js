@@ -89,6 +89,33 @@ async function openSession(run, configRead) {
 }
 
 /**
+ * @description Checks the account configuration and opens the session, whose orders are read meanwhile.
+ * @param {Object} run Run state (accountGuard and session are set).
+ * @returns {Promise<Object|null>} a summary when the run ends here
+ */
+async function openCheckedSession(run) {
+  const {isDry, journal} = run;
+  let configError = null;
+  const configRead = checkAccountConfig(run).then(() => {
+    if(isDry) {
+      journal.write('reconcile_skipped', {reason: 'dry run writes no ledger state'});
+    }
+  }).catch((err) => {
+    configError = err;
+    throw err;
+  });
+  configRead.catch(() => {});
+  try {
+    return await openSession(run, configRead);
+  } catch(err) {
+    if(err !== configError) {
+      throw err;
+    }
+    return abortRun(run, 'account configuration check failed', 'account config check failed', err);
+  }
+}
+
+/**
  * @description A snapshot of the account, held symbols and the given symbols. Alerts (before it is written) when it starts a daily loss
  *   halt.
  * @param {Object} run Run state.
@@ -255,6 +282,7 @@ module.exports = {
   abortRun,
   haltIfKilled,
   checkAccountConfig,
+  openCheckedSession,
   openSession,
   takeSnapshot,
   journalSnapshot,

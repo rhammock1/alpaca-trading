@@ -110,6 +110,16 @@ function todaysClose(snapshot, calendar, today) {
 }
 
 /**
+ * @description Minutes to the close of today's session, as dayIntents counts them.
+ * @param {Object} o {snapshot, calendar, now (Date)}.
+ * @returns {number|null} minutes, null when it is not known
+ */
+function minutesToClose({snapshot, calendar, now}) {
+  const {closeMs} = todaysClose(snapshot, calendar, etDate(now));
+  return closeMs === null ? null : (closeMs - now.getTime()) / MINUTE_MS;
+}
+
+/**
  * @description The state one call shares.
  * @param {Object} args See dayIntents.
  * @returns {Object} context
@@ -705,4 +715,4 @@ function dayIntents(args) {
   };
 }
 
-module.exports = {DUST, dayIntents, exitFactsOf, exitLimit, isTooSmall};
+module.exports = {DUST, dayIntents, exitFactsOf, exitLimit, isTooSmall, minutesToClose};

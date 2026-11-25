@@ -1,6 +1,9 @@
 /*
  * Trading-window gate for the scheduled monitor (`cli.js monitor --in-window`).
  * Mon-Fri 09:40-15:40 ET inclusive. Market holidays are not handled here: the risk gate halts orders when the market is closed.
+ *
+ * The day runner's (`cli.js day-run --in-window`, dayRunDue) is Mon-Fri 09:28-16:02 ET, less what its cached calendar says: no
+ * session, or an early close. What the calendar cannot say does not stop it.
  */
 
 const fs = require('fs');
@@ -8,6 +11,7 @@ const path = require('path');
 const {ET_TZ, etDate} = require('./time');
 const {STATE_DIR, LOG_DIR} = require('./paths');
 const {readJournal} = require('./journal');
+const {closeOf, coversDay} = require('./market-calendar');
 
 const WINDOW_START = '09:40';
 const WINDOW_END = '15:40';
@@ -15,6 +19,11 @@ const REPORT_START = '16:20'; // Mon-Fri 16:20-23:59 ET
 const MAX_SCHEDULED_REPORT_ATTEMPTS = 4; // per ET day
 const REVIEW_START = '18:00'; // Sunday 18:00-23:59 ET
 const DAY_END = '23:59';
+const DAY_RUN_START = '09:28';
+const DAY_RUN_END = '16:02';
+const AFTER_CLOSE_MS = 2 * 60e3;
+// Alpaca's calendar as the day runner last read it, in its state directory.
+const DAY_CALENDAR_FILE = 'day-calendar.json';
 const MAX_SCHEDULED_REVIEW_ATTEMPTS = 2; // per ET day
 
 /**
@@ -40,6 +49,44 @@ function inTradingWindow(date = new Date()) {
     return false;
   }
   return time >= WINDOW_START && time <= WINDOW_END;
+}
+
+/**
+ * @description The calendar the day runner last read.
+ * @param {string} stateDir The day agent's state directory.
+ * @returns {{fetchedOn: *, rows: *}} as the file has it, untrusted; rows null when there is none
+ */
+function readDayCalendar(stateDir) {
+  try {
+    const {fetchedOn = null, rows = null} = JSON.parse(fs.readFileSync(path.join(stateDir, DAY_CALENDAR_FILE), 'utf8'));
+    return {fetchedOn, rows};
+  } catch(err) {
+    return {fetchedOn: null, rows: null};
+  }
+}
+
+/**
+ * @description Whether the scheduled day run should run now. Reads the cached calendar and nothing else.
+ * @param {Date} date
+ * @param {string} stateDir The day agent's state directory.
+ * @returns {{due: boolean, reason?: string}}
+ */
+function dayRunDue(date, stateDir) {
+  const {weekday, time} = etClock(date);
+  const isOutside = weekday === 'Sat' || weekday === 'Sun' || time < DAY_RUN_START || time > DAY_RUN_END;
+  if(isOutside) {
+    return {due: false, reason: 'outside_window'};
+  }
+  const today = etDate(date);
+  const {rows} = readDayCalendar(stateDir);
+  if(!coversDay(today, rows)) {
+    return {due: true};
+  }
+  const close = closeOf(today, rows);
+  if(close === null) {
+    return {due: false, reason: 'no_session'};
+  }
+  return time > etClock(new Date(close.getTime() + AFTER_CLOSE_MS)).time ? {due: false, reason: 'after_close'} : {due: true};
 }
 
 /**
@@ -133,6 +180,9 @@ function scheduledReviewAttempts(date = new Date(), logDir = LOG_DIR) {
 }
 
 module.exports = {
+  DAY_CALENDAR_FILE,
+  dayRunDue,
+  readDayCalendar,
   inTradingWindow,
   etClock,
   reportDue,

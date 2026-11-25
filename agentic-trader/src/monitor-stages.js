@@ -22,8 +22,8 @@ const {maxPositionUsdFor} = require('./risk-gate');
 const {alertUnprotected, loadLimitsAndSources} = require('./review');
 const {planText, readPlan, planCheckIn, commitCheckIn, checkInFailed} = require('./check-in');
 const {
-  abortRun, haltIfKilled, checkAccountConfig, openSession, takeSnapshot, journalSnapshot, recordOrderFills,
-  withOrderFills, reconcile, updateDrawdown,
+  abortRun, haltIfKilled, checkAccountConfig, openCheckedSession, openSession, takeSnapshot, journalSnapshot,
+  recordOrderFills, withOrderFills, reconcile, updateDrawdown,
 } = require('./run-account');
 const {allowedIntents, gateAndSubmit, gateBuys} = require('./run-orders');
 
@@ -239,27 +239,9 @@ async function runFirstStage(run, data) {
   if(killed) {
     return {done: killed};
   }
-  let configError = null;
-  const configRead = checkAccountConfig(run).then(() => {
-    if(isDry) {
-      journal.write('reconcile_skipped', {reason: 'dry run writes no ledger state'});
-    }
-  }).catch((err) => {
-    configError = err;
-    throw err;
-  });
-  configRead.catch(() => {});
-  let unattributed;
-  try {
-    unattributed = await openSession(run, configRead);
-  } catch(err) {
-    if(err !== configError) {
-      throw err;
-    }
-    return {done: abortRun(run, 'account configuration check failed', 'account config check failed', err)};
-  }
-  if(unattributed) {
-    return {done: unattributed};
+  const ended = await openCheckedSession(run);
+  if(ended) {
+    return {done: ended};
   }
   await reconcile(run);
   const read = readPlan(stateDir);

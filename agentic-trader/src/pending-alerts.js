@@ -25,11 +25,12 @@ const CLEAR_AFTER_MS = 3600e3;
  * @description Appends one line. Starts with a line break, so a line torn by a crash cannot swallow it.
  * @param {string} stateDir State directory.
  * @param {Object} line Line.
+ * @param {string} name File name.
  * @returns {void}
  */
-function append(stateDir, line) {
+function appendLine(stateDir, line, name) {
   fs.mkdirSync(stateDir, {recursive: true});
-  const fd = fs.openSync(path.join(stateDir, PENDING_FILE), 'a');
+  const fd = fs.openSync(path.join(stateDir, name), 'a');
   try {
     fs.writeSync(fd, `\n${JSON.stringify(line)}\n`);
     fs.fsyncSync(fd);
@@ -39,14 +40,15 @@ function append(stateDir, line) {
 }
 
 /**
- * @description Every readable line of the file, in order.
+ * @description Every readable line of a file, in order.
  * @param {string} stateDir State directory.
+ * @param {string} name File name.
  * @returns {Object[]} lines
  */
-function readLines(stateDir) {
+function readLines(stateDir, name) {
   let text;
   try {
-    text = fs.readFileSync(path.join(stateDir, PENDING_FILE), 'utf8');
+    text = fs.readFileSync(path.join(stateDir, name), 'utf8');
   } catch(err) {
     return [];
   }
@@ -66,7 +68,7 @@ function readLines(stateDir) {
  */
 function readPending(stateDir) {
   const open = new Map();
-  for(const line of readLines(stateDir)) {
+  for(const line of readLines(stateDir, PENDING_FILE)) {
     const {add} = line;
     if(add && typeof add.id === 'string' && typeof add.message === 'string' && !open.has(add.id)) {
       open.set(add.id, {...add, failures: 0});
@@ -88,7 +90,7 @@ function readPending(stateDir) {
  * @returns {void}
  */
 function addPending(stateDir, {id, message, opts = {}, mark = null, at = new Date().toISOString()}) {
-  append(stateDir, {add: redact({id, at, pid: process.pid, message: String(message), opts, mark})});
+  appendLine(stateDir, {add: redact({id, at, pid: process.pid, message: String(message), opts, mark})}, PENDING_FILE);
 }
 
 /**
@@ -97,7 +99,7 @@ function addPending(stateDir, {id, message, opts = {}, mark = null, at = new Dat
  * @param {string} id Alert id.
  * @returns {void}
  */
-const donePending = (stateDir, id) => append(stateDir, {done: redact(id)});
+const donePending = (stateDir, id) => appendLine(stateDir, {done: redact(id)}, PENDING_FILE);
 
 /**
  * @description Records a failed attempt to send an alert.
@@ -105,7 +107,7 @@ const donePending = (stateDir, id) => append(stateDir, {done: redact(id)});
  * @param {string} id Alert id.
  * @returns {void}
  */
-const failPending = (stateDir, id) => append(stateDir, {failed: redact(id)});
+const failPending = (stateDir, id) => appendLine(stateDir, {failed: redact(id)}, PENDING_FILE);
 
 /**
  * @description Removes the file when nothing in it is pending and it has been left alone for an hour.
@@ -122,8 +124,10 @@ function clearIfEmpty(stateDir) {
 
 module.exports = {
   addPending,
+  appendLine,
   donePending,
   failPending,
+  readLines,
   readPending,
   clearIfEmpty,
   PENDING_FILE,

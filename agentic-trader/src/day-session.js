@@ -1042,4 +1042,4 @@ async function runDaySession(args) {
   }
 }
 
-module.exports = {contextFor, dayConfig, dueSession, pacedUsd, runDaySession, sessionsFor};
+module.exports = {contextFor, dayConfig, dueSession, pacedUsd, readMarks, runDaySession, sessionsFor};

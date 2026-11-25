@@ -22,6 +22,8 @@ const DEADLINES = Object.freeze({
   lookupTotalMs: 20000,
   otherSyncMs: 20000,
   otherSlowMs: 5000,
+  // Alpaca's calendar, read at the start of a day run: exits wait for it, so not for long.
+  calendarMs: 10e3,
   // A planning session of the day agent: all of it; of that, its candidates, its news and filings, what the call leaves
   // for the save, and what must be left for it to be made.
   daySessionMs: 4 * 60e3,

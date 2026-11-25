@@ -301,7 +301,8 @@ function closeOwnBuys({journal, stateDir, session}, cancelled) {
  *   of either agent stands in the way of, once that buy is cancelled. A sell whose conflict cannot be cleared is withheld
  *   (alerted) until the next run; one whose symbol has had its cancels for today goes out beside the buy (alerted); a buy is
  *   skipped while the other agent sells its symbol. Nothing is cancelled for a sell that comes too late in the session.
- * @param {Object} run Run state (prepareView: called with the view the orders go through, before the first is sent).
+ * @param {Object} run Run state (prepareView: called with the view the orders go through, before the first is sent; conflictUntil:
+ *   time after which no cancel is started, if it is the run's own).
  * @param {Object[]} approved Gate-approved orders.
  * @param {Object} snapshot Snapshot they were approved with (allOpenOrders: everyone's).
  * @param {number} startedAt When this stage began.
@@ -319,7 +320,7 @@ async function submitWithoutConflicts(run, approved, snapshot, startedAt) {
     run.prepareView(view);
   }
   const onSent = a => a.side === 'sell' && run.soldQty.set(a.symbol, a.qty);
-  const until = Date.now() + CONFLICT_BUDGET_MS;
+  const until = run.conflictUntil || Date.now() + CONFLICT_BUDGET_MS;
   const submit = async (list, onRejected = () => {}) => {
     const {errors} = summary;
     const hooks = {notify, onSent, onRejected, onNotSent, closing};
