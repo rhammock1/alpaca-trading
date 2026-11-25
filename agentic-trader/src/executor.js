@@ -74,6 +74,28 @@ function makeIntent({symbol, side, qty, limit, kind, entry}) {
 }
 
 /**
+ * @description Split/bad-tick guard: whether a price has collapsed versus the previous close.
+ * @param {Object} snapshot Snapshot (snapshots).
+ * @param {string} symbol Symbol.
+ * @param {number} ref Price.
+ * @returns {{isSuspected: boolean, prevClose: number}} whether a split or bad tick is suspected, and the previous close
+ */
+function isSuspectedSplit(snapshot, symbol, ref) {
+  const prevClose = num((((snapshot.snapshots || {})[symbol] || {}).prevDailyBar || {}).c);
+  return {isSuspected: Number.isFinite(prevClose) && prevClose > 0 && ref <= SPLIT_RATIO * prevClose, prevClose};
+}
+
+/**
+ * @description The limit price and quantity of a buy.
+ * @param {Object} o {want (USD), ref (price), max (highest limit price), fractionable, limits}.
+ * @returns {{limit: number, qty: number}} limit price and quantity (0: too little for a share)
+ */
+function entrySize({want, ref, max, fractionable, limits}) {
+  const limit = Math.min(max, floorCents(ref * (1 + limits.maxLimitDeviationPct)));
+  return {limit, qty: fractionable ? floorTo(want / limit, 4) : Math.floor(want / limit)};
+}
+
+/**
  * @description Converts the plan into intents and events.
  * @param {Object} plan Validated plan.
  * @param {Object} snapshot Snapshot (positions, openOrders, quotes, assets, snapshots, todayEtDate).
@@ -177,8 +199,8 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate, agen
    * @returns {boolean} whether a split or bad tick is suspected
    */
   const suspectedSplit = (symbol, ref) => {
-    const prevClose = num((((snapshot.snapshots || {})[symbol] || {}).prevDailyBar || {}).c);
-    if(Number.isFinite(prevClose) && prevClose > 0 && ref <= SPLIT_RATIO * prevClose) {
+    const {isSuspected, prevClose} = isSuspectedSplit(snapshot, symbol, ref);
+    if(isSuspected) {
       event('suspected_split_or_bad_tick', symbol, {ref, prevClose});
       blocked.add(symbol);
       return true;
@@ -251,9 +273,8 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate, agen
       event('below_min_order', symbol, {want, min: limits.minOrderNotionalUsd});
       return;
     }
-    const limit = Math.min(max, floorCents(ref * (1 + limits.maxLimitDeviationPct)));
     const {fractionable} = (snapshot.assets || {})[symbol] || {};
-    const qty = fractionable ? floorTo(want / limit, 4) : Math.floor(want / limit);
+    const {limit, qty} = entrySize({want, ref, max, fractionable, limits});
     if(qty > 0) {
       bought.add(symbol);
       intents.push(makeIntent({symbol, side: 'buy', qty, limit, kind: e.action === 'add' ? 'add' : 'entry', entry: e}));
@@ -314,4 +335,4 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate, agen
   return {intents, events};
 }
 
-module.exports = {planIntents, floorCents, ceilCents};
+module.exports = {planIntents, entrySize, makeIntent, isSuspectedSplit, num, floorCents, ceilCents};

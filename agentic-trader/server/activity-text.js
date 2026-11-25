@@ -672,6 +672,7 @@ const EVENT_TEXT = Object.freeze({
   settled_cash_unknown: r => ({kind: 'alert', title: 'Settled cash unknown', body: `${detail(r, 'Unknown error')}. No buys`}),
   order_plan_unreadable: r => ({kind: 'info', title: 'Order notes unreadable', body: detail(r, 'Started again')}),
   order_plan_write_failed: r => ({kind: 'info', title: 'Order note not saved', body: detail(r, 'Unknown error')}),
+  exit_facts_unusable: r => ({kind: 'info', title: 'Exit plan not recorded', body: detail(r, 'Sold the same day')}),
   position_price_missing: r => ({kind: 'info', title: `No Alpaca price · ${sym(r)}`, body: 'Its market value is unknown'}),
   hwm_unreadable: () => ({
     kind: 'alert',

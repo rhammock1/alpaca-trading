@@ -9,6 +9,7 @@
 const fs = require('fs');
 const path = require('path');
 const {loadSleeve, writeFileAtomic} = require('./ledger');
+const {calendarRows} = require('./market-calendar');
 const {etDate} = require('./time');
 
 const CLOSE_FILE = 'sleeve-close.json';
@@ -67,18 +68,6 @@ function hasClose(stateDir, day) {
  * @returns {string} YYYY-MM-DD or ''
  */
 const dayOf = t => (Number.isNaN(Date.parse(t)) ? '' : etDate(new Date(t)));
-
-/**
- * @description Alpaca's calendar rows, when every one of them has a date.
- * @param {*} calendar Rows, untrusted ([] is a range without sessions).
- * @returns {{rows: Object[], isReadable: boolean}} the rows with a date, and whether that is all of them
- */
-function calendarRows(calendar) {
-  const all = Array.isArray(calendar) ? calendar : [];
-  const isDated = r => !!r && typeof r.date === 'string' && DATE_RE.test(r.date) && !Number.isNaN(Date.parse(r.date));
-  const rows = all.filter(isDated);
-  return {rows, isReadable: Array.isArray(calendar) && rows.length === all.length};
-}
 
 /**
  * @description Whether a day had a session. Alpaca's calendar or a bar of SPY's of that day says so; the calendar without
