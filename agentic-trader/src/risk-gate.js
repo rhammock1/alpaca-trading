@@ -16,7 +16,8 @@
  *          full exit leaves no dust). qty_available and the bought-today list must be known. With blockSameDaySells,
  *          shares bought today stay: at most qty_available less the quantity bought today (snapshot.boughtTodayQty, exact
  *          units; unknown: none of a symbol bought today) may be sold (same-day.js). No eligibility or confidence check:
- *          we must always be able to exit a position we hold.
+ *          we must always be able to exit a position we hold. Nor is asset metadata needed; if there is some, the asset must
+ *          be tradable.
  * Rejected: everything else (shorting, options, crypto, margin, notional orders, market orders, extended hours,
  *          unknown fields, malformed values...).
  *
@@ -691,7 +692,9 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
 
     const asset = own(snapshot.assets, symbol) || null;
     if(!isPlainObject(asset)) {
-      reasons.push('asset metadata unavailable');
+      if(side === 'buy') {
+        reasons.push('asset metadata unavailable');
+      }
     } else if(asset.tradable !== true) {
       reasons.push('asset is not tradable');
     }

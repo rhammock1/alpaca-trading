@@ -330,13 +330,15 @@ function takeTurns(ranges, cursor) {
  * @param {Function} [p.onOrder] Called with every usable order.
  * @param {Object} p.deadlines {lookupMs, lookupTotalMs}: one lookup, and all of them since reset.
  * @returns {Object} {answers (Map of order id -> 'swing'|'day'|'none'), clientOrderIds (Map), learn, note, lookUp, reset,
- *   tried (Set of order ids looked up since reset), failed (Map of order id -> why)}
+ *   tried (Set of order ids looked up since reset), failed (Map of order id -> why), gone (Set of order ids Alpaca said 404
+ *   about since reset)}
  */
 function createAttribution({broker, journal, onOrder = () => {}, deadlines = deadlinesFor()}) {
   const answers = new Map();
   const clientOrderIds = new Map();
   const failed = new Map();
   const tried = new Set();
+  const gone = new Set(); // Alpaca said 404
   // Separate limits for re-reading open orders and for attributing fills, so neither uses up the other's.
   const budgets = {fills: {lookups: 0, failuresInARow: 0}, refresh: {lookups: 0, failuresInARow: 0}};
   let until = Date.now() + deadlines.lookupTotalMs;
@@ -413,6 +415,9 @@ function createAttribution({broker, journal, onOrder = () => {}, deadlines = dea
       }
     } catch(err) {
       why = `order lookup failed: ${clip(String(err && err.message))}`;
+      if(err instanceof BrokerError && err.status === 404) {
+        gone.add(orderId);
+      }
     }
     failed.set(orderId, why);
     budget.failuresInARow += 1;
@@ -425,10 +430,11 @@ function createAttribution({broker, journal, onOrder = () => {}, deadlines = dea
   const reset = () => {
     failed.clear();
     tried.clear();
+    gone.clear();
     Object.values(budgets).forEach(b => Object.assign(b, {lookups: 0, failuresInARow: 0}));
     until = Date.now() + deadlines.lookupTotalMs;
   };
-  return {answers, clientOrderIds, learn, note, lookUp, reset, tried, failed};
+  return {answers, clientOrderIds, learn, note, lookUp, reset, tried, failed, gone};
 }
 
 /**
@@ -760,11 +766,12 @@ function unrealizedFields(units, avg, value) {
 }
 
 /**
- * @description True for an error that says Alpaca refused a request: any 4xx but 408 (timeout) and 429 (too many).
+ * @description True for an error that says Alpaca refused a request: any 4xx but 408 (timeout), 429 (too many) and a resent
+ *   order that it already has.
  * @param {*} err Error.
  * @returns {boolean} whether the request certainly did nothing
  */
-const isRejection = err => err instanceof BrokerError
+const isRejection = err => err instanceof BrokerError && err.mayHaveArrived !== true
   && err.status >= 400 && err.status < 500 && err.status !== 408 && err.status !== 429;
 
 /**
@@ -1882,9 +1889,9 @@ function createAgentView(options) {
      * @description Orders in doubt that have filled something (shares that may stand in the books as an adjustment already, or
      *   more than their adjustments cover), and finished ones missing shares that some adjustment could be.
      * @returns {Object[]} {orderId, symbol, side, missingQty (filled, and neither booked nor covered; null when unknown), isInDoubt,
-     *   isOpen, isListed (Alpaca lists it), fillIds and fillQty (its fills held back), adjustments: [{id, qty, leftQty (what no
-     *   order has taken of it: never 0 here), isExcluding (it was said not to be for the order, and the two are still open), isOther
-     *   (the owner said that what it has left is other shares)}] it could be}
+     *   isOpen (not when Alpaca no longer has it, released or not), isListed (Alpaca lists it), fillIds and fillQty (its fills held
+     *   back), adjustments: [{id, qty, leftQty (what no order has taken of it: never 0 here), isExcluding (it was said not to be for
+     *   the order, and the two are still open), isOther (the owner said that what it has left is other shares)}] it could be}
      */
     doubtfulOrders() {
       const state = requireSync();
@@ -1894,7 +1901,9 @@ function createAgentView(options) {
         const {fills, units} = held.get(id) || {fills: [], units: 0n};
         const tracked = current.get(id); // not of a released order that Alpaca says nothing about
         const {symbol, side} = tracked || fills[0];
-        const missing = tracked ? lateUnits(id, tracked, state.applied) : units;
+        // A vanished order is remembered as it was: its fills that appeared since say more.
+        const late = tracked ? lateUnits(id, tracked, state.applied) : units;
+        const missing = late !== null && late < units ? units : late;
         const open = doubts.open(id, {symbol, side});
         const others = doubts.free({symbol, side}).filter(l => !open.includes(l));
         return {
@@ -1903,7 +1912,7 @@ function createAgentView(options) {
           side,
           missingQty: missing === null ? null : formatQty(missing),
           isInDoubt: fills.length > 0 || open.length > 0,
-          isOpen: listedOpen.has(id) || (!!tracked && !tracked.isFinal),
+          isOpen: listedOpen.has(id) || (!!tracked && !tracked.isFinal && !attribution.gone.has(id)),
           isListed: !!tracked,
           fillIds: fills.map(f => f.fillId),
           fillQty: formatQty(fills.reduce((sum, f) => sum + f.units, 0n)),

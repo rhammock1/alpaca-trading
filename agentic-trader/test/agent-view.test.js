@@ -1109,7 +1109,8 @@ const approvedSell = (over = {}) => ({symbol: 'SPY', side: 'sell', qty: 2, limit
 
 test('a sell whose submit has no usable answer is reserved until its order is seen', async () => {
   const reply = order('s8', 'swg-c8-exit-0', {side: 'sell', status: 'new', qty: '2', submitted_at: '2026-11-24T15:59:00Z'});
-  const failures = [new Error('timeout'), new BrokerError('busy', 503), new BrokerError('slow', 408), new BrokerError('rate', 429)];
+  const failures = [new Error('timeout'), new BrokerError('busy', 503), new BrokerError('slow', 408), new BrokerError('rate', 429),
+    Object.assign(new BrokerError('client_order_id must be unique', 422), {mayHaveArrived: true})];
   const answers = [null, undefined, {}, 'ok', {id: 's8'}, {...reply, id: 's77', client_order_id: 'web-1'}, {...reply, id: 7},
     {...reply, side: 'buy'}];
   for(const answer of [...failures, ...answers]) {

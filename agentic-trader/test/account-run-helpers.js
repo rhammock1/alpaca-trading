@@ -19,7 +19,11 @@ const sleep = ms => new Promise((resolve) => {
 });
 const cycleLock = dirs => path.join(dirs.stateDir, 'cycle.lock');
 const reviewLock = dirs => path.join(dirs.stateDir, 'review.lock');
-const events = (dirs, name) => readJournal(etDate(), dirs.logDir).filter(e => !name || e.event === name);
+// Every day's: a test may start before midnight and end after it.
+const events = ({logDir}, name) => {
+  const days = fs.readdirSync(logDir).filter(f => f.endsWith('.jsonl')).map(f => path.basename(f, '.jsonl')).sort();
+  return days.flatMap(day => readJournal(day, logDir)).filter(e => !name || e.event === name);
+};
 const readPlan = dirs => JSON.parse(fs.readFileSync(path.join(dirs.stateDir, 'plan.json'), 'utf8'));
 
 const CONFIG = Object.freeze({

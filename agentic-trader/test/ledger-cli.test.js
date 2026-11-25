@@ -1511,6 +1511,79 @@ test('4c m1: an order in doubt of which the missing quantity is unknown has no c
   await refuses(s, () => s.ledger(buy(orders[1], '4')), /only 3 /);
 });
 
+/**
+ * @description An order of swing's for 3 SPY that Alpaca lost and that was NOT released, adjusted for 2, and whose fill of 3 then
+ *   appeared.
+ * @param {Object} [o] {side, first (called with the setup before the order is placed)}.
+ * @returns {Promise<{s: Object, o: Object}>} setup and order
+ */
+async function adjustedInPart({side = 'buy', first = async () => {}} = {}) {
+  const s = setup();
+  await first(s);
+  const o = s.ex.place({tag: 'swg-c2-add-0', symbol: 'SPY', side, qty: 3, limit: 610, at: daysAgo(1)});
+  await viewOn(s);
+  s.ex.state.orders = s.ex.state.orders.filter(x => x !== o);
+  assert.equal(await s.ledger(adjustArgs({side, 'qty': '2', 'price': '610', 'order-id': o.id})), 0, s.text());
+  s.ex.fill(o, {at: daysAgo(0.5)});
+  return {s, o};
+}
+
+test('concern 5: the rest of a vanished order that was not released is in doubt: check says what to do, and it can be done', async () => {
+  const {s, o} = await adjustedInPart();
+  const {view} = await sessionOn(s);
+  assert.deepEqual(view.doubtfulOrders().map(d => [d.orderId, d.missingQty, d.isInDoubt, d.isOpen]), [[o.id, '1', true, false]]);
+  assert.equal(await s.ledger(['check']), 1);
+  assert.deepEqual(advised(s.text(), 'adjust').map(a => a['order-id']), [o.id]);
+  // Nothing else of the symbol is adjusted meanwhile, not even by the other agent.
+  const other = adjustArgs({side: 'buy', qty: '1', price: '610'});
+  await refuses(s, () => s.ledger(other), /in doubt/);
+  const dayDirs = {...s.dirs, stateDir: s.dirs.otherStateDir, otherStateDir: s.dirs.stateDir, logDir: tmp()};
+  await refuses(s, () => s.ledger(other, {agent: 'day', deps: {dirs: dayDirs}}), /in doubt/);
+  const rest = qty => adjustArgs({'side': 'buy', qty, 'price': '610', 'order-id': o.id});
+  await refuses(s, () => s.ledger(rest('2')), /only 1 /);
+  assert.equal(await s.ledger(rest('1')), 0, s.text());
+  const done = await sessionOn(s);
+  assert.deepEqual([done.view.book().SPY.qty, done.view.heldBackFills(), done.view.doubtfulOrders()], ['6', [], []]);
+});
+
+test('concern 5: settle-double works for it', async () => {
+  for(const side of ['buy', 'sell']) {
+    /* eslint-disable no-await-in-loop */
+    let spare = null;
+    const first = async (s) => {
+      assert.equal(await s.ledger(adjustArgs({side, qty: '1', price: '610'})), 0, s.text());
+      spare = readLedger(s.dirs.stateDir).at(-1).id;
+    };
+    const {s, o} = await adjustedInPart({side, first});
+    // While Alpaca cannot say, or still has it, it may be open.
+    const inner = s.ex.getOrder.bind(s.ex);
+    s.ex.getOrder = async () => {
+      throw new BrokerError('down', 503, null);
+    };
+    await refuses(s, () => s.ledger(settle(o, spare)), /still open/);
+    s.ex.getOrder = inner;
+    assert.equal(await s.ledger(settle(o, spare)), 0, s.text());
+    const {view} = await sessionOn(s);
+    assert.deepEqual([view.heldBackFills(), view.doubtfulOrders()], [[], []], side);
+    assert.equal((view.book().SPY || {qty: '0'}).qty, side === 'buy' ? '6' : '0');
+    /* eslint-enable no-await-in-loop */
+  }
+});
+
+test('concern 5: a vanished order whose fills its adjustments cover is not in doubt', async () => {
+  const s = setup();
+  const o = s.ex.place({tag: 'swg-c2-add-0', symbol: 'SPY', side: 'buy', qty: 3, limit: 610, at: daysAgo(1)});
+  await viewOn(s);
+  s.ex.state.orders = s.ex.state.orders.filter(x => x !== o);
+  assert.equal(await s.ledger(adjustArgs({'side': 'buy', 'qty': '2', 'price': '610', 'order-id': o.id})), 0, s.text());
+  s.ex.fill(o, {qty: 1.5, at: daysAgo(0.5)});
+  const {view} = await sessionOn(s);
+  assert.deepEqual([view.doubtfulOrders(), view.heldBackFills()], [[], []]);
+  // More of it, beyond them: 1.5 of which 0.5 is still covered.
+  s.ex.fill(o, {at: daysAgo(0.4)});
+  assert.deepEqual((await sessionOn(s)).view.doubtfulOrders().map(d => d.missingQty), ['1']);
+});
+
 test('4c m2: after --not-double on one of two adjustments the advice leaves it out, and can be followed to the end', async () => {
   // 6 filled; the owner had adjusted 2 and 4 without it: the 4 are other shares, the 2 are of this order.
   const {s, o, ids: [two, four], fill} = await vanished({side: 'buy', adjusted: ['2', '4']});

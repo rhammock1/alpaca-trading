@@ -777,6 +777,9 @@ async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
   }
   for(const a of result.approved) {
     journal.write('gate_approved', {order: a});
+    if(a.side === 'sell' && !(snapshot.assets || {})[a.symbol]) {
+      journal.write('sell_without_asset_data', {symbol: a.symbol, kind: a.kind, qty: a.qty});
+    }
   }
   summary.approved += result.approved.length;
   run.gated += intents.length;

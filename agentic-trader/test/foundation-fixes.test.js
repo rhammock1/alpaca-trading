@@ -11,6 +11,7 @@ const {acquireLock, cachedProcessStart, parseProcessStart, readProcessStart} = r
 const {readPending} = require('../src/pending-alerts');
 const {runReport} = require('../src/report');
 const {BrokerError} = require('../src/broker');
+const {readConflictCancels} = require('../src/conflict-log');
 const {readJournal} = require('../src/journal');
 const {etDate} = require('../src/time');
 const h = require('./account-run-helpers');
@@ -292,6 +293,25 @@ test('M3: a sell whose answer is lost, and that rests, is one story: sent, then 
     assert.equal(s.notes.length, 2, JSON.stringify(s.notes));
     assert.match(s.notes[1].message, FOUND);
     assert.notEqual(s.notes[1].priority, 'high');
+  }
+});
+
+test('a sell resent after a 429 and refused as a duplicate reads "sent, checking"; its shares stay reserved', async () => {
+  const error = Object.assign(new BrokerError('client_order_id must be unique', 422, null), {mayHaveArrived: true});
+  for(const arrives of [true, false]) {
+    const ex = holdSpy({day: 0});
+    const s = monitorOn(ex);
+    loseAnswers(ex, error, arrives);
+    /* eslint-disable no-await-in-loop */
+    await runMonitor(s);
+    assert.equal(s.notes.length, 1, JSON.stringify(s.notes));
+    assert.match(s.notes[0].message, SENT);
+    assert.equal(events(s, 'order_error')[0].maybeSent, true);
+    assert.equal(readConflictCancels(s.dirs.stateDir, {write: () => {}}).rejections.length, 0, 'not a refusal');
+    await runMonitor(s);
+    assert.equal(ex.open.length, arrives ? 1 : 0);
+    assert.equal(about(s, FOUND).length, arrives ? 1 : 0);
+    /* eslint-enable no-await-in-loop */
   }
 });
 

@@ -207,7 +207,9 @@ test('I4: the week\'s orders that cannot be read fail the snapshot; a missing as
   };
   await runMonitor(a);
   assert.deepEqual(events(a, 'asset_lookup_failed').map(e => e.symbol).sort(), ['NVDA', 'SPY']);
-  assert.match(events(a, 'gate_rejected').find(e => e.intent.symbol === 'SPY').reasons.join(), /asset metadata unavailable/);
+  assert.deepEqual(events(a, 'sell_without_asset_data').map(e => [e.symbol, e.kind]), [['SPY', 'stop']], 'sold all the same');
+  assert.deepEqual(a.ex.sent.map(x => [x[0], x[1]]), [['SPY', 'sell']]);
+  assert.equal(a.ex.sent.length, 1, 'no buys');
 
   // The settled cash, when its fills are in no list that a sync read.
   const c = await warm({startDaysAgo: 2});

@@ -789,6 +789,11 @@ const EVENT_TEXT = Object.freeze({
     body: 'llm.ownerGuidance is not a string of at most 1000 characters',
   }),
   asset_lookup_failed: r => ({kind: 'info', title: `Asset lookup failed · ${sym(r)}`, body: detail(r, 'Unknown error')}),
+  sell_without_asset_data: r => ({
+    kind: 'info',
+    title: `Sold without asset data · ${sym(r)}`,
+    body: 'Alpaca did not say what it knows of the stock; sells do not need it',
+  }),
   unparseable_line: () => ({kind: 'info', title: 'Unreadable journal line', body: 'A journal line could not be parsed'}),
   plan_event: (r) => {
     const fn = PLAN_EVENT_TEXT[r.type];

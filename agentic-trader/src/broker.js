@@ -16,8 +16,9 @@
  *   attempt and 5 s each): if none returns this order it throws CancelUnknownError (code CANCEL_UNKNOWN).
  * - Other reads (GET) retry up to twice on a network failure, timeout, 429, 502, 503 or 504; after a 429 they wait longer
  *   (Retry-After up to 10 s, else 2 s and 5 s). Writes (POST, PATCH, DELETE) make exactly one attempt, with one exception:
- *   a SELL order that got a 429, which Alpaca certainly did not accept, is sent once more after 2 s, byte for byte the
- *   same (so with the same client order id). Nothing else that fails is ever sent again: it may have reached Alpaca.
+ *   a SELL order that got a 429, which Alpaca should not have accepted, is sent once more after 2 s, byte for byte the same (so
+ *   with the same client order id). If Alpaca then refuses it as a duplicate it had accepted the first one after all: the error's
+ *   mayHaveArrived is true. Nothing else that fails is ever sent again: it may have reached Alpaca.
  *
  * LIVE TRADING IS INTENTIONALLY NOT IMPLEMENTED. See README "Path to live" for what would be required
  * (explicit config flag + separate live key + interactive confirmation). Nothing here reads live keys or
@@ -186,12 +187,22 @@ function retryAfterMs(res) {
 }
 
 /**
+ * @description True for Alpaca's refusal of an order whose client order id it already has.
+ * @param {number} status HTTP status.
+ * @param {string} message Alpaca's message.
+ * @returns {boolean} Whether it has an order with that id.
+ */
+const isDuplicateId = (status, message) => status === 422
+  && /client[ _]?order[ _]?id/i.test(message) && /unique|duplicate|already/i.test(message);
+
+/**
  * @description Sends an order: once, or, when it is a sell that got a 429, twice.
  * @param {Object} transport Private transport {fetch, headers, sleep}.
  * @param {string} url Checked URL.
  * @param {string} payload Serialised JSON body.
  * @param {boolean} isSell Whether the order is a sell.
- * @returns {Promise<{res: Object, text: string}>} Last response, or rejects with the last network failure.
+ * @returns {Promise<{res: Object, text: string, isResent: (boolean|undefined)}>} Last response, or rejects with the last
+ *   network failure.
  */
 async function sendOrder(transport, url, payload, isSell) {
   const first = await send(transport, url, 'POST', payload);
@@ -202,7 +213,7 @@ async function sendOrder(transport, url, payload, isSell) {
   const {sleep} = transport;
   await sleep(SELL_RESEND_DELAY_MS);
   const second = await send(transport, url, 'POST', payload);
-  return {res: second, text: await second.text()};
+  return {res: second, text: await second.text(), isResent: true};
 }
 
 /**
@@ -272,8 +283,14 @@ function clampTop(top) {
 }
 
 class BrokerError extends Error {
+  /**
+   * @param {string} message Message.
+   * @param {number} status HTTP status.
+   * @param {*} body Parsed body.
+   */
   constructor(message, status, body) {
     super(message);
+    this.mayHaveArrived = false; // a resent order that Alpaca already has (see sendOrder)
     this.status = status;
     this.body = body;
   }
@@ -377,7 +394,7 @@ class PaperBroker {
     }
     const payload = body ? JSON.stringify(body) : undefined;
     const kind = {isPoll: capability === POLL_READ, isSell: capability === ORDER_WRITE && body.side === 'sell'};
-    const {res, text} = await attemptWithReadRetries(transport, url, method, payload, kind);
+    const {res, text, isResent} = await attemptWithReadRetries(transport, url, method, payload, kind);
     let parsed = null;
     try {
       parsed = text ? JSON.parse(text) : null;
@@ -386,7 +403,10 @@ class PaperBroker {
     }
     if(!res.ok) {
       const msg = parsed && parsed.message ? parsed.message : `HTTP ${res.status}`;
-      throw new BrokerError(`Alpaca ${method} ${pathAndQuery.split('?')[0]} failed: ${msg}`, res.status, parsed);
+      const error = new BrokerError(`Alpaca ${method} ${pathAndQuery.split('?')[0]} failed: ${msg}`, res.status, parsed);
+      // Alpaca has the order it answered the first time with a 429.
+      error.mayHaveArrived = isResent === true && isDuplicateId(res.status, String(msg));
+      throw error;
     }
     return parsed;
   }

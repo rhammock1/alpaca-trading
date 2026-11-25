@@ -119,10 +119,11 @@ test('E1: the whole look stays within its total budget; no extra read when it is
   let n = 0;
   const slow = async () => {
     n += 1;
-    await sleep(n === 2 ? 200 : 0); // the first attempt of the second look times out, the retry answers
+    await sleep(n === 2 ? 1500 : 0); // the first attempt of the second look times out, the retry answers
     return trade(360, T0);
   };
-  const s = look([slow], {deadlines: {secondLookMs: 100, secondLookTotalMs: 110, secondLookWaitMs: 40}});
+  // Used up: what is left after the first attempt (400 ms) is less than the wait (600), with room on both sides for a slow machine.
+  const s = look([slow], {deadlines: {secondLookMs: 400, secondLookTotalMs: 900, secondLookWaitMs: 600}});
   await runMonitor(s);
   assert.deepEqual(s.deps.broker.sent, [['MSFT', 'stop']]);
   assert.equal(n, 3, 'snapshot, timed-out attempt, retry');

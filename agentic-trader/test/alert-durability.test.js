@@ -22,8 +22,9 @@ const journalStub = () => {
   const list = [];
   return {list, write: (event, data) => list.push({event, ...data})};
 };
-const alertFile = dir => path.join(dir, `alerts-${TODAY}.json`);
-const marks = dir => (fs.existsSync(alertFile(dir)) ? JSON.parse(fs.readFileSync(alertFile(dir), 'utf8')) : {});
+// Every day's: a run may start before midnight and end after it.
+const marks = dir => Object.assign({}, ...fs.readdirSync(dir).filter(f => /^alerts-\d{4}-\d{2}-\d{2}\.json$/.test(f))
+  .map(f => JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'))));
 
 /**
  * @description A pid that is not running.
@@ -244,7 +245,8 @@ test('a drawdown halt and a daily loss halt are pending before their halt files 
   } finally {
     fs.writeFileSync = inner;
   }
-  assert.deepEqual(atHalt, [`daily_halt:${TODAY}`]);
+  assert.equal(atHalt.length, 1);
+  assert.match(atHalt[0], /^daily_halt:\d{4}-\d{2}-\d{2}$/);
   assert.equal(s.notes.filter(n => /Daily loss halt/.test(n.message)).length, 1);
   assert.deepEqual(readPending(s.dirs.stateDir), []);
 });

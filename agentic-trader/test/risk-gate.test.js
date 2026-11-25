@@ -267,8 +267,26 @@ test('sells need a tradable asset but no eligibility or confidence', () => {
   approvedAll(runSnap([sell()], s));
   s.assets.MSFT.tradable = false;
   rejectedWith(runSnap([sell()], s), /not tradable/);
+});
+
+test('a held symbol can be sold without asset metadata; every other sell check stays, and buys fail closed', () => {
+  const s = makeSnapshot();
   delete s.assets.MSFT;
-  rejectedWith(runSnap([sell()], s), /asset metadata unavailable/);
+  approvedAll(runSnap([sell()], s));
+  approvedAll(runSnap([sell({symbol: 'AAPL', qty: 0.5, limit_price: 230})], {...s, assets: {}}));
+  for(const assets of [undefined, null]) {
+    approvedAll(runSnap([sell()], {...s, assets}));
+  }
+  for(const asset of [null, 'x', []]) {
+    approvedAll(runSnap([sell()], {...s, assets: {MSFT: asset}}));
+  }
+  rejectedWith(runSnap([sell({qty: 0.5})], s), /whole shares only/);
+  rejectedWith(runSnap([sell({qty: 2})], s), /exceeds held available/);
+  rejectedWith(runSnap([sell({symbol: 'NVDA', limit_price: 180})], {...s, assets: {}}), /not held/);
+  rejectedWith(runSnap([sell()], {...s, quotes: {}}), /no reference price/);
+  rejectedWith(runSnap([sell()], {...s, disputed: {MSFT: 'short'}}), /account check/);
+  rejectedWith(runSnap([sell({limit_price: 400})], s), /below reference/);
+  rejectedWith(runSnap([buy({symbol: 'MSFT', qty: 0.1, limit_price: 420})], s), /asset metadata unavailable/);
 });
 
 test('sell of a held position priced below minSharePriceUsd is allowed', () => {

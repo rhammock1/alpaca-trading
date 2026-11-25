@@ -273,6 +273,34 @@ test('a sell order that got a 429 is sent once more after 2 s, the same; whateve
   assert.equal(calls.length, 0);
 });
 
+test('a resent sell that is refused as a duplicate may have arrived the first time; nothing else refused is', async () => {
+  const limited = res(429, {message: 'too many requests'});
+  const twice = res(422, {code: 40010001, message: 'client_order_id must be unique'});
+  const failure = async (side, steps) => {
+    const {broker} = scripted(steps);
+    return broker.submitOrder(approvedOrder(side)).then(() => assert.fail('not refused'), err => err);
+  };
+  for(const message of ['client_order_id must be unique', 'duplicate client order id', 'Client_Order_ID already exists']) {
+    // eslint-disable-next-line no-await-in-loop
+    const err = await failure('sell', [limited, res(422, {message})]);
+    assert.deepEqual([err instanceof BrokerError, err.status, err.mayHaveArrived], [true, 422, true], message);
+  }
+  const others = [
+    ['sell', [twice]],
+    ['buy', [twice]],
+    ['buy', [limited, twice]],
+    ['sell', [limited, res(422, {message: 'insufficient qty available'})]],
+    ['sell', [limited, res(422, {message: 'client_order_id must be at most 48 characters'})]],
+    ['sell', [limited, res(403, {message: 'client_order_id must be unique'})]],
+    ['sell', [limited, limited]],
+  ];
+  for(const [side, steps] of others) {
+    // eslint-disable-next-line no-await-in-loop
+    const err = await failure(side, steps);
+    assert.notEqual(err.mayHaveArrived, true, `${side} ${err.message}`);
+  }
+});
+
 test('sleep is off the instance and never receives the transport', async () => {
   const seen = [];
   const sleep = function sleep(...args) {

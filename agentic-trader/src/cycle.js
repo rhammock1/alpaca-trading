@@ -458,12 +458,14 @@ function dollarVolumes(session, snapshot, symbols, limits, journal) {
 
 /**
  * @description Whether a failed submit may have reached Alpaca all the same: a timeout, a network failure, an answer whose
- *   body could not be read, a 408 or a server error. A refusal (here, or a 4xx) did not.
+ *   body could not be read, a 408, a server error, or a resent order that Alpaca already has. Any other refusal (here, or a 4xx)
+ *   did not.
  * @param {*} err Error.
  * @returns {boolean} may be at Alpaca
  */
 function mayHaveReached(err) {
   return !!err && (err.name === 'TimeoutError' || err.name === 'AbortError' || err.status >= 500 || err.status === 408
+    || err.mayHaveArrived === true
     || (err instanceof TypeError && /fetch failed|terminated/.test(err.message)));
 }
 
