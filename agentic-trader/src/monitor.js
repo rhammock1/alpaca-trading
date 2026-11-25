@@ -41,10 +41,8 @@
  */
 
 const {Journal, redact, redactClip} = require('./journal');
-const {accountPhase} = require('./account-phase');
-const {accountLockPathFor} = require('./account-lock');
 const {createAlertQueue} = require('./alert-queue');
-const {sendNotification, alertDaily, notifyOnce, titleFor} = require('./notify');
+const {sendNotification, notifyOnce, titleFor} = require('./notify');
 const {PaperBroker} = require('./broker');
 const {FixtureBroker} = require('./fixture-broker');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credentials');
@@ -52,13 +50,14 @@ const {loadAgentConfig} = require('./cycle');
 const {etDate} = require('./time');
 const {deadlinesFor} = require('./deadline');
 const {fallbackNotify, loadLimitsAndSources} = require('./review');
-const {firstStage, lastStage, abortRun, haltIfKilled, GATE_LOCK_WAIT_MS} = require('./monitor-stages');
+const {abortRun, haltIfKilled} = require('./run-account');
+const {underLock} = require('./run-lock');
+const {firstStage, lastStage, GATE_LOCK_WAIT_MS} = require('./monitor-stages');
+const {ceilCents} = require('./executor');
 const {gatherTriggerData, askClaude, proposedExits, checkInFailed, isoWeek, newId} = require('./check-in');
 const {getAgent} = require('./agents');
 const {STATE_DIR, LOG_DIR} = require('./paths');
 
-// A lock older than this is not about to be released: the watchdog ends its holder after about 190 s.
-const STUCK_LOCK_MS = 5 * 60 * 1000;
 // Summary of a run that never got the account lock.
 const SKIPPED = Object.freeze({runId: null, submitted: 0, approved: 0, rejected: 0, checkIns: 0, halted: 'locked'});
 const CONFIG_DEFAULTS = Object.freeze({
@@ -130,62 +129,6 @@ function prepareRun(run) {
 }
 
 /**
- * @description Says that the account lock stayed held, so this run does nothing. Every time in the journal, once a day on the
- *   phone: loudly and durably when the lock is so old that nobody is about to free it, since no exit is sent until then.
- * @param {Object} run Run state.
- * @param {Error} err LOCK_TIMEOUT, with holder {pid, label, startedAt}.
- * @returns {void}
- */
-function alertLocked(run, err) {
-  const {stateDir, journal} = run;
-  const {pid, startedAt} = err.holder;
-  const ageMs = Date.now() - Date.parse(startedAt);
-  if(!(ageMs > STUCK_LOCK_MS)) {
-    alertDaily(
-      run,
-      'skip_locked:monitor',
-      'Trader: monitor skipped: another run holds state/cycle.lock. If this repeats, check for a stuck process.',
-    );
-    return;
-  }
-  const lockPath = accountLockPathFor(stateDir);
-  const who = `pid ${Number.isInteger(pid) ? pid : 'unknown'}`;
-  journal.write('exits_blocked_by_lock', {lockPath, holder: err.holder, ageMs});
-  notifyOnce(
-    run,
-    `alerts-${run.today || etDate()}.json`,
-    'exits_blocked_by_lock',
-    `Trader: exits are not being sent: ${lockPath} held by ${who} since ${new Date(startedAt).toISOString()}. `
-      + 'Stop that process, or delete the file if it is not a trading run.',
-    'Trader alert',
-    {thread: 'ops', priority: 'high'},
-    true,
-  );
-}
-
-/**
- * @description Runs one stage under the account lock.
- * @param {Object} run Run state.
- * @param {string} label Lock label.
- * @param {Function} fn Stage, called with the lock info.
- * @returns {Promise<{out: *}|{lockTimeout: Error}>} the stage's result, or the timeout when the lock stayed held
- */
-async function underLock(run, label, fn) {
-  const {stateDir, journal, alerts, isDry, deps} = run;
-  try {
-    const opts = {waitMs: GATE_LOCK_WAIT_MS, ...deps.accountLock};
-    return {out: await accountPhase({label, stateDir, journal, alerts, isDry, opts}, fn)};
-  } catch(err) {
-    if(err.code !== 'LOCK_TIMEOUT') {
-      throw err;
-    }
-    journal.write('skip_locked', {reason: err.message, holder: err.holder});
-    alertLocked(run, err);
-    return {lockTimeout: err};
-  }
-}
-
-/**
  * @description Alerts, apart from the skip itself, that exits could not be sent because the lock stayed held.
  * @param {Object} run Run state.
  * @param {string[]} symbols Symbols.
@@ -222,7 +165,7 @@ async function monitorBody(run) {
   const data = await gatherTriggerData(run);
   run.newsKnown = data.newsKnown;
   try {
-    const first = await underLock(run, 'swing monitor', () => firstStage(run, data));
+    const first = await underLock(run, 'swing monitor', GATE_LOCK_WAIT_MS, () => firstStage(run, data));
     if(first.lockTimeout) {
       return {...SKIPPED};
     }
@@ -239,7 +182,7 @@ async function monitorBody(run) {
     if(!pending) {
       run.reviewLock.release();
     }
-    const last = await underLock(run, 'swing monitor (gate)', info => lastStage(run, pending, info));
+    const last = await underLock(run, 'swing monitor (gate)', GATE_LOCK_WAIT_MS, info => lastStage(run, pending, info));
     if(last.lockTimeout) {
       alertExitsNotSent(run, [...unsent, ...proposedExits(pending)]);
       const out = {...summary, halted: 'locked'};
@@ -271,7 +214,7 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
     loaded = loadLimitsAndSources(deps);
   } catch(err) {
     journal.write('monitor_start', {mode: summary.mode, simulateOpen, offline});
-    const ctx = {stateDir, journal, isDry: dryRun, notify: fallbackNotify(deps), now, summary};
+    const ctx = {job: 'monitor', stateDir, journal, isDry: dryRun, notify: fallbackNotify(deps), now, summary};
     const out = abortRun(ctx, 'risk limits or sources failed to load', 'limits or sources unreadable', err);
     journal.write('monitor_end', out);
     return out;
@@ -279,6 +222,10 @@ async function monitorUnlocked({dryRun, simulateOpen, offline}, {stateDir, logDi
   const {limitsSha256, sourcesSha256} = loaded;
   journal.write('monitor_start', {mode: summary.mode, limitsSha256, sourcesSha256, simulateOpen, offline});
   const run = {
+    agent: getAgent('swing'),
+    job: 'monitor',
+    // A sell goes as far under the price as the gate allows.
+    sellLimit: (price, limits) => ceilCents(price * (1 - limits.maxSellDeviationPct)),
     dryRun,
     simulateOpen,
     offline,

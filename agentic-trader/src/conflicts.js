@@ -41,6 +41,36 @@ const blockingBuys = (intent, allOpenOrders) => (intent.side === 'sell'
   ? allOpenOrders.filter(o => ownerOf(o) && o.symbol === intent.symbol && o.side === 'buy') : []);
 
 /**
+ * @description Sends a gate-issued cancel and makes sure of it. Journaled either way.
+ * @param {Object} cancel From approveCancel.
+ * @param {Object} p {broker, journal, onClosed (called as soon as the order is certainly closed)}.
+ * @returns {Promise<{why: (string|null), order: (Object|null)}>} why: null when the order is certainly closed, else why it is
+ *   not; order: the last read of it (null: its state is unknown)
+ */
+async function sendCancel(cancel, {broker, journal, onClosed = () => {}}) {
+  const {orderId, clientOrderId, symbol, reason} = cancel;
+  const note = {orderId, clientOrderId, symbol, agent: agentOfClientOrderId(clientOrderId)};
+  try {
+    // Re-read by cancelOrder: it may have filled first, or still be open.
+    const after = await broker.cancelOrder(cancel);
+    const isClosed = !!after && after.id === orderId && CLOSED_STATUSES.has(after.status);
+    const result = {...note, reason, status: after ? after.status : null, filledQty: after ? after.filled_qty : null};
+    if(isClosed) {
+      onClosed();
+      journal.write('order_cancelled', result);
+      return {why: null, order: after};
+    }
+    journal.write('order_cancel_failed', result);
+    return {why: `still ${redactClip(after && after.status, 20)} after the cancel`, order: after || null};
+  } catch(err) {
+    const isUnknown = !!err && err.code === 'CANCEL_UNKNOWN';
+    const error = redactClip(isUnknown ? 'its state is unknown after the cancel' : err.message, 150);
+    journal.write('order_cancel_failed', {...note, reason, error});
+    return {why: error, order: null};
+  }
+}
+
+/**
  * @description Cancels one open buy and makes sure of it.
  * @param {Object} order Open order.
  * @param {Object} p {allOpenOrders, broker, journal, stateDir}.
@@ -51,30 +81,12 @@ async function cancelBuy(order, {allOpenOrders, broker, journal, stateDir}) {
   if(!cancel) {
     return `cancel refused: ${reasons.join('; ')}`;
   }
-  const {orderId, clientOrderId, symbol} = cancel;
-  const note = {orderId, clientOrderId, symbol, agent: agentOfClientOrderId(clientOrderId)};
   if(stateDir) {
     recordCancel(stateDir, cancel, {now: new Date(), journal});
   }
-  try {
-    // Re-read by cancelOrder: it may have filled first, or still be open.
-    const after = await broker.cancelOrder(cancel);
-    const isClosed = !!after && after.id === orderId && CLOSED_STATUSES.has(after.status);
-    const result = {...note, reason: 'wash_conflict', status: after ? after.status : null, filledQty: after ? after.filled_qty : null};
-    if(isClosed) {
-      if(stateDir) {
-        recordDone(stateDir, orderId, {now: new Date(), journal});
-      }
-      journal.write('order_cancelled', result);
-      return null;
-    }
-    journal.write('order_cancel_failed', result);
-    return `still ${redactClip(after && after.status, 20)} after the cancel`;
-  } catch(err) {
-    const error = redactClip(err && err.code === 'CANCEL_UNKNOWN' ? 'its state is unknown after the cancel' : err.message, 150);
-    journal.write('order_cancel_failed', {...note, reason: 'wash_conflict', error});
-    return error;
-  }
+  const onClosed = () => stateDir && recordDone(stateDir, cancel.orderId, {now: new Date(), journal});
+  const {why} = await sendCancel(cancel, {broker, journal, onClosed});
+  return why;
 }
 
 /**
@@ -198,4 +210,4 @@ async function resolveConflicts(p) {
   return out;
 }
 
-module.exports = {resolveConflicts, blockingBuys, cancelOwnBuys};
+module.exports = {resolveConflicts, blockingBuys, cancelOwnBuys, sendCancel};

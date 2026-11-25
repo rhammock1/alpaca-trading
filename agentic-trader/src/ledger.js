@@ -408,7 +408,7 @@ function lateSymbols(lines, applied, book) {
  * @param {Object} p.broker A synced AgentView.
  * @param {Object} p.journal
  * @param {string} p.stateDir
- * @param {Function} p.notify - (message, {title})
+ * @param {Function} p.notify - (message, {title}, meta). A loss's meta has loss: {symbol, pnlUsd, kind, isRestated}.
  * @param {Object} p.limits
  * @param {Function} [p.now]
  * @param {boolean} [p.orderFills] Journal order-level fills too, which takes a read of the orders. False: the caller does it
@@ -467,6 +467,7 @@ async function reconcileFillsAndLedger(p) {
    * @param {string} alertId Alert id.
    */
   const recordLoss = (f, r, kind, alertId) => {
+    const loss = {symbol: r.symbol, pnlUsd: r.pnlUsd, kind, isRestated: /:restated$/.test(alertId)};
     journal.write('realized_loss', {...r, kind, orderId: f.order_id});
     const until = addDays(etDate(new Date(f.transaction_time)), limits.lossRebuyCooldownDays);
     pendingCooldowns[f.symbol] = laterDate(pendingCooldowns[f.symbol], until);
@@ -475,7 +476,7 @@ async function reconcileFillsAndLedger(p) {
     notify(
       `Loss: ${r.symbol} −$${Math.abs(r.pnlUsd).toFixed(2)} (−${Math.abs(r.pnlPct).toFixed(1)}%) — ${kind}`,
       {title: 'Trader loss', thread: 'loss', priority: 'high'},
-      {id: alertId, durable: true},
+      {id: alertId, durable: true, loss},
     );
   };
 

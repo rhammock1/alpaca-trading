@@ -709,6 +709,7 @@ module.exports = {
   snapshotSleeve,
   sleeveEquity,
   loadAgentConfig,
+  nearCloseReason,
   stopNearClose,
   submitApproved,
   CYCLE_DEADLINE_MS,
