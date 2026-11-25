@@ -10,10 +10,11 @@
  *   trend30mPct  over the last 30 minutes' bars, first open to last close; needs 3 of them
  *   range10dPct  high to low of the 10 trading days before today, of the previous close
  *
- * Only bars of today's regular session count. Without one in the last 15 minutes (of the session, after its close) all
+ * A suspected split (a price 40% or more under the previous close) has no gapPct and dayChangePct. Only bars of today's regular session count. Without one in the last 15 minutes (of the session, after its close) all
  * but range10dPct are null.
  */
 
+const {isSplitSized} = require('./executor');
 const {etDate} = require('./time');
 
 const MINUTE_MS = 60000;
@@ -26,7 +27,7 @@ const VWAP_MIN_BARS = 6;
 const VW_TOLERANCE = 0.001;
 const RANGE_DAYS = 10;
 const VOLUME_DAYS = 20;
-const NEW_LISTING_MIN_DAYS = 3;
+const VOLUME_MIN_DAYS = 15;
 const NOTHING = Object.freeze({gapPct: null, dayChangePct: null, vsVwapPct: null, relVolume: null, trend30mPct: null});
 
 /**
@@ -125,7 +126,7 @@ function vsVwapOf(bars) {
 
 /**
  * @description High to low of the last 10 days, of the previous close.
- * @param {*} priorDays Daily bars before today, oldest first.
+ * @param {*} priorDays The bars of the 10 trading days before today.
  * @param {*} prevClose Previous close.
  * @returns {number|null} percent, null without 10 usable ones
  */
@@ -139,6 +140,36 @@ function rangeOf(priorDays, prevClose) {
 }
 
 /**
+ * @description Today's bars.
+ * @param {*} bars5m 5-minute bars, untrusted.
+ * @param {{now: Date, session: ({open: Date, close: Date}|null)}} o See intradayFeatures.
+ * @returns {{bars: Object[], openMs: number, closeMs: number, untilMs: number}|null} bars until now (or the close); null
+ *   without a session under way or over today, or a bar in its last 15 minutes
+ */
+function readToday(bars5m, {now, session}) {
+  const [nowMs, openMs, closeMs] = [now, (session || {}).open, (session || {}).close].map(msOf);
+  if(!(openMs < closeMs) || !(nowMs > openMs) || etDate(now) !== etDate(session.open)) {
+    return null;
+  }
+  const untilMs = Math.min(nowMs, closeMs);
+  const bars = barsWithin(bars5m, openMs, untilMs);
+  const isStale = !bars.length || untilMs - bars[bars.length - 1].at > STALE_MS;
+  return isStale ? null : {bars, openMs, closeMs, untilMs};
+}
+
+/**
+ * @description Whether today's first or last price suggests a split, or a bad tick (executor.js isSplitSized).
+ * @param {*} bars5m 5-minute bars, untrusted.
+ * @param {*} prevClose The previous trading day's close.
+ * @param {{now: Date, session: ({open: Date, close: Date}|null)}} o See intradayFeatures.
+ * @returns {boolean} whether it does; not when one of them is unknown
+ */
+function isSplitSuspected(bars5m, prevClose, o) {
+  const today = readToday(bars5m, o);
+  return !!today && [today.bars[0].o, today.bars[today.bars.length - 1].c].some(p => isSplitSized(p, prevClose));
+}
+
+/**
  * @description Today's numbers.
  * @param {*} bars5m 5-minute bars {t, o, h, l, c, v, vw?} in any order, untrusted: malformed ones, and those outside
  *   today's session, are dropped.
@@ -147,28 +178,25 @@ function rangeOf(priorDays, prevClose) {
  * @param {Object} [o]
  * @param {Date} [o.now] Clock reading.
  * @param {{open: Date, close: Date}|null} [o.session] Today's session (market-calendar.js openOf, closeOf).
- * @param {Object[]} [o.priorDays] Daily bars before today, oldest first.
+ * @param {Object[]} [o.priorDays] The bars of the 10 trading days before today, oldest first (dailyInputs).
  * @returns {{gapPct: (number|null), dayChangePct: (number|null), vsVwapPct: (number|null), relVolume: (number|null),
  *   trend30mPct: (number|null), range10dPct: (number|null)}} see the top of this file
  */
 function intradayFeatures(bars5m, prevClose, adv, {now, session, priorDays} = {}) {
   const none = {...NOTHING, range10dPct: rangeOf(priorDays, prevClose)};
-  const [nowMs, openMs, closeMs] = [now, (session || {}).open, (session || {}).close].map(msOf);
-  if(!(openMs < closeMs) || !(nowMs > openMs) || etDate(now) !== etDate(session.open)) {
+  const today = readToday(bars5m, {now, session});
+  if(!today) {
     return none;
   }
-  const untilMs = Math.min(nowMs, closeMs);
-  const bars = barsWithin(bars5m, openMs, untilMs);
-  if(!bars.length || untilMs - bars[bars.length - 1].at > STALE_MS) {
-    return none;
-  }
+  const {bars, openMs, closeMs, untilMs} = today;
   const [first, last] = [bars[0], bars[bars.length - 1]];
   const elapsed = (untilMs - openMs) / (closeMs - openMs);
   const volume = bars.reduce((sum, b) => sum + b.v, 0);
+  const isSplit = isSplitSuspected(bars5m, prevClose, {now, session});
   return {
     ...none,
-    gapPct: first.at < openMs + BAR_MS ? pctChange(first.o, prevClose) : null,
-    dayChangePct: pctChange(last.c, prevClose),
+    gapPct: !isSplit && first.at < openMs + BAR_MS ? pctChange(first.o, prevClose) : null,
+    dayChangePct: isSplit ? null : pctChange(last.c, prevClose),
     vsVwapPct: vsVwapOf(bars),
     relVolume: isPositive(adv) ? round2(volume / (adv * elapsed)) : null,
     trend30mPct: trendOf(bars),
@@ -176,50 +204,67 @@ function intradayFeatures(bars5m, prevClose, adv, {now, session, priorDays} = {}
 }
 
 /**
- * @description The average daily volume in shares of the last 20 days. A new listing with 3 to 19 days traded has that of
- *   its days from the first trade on.
- * @param {Object[]} days Daily bars before today, oldest first.
- * @param {boolean} isNewListing Whether the new-listing exception applies (limits.newListingSymbols).
- * @returns {number|null} shares, null with too few days or a volume that is not usable
+ * @description The average daily volume in shares.
+ * @param {Object[]} days The bars there are of the last 20 trading days.
+ * @returns {number|null} shares, null with fewer than 15, or a volume that is not usable
  */
-function averageVolume(days, isNewListing) {
-  const hasAll = days.length >= VOLUME_DAYS;
-  const list = hasAll ? days.slice(-VOLUME_DAYS) : days.slice(days.findIndex(d => isPositive(d.v)));
-  const isEnough = hasAll || (isNewListing && list.filter(d => isPositive(d.v)).length >= NEW_LISTING_MIN_DAYS);
-  if(!isEnough || !list.every(d => d.v === 0 || isPositive(d.v))) {
+function averageVolume(days) {
+  if(days.length < VOLUME_MIN_DAYS || !days.every(d => d.v === 0 || isPositive(d.v))) {
     return null;
   }
-  const avg = list.reduce((sum, d) => sum + d.v, 0) / list.length;
+  const avg = days.reduce((sum, d) => sum + d.v, 0) / days.length;
   return isPositive(avg) ? avg : null;
 }
 
 /**
- * @description What intradayFeatures needs from daily bars. Nothing when the last one before today is not the previous
- *   trading day's: what there is then is too old.
- * @param {*} dailyBars Daily bars, untrusted; today's own may be among them.
- * @param {Object} o
- * @param {string} o.today ET date.
- * @param {string|null} o.previousDay The trading day before it, null when that is not known.
- * @param {boolean} o.isNewListing See averageVolume.
- * @returns {{prevClose: (number|null), adv: (number|null), priorDays: Object[]}} priorDays: the bars before today, oldest
- *   first
+ * @description Daily bars by their New York date; those without a readable time are dropped.
+ * @param {*} dailyBars Daily bars, untrusted.
+ * @param {string} from The first day that is wanted, ET date.
+ * @returns {Map<string, Object>} bars (the later in the list when a day has two)
  */
-function dailyInputs(dailyBars, {today, previousDay, isNewListing}) {
+function barsByDate(dailyBars, from) {
+  const fromMs = Date.parse(from);
   const byDate = new Map();
   for(const b of Array.isArray(dailyBars) ? dailyBars : []) {
     const at = startOf(b);
-    const date = Number.isNaN(at) ? null : etDate(new Date(at));
-    if(date !== null && date < today) {
-      byDate.set(date, b);
+    if(at >= fromMs) {
+      byDate.set(etDate(new Date(at)), b);
     }
   }
-  const dates = [...byDate.keys()].sort();
-  if(!dates.length || dates[dates.length - 1] !== previousDay) {
-    return {prevClose: null, adv: null, priorDays: []};
-  }
-  const priorDays = dates.map(d => byDate.get(d));
-  const {c} = priorDays[priorDays.length - 1];
-  return {prevClose: isPositive(c) ? c : null, adv: averageVolume(priorDays, isNewListing), priorDays};
+  return byDate;
 }
 
-module.exports = {dailyInputs, intradayFeatures};
+/**
+ * @description The date of the newest daily bar.
+ * @param {*} dailyBars Daily bars, untrusted.
+ * @param {string} today ET date: later ones do not count.
+ * @returns {string|null} ET date, null when there is none
+ */
+function newestDate(dailyBars, today) {
+  const starts = (Array.isArray(dailyBars) ? dailyBars : []).map(startOf).filter(at => !Number.isNaN(at));
+  const newest = starts.sort((x, y) => y - x).find(at => etDate(new Date(at)) <= today);
+  return newest === undefined ? null : etDate(new Date(newest));
+}
+
+/**
+ * @description What intradayFeatures needs from daily bars: of the trading days before today alone.
+ * @param {*} dailyBars Daily bars, untrusted; today's own may be among them.
+ * @param {{previousDays: string[]}} o The trading days before today that are known, oldest first. The average needs 20 of
+ *   them, the range 10.
+ * @returns {{prevClose: (number|null), adv: (number|null), priorDays: Object[]}} prevClose: the previous trading day's;
+ *   priorDays: the bars of the last 10, none unless all are there
+ */
+function dailyInputs(dailyBars, {previousDays}) {
+  const [range, volume] = [previousDays.slice(-RANGE_DAYS), previousDays.slice(-VOLUME_DAYS)];
+  const byDate = barsByDate(dailyBars, volume[0]);
+  const barsOf = days => days.map(d => byDate.get(d)).filter(b => b !== undefined);
+  const [last] = barsOf(previousDays.slice(-1));
+  const priorDays = barsOf(range);
+  return {
+    prevClose: last && isPositive(last.c) ? last.c : null,
+    adv: volume.length === VOLUME_DAYS ? averageVolume(barsOf(volume)) : null,
+    priorDays: priorDays.length === RANGE_DAYS ? priorDays : [],
+  };
+}
+
+module.exports = {dailyInputs, intradayFeatures, isSplitSuspected, newestDate};

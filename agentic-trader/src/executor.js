@@ -74,6 +74,14 @@ function makeIntent({symbol, side, qty, limit, kind, entry}) {
 }
 
 /**
+ * @description Whether a price is so far under the previous close that a split or a bad tick is suspected.
+ * @param {number} ref Price.
+ * @param {number} prevClose Previous close.
+ * @returns {boolean} whether it is; not without a usable previous close
+ */
+const isSplitSized = (ref, prevClose) => Number.isFinite(prevClose) && prevClose > 0 && ref <= SPLIT_RATIO * prevClose;
+
+/**
  * @description Split/bad-tick guard: whether a price has collapsed versus the previous close.
  * @param {Object} snapshot Snapshot (snapshots).
  * @param {string} symbol Symbol.
@@ -82,7 +90,7 @@ function makeIntent({symbol, side, qty, limit, kind, entry}) {
  */
 function isSuspectedSplit(snapshot, symbol, ref) {
   const prevClose = num((((snapshot.snapshots || {})[symbol] || {}).prevDailyBar || {}).c);
-  return {isSuspected: Number.isFinite(prevClose) && prevClose > 0 && ref <= SPLIT_RATIO * prevClose, prevClose};
+  return {isSuspected: isSplitSized(ref, prevClose), prevClose};
 }
 
 /**
@@ -335,4 +343,4 @@ function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate, agen
   return {intents, events};
 }
 
-module.exports = {planIntents, entrySize, makeIntent, isSuspectedSplit, num, floorCents, ceilCents};
+module.exports = {planIntents, entrySize, makeIntent, isSplitSized, isSuspectedSplit, num, floorCents, ceilCents};

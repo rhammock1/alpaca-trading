@@ -3,7 +3,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {dailyInputs, intradayFeatures} = require('../src/intraday');
+const {dailyInputs, intradayFeatures, isSplitSuspected} = require('../src/intraday');
 const {buildCandidates, buildDayCandidates, CORE_ETFS} = require('../src/universe');
 const {FixtureBroker} = require('../src/fixture-broker');
 const {MARKET_DATA_BASE_URL, PaperBroker} = require('../src/broker');
@@ -226,44 +226,77 @@ function dailyBars(n, {until = '2026-11-23', ...o} = {}) {
   return days.map((d, i) => ({t: `${d}T05:00:00Z`, o: 100, h: 101, l: 99, c: 100 + (i === n - 1 ? 7 : 0), v: 1e6, ...o}));
 }
 
-const inputs = (list, o = {}) => dailyInputs(list, {today: '2026-11-23', previousDay: '2026-11-20', isNewListing: false, ...o});
+const before = day => tradingDays(calendar).filter(d => d < day);
+const inputs = (list, o = {}) => dailyInputs(list, {previousDays: before('2026-11-23'), ...o});
 
 test('the previous close and average volume are of completed days: today\'s own bar is none of them', () => {
   const list = dailyBars(22);
   list[21].v = 1; // today, so far
   list[20].c = 103;
   const res = inputs(list);
-  assert.deepEqual([res.prevClose, res.adv, res.priorDays.length], [103, 1e6, 21]);
-  assert.equal(res.priorDays[20].c, 103);
+  assert.deepEqual([res.prevClose, res.adv, res.priorDays.length], [103, 1e6, 10]);
+  assert.equal(res.priorDays[9].c, 103);
   assert.deepEqual(inputs(list.slice(0, 21)).prevClose, 103, 'before today has one');
   assert.deepEqual(inputs([...list].reverse()).prevClose, 103);
-  assert.equal(inputs([...list, list[20]]).priorDays.length, 21);
-});
-
-test('a symbol without a bar of the previous trading day has no previous close, volume or range', () => {
+  assert.equal(inputs([...list, list[20]]).priorDays.length, 10);
   const none = {prevClose: null, adv: null, priorDays: []};
-  assert.deepEqual(inputs(dailyBars(30, {until: '2026-11-19'})), none);
-  assert.deepEqual(inputs(dailyBars(30), {previousDay: null}), none, 'not known which day that is');
   for(const bad of [null, undefined, 5, 'x', {}, [], [null, 5, {t: 'x'}, {t: 5}, {}]]) {
     assert.deepEqual(inputs(bad), none, JSON.stringify(bad));
   }
+  assert.deepEqual(inputs(dailyBars(30), {previousDays: []}), none, 'not known which days those are');
+  const noClose = dailyBars(30).map((x, i) => (i === 28 ? {...x, c: 0} : x));
+  assert.equal(inputs(noClose).prevClose, null);
 });
 
-test('average volume: 20 days, or 3 for a new listing, from its first trade on', () => {
-  assert.equal(inputs(dailyBars(20)).adv, null, '19 and today');
-  assert.equal(inputs(dailyBars(21)).adv, 1e6);
-  const recent = dailyBars(40).map((b, i) => ({...b, v: i < 19 ? 9e9 : 2e6}));
-  assert.equal(inputs(recent).adv, 2e6, 'the last 20');
-  const listed = list => inputs(list, {isNewListing: true}).adv;
-  assert.deepEqual([listed(dailyBars(3)), listed(dailyBars(4))], [null, 1e6]);
-  const untraded = dailyBars(6).map((b, i) => ({...b, v: i < 2 ? 0 : 1e6}));
-  assert.equal(listed(untraded), 1e6);
+test('only bars of the previous trading days count: all 10 for the range, 15 of 20 for the volume', () => {
+  const without = (...ago) => dailyBars(40).filter((x, i) => !ago.includes(39 - i)); // 0 is today
+  const of = list => [inputs(list).prevClose, inputs(list).adv, inputs(list).priorDays.length];
+  assert.deepEqual(of(without(0)), [100, 1e6, 10]);
+  assert.deepEqual(of(without(1)), [null, 1e6, 0], 'the previous day is missing');
+  assert.deepEqual(of(without(10)), [100, 1e6, 0]);
+  assert.deepEqual(of(without(11)), [100, 1e6, 10]);
+  assert.deepEqual(of(without(11, 12, 13, 14, 15)), [100, 1e6, 10], '15 of 20');
+  assert.deepEqual(of(without(11, 12, 13, 14, 15, 16)), [100, null, 10], '14 of 20, whatever is older');
+  const sparse = dailyBars(200).filter((x, i) => (199 - i) % 5 === 1);
+  assert.deepEqual(of(sparse), [100, null, 0]);
+  assert.deepEqual(of(dailyBars(5)), [100, null, 0]);
+  // Days that are not trading days are none of them.
+  const weekend = {...dailyBars(1)[0], t: '2026-11-21T05:00:00Z', c: 500, h: 900, v: 9e9};
+  assert.deepEqual(inputs([...dailyBars(40), weekend]), inputs(dailyBars(40)));
+  // The calendar must reach as far.
+  const reach = n => inputs(dailyBars(40), {previousDays: before('2026-11-23').slice(-n)});
+  assert.deepEqual([reach(20).adv, reach(19).adv], [1e6, null]);
+  assert.deepEqual([reach(10).priorDays.length, reach(9).priorDays.length, reach(1).prevClose], [10, 0, 100]);
+});
+
+test('average volume: the last 20 days\', null when one of them is not usable', () => {
+  const recent = dailyBars(40).map((x, i) => ({...x, v: i < 19 ? 9e9 : 2e6}));
+  assert.equal(inputs(recent).adv, 2e6);
+  const some = dailyBars(40).filter((x, i) => i !== 30).map((x, i) => ({...x, v: i % 2 ? 1e6 : 3e6}));
+  assert.ok(Math.abs(inputs(some).adv - 2e6) < 1e5, 'of the days there are');
   for(const v of [NaN, -1, null, '5']) {
-    assert.equal(inputs(dailyBars(30).map((b, i) => (i === 20 ? {...b, v} : b))).adv, null, String(v));
+    assert.equal(inputs(dailyBars(30).map((x, i) => (i === 20 ? {...x, v} : x))).adv, null, String(v));
   }
   assert.equal(inputs(dailyBars(30, {v: 0})).adv, null);
-  const noClose = dailyBars(30).map((b, i) => (i === 28 ? {...b, c: 0} : b));
-  assert.equal(inputs(noClose).prevClose, null);
+});
+
+test('a suspected split (40% under the previous close) has no gap or change of the day', () => {
+  const of = (list, prevClose) => {
+    const f = features(list, {prevClose});
+    const isSuspected = isSplitSuspected(list, prevClose, {now: later(30), session});
+    return [f.gapPct, f.dayChangePct, f.vsVwapPct !== null, isSuspected];
+  };
+  const at60 = bars(6).map(x => ({...x, o: 60, h: 60, l: 60, c: 60, vw: 60}));
+  assert.deepEqual(of(at60, 100), [null, null, true, true]);
+  assert.deepEqual(of(at60, 99.9), [-39.94, -39.94, true, false]);
+  const at70 = {o: 70, h: 70, l: 70, c: 70, vw: 70};
+  const opened = [{...at60[0], h: 70}, ...at60.slice(1).map(x => ({...x, ...at70}))];
+  assert.deepEqual(of(opened, 100), [null, null, true, true], 'the opening bar');
+  for(const bad of [null, undefined, 0, NaN, 'x']) {
+    assert.equal(isSplitSuspected(at60, bad, {now: later(30), session}), false);
+  }
+  assert.equal(isSplitSuspected(at60, 100, {now: later(300), session}), false, 'stale');
+  assert.equal(isSplitSuspected(null, 100, {}), false);
 });
 
 // ---------------------------------------------------------------- broker
@@ -337,11 +370,12 @@ test('FixtureBroker: deterministic 5-minute bars', async () => {
 // ---------------------------------------------------------------- candidates
 
 const NOW = later(90); // 11:00 ET
+const countOf = (broker, name) => broker.calls.filter(c => c[0] === name).length;
 
 /**
  * @description Broker with bars for every symbol except `missing`, which counts its requests.
  * @param {Object} [o] {actives, gainers, losers (symbols), activesFail, moversFail, dailyFail, intradayFail, missing,
- *   names, daily {symbol: bars}, intraday {symbol: bars}, assetFail}.
+ *   names, daily {symbol: bars}, intraday {symbol: bars}, assetFail, asset ((symbol, lookup number) -> asset)}.
  * @returns {Object} broker; calls: [method, ...]
  */
 function stub(o = {}) {
@@ -358,6 +392,9 @@ function stub(o = {}) {
     calls,
     async getAsset(symbol) {
       calls.push(['getAsset', symbol]);
+      if(o.asset) {
+        return o.asset(symbol, countOf({calls}, 'getAsset'));
+      }
       failIf((o.assetFail || []).includes(symbol));
       const name = (o.names || {})[symbol] || symbol;
       return {symbol, name, class: 'us_equity', status: 'active', tradable: true, exchange: 'NASDAQ'};
@@ -399,7 +436,6 @@ async function build(broker, o = {}) {
 }
 
 const CORE = CORE_ETFS.slice(0, 5);
-const countOf = (broker, name) => broker.calls.filter(c => c[0] === name).length;
 
 test('the order: held, pinned, actives, gainers, losers, 5 core ETFs; every symbol once', async () => {
   const broker = stub({actives: ['ACTA', 'HELDA', 'QQQ', 'PINA'], gainers: ['GAINA', 'ACTA'], losers: ['LOSEA', 'GAINA']});
@@ -508,7 +544,7 @@ test('without a session today, or a calendar that says, nothing of today is read
   assert.equal(res.candidates[0].intraday.gapPct, Number((((100 / 107) - 1) * 100).toFixed(2)), 'Wednesday\'s close');
 });
 
-test('requests are bounded: lookups only for what may be eligible, at most 100 of them for screened symbols', async () => {
+test('requests are bounded: lookups only for what may be eligible, at most 60 of them for screened symbols', async () => {
   const [held, rest] = [names(25), names(400).slice(25)];
   const lists = {actives: rest.slice(0, 120), gainers: rest.slice(120, 240), losers: rest.slice(240)};
   const denied = Object.fromEntries(rest.map(s => [s, 'Daily 2X Something ETF']));
@@ -516,11 +552,11 @@ test('requests are bounded: lookups only for what may be eligible, at most 100 o
   const res = await build(worst, {heldSymbols: held, pinnedSymbols: ['ANT']});
   assert.deepEqual(res.symbols, [...held, 'ANT', ...CORE]);
   const counts = ['getMostActives', 'getMovers', 'getDailyBars', 'getAsset', 'getIntradayBars'].map(n => countOf(worst, n));
-  assert.deepEqual(counts, [1, 1, 4, 25 + 1 + 100 + 5, 1]);
+  assert.deepEqual(counts, [1, 1, 4, 25 + 1 + 60 + 5, 1]);
   assert.ok(worst.calls.every(([, list]) => !Array.isArray(list) || list.length <= 50));
   const [skip] = res.events.filter(e => e.event === 'candidate_skipped');
   assert.match(skip.reason, /lookup limit/);
-  assert.equal(skip.symbols.length, 50, 'three lists of 50 were looked at');
+  assert.equal(skip.symbols.length, 90, 'three lists of 50 were looked at');
   // What cannot be eligible anyway needs no lookup.
   const penny = dailyBars(260, {o: 2, h: 2, l: 2, c: 2, v: 1e9});
   const cheap = stub({gainers: ['CHEAP', 'TSLA', 'TQQQ', 'GONE'], daily: {CHEAP: penny}, missing: ['GONE']});
@@ -537,6 +573,223 @@ test('5-minute bars are asked for from today\'s open, for the candidates only, 5
   assert.deepEqual(many.calls.filter(c => c[0] === 'getIntradayBars').map(c => c[1].length), [50, 10]);
 });
 
+const assetOf = symbol => ({symbol, name: symbol, class: 'us_equity', status: 'active', tradable: true, exchange: 'NASDAQ'});
+
+const throttled = () => {
+  throw Object.assign(new Error('too many requests'), {status: 429});
+};
+
+test('asset lookups stop after 3 failures that are not a 404; held symbols stay, flagged', async () => {
+  const held = names(7);
+  const broker = stub({actives: names(50).slice(7), asset: throttled});
+  const res = await build(broker, {heldSymbols: held, pinnedSymbols: ['ANT']});
+  assert.equal(countOf(broker, 'getAsset'), 5, 'one batch');
+  assert.deepEqual(res.symbols, held);
+  assert.ok(res.candidates.every(c => c.isHeld && !c.eligible && c.ineligibleReasons.length > 0));
+  assert.match(res.candidates[6].ineligibleReasons[0], /lookups stopped/);
+  assert.deepEqual(res.pinnedIneligible.map(p => p.symbol), ['ANT']);
+  const stops = res.events.filter(e => e.event === 'candidate_skipped' && /lookups stopped/.test(e.reason));
+  assert.equal(stops.length, 1, 'journaled once');
+  assert.match(stops[0].reason, /too many requests/);
+  assert.deepEqual(stops[0].symbols.slice(0, 4), ['SAF', 'SAG', 'ANT', 'SAH']);
+  assert.ok(stops[0].symbols.includes('VTI'), 'core ETFs too');
+  // Two failures, or any number of 404s, do not stop them.
+  const some = stub({actives: names(45), asset: (symbol, n) => (n <= 2 ? throttled() : assetOf(symbol))});
+  const ok = await build(some);
+  assert.deepEqual(ok.symbols.slice(0, 2), ['SAC', 'SAD']);
+  assert.equal(ok.symbols.length, 40);
+  const missing = stub({
+    actives: names(40),
+    asset: () => {
+      throw Object.assign(new Error('not found'), {status: 404});
+    },
+  });
+  await build(missing);
+  assert.equal(countOf(missing, 'getAsset'), 45);
+  // Failures add up, also when others succeed between them.
+  const odd = stub({
+    actives: names(40),
+    asset: (symbol, n) => {
+      if(n % 5 === 0) {
+        throttled();
+      }
+      return assetOf(symbol);
+    },
+  });
+  assert.equal((await build(odd)).symbols.length, 12);
+  assert.equal(countOf(odd, 'getAsset'), 15);
+});
+
+test('every asset answering 429: the number of requests, over the real client', async () => {
+  for(const [status, body] of [[429, {message: 'too many'}], [503, {}]]) {
+    const {broker, urls} = paper((url) => {
+      const {pathname, searchParams} = new URL(url);
+      if(pathname.includes('/assets/')) {
+        return {status, body};
+      }
+      if(pathname.includes('most-actives')) {
+        return {body: {most_actives: names(50).map(symbol => ({symbol}))}};
+      }
+      if(pathname.includes('movers')) {
+        const rows = names(150).map(symbol => ({symbol}));
+        return {body: {gainers: rows.slice(50, 100), losers: rows.slice(100)}};
+      }
+      return {body: {bars: Object.fromEntries(searchParams.get('symbols').split(',').map(s => [s, dailyBars(260)]))}};
+    });
+    // eslint-disable-next-line no-await-in-loop
+    const res = await build(broker);
+    assert.deepEqual(res.symbols, []);
+    assert.equal(urls.filter(u => u.includes('/assets/')).length, 15, '5 lookups, 3 attempts each');
+    assert.equal(urls.length, 2 + 4 + 15);
+  }
+});
+
+test('lookups are made 5 at a time, no more than there is room for, and their order is the list\'s', async () => {
+  let running = 0;
+  let most = 0;
+  const asset = async (symbol, n) => {
+    running += 1;
+    most = Math.max(most, running);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 6 - (n % 6));
+    });
+    running -= 1;
+    return assetOf(symbol);
+  };
+  const broker = stub({actives: names(60), asset});
+  const res = await build(broker, {heldSymbols: ['HELDA', 'HELDB']});
+  assert.deepEqual(res.symbols, ['HELDA', 'HELDB', ...names(38)]);
+  assert.deepEqual([most, countOf(broker, 'getAsset')], [5, 40]);
+});
+
+test('an abort: rejects with its reason, also while a read hangs, and sends nothing more', async () => {
+  const never = new Promise(() => {});
+  const tick = () => new Promise((resolve) => {
+    setTimeout(resolve, 5);
+  });
+  const reason = new Error('deadline');
+  const cases = {
+    getMostActives: b => Object.assign(b, {getMostActives: () => b.calls.push(['getMostActives']) && never}),
+    getDailyBars: b => Object.assign(b, {getDailyBars: s => b.calls.push(['getDailyBars', s]) && never}),
+    getAsset: b => Object.assign(b, {getAsset: s => b.calls.push(['getAsset', s]) && never}),
+    getIntradayBars: b => Object.assign(b, {getIntradayBars: s => b.calls.push(['getIntradayBars', s]) && never}),
+  };
+  for(const [name, hang] of Object.entries(cases)) {
+    const ctl = new AbortController();
+    const broker = hang(stub({actives: names(20)}));
+    const failing = assert.rejects(build(broker, {signal: ctl.signal, heldSymbols: names(60)}), reason);
+    /* eslint-disable no-await-in-loop */
+    await tick();
+    const sent = broker.calls.length;
+    assert.ok(countOf(broker, name) > 0, name);
+    ctl.abort(reason);
+    await failing;
+    await tick();
+    /* eslint-enable no-await-in-loop */
+    assert.equal(broker.calls.length, sent, name);
+  }
+  // Between lookups and between chunks; before anything.
+  const ctl = new AbortController();
+  const during = stub({actives: names(20), asset: async () => ctl.abort(reason)});
+  await assert.rejects(build(during, {signal: ctl.signal}), reason);
+  assert.equal(countOf(during, 'getAsset'), 1, 'checked before every one');
+  const chunked = new AbortController();
+  const bySecond = stub({dailyFail: false});
+  const {getDailyBars} = bySecond;
+  bySecond.getDailyBars = (symbols) => {
+    chunked.abort(reason);
+    return getDailyBars(symbols);
+  };
+  await assert.rejects(build(bySecond, {signal: chunked.signal, heldSymbols: names(120)}), reason);
+  assert.equal(countOf(bySecond, 'getDailyBars'), 1);
+  const none = stub();
+  await assert.rejects(build(none, {signal: AbortSignal.abort(reason)}), reason);
+  assert.deepEqual(none.calls, []);
+  const quiet = stub({actives: ['ACTA']});
+  const events = [];
+  await build(quiet, {signal: new AbortController().signal, journal: {write: e => events.push(e)}});
+  assert.ok(!events.includes('candidate_skipped'));
+});
+
+test('error texts and names are clipped; a denied term far into a name still counts', async () => {
+  const long = 'y'.repeat(1e5);
+  const fail = () => {
+    throw new Error(long);
+  };
+  const broker = stub({actives: ['ACTA'], names: {ACTA: `A${long}`, ACTB: `A${long} Defense`}, assetFail: []});
+  const {getAsset} = broker;
+  broker.getAsset = async s => (s === 'HELDA' ? fail() : {...await getAsset(s), ...s === 'HELDB' ? {name: {a: 1}, status: long} : {}});
+  broker.getIntradayBars = async () => fail();
+  broker.getMovers = async () => fail();
+  const res = await build(broker, {heldSymbols: ['HELDA', 'HELDB'], pinnedSymbols: ['ACTB']});
+  assert.deepEqual(res.symbols.slice(0, 3), ['HELDA', 'HELDB', 'ACTA']);
+  assert.equal(res.candidates[2].name.length, 100);
+  assert.equal(res.candidates[1].name, 'HELDB');
+  assert.ok(res.candidates.every(c => c.ineligibleReasons.every(r => r.length <= 240)));
+  assert.match(res.pinnedIneligible[0].reasons.join(), /Defense/i);
+  assert.ok(res.events.length >= 4);
+  res.events.forEach(e => assert.ok(JSON.stringify(e).length < 500, e.event));
+  const daily = stub();
+  daily.getDailyBars = async () => fail();
+  const none = await build(daily, {heldSymbols: ['HELDA']});
+  none.events.forEach(e => assert.ok(JSON.stringify(e).length < 500, e.event));
+});
+
+test('errors that are nothing at all', async () => {
+  for(const thrown of [null, undefined, 'x', 5, {}]) {
+    for(const name of ['getAsset', 'getDailyBars', 'getIntradayBars', 'getMovers']) {
+      const broker = stub({actives: ['ACTA']});
+      broker[name] = async () => {
+        throw thrown;
+      };
+      // eslint-disable-next-line no-await-in-loop
+      assert.equal((await build(broker, {heldSymbols: ['HELDA']})).symbols[0], 'HELDA', `${name} ${thrown}`);
+    }
+  }
+});
+
+test('a symbol whose newest daily bar is older than 2 trading days is dropped, pinned ones too; held ones are flagged', async () => {
+  const until = d => dailyBars(260, {until: d});
+  const daily = {OLDA: until('2026-11-18'), OLDP: until('2026-11-18'), OLDH: until('2026-11-18'), OKAY: until('2026-11-19'), NOTIM: until('2026-11-23').map((x, i) => ({...x, t: `x${i}`}))};
+  const broker = stub({actives: ['OLDA', 'OKAY', 'NOTIM'], daily});
+  const res = await build(broker, {heldSymbols: ['OLDH'], pinnedSymbols: ['OLDP']});
+  assert.deepEqual(res.symbols, ['OLDH', 'OKAY', ...CORE]);
+  assert.match(res.candidates[0].ineligibleReasons.join(), /too old/);
+  assert.deepEqual(res.pinnedIneligible.map(p => [p.symbol, p.reasons.length]), [['OLDP', 1]]);
+  assert.ok(!broker.calls.some(c => c[0] === 'getAsset' && c[1] === 'OLDA'));
+  const lines = res.events.filter(e => e.event === 'candidate_skipped' && e.symbols && /too old/.test(e.reason));
+  assert.deepEqual(lines.map(e => e.symbols), [['OLDA', 'NOTIM']]);
+  assert.ok(res.events.some(e => e.event === 'pinned_ineligible' && e.symbol === 'OLDP'));
+  // Over Thanksgiving: on Monday the 30th, Wednesday is 2 trading days ago; without a calendar, 2 weekdays count.
+  const over = {OLDA: until('2026-11-24'), OKAY: until('2026-11-25')};
+  const args = {now: at('2026-11-30T16:00:00Z')};
+  const thanks = await build(stub({actives: ['OLDA', 'OKAY'], daily: over}), args);
+  assert.deepEqual(thanks.symbols, ['OKAY']);
+  for(const cal of [null, rowsFor('2026-10-01', '2026-10-30')]) {
+    // eslint-disable-next-line no-await-in-loop
+    const unknown = await build(stub({actives: ['OLDA', 'OKAY'], daily}), {calendar: cal});
+    assert.deepEqual(unknown.symbols, ['OKAY', ...CORE]);
+  }
+});
+
+test('a suspected split is dropped, held ones are flagged', async () => {
+  const at50 = bars(18).map(x => ({...x, o: 50, h: 50, l: 50, c: 50, vw: 50}));
+  const broken = dailyBars(260).map((x, i) => (i === 259 ? {...x, o: 50, h: 50, l: 50, c: 50} : x));
+  const broker = stub({actives: ['SPLIT', 'DAILY', 'FINE'], intraday: {SPLIT: at50, HELDA: at50, PINA: at50}, daily: {DAILY: broken}});
+  const res = await build(broker, {heldSymbols: ['HELDA'], pinnedSymbols: ['PINA']});
+  assert.deepEqual(res.symbols, ['HELDA', 'FINE', ...CORE]);
+  const [held] = res.candidates;
+  assert.deepEqual([held.eligible, held.intraday.gapPct, held.intraday.dayChangePct], [false, null, null]);
+  assert.match(held.ineligibleReasons.join(), /split/);
+  assert.deepEqual(res.pinnedIneligible.map(p => p.symbol), ['PINA']);
+  assert.ok(!('SPLIT' in res.avgDollarVolume20d) && 'HELDA' in res.avgDollarVolume20d);
+  const lines = res.events.filter(e => e.event === 'candidate_skipped' && /split/.test(e.reason));
+  assert.deepEqual(lines.map(e => e.symbols), [['SPLIT', 'DAILY']]);
+  // Today's daily bar says so too, without 5-minute ones.
+  const only = await build(stub({actives: ['DAILY', 'FINE'], daily: {DAILY: broken}, intradayFail: true}));
+  assert.deepEqual(only.symbols, ['FINE', ...CORE]);
+});
+
 test('nothing but reads', async () => {
   const broker = stub({actives: ['ACTA']});
   const only = ['getAsset', 'getDailyBars', 'getIntradayBars', 'getMostActives', 'getMovers'];
@@ -550,11 +803,15 @@ test('nothing but reads', async () => {
 });
 
 test('on the fixture: day candidates are built, and swing\'s are what they were', async () => {
-  const day = await build(new FixtureBroker(), {heldSymbols: ['MSFT'], pinnedSymbols: ['ANT']});
+  const args = {heldSymbols: ['MSFT'], pinnedSymbols: ['ANT']};
+  const day = await build(new FixtureBroker({lastDailyBar: '2026-11-22'}), args);
   assert.deepEqual(day.symbols, ['MSFT', 'SPY', 'QQQ', 'AAPL', 'NVDA']);
+  assert.ok(day.candidates.every(c => Object.values(c.intraday).every(Number.isFinite)), 'every feature');
   const isKnown = ({intraday: {vsVwapPct, trend30mPct}}) => Number.isFinite(vsVwapPct) && Number.isFinite(trend30mPct);
   assert.ok(day.candidates.every(isKnown));
   assert.deepEqual(day.pinnedIneligible.map(p => p.symbol), ['ANT']);
+  // Its own daily bars end in April.
+  assert.deepEqual((await build(new FixtureBroker(), args)).symbols, ['MSFT']);
 
   const events = [];
   const journal = {write: (event, data) => events.push([event, data.symbol])};

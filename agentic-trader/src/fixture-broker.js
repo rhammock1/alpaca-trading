@@ -36,7 +36,8 @@ class FixtureBroker {
   /**
    * @param {Object} [overrides] Replaces parts of the default account: config, account, clock, prices (merged),
    *   positions, and orders (getOrder, getOrdersSince), openOrders (getOpenOrders, getOrder) and fills
-   *   (getFillActivitiesSince), which are empty by default. All of them can also be changed later through `state`.
+   *   (getFillActivitiesSince), which are empty by default; lastDailyBar (YYYY-MM-DD: the day the daily bars end; without
+   *   it they end in April 2026). All of them can also be changed later through `state`.
    */
   constructor(overrides = {}) {
     const now = new Date();
@@ -83,6 +84,7 @@ class FixtureBroker {
       orders: overrides.orders || [],
       openOrders: overrides.openOrders || [],
       fills: overrides.fills || [],
+      lastDailyBar: overrides.lastDailyBar || null,
     };
   }
 
@@ -194,7 +196,8 @@ class FixtureBroker {
   async getDailyBars(symbols) {
     const out = {};
     const n = FIXTURE_BAR_COUNT;
-    const t0 = Date.UTC(2025, 6, 1);
+    const {lastDailyBar: end} = this.state;
+    const t0 = end ? Date.parse(`${end}T05:00:00Z`) - ((n - 1) * 86400e3) : Date.UTC(2025, 6, 1);
     for(const s of symbols) {
       const p = this.state.prices[s];
       if(p) {
