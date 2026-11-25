@@ -66,10 +66,12 @@ only, no same-day sells).
   cash**: `min(cash − open-buy notional, buying_power, non_marginable_buying_power) − sell proceeds from the
   last `unsettledLookbackDays` − pending transfers out − `cashReserveUsd`, reduced cumulatively across a batch.
   Limits on the notional per order, minimum order size, total deployed capital, open positions, new buys per
-  week, orders per day (swing's count its sells; the day agent's only its buys) and buy intents per run all apply. A symbol sold
+  week, orders per day (swing's count its sells; the day agent's only its buys) and buy intents per run all apply. Open
+  positions (`maxOpenPositions`) are those held plus the symbols not held that the agent has an open buy of. A symbol sold
   at a loss is blocked from re-buying for `lossRebuyCooldownDays`, and for `rebuyCooldownMinutes` from the loss's fill if that is set.
 - **Sell**: only a symbol held long, at most `min(qty, qty_available)`, at most `maxSellDeviationPct` under the last price, until
-  `noSellsMinutesBeforeClose` before the close. It needs no asset data from Alpaca. With `blockSameDaySells`, shares bought today stay:
+  `noSellsMinutesBeforeClose` before the close, on a price at most `maxSellQuoteAgeSeconds` old (buys: `maxQuoteAgeSeconds`). It is
+  refused for its asset only when Alpaca says that is not tradable. With `blockSameDaySells`, shares bought today stay:
   at most that less the quantity bought today (from the fill ledger, exactly) may be sold, and the rest the next day; where
   that quantity is unknown, nothing of the symbol. When an exit is due but all of it was bought today, the trader's own open
   buy of the symbol is cancelled, so it doesn't keep buying at its stop. An own open sell blocks a second sell. No eligibility or confidence check: a held position can always be exited.
@@ -395,6 +397,12 @@ of a day without a session is passed over for the one before it, up to 5 days ba
   the preset name, and replaces `risk-limits.json` with the preset (chmod 444). The change is journaled.
   Editing by hand still works: `chmod 644`, edit, `chmod 444`. A checkout or a merge that writes the file leaves it writable,
   and then nothing runs until `chmod 444`.
+- **Near the close** the gate stops buys and sells by the two `...MinutesBeforeClose` limits, and each order is checked again just
+  before it is sent, by Alpaca's clock plus the time passed. One that comes too late is journaled (`order_not_sent_near_close`) and
+  alerted, and no buy is cancelled for a sell that can't go. Nothing is submitted after the close. (`noSellsMinutesBeforeClose` is
+  at least 1, as a sell can take 42 s to reach Alpaca.)
+- **Whose limits**: limits are good only for the agent they were loaded for, and so is a snapshot. The gate, the executor and
+  the rest refuse the other agent's.
 - **The day agent's limits** (`agents/day/risk-limits.json`) have no presets: `limits use --agent day` is refused. To see an
   agent's: `limits show [--agent day]`. Only an agent marked `sandboxOnly` in `src/agents.js`, which can never run live, may have
   `lossRebuyCooldownDays` under 31, `blockSameDaySells` false or no weekly cap (`maxNewBuysPerWeek` null): the loader and the
@@ -444,8 +452,8 @@ of a day without a session is passed over for the one before it, up to 5 days ba
   - A failed daily report sends `Daily report failed: ...` and the command exits non-zero.
   Dry runs journal these as `alert_dry_run` instead of sending them.
 - **Exit pricing and order cap**: stop and target sells are both limit orders at the quote less
-  `maxLimitDeviationPct`, so they fill rather than rest. Sells are exempt from `maxOrdersPerDay` (they still
-  count toward it, so later buys can hit the cap).
+  `maxSellDeviationPct`, so they fill rather than rest. Sells are exempt from `maxOrdersPerDay`. Swing's still
+  count toward it, so later buys can hit the cap; the day agent's don't.
 - **Stops survive holds and trims**: a `hold` with no `exit_plan`, or a `trim`, keeps the previous stop and
   target for that symbol (a trim can also set its own). The report takes `state/cycle.lock` while it reconciles
   fills; if the lock stays held for 90 s it skips the reconcile (journaled `reconcile_skipped_locked`) and still renders.

@@ -4,6 +4,9 @@
  * open orders. Anything inconsistent makes the sleeve unknown (callers fail closed for buys).
  */
 
+const {assertLimitsOf} = require('./limits');
+const {getAgent} = require('./agents');
+
 const QTY_EPSILON = 1e-6;
 
 /**
@@ -137,11 +140,13 @@ function computeSleeve({sleeve, book, positions, openOrders, disputed = {}}) {
  *   unknown sleeve gives sleeveKnown false, the reasons and 0 cash, so Claude proposes no buys.
  * @param {Object} snapshot - buildSnapshot result (sleeve, settledCashUsd)
  * @param {Object} limits - validated limits (cashReserveUsd, sleeveStartingCapitalUsd)
+ * @param {Object} [agent] - profile from getAgent, whose limits and snapshot these must be. Default swing
  * @returns {{sleeveKnown: boolean, reasons: string[], sleeveEquityUsd: (number|null), sleeveCashAvailableUsd: number,
  *   sleeveStartingCapitalUsd: number}}
  */
-function sleeveContext(snapshot, limits) {
-  const s = snapshot && snapshot.sleeve;
+function sleeveContext(snapshot, limits, agent = getAgent('swing')) {
+  assertLimitsOf(agent, limits);
+  const s = snapshot && snapshot.agentId === agent.id ? snapshot.sleeve : null;
   const known = !!s && s.known === true && Number.isFinite(s.equityUsd) && Number.isFinite(s.cashUsd);
   const startingCapital = limits.sleeveStartingCapitalUsd;
   if(!known) {

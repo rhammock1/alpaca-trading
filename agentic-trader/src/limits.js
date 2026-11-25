@@ -10,13 +10,14 @@
  *  - Unknown keys are refused (catches typos that would silently disable a limit).
  *  - Every value is bounded by HARD_CAPS compiled into this file; a config above a cap is refused.
  *  - Values below swing's floors are refused for every agent but a sandboxOnly one (agents.js sandboxOnlyReasons).
+ *  - Validated limits are good only for the agent they were validated for. Whatever decides by limits calls assertLimitsOf.
  *  - liveTrading.enabled === true is refused: live trading is not implemented in this phase.
  *  - The returned object is deep-frozen.
  */
 
 const fs = require('fs');
 const crypto = require('crypto');
-const {getAgent, assertAgentMode, assertKnownAgent, sandboxOnlyReasons} = require('./agents');
+const {getAgent, assertAgentMode, assertAgentLimits, assertKnownAgent, sandboxOnlyReasons} = require('./agents');
 
 const HARD_CAPS = Object.freeze({
   maxNotionalPerOrderUsd: 10000,
@@ -30,6 +31,7 @@ const HARD_CAPS = Object.freeze({
   maxSellDeviationPct: 0.05,
   drawdownHaltPct: 0.5,
   maxQuoteAgeSeconds: 3600,
+  maxSellQuoteAgeSeconds: 3600,
   maxSnapshotAgeSeconds: 600,
   sleeveStartingCapitalUsd: 50000,
 });
@@ -68,6 +70,7 @@ const SCHEMA = Object.freeze({
   maxLimitDeviationPct: 'number',
   maxSellDeviationPct: 'number',
   maxQuoteAgeSeconds: 'number',
+  maxSellQuoteAgeSeconds: 'number',
   maxSnapshotAgeSeconds: 'number',
   noNewBuysMinutesBeforeClose: 'number',
   noSellsMinutesBeforeClose: 'number',
@@ -97,10 +100,15 @@ const RANGES = Object.freeze([
   ['minAvgDollarVolumeUsd', 1000000, Infinity, false],
   ['minSharePriceUsd', 1, Infinity, false],
   ['minOrderNotionalUsd', 1, Infinity, false],
+  // From 1: a sell can take 42 s to reach Alpaca (two attempts of 20 s, 2 s apart), and after the close it would wait for tomorrow.
+  ['noSellsMinutesBeforeClose', 1, Infinity, false],
   ['sleeveStartingCapitalUsd', 100, 50000, false],
 ]);
 
 class LimitsError extends Error {}
+
+// Validated limits (the object validateLimits returned, no copy) -> the profile they were validated for.
+const madeFor = new WeakMap();
 
 /**
  * @description Recursively freezes an object.
@@ -181,13 +189,14 @@ function validateLimits(raw, {agent = getAgent('swing')} = {}) {
     errors.push('liveTrading.enabled must be false: live trading is disabled in this build (see README "Path to live")');
   }
   const positive = ['maxNotionalPerOrderUsd', 'maxDeployedCapitalUsd', 'maxPositionPctOfBudget',
-    'dailyLossLimitUsd', 'maxLimitDeviationPct', 'maxSellDeviationPct', 'maxQuoteAgeSeconds', 'maxSnapshotAgeSeconds'];
+    'dailyLossLimitUsd', 'maxLimitDeviationPct', 'maxSellDeviationPct', 'maxQuoteAgeSeconds', 'maxSellQuoteAgeSeconds',
+    'maxSnapshotAgeSeconds'];
   for(const k of positive) {
     if(!(raw[k] > 0)) {
       errors.push(`"${k}" must be > 0`);
     }
   }
-  for(const k of ['cashReserveUsd', 'noNewBuysMinutesBeforeClose', 'noSellsMinutesBeforeClose', 'unsettledLookbackDays']) {
+  for(const k of ['cashReserveUsd', 'noNewBuysMinutesBeforeClose', 'unsettledLookbackDays']) {
     if(!(raw[k] >= 0)) {
       errors.push(`"${k}" must be >= 0`);
     }
@@ -254,7 +263,27 @@ function validateLimits(raw, {agent = getAgent('swing')} = {}) {
     const key = s.toLowerCase();
     return !seen.has(key) && seen.add(key);
   });
+  madeFor.set(copy, agent);
   return deepFreeze(copy);
+}
+
+/**
+ * @description Throws unless these are the limits that validateLimits returned for this agent: the same object, the same profile.
+ *   Called by whatever decides by them (the gate, the executor, snapshots, the sleeve's cash, the books, runs, the server).
+ * @param {Object} agent Profile from getAgent.
+ * @param {Object} limits Limits.
+ */
+function assertLimitsOf(agent, limits) {
+  assertKnownAgent(agent);
+  const owner = madeFor.get(limits);
+  if(limits && owner !== agent) {
+    // What would be wrong with them, if anything, says more.
+    assertAgentLimits(agent, limits);
+  }
+  if(!owner || owner !== agent) {
+    const whose = owner ? `they are the ${owner.id} agent's` : 'not from validateLimits';
+    throw new LimitsError(`these limits may not be used for the ${agent.id} agent: ${whose}`);
+  }
 }
 
 /**
@@ -312,5 +341,5 @@ function loadLimits({agent = getAgent('swing'), filePath = agent.limitsPath} = {
 }
 
 module.exports = {
-  loadLimits, validateLimits, missingLimitsError, LimitsError, HARD_CAPS, LIST_CAPS, SYMBOL_RE,
+  assertLimitsOf, loadLimits, validateLimits, missingLimitsError, LimitsError, HARD_CAPS, LIST_CAPS, SYMBOL_RE,
 };

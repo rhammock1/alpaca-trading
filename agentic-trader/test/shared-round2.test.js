@@ -20,7 +20,7 @@ const {FixtureBroker} = require('../src/fixture-broker');
 const {readJournal} = require('../src/journal');
 const {readPending} = require('../src/pending-alerts');
 const {etDate} = require('../src/time');
-const {NOW, makeLimits, makeDayLimits, makeSnapshot} = require('./helpers');
+const {NOW, makeLimits, makeDayLimits, makeSnapshot, openMarket} = require('./helpers');
 const h = require('./account-run-helpers');
 const {Exchange, migratedState, swingOn, tmp, daysAgo, etDaysAgo} = require('./exchange');
 
@@ -190,6 +190,7 @@ test('N1, N5: what a failed submit means: refused, perhaps arrived, or neither',
       journal: quiet,
       cycleStartedAt: Date.now(),
       killSwitchPath: [path.join(tmp(), 'KS')],
+      closing: openMarket(),
       onSent: () => seen.push('sent'),
       onRejected: () => seen.push('refused'),
     });
@@ -513,7 +514,7 @@ test('S1: the gate and the executor, in exact units', () => {
   const intent = {symbol: 'MSFT', side: 'sell', qty: 1, limit_price: 420, kind: 'stop', plan_entry_id: 'p', rationale: 'r'};
   const gate = (qty, over, limits = makeLimits(), agent = getAgent('swing')) => {
     const intents = [{...intent, qty}];
-    return evaluate({intents}, makeSnapshot(over), limits, {now: NOW, agent});
+    return evaluate({intents}, makeSnapshot({agentId: agent.id, ...over}), limits, {now: NOW, agent});
   };
   const day = {symbolsBoughtToday: ['MSFT']};
   const cases = [
@@ -552,15 +553,15 @@ test('S1: the gate and the executor, in exact units', () => {
     exit: {entries: [{...hold('MSFT', 1, 900), action: 'exit'}]},
     trim: {entries: [{...hold('MSFT', 1, 900), action: 'trim', targetUsd: 0}]},
   }[kind]);
-  const planned = (kind, bought, limits = makeLimits()) => {
-    const over = {positions: held('0.6'), ...day, boughtTodayQty: {MSFT: bought}};
-    return planIntents(plan(kind), makeSnapshot(over), limits).intents.map(i => [i.kind, i.qty]);
+  const planned = (kind, bought, limits = makeLimits(), agent = getAgent('swing')) => {
+    const over = {agentId: agent.id, positions: held('0.6'), ...day, boughtTodayQty: {MSFT: bought}};
+    return planIntents(plan(kind), makeSnapshot(over), limits, {agent}).intents.map(i => [i.kind, i.qty]);
   };
   for(const kind of ['stop', 'target', 'exit', 'trim']) {
     assert.deepEqual(planned(kind, '0.1'), [[kind, 0.5]], kind);
   }
   assert.deepEqual(planned('stop', '0.6'), [['stop', 0.6]], 'for the gate to refuse, and say so');
-  assert.deepEqual(planned('stop', '0.1', off), [['stop', 0.6]]);
+  assert.deepEqual(planned('stop', '0.1', off, getAgent('day')), [['stop', 0.6]]);
 });
 
 // ---------------------------------------------------------------- N3, N6

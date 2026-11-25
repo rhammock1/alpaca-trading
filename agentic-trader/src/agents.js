@@ -114,8 +114,8 @@ function assertAgentMode(agent, limits) {
 }
 
 /**
- * @description The values in limits that only a sandboxOnly agent may have, for any other agent: the one place that decides it,
- *   by the profile object itself. Called wherever limits are validated, and again by the gate.
+ * @description The values in limits that only a sandboxOnly agent may have (below swing's floors, or not what swing must have), for
+ *   any other agent: the one place that decides it, by the profile object itself. Called wherever limits are validated, and again by the gate.
  * @param {Object} agent Profile from getAgent.
  * @param {Object} limits Limits (validated or not).
  * @returns {string[]} one reason per value; none for a sandboxOnly agent
@@ -123,12 +123,11 @@ function assertAgentMode(agent, limits) {
 function sandboxOnlyReasons(agent, limits) {
   assertKnownAgent(agent);
   const {lossRebuyCooldownDays: days, blockSameDaySells, maxNewBuysPerWeek} = limits;
-  const only = text => `${text}: only for a sandbox-only agent`;
+  const only = (key, v) => `"${key}" ${JSON.stringify(v)}: only for a sandbox-only agent`;
   return agent.sandboxOnly ? [] : [
-    ...typeof days === 'number' && days < MIN_LOSS_COOLDOWN_DAYS
-      ? [only(`"lossRebuyCooldownDays" ${days} is below ${MIN_LOSS_COOLDOWN_DAYS}`)] : [],
-    ...blockSameDaySells === false ? [only('"blockSameDaySells" false')] : [],
-    ...maxNewBuysPerWeek === null ? [only('"maxNewBuysPerWeek" null')] : [],
+    ...typeof days === 'number' && days >= MIN_LOSS_COOLDOWN_DAYS ? [] : [only('lossRebuyCooldownDays', days)],
+    ...blockSameDaySells === true ? [] : [only('blockSameDaySells', blockSameDaySells)],
+    ...typeof maxNewBuysPerWeek === 'number' ? [] : [only('maxNewBuysPerWeek', maxNewBuysPerWeek)],
   ];
 }
 

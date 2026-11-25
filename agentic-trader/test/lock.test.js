@@ -7,6 +7,7 @@ const {spawn, spawnSync} = require('child_process');
 const {acquireLock, pidAlive, STALE_MS} = require('../src/lock');
 const {submitApproved, CYCLE_DEADLINE_MS} = require('../src/cycle');
 const {lockStatus, lockReport, summariseJournal} = require('../src/report');
+const {openMarket} = require('./helpers');
 
 test('report surfaces skip_locked events and an old lock, with the one-line fix', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agt-rep-'));
@@ -193,23 +194,20 @@ test('cycle deadline: no submission once the cycle has run too long', async () =
   const journal = {write: (e, d) => events.push([e, d])};
   const approved = [{symbol: 'SPY'}, {symbol: 'QQQ'}];
   const noKill = path.join(tmp(), 'no-kill-switch');
+  const closing = openMarket();
 
-  const late = await submitApproved({approved, broker, journal, cycleStartedAt: Date.now() - CYCLE_DEADLINE_MS - 1, killSwitchPath: noKill});
+  const late = await submitApproved({approved, broker, journal, cycleStartedAt: Date.now() - CYCLE_DEADLINE_MS - 1, killSwitchPath: noKill, closing});
   assert.equal(late.length, 0);
   assert.equal(calls.length, 0);
   assert.equal(events[0][0], 'deadline_exceeded');
 
   // Deadline passes between the first and second order.
-  let t = 0;
-  const now = () => {
-    t += 1;
-    return t === 1 ? 1000 : 1000 + CYCLE_DEADLINE_MS + 1;
-  };
-  const partial = await submitApproved({approved, broker, journal, cycleStartedAt: 1000, now, killSwitchPath: noKill});
+  const now = () => (calls.length ? 1000 + CYCLE_DEADLINE_MS + 1 : 1000);
+  const partial = await submitApproved({approved, broker, journal, cycleStartedAt: 1000, now, killSwitchPath: noKill, closing});
   assert.equal(partial.length, 1);
   assert.equal(calls.length, 1);
 
-  const bogus = await submitApproved({approved, broker, journal, cycleStartedAt: NaN, killSwitchPath: noKill});
+  const bogus = await submitApproved({approved, broker, journal, cycleStartedAt: NaN, killSwitchPath: noKill, closing});
   assert.equal(bogus.length, 0, 'unknown start time fails closed');
 });
 
@@ -219,8 +217,12 @@ test('kill switch appearing mid-cycle stops submission', async () => {
   fs.writeFileSync(ks, '');
   const calls = [];
   const res = await submitApproved({
-    approved: [{symbol: 'SPY'}], broker: {submitOrder: async a => calls.push(a)}, journal: {write: () => {}},
-    cycleStartedAt: Date.now(), killSwitchPath: ks,
+    approved: [{symbol: 'SPY'}],
+    broker: {submitOrder: async a => calls.push(a)},
+    journal: {write: () => {}},
+    cycleStartedAt: Date.now(),
+    killSwitchPath: ks,
+    closing: openMarket(),
   });
   assert.equal(res.length, 0);
   assert.equal(calls.length, 0);

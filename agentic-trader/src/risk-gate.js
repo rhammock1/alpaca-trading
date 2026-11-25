@@ -16,14 +16,15 @@
  *          full exit leaves no dust). qty_available must be known. With blockSameDaySells (every agent but a sandboxOnly one
  *          has it, see agents.js) the bought-today list must be too, and shares bought today stay: at most qty_available less the quantity bought today (snapshot.boughtTodayQty, exact
  *          units; unknown: none of a symbol bought today) may be sold (same-day.js). No eligibility or confidence check:
- *          we must always be able to exit a position we hold. Nor is asset metadata needed; if there is some, the asset must
- *          be tradable.
+ *          we must always be able to exit a position we hold. Nor is asset metadata needed: a sell is refused only when it
+ *          says that the asset is not tradable.
  * Rejected: everything else (shorting, options, crypto, margin, notional orders, market orders, extended hours,
  *          unknown fields, malformed values...).
  *
  * Halts are split in two (the close is the clock's next_close, so a half day's is earlier):
  *   - haltReasons: everything stops (kill switch, account guard, stale snapshot, market closed or within
- *     noSellsMinutesBeforeClose of its close, settled cash unknown, positions/orders unknown, disallowed positions).
+ *     noSellsMinutesBeforeClose of its close, settled cash unknown, positions/orders unknown, disallowed positions, a
+ *     snapshot of the other agent's).
  *   - buyHaltReasons: buys are rejected, sells continue (within noNewBuysMinutesBeforeClose, daily loss, sticky daily halt,
  *     drawdown halt, day P&L unknown, orders-today unknown, sleeve unknown, account check unknown, snapshot.buyHalts, or any
  *     buy-only snapshot field missing).
@@ -43,10 +44,10 @@
  * Halts don't apply: cancelling only withdraws an order this system placed.
  */
 
-const {SYMBOL_RE} = require('./limits');
+const {SYMBOL_RE, assertLimitsOf} = require('./limits');
 const {eligibilityReasons, hasAssetName} = require('./eligibility');
 const {openBuyNotionalOf} = require('./sleeve');
-const {getAgent, assertKnownAgent, assertAgentLimits} = require('./agents');
+const {getAgent, assertKnownAgent} = require('./agents');
 const {SAME_DAY_REASON, sellableToday} = require('./same-day');
 
 const approvedRegistry = new WeakSet();
@@ -192,12 +193,17 @@ function buildClientOrderId(cycleId, kind, index, agent = getAgent('swing')) {
  * @param {Object} snapshot Broker snapshot.
  * @param {Object} limits Frozen limits.
  * @param {Date} now Current time.
+ * @param {Object} agent Profile.
  * @returns {string[]} halt reasons
  */
-function batchHaltReasons(snapshot, limits, now) {
+function batchHaltReasons(snapshot, limits, now, agent) {
   const reasons = [];
   if(!isPlainObject(snapshot)) {
     return ['missing broker snapshot'];
+  }
+  if(snapshot.agentId !== agent.id) {
+    // Positions, orders and counts are one agent's own.
+    return [`the snapshot is not the ${agent.id} agent's`];
   }
   if(snapshot.killSwitchActive !== false) {
     reasons.push('kill switch active (or kill-switch state unknown)');
@@ -442,6 +448,7 @@ function initialState(snapshot) {
   // Symbols with an open order that is not certainly a buy: an own open buy does not stand in a sell's way (conflicts.js
   // cancels it first), an own open sell does.
   const openSellSymbols = new Set();
+  const openBuySymbols = new Set(); // symbols with an open order that is not certainly a sell
   let openBuyNotional = 0;
   for(const o of snapshot.openOrders) {
     if(!o || typeof o.symbol !== 'string') {
@@ -453,6 +460,7 @@ function initialState(snapshot) {
         openSellSymbols.add(o.symbol);
       }
       if(o.side !== 'sell') {
+        openBuySymbols.add(o.symbol);
         const n = openBuyNotionalOf(o);
         openBuyNotional += n;
         openBuyNotionalBySymbol.set(o.symbol, (openBuyNotionalBySymbol.get(o.symbol) || 0) + n);
@@ -473,6 +481,7 @@ function initialState(snapshot) {
     openBuyNotionalBySymbol,
     openOrderSymbols,
     openSellSymbols,
+    openBuySymbols,
     cashRemaining,
     // Which figure caps buy cash (only names it in the rejection; both shrink by the same buys, so it never changes).
     cashBoundBySleeve: sleeveCash <= settledCash + EPS,
@@ -493,16 +502,18 @@ function initialState(snapshot) {
  * @param {string} symbol Symbol.
  * @param {Object} limits Frozen limits.
  * @param {Date} now Current time.
+ * @param {string} side 'buy' or 'sell'.
  * @returns {{ref: number, reasons: string[]}} reference price and reasons
  */
-function quoteCheck(snapshot, symbol, limits, now) {
+function quoteCheck(snapshot, symbol, limits, now, side) {
   const reasons = [];
+  const maxAge = side === 'sell' ? limits.maxSellQuoteAgeSeconds : limits.maxQuoteAgeSeconds;
   const quote = own(snapshot.quotes, symbol);
   const ref = quote ? num(quote.price) : NaN;
   const quoteTs = quote ? Date.parse(quote.timestamp) : NaN;
   if(!Number.isFinite(ref) || ref <= 0) {
     reasons.push('no reference price');
-  } else if(!Number.isFinite(quoteTs) || (now.getTime() - quoteTs) / 1000 > limits.maxQuoteAgeSeconds) {
+  } else if(!Number.isFinite(quoteTs) || (now.getTime() - quoteTs) / 1000 > maxAge) {
     reasons.push('reference price is stale');
   } else if(quoteTs > now.getTime() + 5000) {
     reasons.push('reference price timestamp is in the future');
@@ -577,7 +588,9 @@ function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state, now}
   if(!(existing + notional <= maxPos + EPS)) {
     reasons.push(`position would be ${(existing + notional).toFixed(2)} > ${maxPos.toFixed(2)} allowed at confidence ${confidence}`);
   }
-  if(!held && state.positions.size + state.newPositionsInBatch >= limits.maxOpenPositions) {
+  // An open buy of a symbol that is not held is a position to be.
+  const opening = [...state.openBuySymbols].filter(s => s !== symbol && !state.positions.has(s)).length;
+  if(!held && state.positions.size + opening + state.newPositionsInBatch >= limits.maxOpenPositions) {
     reasons.push(`maxOpenPositions (${limits.maxOpenPositions}) reached`);
   }
   if(limits.maxNewBuysPerWeek !== null && !state.buySymbolsThisWeek.has(symbol)
@@ -621,7 +634,11 @@ function sellReasons({symbol, qty, limitPrice, asset, limits, state, snapshot}) 
     }
     const positionFractional = !Number.isInteger(heldQty);
     const assetFractional = limits.allowFractional === true && !!asset && asset.fractionable === true;
-    const fractionalOk = positionFractional || assetFractional;
+    // What is left of a whole position without the fraction bought today, when it is not known whether fractions are taken.
+    const isUnknown = !asset || typeof asset.fractionable !== 'boolean';
+    const isOlderRemainder = () => limits.blockSameDaySells && qty === sellableToday(held, snapshot, limitPrice);
+    const fractionalOk = positionFractional || assetFractional
+      || (limits.allowFractional === true && isUnknown && isOlderRemainder());
     if(!fractionalOk && !Number.isInteger(qty)) {
       reasons.push('whole shares only for this sell (whole-share position of a non-fractionable asset)');
     }
@@ -651,7 +668,7 @@ function sellReasons({symbol, qty, limitPrice, asset, limits, state, snapshot}) 
  * @param {Date} [opts.now] Current time.
  * @param {string} [opts.cycleId] Cycle id (used in clientOrderId).
  * @param {Object} [opts.agent] Profile from getAgent (its prefix starts clientOrderId). Default swing; anything that is
- *   not a known profile object throws, and so do limits it may not have.
+ *   not a known profile object throws, and so do limits that are not that agent's (limits.js assertLimitsOf).
  * @returns {{approved: Object[], rejected: Object[], haltReasons: string[], buyHaltReasons: string[]}} result
  */
 function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle', agent = getAgent('swing')} = {}) {
@@ -661,7 +678,7 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
   if(!limits || !Object.isFrozen(limits)) {
     throw new Error('risk gate requires frozen, validated limits');
   }
-  assertAgentLimits(agent, limits);
+  assertLimitsOf(agent, limits);
 
   if(!isPlainObject(input) || !Array.isArray(input.intents)) {
     return {
@@ -673,7 +690,7 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
   }
   const {intents} = input;
 
-  const haltReasons = batchHaltReasons(snapshot, limits, now);
+  const haltReasons = batchHaltReasons(snapshot, limits, now, agent);
   if(haltReasons.length) {
     return {approved, rejected: intents.map(p => ({intent: p, reasons: ['batch halted', ...haltReasons]})), haltReasons, buyHaltReasons: []};
   }
@@ -728,11 +745,11 @@ function evaluate(input, snapshot, limits, {now = new Date(), cycleId = 'cycle',
       if(side === 'buy') {
         reasons.push('asset metadata unavailable');
       }
-    } else if(asset.tradable !== true) {
+    } else if(side === 'sell' ? asset.tradable === false : asset.tradable !== true) {
       reasons.push('asset is not tradable');
     }
 
-    const {ref, reasons: quoteReasons} = quoteCheck(snapshot, symbol, limits, now);
+    const {ref, reasons: quoteReasons} = quoteCheck(snapshot, symbol, limits, now, side);
     reasons.push(...quoteReasons);
 
     let limitPrice = side === 'buy' ? floorCents(p.limit_price) : ceilCents(p.limit_price);

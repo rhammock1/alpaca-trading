@@ -5,6 +5,8 @@
  */
 const {maxPositionUsdFor} = require('./risk-gate');
 const {sellableToday} = require('./same-day');
+const {assertLimitsOf} = require('./limits');
+const {getAgent} = require('./agents');
 
 const SPLIT_RATIO = 0.6;
 const RATIONALE_MAX = 300;
@@ -78,9 +80,11 @@ function makeIntent({symbol, side, qty, limit, kind, entry}) {
  * @param {Object} limits Frozen limits.
  * @param {Object} [opts] Options.
  * @param {string} [opts.today] ET date YYYY-MM-DD (defaults to snapshot.todayEtDate).
+ * @param {Object} [opts.agent] Profile from getAgent, whose limits these must be. Default swing.
  * @returns {{intents: Object[], events: Object[]}} intents and events
  */
-function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate} = {}) {
+function planIntents(plan, snapshot, limits, {today = snapshot.todayEtDate, agent = getAgent('swing')} = {}) {
+  assertLimitsOf(agent, limits);
   const intents = [];
   const events = [];
   const positions = new Map();

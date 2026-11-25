@@ -789,6 +789,11 @@ const EVENT_TEXT = Object.freeze({
     body: 'llm.ownerGuidance is not a string of at most 1000 characters',
   }),
   asset_lookup_failed: r => ({kind: 'info', title: `Asset lookup failed · ${sym(r)}`, body: detail(r, 'Unknown error')}),
+  order_not_sent_near_close: r => ({
+    kind: 'alert',
+    title: `Not sent, too near the close · ${r.side === 'sell' ? 'sell' : 'buy'} ${sym(r)}`,
+    body: text(r.reason, 'Too little of the session was left'),
+  }),
   sell_without_asset_data: r => ({
     kind: 'info',
     title: `Sold without asset data · ${sym(r)}`,

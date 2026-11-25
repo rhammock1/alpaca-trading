@@ -26,7 +26,7 @@ const {Journal, readJournal, redact, redactClip} = require('./journal');
 const {loadSleeve, reconcileFillsAndLedger, unbookedAdjustments} = require('./ledger');
 const {costBasisDiffs} = require('./ledger-agreement');
 const {DROPS_FILE} = require('./ledger-drops');
-const {loadLimits} = require('./limits');
+const {loadLimits, assertLimitsOf} = require('./limits');
 const {LEDGER_FILE, appendLines, fingerprint, formatQty, isSymbol, loadLedger, parsePrice, parseQty, parseTime, summarize} = require('./lots');
 const {NO_NOTIFY, sendNotification, titleFor} = require('./notify');
 const {AGENT_CONFIG_PATH, AGENT_DIR, RISK_LIMITS_PATH} = require('./paths');
@@ -1214,7 +1214,11 @@ async function runLedger({agent, args, isTTY, deps = {}}) {
     print: deps.print || (line => console.log(line)),
     confirm: deps.confirm || ask,
     notify: deps.notify || phone,
-    loadLimits: deps.loadLimits || (() => loadLimits({agent})),
+    loadLimits: () => {
+      const loaded = deps.loadLimits ? deps.loadLimits() : loadLimits({agent});
+      assertLimitsOf(agent, loaded.limits);
+      return loaded;
+    },
     now: deps.now || (() => new Date()),
     lock: deps.lock || {},
     append: deps.append || appendLines,

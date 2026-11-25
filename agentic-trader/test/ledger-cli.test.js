@@ -21,7 +21,7 @@ const {appendLines, readLedger, summarize} = require('../src/lots');
 const {acquireLock} = require('../src/lock');
 const {runMonitor} = require('../src/monitor');
 const {etDate} = require('../src/time');
-const {makeLimits} = require('./helpers');
+const {makeLimits, makeDayLimits} = require('./helpers');
 const {hold, writePlan} = require('./account-run-helpers');
 const {Exchange, migratedState, swingOn, tmp, daysAgo, etDaysAgo} = require('./exchange');
 
@@ -73,7 +73,6 @@ function setup({ex = null, stateDir, dayDir, answer = null, isTTY = true, agent 
     notify: (message, opts) => {
       notes.push({message, ...opts});
     },
-    loadLimits: () => ({limits: makeLimits()}),
     lock: {waitMs: 0},
     confirm: async (text) => {
       shown.push(text);
@@ -82,12 +81,16 @@ function setup({ex = null, stateDir, dayDir, answer = null, isTTY = true, agent 
     },
     ...over,
   };
-  const ledger = (args, more = {}) => runLedger({
-    agent: getAgent(more.agent || agent),
-    args,
-    isTTY: more.isTTY === undefined ? isTTY : more.isTTY,
-    deps: {...base, ...more.deps},
-  });
+  const ledger = (args, more = {}) => {
+    const id = more.agent || agent;
+    const loadLimits = () => ({limits: id === 'day' ? makeDayLimits() : makeLimits()});
+    return runLedger({
+      agent: getAgent(id),
+      args,
+      isTTY: more.isTTY === undefined ? isTTY : more.isTTY,
+      deps: {loadLimits, ...base, ...more.deps},
+    });
+  };
   return {ex: exchange, dirs, out, shown, notes, ledger, text: () => out.join('\n')};
 }
 

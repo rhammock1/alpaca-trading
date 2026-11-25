@@ -30,6 +30,7 @@ const makeJournal = () => ({
  * @returns {Object}
  */
 const makeBroker = (fills, orders = {}) => ({
+  agentId: 'swing',
   ledgerFills: () => [...fills].sort((a, b) => String(a.transaction_time).localeCompare(String(b.transaction_time))),
   getOrdersSince: async () => [],
   getOrder: async (id) => {

@@ -364,6 +364,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `context_error` | info | Data unavailable · source |
 | `owner_guidance_invalid` | info | Owner guidance ignored |
 | `asset_lookup_failed` | info | Asset lookup failed · SYM |
+| `order_not_sent_near_close` | alert | Not sent, too near the close · sell SYM (body: reason) |
 | `sell_without_asset_data` | info | Sold without asset data · SYM |
 | `unparseable_line` | info | Unreadable journal line |
 | `plan_event` | by type | See below |

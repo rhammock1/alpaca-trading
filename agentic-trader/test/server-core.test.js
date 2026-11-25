@@ -7,6 +7,7 @@ const os = require('os');
 const path = require('path');
 const {spawnSync} = require('child_process');
 const {createApp} = require('../server/app');
+const {makeLimits} = require('./helpers');
 const {startServer, validateBindAddress, addressIsOwned} = require('../server/index');
 const {createAlpacaRead, PAPER_TRADING_BASE_URL, MARKET_DATA_BASE_URL} = require('../server/alpaca-read');
 const {registerSecret} = require('../src/journal');
@@ -36,7 +37,7 @@ async function listen(overrides = {}) {
     stateDir: dir,
     logDir: dir,
     reportsDir: dir,
-    limits: {},
+    limits: makeLimits(),
     config: {},
     alpaca: {},
     token: TOKEN,

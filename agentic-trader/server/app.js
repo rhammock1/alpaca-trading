@@ -16,7 +16,9 @@
 
 const crypto = require('crypto');
 const path = require('path');
+const {getAgent} = require('../src/agents');
 const {Journal} = require('../src/journal');
+const {assertLimitsOf} = require('../src/limits');
 const {sendJson} = require('./redact');
 
 const RATE_LIMIT_PER_MINUTE = 60;
@@ -168,7 +170,7 @@ function readJsonBody(req, {maxBytes = MAX_BODY_BYTES} = {}) {
  * @param {string} deps.stateDir Trader state directory (read-only).
  * @param {string} deps.logDir Trader journal directory (read-only; server events go to its app-server/ subdir).
  * @param {string} deps.reportsDir Daily reports directory (read-only).
- * @param {Object} deps.limits Validated risk limits.
+ * @param {Object} deps.limits Swing's validated risk limits.
  * @param {Object} deps.config Agent config.json contents.
  * @param {Object} deps.alpaca GET-only client from createAlpacaRead().
  * @param {string} deps.token Bearer token (from Keychain).
@@ -184,6 +186,7 @@ function createApp(deps = {}) {
   if(typeof token !== 'string' || !token) {
     throw new Error('createApp needs the app token');
   }
+  assertLimitsOf(getAgent('swing'), limits);
   const tokenDigest = crypto.createHash('sha256').update(token).digest();
   const log = journal || new Journal({cycleId: 'app-server', dir: path.join(logDir, SERVER_JOURNAL_SUBDIR), echo: false});
   const handlers = {...STUB_HANDLERS};

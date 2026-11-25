@@ -24,6 +24,7 @@
   "maxLimitDeviationPct": 0.01,
   "maxSellDeviationPct": 0.01,
   "maxQuoteAgeSeconds": 900,
+  "maxSellQuoteAgeSeconds": 900,
   "maxSnapshotAgeSeconds": 180,
   "noNewBuysMinutesBeforeClose": 15,
   "noSellsMinutesBeforeClose": 15,

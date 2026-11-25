@@ -783,7 +783,7 @@ const isRejection = err => err instanceof BrokerError && err.mayHaveArrived !== 
  * @param {Object} [p.journal] {write(event, data)}.
  * @param {Function} [p.now] Clock, returns a Date.
  * @param {Object} [p.deadlines] See deadline.js (lookupMs, lookupTotalMs).
- * @returns {Object} Frozen view. The broker's get* methods, with getPositions, getOpenOrders, getOrdersSince and
+ * @returns {Object} Frozen view. agentId; the broker's get* methods, with getPositions, getOpenOrders, getOrdersSince and
  *   getFillActivitiesSince narrowed to this agent; mode, patchAccountConfigurations, submitOrder and cancelOrder pass
  *   through; plus sync, book, lots, ledgerFills, ledgerLines, ledgerSummary, lagging, unbooked, laggingOrders, unattributed, heldBackFills,
  *   droppedFills, releasedOrders, possibleDoubleCounts, doubtfulOrders, checkDouble, settleDouble, inconsistentSymbols, dropHeldBack, checkRelease and releaseOrder.
@@ -1509,6 +1509,7 @@ function createAgentView(options) {
 
   const own = {
     mode: broker.mode,
+    agentId: agent.id,
     sync,
     getPositions,
     getFillActivitiesSince,

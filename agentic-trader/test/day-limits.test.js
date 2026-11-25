@@ -9,18 +9,23 @@ const os = require('os');
 const path = require('path');
 const {spawnSync} = require('child_process');
 const {getAgent, sandboxOnlyReasons} = require('../src/agents');
-const {loadLimits, validateLimits, LimitsError} = require('../src/limits');
+const {assertLimitsOf, loadLimits, validateLimits, LimitsError} = require('../src/limits');
 const {applyPreset} = require('../src/limits-cli');
 const {evaluate} = require('../src/risk-gate');
 const {planIntents, ceilCents} = require('../src/executor');
 const {openAccountSession} = require('../src/account-session');
-const {buildSnapshot} = require('../src/cycle');
+const {buildSnapshot, submitApproved} = require('../src/cycle');
+const {createAgentView} = require('../src/agent-view');
+const {runLedger} = require('../src/ledger-cli');
+const {runMonitor: runMonitorOn} = require('../src/monitor');
+const {sleeveContext} = require('../src/sleeve');
+const {createApp} = require('../server/app');
 const {Journal} = require('../src/journal');
-const {lossFillTimes} = require('../src/ledger');
-const {runMonitor} = require('./swing-fixture');
+const {lossFillTimes, reconcileFillsAndLedger} = require('../src/ledger');
+const {runMonitor, runWeeklyReview, runReport} = require('./swing-fixture');
 const {NOW, makeLimits, makeDayLimits, makeSnapshot} = require('./helpers');
 const h = require('./account-run-helpers');
-const {Exchange, migratedState, daysAgo, tmp} = require('./exchange');
+const {Exchange, migratedState, swingOn, daysAgo, tmp} = require('./exchange');
 
 const ROOT = path.join(__dirname, '..');
 const PRESETS = ['conservative', 'standard', 'aggressive'];
@@ -31,6 +36,7 @@ const preset = name => readJson(path.join(ROOT, 'limit-presets', `${name}.json`)
 const dayFile = () => readJson(day.limitsPath);
 const SWING_VALUES = {
   maxSellDeviationPct: 0.01,
+  maxSellQuoteAgeSeconds: 900,
   noNewBuysMinutesBeforeClose: 15,
   noSellsMinutesBeforeClose: 15,
   rebuyCooldownMinutes: null,
@@ -84,7 +90,7 @@ const sell = (o = {}) => ({
  * @returns {Object} gate result
  */
 const onDay = (intents, over = {}, limits = dayLimits) =>
-  evaluate({intents}, makeSnapshot({lossFillTimes: {}, ...over}), limits, {now: NOW, agent: day});
+  evaluate({intents}, makeSnapshot({agentId: 'day', lossFillTimes: {}, ...over}), limits, {now: NOW, agent: day});
 
 /**
  * @description Evaluates for swing.
@@ -146,6 +152,7 @@ test('the day agent\'s limits file: read-only, loads, and has the values the own
     maxLimitDeviationPct: 0.01,
     maxSellDeviationPct: 0.02,
     maxQuoteAgeSeconds: 300,
+    maxSellQuoteAgeSeconds: 900,
     maxSnapshotAgeSeconds: 180,
     noNewBuysMinutesBeforeClose: 60,
     noSellsMinutesBeforeClose: 1,
@@ -228,7 +235,7 @@ test('who may have them goes by the profile object itself, never by what one loo
       assert.throws(() => validateLimits({...dayFile(), ...over}, {agent}), /known agent profile/);
       assert.throws(() => sandboxOnlyReasons(agent, over), /known agent profile/);
     }
-    assert.equal(sandboxOnlyReasons(swing, over).length, 1);
+    assert.equal(sandboxOnlyReasons(swing, {...preset('standard'), ...over}).length, 1);
     assert.deepEqual(sandboxOnlyReasons(day, over), []);
     // A file cannot say it about itself.
     assert.throws(() => validateLimits({...preset('standard'), ...over, sandboxOnly: true}), /unknown key "sandboxOnly"/);
@@ -324,7 +331,7 @@ test('near the close: the clock\'s own close counts, so a half day stops earlier
     const fresh = ([s, q]) => [s, {...q, timestamp: now.toISOString()}];
     const quotes = Object.fromEntries(Object.entries(makeSnapshot().quotes).map(fresh));
     const clock = {is_open: true, next_close: at('13:00:00').toISOString()};
-    const snapshot = makeSnapshot({takenAt: now.toISOString(), clock, quotes, todayEtDate: '2026-11-27', lossFillTimes: {}});
+    const snapshot = makeSnapshot({agentId: agent.id, takenAt: now.toISOString(), clock, quotes, todayEtDate: '2026-11-27', lossFillTimes: {}});
     return sides(evaluate({intents: [buy({qty: 0.15}), sell()]}, snapshot, limits, {now, agent})).sort();
   };
   assert.deepEqual(halfDay('11:59:59', day, dayLimits), ['buy', 'sell']);
@@ -373,8 +380,8 @@ test('what the executor sells is priced by the sell band, what it buys by the ot
     {...entry, symbol: 'MSFT', action: 'exit', exitPlan: null},
     {...entry, symbol: 'SPY', action: 'buy', targetUsd: 60, entry: {limitPriceMax: 700, validUntil: '2026-12-31'}, exitPlan: exits},
   ];
-  for(const [limits, sellAt] of [[dayLimits, 411.6], [swingLimits, 415.8]]) {
-    const prices = plans.map(e => planIntents({entries: [e]}, makeSnapshot(), limits).intents[0].limit_price);
+  for(const [agent, limits, sellAt] of [[day, dayLimits, 411.6], [swing, swingLimits, 415.8]]) {
+    const prices = plans.map(e => planIntents({entries: [e]}, makeSnapshot(), limits, {agent}).intents[0].limit_price);
     assert.deepEqual(prices, [sellAt, sellAt, 606]);
   }
 });
@@ -588,7 +595,8 @@ test('the snapshot takes losses from the agent\'s own ledger, by when they fille
   assert.equal((await snapshotOf(ex, 'swing')).lossFillTimes, null, 'swing has no such cooldown');
   const intents = ['SPY', 'MSFT', 'NVDA'].map(symbol => buy({symbol, qty: 0.15, limit_price: ex.state.prices[symbol]}));
   const gate = (snapshot, now) => {
-    const ready = {...makeSnapshot(), lossFillTimes: snapshot.lossFillTimes, takenAt: now.toISOString(), positions: []};
+    const {agentId, lossFillTimes: lossTimes} = snapshot;
+    const ready = makeSnapshot({agentId, lossFillTimes: lossTimes, takenAt: now.toISOString(), positions: []});
     const timestamp = now.toISOString();
     const quotes = Object.fromEntries(intents.map(i => [i.symbol, {price: i.limit_price, timestamp}]));
     const clock = {is_open: true, next_close: new Date(now.getTime() + (3 * 3600e3)).toISOString()};
@@ -630,7 +638,8 @@ test('same-day sells: off for the day agent, also when what was bought today is 
     assert.deepEqual(sides(onDay([sell()], over)), ['sell'], JSON.stringify(over));
     assert.equal(onSwing([sell()], over).approved.length, 0);
     const exit = {id: 'e', symbol: 'MSFT', action: 'exit', thesis: 't', confidence: 0.9, status: 'active', exitPlan: null};
-    assert.deepEqual(planIntents({entries: [exit]}, makeSnapshot(over), dayLimits).intents.map(i => i.qty), [1]);
+    const {intents} = planIntents({entries: [exit]}, makeSnapshot(over), dayLimits, {agent: day});
+    assert.deepEqual(intents.map(i => i.qty), [1]);
   }
   // A day file with the rule on is held to it.
   assert.equal(onDay([sell()], unknown[2], makeDayLimits({blockSameDaySells: true})).approved.length, 0);
@@ -726,4 +735,339 @@ test('swing decides as it did: the same reasons and orders in every case the new
     const res = onSwing(intents, over);
     assert.deepEqual([sides(res).join(), why(res)], [approved, reasons], JSON.stringify(over));
   }
+});
+
+// ---------------------------------------------------------------- whose limits, whose snapshot (fix round 1, I1)
+
+test('I1: limits are only good for the agent they were validated for, in the gate, the executor and everything else', async () => {
+  const session = agent => ({agent});
+  const snapshotFor = agent => makeSnapshot({agentId: agent && agent.id});
+  const uses = {
+    gate: (agent, limits) => evaluate({intents: []}, snapshotFor(agent), limits, {now: NOW, agent}),
+    executor: (agent, limits) => planIntents({entries: []}, snapshotFor(agent), limits, {agent}),
+    sleeve: (agent, limits) => sleeveContext(snapshotFor(agent), limits, agent),
+    snapshot: (agent, limits) => buildSnapshot(session(agent), limits, {symbols: []}),
+    check: (agent, limits) => assertLimitsOf(agent, limits),
+  };
+  const tight = makeDayLimits({lossRebuyCooldownDays: 31, blockSameDaySells: true, maxNewBuysPerWeek: 10});
+  const wrong = [
+    [day, swingLimits, /are the swing agent's/],
+    [swing, dayLimits, /sandbox-only|are the day agent's/],
+    [swing, tight, /are the day agent's/],
+    [day, Object.freeze({...dayLimits}), /not from validateLimits/],
+    [swing, Object.freeze({...swingLimits}), /not from validateLimits/],
+  ];
+  for(const [name, use] of Object.entries(uses)) {
+    for(const [agent, limits, message] of wrong) {
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(async () => use(agent, limits), message, `${name} ${agent.id}`);
+    }
+    for(const agent of [{...day}, 'day', null]) {
+      // eslint-disable-next-line no-await-in-loop
+      await assert.rejects(async () => use(agent, dayLimits), /known agent profile/, name);
+    }
+  }
+  for(const name of ['gate', 'executor', 'sleeve', 'check']) {
+    assert.doesNotThrow(() => uses[name](day, dayLimits), name);
+    assert.doesNotThrow(() => uses[name](swing, swingLimits), name);
+  }
+  // The reviewer's probe: $300 of a symbol just sold at a loss, on swing's limits.
+  const over = {agentId: 'day', lossFillTimes: {SPY: NOW.toISOString()}};
+  const probe = () => evaluate({intents: [buy({qty: 0.5})]}, makeSnapshot(over), swingLimits, {now: NOW, agent: day});
+  assert.throws(probe, /swing agent's/);
+});
+
+test('I1: the gate takes only the agent\'s own snapshot, or it stops everything', () => {
+  for(const agentId of ['swing', 'DAY', undefined, null, day]) {
+    const res = onDay([buy({qty: 0.1}), sell()], {agentId});
+    assert.deepEqual([sides(res), res.haltReasons], [[], ['the snapshot is not the day agent\'s']], String(agentId));
+  }
+  const res = onSwing([buy(), sell()], {agentId: 'day'});
+  assert.deepEqual([sides(res), res.haltReasons], [[], ['the snapshot is not the swing agent\'s']]);
+});
+
+test('I1: a run, a report, the books and the server refuse another agent\'s limits', async () => {
+  const limits = {limits: dayLimits, sha256: 'x'};
+  const m = h.setup({limits});
+  h.writePlan(m.dirs, []);
+  assert.equal((await runMonitor(m)).halted, 'limits or sources unreadable');
+  assert.match(h.events(m.dirs, 'abort')[0].error, /day agent's|sandbox-only/);
+  assert.equal((await runWeeklyReview(h.setup({limits}))).halted, 'limits or sources unreadable');
+  await assert.rejects(runReport(h.setup({limits})), /day agent's|sandbox-only/);
+  assert.throws(() => createApp({token: 'x', logDir: tmp(), limits: dayLimits, journal: {write: () => {}}}), /day agent's|sandbox-only/);
+
+  const ex = new Exchange({prices: {SPY: 600}});
+  ex.trade({tag: 'day-c1-entry-0', symbol: 'SPY', side: 'buy', qty: 1, price: 600, at: daysAgo(1)});
+  const stateDir = migratedState(ex, 'day');
+  const ledger = path.join(stateDir, 'ledger.jsonl');
+  const before = fs.readFileSync(ledger, 'utf8');
+  const deps = {
+    broker: ex,
+    dirs: {stateDir, otherStateDir: null, logDir: tmp(), reportDir: tmp()},
+    print: () => {},
+    confirm: async text => /Type "([^"]+)"/.exec(text)[1],
+    notify: () => ({sent: true}),
+    lock: {waitMs: 0},
+  };
+  const args = ['adjust', '--symbol', 'SPY', '--side', 'sell', '--qty', '1', '--price', '590', '--reason', 'r'];
+  const adjust = (own) => {
+    const loadOwn = () => ({limits: own});
+    return runLedger({agent: day, args, isTTY: true, deps: {...deps, loadLimits: loadOwn}});
+  };
+  await assert.rejects(adjust(swingLimits), /swing agent's/);
+  assert.equal(fs.readFileSync(ledger, 'utf8'), before, 'nothing is appended');
+  assert.equal(await adjust(dayLimits), 0);
+
+  const view = createAgentView({broker: ex, agent: day, stateDir});
+  await view.sync({persist: true});
+  const books = {broker: view, journal: {write: () => {}}, stateDir, notify: () => {}};
+  const reconcile = own => reconcileFillsAndLedger({...books, limits: own});
+  await assert.rejects(reconcile(swingLimits), /swing agent's/);
+  await reconcile(dayLimits);
+});
+
+// ---------------------------------------------------------------- the close, at submission (I2)
+
+/**
+ * @description submitApproved over a fake clock.
+ * @param {Object} o {orders (their sides), minutes (left when the snapshot was taken), takes (minutes each submit takes), agent limits,
+ *   clock (overrides), closing}.
+ * @returns {Promise<Object>} {sent, events, notes, notSent}
+ */
+async function submitNear({orders, minutes, takes = 0, limits = dayLimits, clock = {}, closing, skew = 0}) {
+  let at = NOW.getTime();
+  const out = {sent: [], events: [], notes: [], notSent: []};
+  const approved = orders.map((side, i) => ({symbol: `S${i}`, side, kind: side === 'sell' ? 'stop' : 'entry', clientOrderId: `c${i}`}));
+  const snapshot = {
+    takenAt: NOW.toISOString(),
+    clock: {is_open: true, next_close: later(minutes), timestamp: later(skew), ...clock},
+  };
+  await submitApproved({
+    approved,
+    broker: {
+      submitOrder: async (a) => {
+        at += takes * MINUTE;
+        out.sent.push(a.symbol);
+        return {id: a.symbol};
+      },
+    },
+    journal: {write: (event, data) => out.events.push({event, ...data})},
+    cycleStartedAt: NOW.getTime(),
+    now: () => at,
+    killSwitchPath: path.join(tmp(), 'KS'),
+    notify: (message, opts, meta) => out.notes.push({message, ...opts, ...meta}),
+    onNotSent: a => out.notSent.push(a.symbol),
+    closing: closing === undefined ? {snapshot, limits} : closing,
+  });
+  return out;
+}
+
+test('I2: nothing is submitted in an agent\'s last minutes, however long the orders before it took', async () => {
+  const day3 = await submitNear({orders: ['sell', 'sell', 'sell'], minutes: 2.5, takes: 1});
+  assert.deepEqual([day3.sent, day3.notSent], [['S0', 'S1'], ['S2']], '0.5 minutes left');
+  assert.deepEqual(day3.events.filter(e => e.event === 'order_not_sent_near_close').map(e => [e.symbol, e.side, e.kind]), [['S2', 'sell', 'stop']]);
+  assert.equal(day3.notes.length, 1);
+  assert.match(day3.notes[0].message, /stop sell of S2 not sent: within 1 minutes of market close/);
+  assert.deepEqual([day3.notes[0].priority, day3.notes[0].durable], ['high', true]);
+  // Buys end sooner; the sells after them still go.
+  const mixed = await submitNear({orders: ['buy', 'buy', 'sell', 'buy'], minutes: 60.5, takes: 1});
+  assert.deepEqual([mixed.sent, mixed.notSent], [['S0', 'S2'], ['S1', 'S3']]);
+  assert.equal(mixed.notes.length, 1, 'one alert for the buys');
+  assert.match(mixed.notes[0].message, /S1, S3 .*not sent: within 60 minutes of market close/);
+  const swing15 = await submitNear({orders: ['sell', 'buy'], minutes: 15.5, takes: 1, limits: swingLimits});
+  assert.deepEqual(swing15.sent, ['S0']);
+  assert.deepEqual((await submitNear({orders: ['sell', 'buy'], minutes: 15, limits: swingLimits})).sent, ['S0', 'S1']);
+  // After the close: nothing.
+  assert.deepEqual((await submitNear({orders: ['sell', 'buy'], minutes: 1, takes: 1})).sent, ['S0']);
+  for(const minutes of [0, -1, -500]) {
+    // eslint-disable-next-line no-await-in-loop
+    assert.deepEqual((await submitNear({orders: ['sell', 'buy'], minutes})).sent, [], String(minutes));
+  }
+});
+
+test('I2: the time is Alpaca\'s clock plus what has passed, or this Mac\'s if that is later; unknown sends nothing', async () => {
+  const one = over => submitNear({orders: ['sell'], minutes: 3, ...over}).then(r => r.sent.length);
+  assert.equal(await one({}), 1);
+  assert.equal(await one({skew: 2.5}), 0, 'Alpaca is ahead: half a minute left');
+  assert.equal(await one({skew: -2.5}), 1, 'Alpaca is behind: this Mac\'s');
+  assert.equal(await one({minutes: 0.5, skew: -10}), 0);
+  assert.equal(await one({clock: {timestamp: undefined}}), 1, 'no timestamp: this Mac\'s');
+  assert.equal(await one({minutes: 0.5, clock: {timestamp: undefined}}), 0);
+  const limits = dayLimits;
+  const unknown = [
+    ...[{next_close: undefined}, {next_close: 'x'}, {is_open: false}, {is_open: undefined}].map(clock => ({clock})),
+    ...[null, {}, {snapshot: {}, limits}, {snapshot: {clock: null}, limits}].map(closing => ({closing})),
+  ];
+  for(const over of unknown) {
+    // eslint-disable-next-line no-await-in-loop
+    assert.equal(await one(over), 0, JSON.stringify(over));
+  }
+  // Alpaca's is moved on by what has passed since the snapshot began.
+  const slow = await submitNear({orders: ['sell', 'sell'], minutes: 5, takes: 2, skew: 2.5});
+  assert.deepEqual(slow.sent, ['S0'], 'Alpaca: 2.5 minutes left, then 0.5');
+});
+
+test('I2: the sell window is never under a minute, so a sell sent in it arrives before the close', () => {
+  for(const [agent, raw] of [[swing, preset('standard')], [day, dayFile()]]) {
+    for(const v of [0, 0.5, 0.99]) {
+      assert.throws(() => validateLimits({...raw, noSellsMinutesBeforeClose: v}, {agent}), /noSellsMinutesBeforeClose/);
+    }
+    assert.equal(validateLimits({...raw, noSellsMinutesBeforeClose: 1}, {agent}).noSellsMinutesBeforeClose, 1);
+  }
+});
+
+test('I2: no buy is cancelled for a sell that is too late to go', async () => {
+  const run = async (minutes, dryRun = false) => {
+    const ex = new Exchange({prices: {SPY: 560, MSFT: 400}});
+    ex.trade({tag: 'swg-c1-entry-0', symbol: 'SPY', side: 'buy', qty: 0.5, price: 600, at: daysAgo(4)});
+    const s = swingOn(ex);
+    s.deps.config = {...s.deps.config, triggers: {dropFromEntryPct: 90, dropOnDayPct: 90}};
+    ex.place({tag: 'swg-c9-add-0', symbol: 'SPY', side: 'buy', qty: 0.1, limit: 500});
+    h.writePlan(s.dirs, [h.hold('SPY', 570, 700)]);
+    // The gate goes by this Mac's clock; Alpaca's is 20 minutes ahead of it.
+    const at = Date.now();
+    ex.state.clock = {
+      is_open: true,
+      next_close: new Date(at + ((minutes + 20) * MINUTE)).toISOString(),
+      timestamp: new Date(at + (20 * MINUTE)).toISOString(),
+    };
+    await runMonitorOn({...s, dryRun});
+    return {ex, s};
+  };
+  const late = await run(5);
+  assert.deepEqual([late.ex.sent, late.ex.cancelled], [[], []]);
+  assert.equal(h.events(late.s.dirs, 'order_not_sent_near_close').length, 1);
+  const told = late.s.notes.filter(n => /stop sell of SPY not sent: within 15 minutes/.test(n.message));
+  assert.equal(told.length, 1, JSON.stringify(late.s.notes));
+  const dry = await run(5, true);
+  assert.equal(h.events(dry.s.dirs, 'order_not_sent_near_close').length, 1);
+  assert.deepEqual(dry.s.notes, [], 'a dry run alerts nobody');
+  const fine = await run(30);
+  assert.deepEqual([fine.ex.sent.length, fine.ex.cancelled.length], [1, 1]);
+});
+
+// ---------------------------------------------------------------- open positions (I3)
+
+test('I3: open buys of symbols that are not held count as positions, for both agents; those of held ones do not', () => {
+  const open = (symbol, side = 'buy') => ({symbol, side, qty: '0.1', filled_qty: '0', limit_price: '10'});
+  const four = {maxOpenPositions: 4};
+  for(const [run, limits] of [[onDay, makeDayLimits(four)], [onSwing, makeLimits(four)]]) {
+    const at = (openOrders, intents = [buy({qty: 0.1})]) => run(intents, {openOrders}, limits); // MSFT and AAPL are held
+    assert.deepEqual(sides(at([open('XOM')])), ['buy']);
+    assert.match(why(at([open('XOM'), open('JPM')])), /maxOpenPositions \(4\) reached/);
+    assert.deepEqual(sides(at([open('XOM'), open('XOM')])), ['buy'], 'a symbol once');
+    assert.deepEqual(sides(at([open('XOM'), open('MSFT')])), ['buy'], 'held already');
+    assert.deepEqual(sides(at([open('XOM'), open('MSFT', 'sell')])), ['buy'], 'a sell opens nothing');
+    assert.match(why(at([open('XOM'), open('JPM', undefined)])), /maxOpenPositions/, 'a side unknown counts as a buy');
+    const two = [buy({qty: 0.1}), buy({symbol: 'QQQ', limit_price: 520, qty: 0.1})];
+    assert.deepEqual(sides(at([open('XOM')], two)), ['buy'], 'with those of the batch');
+  }
+  // The reviewer's case: 24 holdings and 10 resting entries.
+  const row = i => ({qty: '1', qty_available: '1', side: 'long', asset_class: 'us_equity', market_value: '1', symbol: `H${String.fromCharCode(65 + i)}`});
+  const positions = Array.from({length: 24}, (_, i) => row(i));
+  const resting = Array.from({length: 10}, (_, i) => open(`E${String.fromCharCode(65 + i)}`));
+  assert.match(why(onDay([buy({qty: 0.05})], {positions, openOrders: resting})), /maxOpenPositions \(25\) reached/);
+  assert.deepEqual(sides(onDay([buy({qty: 0.05})], {positions})), ['buy']);
+});
+
+// ---------------------------------------------------------------- quote age, asset data, floors, costs
+
+test('sells have a quote age limit of their own: 15 minutes for both agents; buys keep theirs', () => {
+  for(const name of PRESETS) {
+    assert.deepEqual([preset(name).maxSellQuoteAgeSeconds, preset(name).maxQuoteAgeSeconds], [900, 900]);
+  }
+  assert.deepEqual([dayFile().maxSellQuoteAgeSeconds, dayFile().maxQuoteAgeSeconds], [900, 300]);
+  const aged = (seconds) => {
+    const timestamp = later(-seconds / 60);
+    const rows = Object.entries(makeSnapshot().quotes).map(([s, q]) => [s, {...q, timestamp}]);
+    return {quotes: Object.fromEntries(rows)};
+  };
+  for(const [run, seconds, expected] of [
+    [onDay, 300, 'buy,sell'], [onDay, 301, 'sell'], [onDay, 900, 'sell'], [onDay, 901, ''],
+    [onSwing, 900, 'buy,sell'], [onSwing, 901, ''],
+  ]) {
+    const res = run([buy({qty: 0.15}), sell()], aged(seconds));
+    assert.equal(sides(res).sort().join(), expected, `${seconds} ${why(res)}`);
+  }
+  for(const [agent, raw] of [[swing, preset('standard')], [day, dayFile()]]) {
+    for(const v of [0, -1, 3601, '900', null]) {
+      assert.throws(() => validateLimits({...raw, maxSellQuoteAgeSeconds: v}, {agent}), /maxSellQuoteAgeSeconds/);
+    }
+    const missing = {...raw};
+    delete missing.maxSellQuoteAgeSeconds;
+    assert.throws(() => validateLimits(missing, {agent}), /missing key "maxSellQuoteAgeSeconds"/);
+  }
+});
+
+test('a sell is refused for its asset only when Alpaca says it is not tradable; a buy needs it to say that it is', () => {
+  const base = makeSnapshot().assets;
+  for(const asset of [undefined, null, {}, {class: 'us_equity'}, {tradable: null}, {tradable: 'x'}, {tradable: true}]) {
+    const assets = {...base, MSFT: asset, SPY: asset};
+    for(const run of [onDay, onSwing]) {
+      const res = run([sell(), buy({qty: 0.15})], {assets});
+      assert.deepEqual(sides(res), ['sell'], JSON.stringify(asset));
+    }
+  }
+  const halted = {...base, MSFT: {...base.MSFT, tradable: false}};
+  assert.match(why(onSwing([sell()], {assets: halted})), /asset is not tradable/);
+});
+
+test('the fractional older remainder of a whole position is sold also when it is not known whether the asset is fractionable', () => {
+  const partly = {symbolsBoughtToday: ['MSFT'], boughtTodayQty: {MSFT: '0.5'}};
+  const base = makeSnapshot().assets;
+  const at = (asset, qty, over = partly, limits = swingLimits) =>
+    onSwing([sell({qty})], {...over, assets: {...base, MSFT: asset}}, limits);
+  for(const asset of [undefined, {}, {tradable: true}, {tradable: true, fractionable: 'x'}]) {
+    assert.deepEqual(sides(at(asset, 0.5)), ['sell'], JSON.stringify(asset));
+    assert.match(why(at(asset, 0.25)), /whole shares only/, 'only the whole remainder');
+    assert.match(why(at(asset, 0.6)), /held since before today/);
+    assert.match(why(at(asset, 0.5, {})), /whole shares only/, 'nothing was bought today: there is no remainder');
+  }
+  assert.match(why(at({tradable: true, fractionable: false}, 0.5)), /whole shares only/, 'known not to be');
+  assert.match(why(at({}, 0.5, partly, makeLimits({allowFractional: false}))), /whole shares only/);
+});
+
+test('a sell that went out without all the asset data is journaled', async () => {
+  const run = async (asset) => {
+    const broker = new h.LiveBroker({positions: [h.position('MSFT', 1, 400, 360)], prices: {MSFT: 360}});
+    broker.getAsset = async () => asset;
+    const s = h.setup({broker});
+    s.deps.config = {...s.deps.config, triggers: {dropFromEntryPct: 90, dropOnDayPct: 90}};
+    h.writePlan(s.dirs, [h.hold('MSFT', 370, 500)]);
+    await runMonitor(s);
+    assert.deepEqual(broker.sent, [['MSFT', 'stop']]);
+    return h.events(s.dirs, 'sell_without_asset_data').length;
+  };
+  assert.equal(await run({class: 'us_equity', status: 'active', tradable: true, exchange: 'NASDAQ', fractionable: true, name: 'M'}), 0);
+  assert.equal(await run({class: 'us_equity', status: 'active'}), 1);
+});
+
+test('swing\'s floors hold against values that are missing or of another type, not only low ones', () => {
+  const sound = {lossRebuyCooldownDays: 31, blockSameDaySells: true, maxNewBuysPerWeek: 10};
+  assert.deepEqual(sandboxOnlyReasons(swing, sound), []);
+  for(const [key, values] of Object.entries({
+    lossRebuyCooldownDays: [30.9, undefined, null, NaN, '31', true],
+    blockSameDaySells: [false, undefined, null, 'true', 1],
+    maxNewBuysPerWeek: [null, undefined, '10', false],
+  })) {
+    for(const v of values) {
+      const reasons = sandboxOnlyReasons(swing, {...sound, [key]: v});
+      assert.equal(reasons.length, 1, `${key} ${String(v)}`);
+      assert.match(reasons[0], new RegExp(`"${key}".*sandbox-only`));
+      assert.deepEqual(sandboxOnlyReasons(day, {...sound, [key]: v}), []);
+    }
+  }
+});
+
+test('shares that cost nothing have no known cost: selling them counts as a loss until they are all gone', () => {
+  const line = (side, qty, price, minute) => ({symbol: 'SPY', side, qty, price, transaction_time: `2026-11-16T15:0${minute}:00Z`});
+  const at = minute => ({SPY: `2026-11-16T15:0${minute}:00Z`});
+  for(const price of ['0', null, 'x', '-1']) {
+    assert.deepEqual(lossFillTimes([line('buy', '1', price, 1), line('sell', '1', '600', 2)]), at(2), String(price));
+    const mixed = [line('buy', '1', '100', 0), line('buy', '1', price, 1), line('sell', '2', '60', 2)];
+    assert.deepEqual(lossFillTimes(mixed), at(2), 'the probe');
+    assert.deepEqual(lossFillTimes([...mixed.slice(0, 2), line('sell', '1', '500', 2)]), at(2), 'part of them');
+  }
+  const gone = [line('buy', '1', '0', 1), line('sell', '1', '600', 2), line('buy', '1', '500', 3), line('sell', '1', '600', 4)];
+  assert.deepEqual(lossFillTimes(gone), at(2), 'a later round trip at a known cost is judged by that');
 });

@@ -26,7 +26,7 @@ const {getAgent} = require('./agents');
 const {etClock, MAX_SCHEDULED_REPORT_ATTEMPTS} = require('./schedule-window');
 const {accountPhase} = require('./account-phase');
 const {createAlertQueue} = require('./alert-queue');
-const {loadLimits} = require('./limits');
+const {loadLimits, assertLimitsOf} = require('./limits');
 const {sendNotification, alertDaily, notifyOnce, titleFor, NO_NOTIFY} = require('./notify');
 
 /**
@@ -744,6 +744,7 @@ async function reportBody({day, journal, stateDir, logDir, reportDir, deps, noti
     broker = new PaperBroker(creds);
   }
   const {limits} = deps.limits || loadLimits();
+  assertLimitsOf(getAgent('swing'), limits);
   const config = deps.config || loadAgentConfig();
   const alertCtx = {stateDir, journal, isDry: !notify, notify: send, today: day};
 

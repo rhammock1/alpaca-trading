@@ -8,7 +8,8 @@ const path = require('path');
 const crypto = require('crypto');
 const {etDate, etMidnight} = require('./time');
 const {alertDaily} = require('./notify');
-const {agentOfClientOrderId} = require('./agents');
+const {agentOfClientOrderId, getAgent} = require('./agents');
+const {assertLimitsOf} = require('./limits');
 
 const QTY_EPSILON = 1e-6;
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -337,23 +338,32 @@ function replaySymbol(lines) {
 
 /**
  * @description When each symbol was last sold at a loss: below its moving average cost, however little (nothing is rounded), or at
- *   a cost that is not known, for any of it. Throws when a line's time cannot be read.
+ *   a cost that is not known, for any of it (shares bought for nothing have none, until all of the symbol is sold). Throws when a
+ *   line's time cannot be read.
  * @param {Object[]} lines Every ledger line of one agent, in order (see agent-view.js ledgerFills).
  * @returns {Object} {[symbol]: time of the fill, as the ledger has it}
  */
 function lossFillTimes(lines) {
   const out = {};
   let book = {};
+  const costless = new Set(); // symbols with shares that cost nothing
   for(const f of lines) {
     if(Number.isNaN(Date.parse(f.transaction_time))) {
       throw new Error('a ledger line has no readable time');
     }
     const known = book[f.symbol];
     ({book} = applyFill(book, f));
+    if(f.side === 'buy' && !(Number(f.price) > 0)) {
+      costless.add(f.symbol);
+    }
     // Float noise of an average is not a loss.
     const isBelowCost = () => !(Number(f.price) >= known.avgCost * (1 - 1e-9));
-    if(f.side !== 'buy' && (!known || Number(f.qty) - known.qty > QTY_EPSILON || isBelowCost())) {
+    const isUnknown = () => !known || costless.has(f.symbol) || Number(f.qty) - known.qty > QTY_EPSILON;
+    if(f.side !== 'buy' && (isUnknown() || isBelowCost())) {
       out[f.symbol] = f.transaction_time;
+    }
+    if(!book[f.symbol]) {
+      costless.delete(f.symbol);
     }
   }
   return out;
@@ -408,6 +418,7 @@ async function reconcileFillsAndLedger(p) {
   if(typeof broker.ledgerFills !== 'function') {
     throw new Error('reconcile needs an agent view');
   }
+  assertLimitsOf(getAgent(broker.agentId), limits);
   const seenFile = path.join(stateDir, 'fills-seen.json');
   const seen = readJsonState(seenFile, {});
   // cost-basis.json holds the book AND the applied activity ids as one atomic unit, so a crash can never

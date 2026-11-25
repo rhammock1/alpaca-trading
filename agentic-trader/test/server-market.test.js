@@ -8,6 +8,7 @@ const os = require('os');
 const path = require('path');
 const {spawn, spawnSync} = require('child_process');
 const {createApp} = require('../server/app');
+const {makeLimits} = require('./helpers');
 const {createMarketRoutes} = require('../server/routes');
 const {barsWindow, RANGES} = require('../server/routes/bars');
 const {quoteFor} = require('../server/routes/quotes');
@@ -79,7 +80,7 @@ async function startMarket(opts = {}) {
     stateDir: dir,
     logDir: dir,
     reportsDir: dir,
-    limits: {},
+    limits: makeLimits(),
     config: {},
     alpaca: fake.client,
     token: TOKEN,
@@ -618,7 +619,7 @@ test('startServer wires the market and device routes by default', async () => {
     stateDir: dir,
     logDir: dir,
     reportsDir: dir,
-    limits: {},
+    limits: makeLimits(),
     config: {},
     alpaca: fake.client,
     token: TOKEN,

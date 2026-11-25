@@ -17,7 +17,7 @@
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const {loadLimits, SYMBOL_RE} = require('./limits');
+const {loadLimits, assertLimitsOf, SYMBOL_RE} = require('./limits');
 const {loadSources} = require('./sources');
 const {accountPhase} = require('./account-phase');
 const {acquireReviewLock} = require('./review-lock');
@@ -408,10 +408,12 @@ function abortReview(ctx, reason, halted, err) {
 /**
  * @description Loads the limits and sources (or the injected ones).
  * @param {Object} deps See runWeeklyReview.
- * @returns {{limits: Object, limitsSha256: string, domains: string[], sourcesSha256: string}} loaded. Throws when invalid.
+ * @returns {{limits: Object, limitsSha256: string, domains: string[], sourcesSha256: string}} loaded. Throws when invalid, or
+ *   when the limits are not swing's.
  */
 function loadLimitsAndSources(deps) {
   const lim = deps.limits || loadLimits(deps.limitsPath ? {filePath: deps.limitsPath} : undefined);
+  assertLimitsOf(getAgent('swing'), lim.limits);
   const src = deps.sources || loadSources(deps.sourcesPath ? {filePath: deps.sourcesPath} : undefined);
   return {limits: lim.limits, limitsSha256: lim.sha256, domains: src.domains, sourcesSha256: src.sha256};
 }

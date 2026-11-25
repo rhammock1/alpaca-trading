@@ -26,6 +26,18 @@ function makeDayLimits(overrides = {}) {
 }
 
 /**
+ * @description What submitApproved is told about the close: five hours away.
+ * @returns {Object} {snapshot, limits}
+ */
+const openMarket = () => ({
+  snapshot: {
+    takenAt: new Date().toISOString(),
+    clock: {is_open: true, next_close: new Date(Date.now() + (5 * 3600e3)).toISOString()},
+  },
+  limits: makeLimits(),
+});
+
+/**
  * @description A healthy, open-market snapshot. Cash $10k (settled and sleeve), holds 1 MSFT ($420) and 0.5 AAPL
  *   ($115), so $535 of the standard $1000 budget is deployed. Every symbol is fractionable except ZZZZ.
  * @param {Object} [overrides] Top-level fields to replace.
@@ -34,6 +46,7 @@ function makeDayLimits(overrides = {}) {
 function makeSnapshot(overrides = {}) {
   const ts = new Date(NOW.getTime() - 30e3).toISOString();
   const base = {
+    agentId: 'swing',
     takenAt: new Date(NOW.getTime() - 10e3).toISOString(),
     killSwitchActive: false,
     dailyHaltActive: false,
@@ -71,4 +84,4 @@ function makeSnapshot(overrides = {}) {
   return {...base, ...overrides};
 }
 
-module.exports = {NOW, makeLimits, makeDayLimits, makeSnapshot};
+module.exports = {NOW, makeLimits, makeDayLimits, makeSnapshot, openMarket};

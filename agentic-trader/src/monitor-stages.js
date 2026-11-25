@@ -16,7 +16,7 @@
 const {redactClip, readJournal} = require('./journal');
 const {notifyOnce, alertDaily} = require('./notify');
 const {enforceAccountConfig} = require('./account-guard');
-const {buildSnapshot, dollarVolumes, readDrawdownState, submitApproved, sleeveEquity} = require('./cycle');
+const {buildSnapshot, dollarVolumes, readDrawdownState, stopNearClose, submitApproved, sleeveEquity} = require('./cycle');
 const {openAccountSession} = require('./account-session');
 const {resolveConflicts, blockingBuys, cancelOwnBuys} = require('./conflicts');
 const {recordRejection, clearRejections} = require('./conflict-log');
@@ -650,21 +650,26 @@ function closeOwnBuys({journal, stateDir, session}, cancelled) {
  * @description Submits gate-approved orders. Those without a conflict go first; then, one at a time, sells that an open buy
  *   of either agent stands in the way of, once that buy is cancelled. A sell whose conflict cannot be cleared is withheld
  *   (alerted) until the next run; one whose symbol has had its cancels for today goes out beside the buy (alerted); a buy is
- *   skipped while the other agent sells its symbol.
+ *   skipped while the other agent sells its symbol. Nothing is cancelled for a sell that comes too late in the session.
  * @param {Object} run Run state.
  * @param {Object[]} approved Gate-approved orders.
- * @param {Object[]} allOpenOrders Everyone's open orders.
+ * @param {Object} snapshot Snapshot they were approved with (allOpenOrders: everyone's).
  * @param {number} startedAt When this stage began.
  * @returns {Promise<void>}
  */
-async function submitWithoutConflicts(run, approved, allOpenOrders, startedAt) {
-  const {journal, summary, isDry, session, killSwitchPath, notify, stateDir} = run;
+async function submitWithoutConflicts(run, approved, snapshot, startedAt) {
+  const {journal, summary, isDry, session, killSwitchPath, notify, stateDir, limits} = run;
+  const {allOpenOrders} = snapshot;
+  const closing = {snapshot, limits};
+  const onNotSent = a => run.unsent.add(a.symbol);
+  const isInTime = a => a.side !== 'sell'
+    || stopNearClose(a, {closing, nowMs: Date.now(), journal, notify: isDry ? null : notify, onNotSent}) === null;
   const {agent, view} = session;
   const onSent = a => a.side === 'sell' && run.soldQty.set(a.symbol, a.qty);
   const until = Date.now() + CONFLICT_BUDGET_MS;
   const submit = async (list, onRejected = () => {}) => {
     const {errors} = summary;
-    const hooks = {notify, onSent, onRejected};
+    const hooks = {notify, onSent, onRejected, onNotSent, closing};
     const shared = {broker: view, journal, cycleStartedAt: startedAt, errors, killSwitchPath, ...hooks};
     const submitted = await submitApproved({...shared, approved: list});
     summary.submitted += submitted.length;
@@ -704,14 +709,14 @@ async function submitWithoutConflicts(run, approved, allOpenOrders, startedAt) {
     return res.send;
   };
   if(isDry) {
-    for(const a of await resolve(approved)) {
+    for(const a of await resolve(approved.filter(isInTime))) {
       onSent(a);
       journal.write('dry_run_not_submitted', {symbol: a.symbol, side: a.side, qty: a.qty, limitPrice: a.limitPrice, kind: a.kind});
     }
     return;
   }
   const isBlocked = a => blockingBuys(a, allOpenOrders).length > 0;
-  await submit(await resolve(approved.filter(a => !isBlocked(a))));
+  await submit(await resolve(approved.filter(a => !isBlocked(a) && isInTime(a))));
   for(const a of approved.filter(isBlocked)) {
     if(activeKillSwitch(killSwitchPath)) {
       // eslint-disable-next-line no-await-in-loop
@@ -719,7 +724,7 @@ async function submitWithoutConflicts(run, approved, allOpenOrders, startedAt) {
       break;
     }
     // eslint-disable-next-line no-await-in-loop
-    const ready = await resolve([a]);
+    const ready = await resolve([a].filter(isInTime));
     // eslint-disable-next-line no-await-in-loop
     await submit(ready, x => recordRejection(stateDir, x.symbol, {now: new Date(), journal}));
   }
@@ -777,7 +782,8 @@ async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
   }
   for(const a of result.approved) {
     journal.write('gate_approved', {order: a});
-    if(a.side === 'sell' && !(snapshot.assets || {})[a.symbol]) {
+    const {tradable, fractionable} = (snapshot.assets || {})[a.symbol] || {};
+    if(a.side === 'sell' && (tradable !== true || (!Number.isInteger(a.qty) && typeof fractionable !== 'boolean'))) {
       journal.write('sell_without_asset_data', {symbol: a.symbol, kind: a.kind, qty: a.qty});
     }
   }
@@ -786,7 +792,7 @@ async function gateAndSubmit(run, wanted, taken, {startedAt, cycleId, plan}) {
   // Counted as sent even if the submit fails: it may have reached Alpaca all the same.
   result.approved.forEach(a => run.ordered.add(a.symbol));
   if(result.approved.length) {
-    await submitWithoutConflicts(run, result.approved, snapshot.allOpenOrders, startedAt);
+    await submitWithoutConflicts(run, result.approved, snapshot, startedAt);
   }
   await cancelBuysOfRefusedExits(run, result.rejected, snapshot.allOpenOrders);
   return result;
@@ -955,7 +961,7 @@ async function runFirstStage(run, data) {
     notifyOnce(run, `alerts-${run.today}.json`, 'no_anthropic_key', message, 'Trader', {thread: 'ops'});
   }
   const plan = markEntries(read.plan, snapshot, run);
-  const {intents, events} = planIntents(plan, snapshot, run.limits, {today: run.today});
+  const {intents, events} = planIntents(plan, snapshot, run.limits, {today: run.today, agent: run.session.agent});
   journalPlanEvents(run, events);
   alertAboutExits(run, plan, snapshot, events);
   const opts = {startedAt, cycleId: summary.runId, plan, sentBefore: 0};
@@ -1030,14 +1036,14 @@ async function runLastStage(run, pending, {waitedMs}) {
   if(pending) {
     try {
       plan = commitCheckIn(run, pending, before, snapshot);
-      planned = planIntents(plan, snapshot, limits, {today: run.today});
+      planned = planIntents(plan, snapshot, limits, {today: run.today, agent: run.session.agent});
     } catch(err) {
       checkInFailed(run, err);
       plan = before;
     }
   }
   if(!planned) {
-    planned = planIntents(plan, snapshot, limits, {today: run.today});
+    planned = planIntents(plan, snapshot, limits, {today: run.today, agent: run.session.agent});
   }
   const {intents} = planned;
   // A stop this run already sent rests on its own order: not a stop that was held back.

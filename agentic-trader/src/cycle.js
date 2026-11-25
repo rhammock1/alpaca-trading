@@ -19,6 +19,7 @@ const {readJournal, redactClip} = require('./journal');
 const {startAll} = require('./start-all');
 const {etDate, etMidnight} = require('./time');
 const {getAgent, activeKillSwitch} = require('./agents');
+const {assertLimitsOf} = require('./limits');
 const {STATE_DIR, LOG_DIR, AGENT_CONFIG_PATH} = require('./paths');
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -355,7 +356,7 @@ function journalWarningsOnce(warnings, today, logDir, journal) {
  *   (ordersCountedToday), avgDollarVolume20d, assets[s].name,
  *   todayEtDate, and dailyHaltNew (true only when this call wrote today's daily-loss halt file).
  * @param {Object} session From openAccountSession.
- * @param {Object} limits Frozen limits.
+ * @param {Object} limits Frozen limits: the session's agent's, or this throws.
  * @param {Object} opts Options.
  * @param {string[]} opts.symbols Extra symbols to quote (plan symbols); held symbols are always included.
  * @param {Object} opts.accountGuard {reasons}.
@@ -372,6 +373,7 @@ async function buildSnapshot(session, limits, {
   symbols, accountGuard, journal, stateDir = STATE_DIR, logDir = LOG_DIR, persistHalt = true,
   killSwitchPath = getAgent('swing').killSwitchPaths, beforeDailyHalt = null, deferBars = false,
 }) {
+  assertLimitsOf(session.agent, limits);
   const {raw: broker} = session;
   const startReads = moment => startSnapshotReads(broker, symbols, limits, moment);
   const reads = await session.check(startReads) || startReads({at: new Date(), held: Object.keys(session.view.book())});
@@ -457,6 +459,7 @@ async function buildSnapshot(session, limits, {
   }
 
   return {
+    agentId: session.agent.id, // whose snapshot it is: the gate takes no other
     takenAt: session.takenAt.toISOString(),
     killSwitchActive: activeKillSwitch(killSwitchPath) !== null,
     dailyHaltActive,
@@ -531,11 +534,67 @@ function isOrderRefusal(err) {
 }
 
 /**
+ * @description Why an order may not be sent any more: too little of the session is left (limits.noSellsMinutesBeforeClose,
+ *   noNewBuysMinutesBeforeClose). The gate has checked that, but the orders and cancels before this one took their time. The
+ *   time is Alpaca's clock as the snapshot read it plus what has passed here since the snapshot began, or this Mac's own when that
+ *   is later. Unknown is too late.
+ * @param {string} side Order side; anything but 'sell' is a buy.
+ * @param {*} closing {snapshot (clock, takenAt), limits}.
+ * @param {number} nowMs Clock reading.
+ * @returns {string|null} reason; null when it may be sent
+ */
+function nearCloseReason(side, closing, nowMs) {
+  const {snapshot, limits} = closing || {};
+  const {clock, takenAt} = snapshot || {};
+  const closeMs = Date.parse(clock && clock.next_close);
+  if(!limits || !clock || clock.is_open !== true || Number.isNaN(closeMs)) {
+    return 'market closed, or its close unknown';
+  }
+  const alpacaMs = Date.parse(clock.timestamp) + (nowMs - Date.parse(takenAt));
+  const left = (closeMs - (alpacaMs > nowMs ? alpacaMs : nowMs)) / 60000;
+  const least = side === 'sell' ? limits.noSellsMinutesBeforeClose : limits.noNewBuysMinutesBeforeClose;
+  if(!(left > 0)) {
+    return 'the market has closed';
+  }
+  return left >= least ? null : `within ${least} minutes of market close`;
+}
+
+/**
+ * @description Whether an order comes too late in the session (nearCloseReason): journals it and, for a sell, alerts (its position
+ *   is unprotected). A buy's alert is the caller's.
+ * @param {Object} order Gate-approved order.
+ * @param {Object} p {closing, nowMs, journal, notify (or null), onNotSent}.
+ * @returns {string|null} reason; null when it may be sent
+ */
+function stopNearClose(order, {closing, nowMs, journal, notify, onNotSent}) {
+  const {clientOrderId, symbol, side, kind} = order;
+  const reason = nearCloseReason(side, closing, nowMs);
+  if(reason === null) {
+    return null;
+  }
+  journal.write('order_not_sent_near_close', {clientOrderId, symbol, side, kind, reason});
+  onNotSent(order);
+  if(side === 'sell' && notify) {
+    try {
+      notify(
+        `Trader: ${kind} sell of ${symbol} not sent: ${reason}. It is tried again in the next session.`,
+        {title: 'Trader alert', thread: 'ops', priority: 'high'},
+        {id: `near_close:${clientOrderId}`, durable: true},
+      );
+    } catch(e) {
+      journal.write('notify_failed', {symbol, error: redactClip(e.message, 200)});
+    }
+  }
+  return reason;
+}
+
+/**
  * @description Submits gate-approved orders, one at a time. Stops (submitting nothing further) when the
  *   kill switch appears or the cycle has run longer than the deadline. The deadline stops a cycle that
  *   stalled (e.g. on a slow network call) from submitting stale decisions when it resumes. It does NOT free
  *   a lock held by a hung or pid-reused holder: such a lock blocks later cycles (journaled as skip_locked and
- *   surfaced in the end-of-day report) until a person deletes state/cycle.lock.
+ *   surfaced in the end-of-day report) until a person deletes state/cycle.lock. Each order is left out, journaled and alerted, once
+ *   too little of the session is left for its side (nearCloseReason): nothing is ever submitted after the close.
  * @param {Object} p
  * @param {Object[]} p.approved
  * @param {Object} p.broker
@@ -548,13 +607,24 @@ function isOrderRefusal(err) {
  * @param {Function} [p.notify] - (message, {title}); called for every sell order that failed, or whose answer was lost
  * @param {Function} [p.onSent] - (approved); called for every order that was, or may have been, submitted
  * @param {Function} [p.onRejected] - (approved); called for every order that Alpaca refused
+ * @param {Function} [p.onNotSent] - (approved); called for every order left out because of the close
+ * @param {Object} p.closing {snapshot, limits} the orders were approved with. Without it nothing is sent.
  * @returns {Promise<Object[]>} submitted orders
  */
 async function submitApproved({
   approved, broker, journal, cycleStartedAt, errors = [], deadlineMs = CYCLE_DEADLINE_MS, now = Date.now,
-  killSwitchPath = getAgent('swing').killSwitchPaths, notify = null, onSent = () => {}, onRejected = () => {},
+  killSwitchPath = getAgent('swing').killSwitchPaths, notify = null, onSent = () => {}, onRejected = () => {}, onNotSent = () => {},
+  closing = null,
 }) {
   const submitted = [];
+  const lateBuys = []; // [symbol, reason]
+  const isLate = (a) => {
+    const reason = stopNearClose(a, {closing, nowMs: now(), journal, notify, onNotSent});
+    if(reason !== null && a.side !== 'sell') {
+      lateBuys.push([a.symbol, reason]);
+    }
+    return reason !== null;
+  };
   for(const a of approved) {
     const elapsed = now() - cycleStartedAt;
     if(!Number.isFinite(elapsed) || elapsed > deadlineMs) {
@@ -565,46 +635,56 @@ async function submitApproved({
       journal.write('halt', {reason: 'kill switch appeared mid-cycle; remaining orders not submitted'});
       break;
     }
-    try {
-      // eslint-disable-next-line no-await-in-loop
-      const order = await broker.submitOrder(a);
-      submitted.push(order);
-      onSent(a);
-      journal.write('order_submitted', {
-        orderId: order.id,
-        clientOrderId: order.client_order_id,
-        symbol: order.symbol,
-        side: order.side,
-        qty: order.qty,
-        limitPrice: order.limit_price,
-        type: order.type,
-        status: order.status,
-      });
-    } catch(err) {
-      errors.push(err.message);
-      const maybeSent = mayHaveReached(err);
-      if(maybeSent) {
+    if(!isLate(a)) {
+      try {
+        // eslint-disable-next-line no-await-in-loop
+        const order = await broker.submitOrder(a);
+        submitted.push(order);
         onSent(a);
-      } else if(isOrderRefusal(err)) {
-        onRejected(a);
-      }
-      const {clientOrderId, symbol, side, kind} = a;
-      journal.write('order_error', {clientOrderId, symbol, side, kind, error: err.message, ...maybeSent ? {maybeSent} : {}});
-      if(a.side === 'sell' && notify) {
-        // Every failed sell (stop, target, exit, trim) is surfaced, not once per day: the position is unprotected. One that may
-        // have arrived is not called a failure: the next run sees whether it did (monitor-stages.js alertAboutExits).
-        const why = redactClip(err.message, 150);
-        try {
-          notify(
-            maybeSent ? `Trader: ${kind} sell of ${symbol} was sent but Alpaca's answer was lost (${why}); checking next run.`
-              : `Trader: ${kind} sell of ${symbol} failed: ${why}`,
-            {title: 'Trader alert', thread: 'ops', priority: 'high'},
-            {id: `sell_failed:${a.clientOrderId}`, durable: true},
-          );
-        } catch(e) {
-          journal.write('notify_failed', {symbol: a.symbol, error: redactClip(e.message, 200)});
+        journal.write('order_submitted', {
+          orderId: order.id,
+          clientOrderId: order.client_order_id,
+          symbol: order.symbol,
+          side: order.side,
+          qty: order.qty,
+          limitPrice: order.limit_price,
+          type: order.type,
+          status: order.status,
+        });
+      } catch(err) {
+        errors.push(err.message);
+        const maybeSent = mayHaveReached(err);
+        if(maybeSent) {
+          onSent(a);
+        } else if(isOrderRefusal(err)) {
+          onRejected(a);
+        }
+        const {clientOrderId, symbol, side, kind} = a;
+        journal.write('order_error', {clientOrderId, symbol, side, kind, error: err.message, ...maybeSent ? {maybeSent} : {}});
+        if(a.side === 'sell' && notify) {
+          // Every failed sell (stop, target, exit, trim) is surfaced, not once per day: the position is unprotected. One that may
+          // have arrived is not called a failure: the next run sees whether it did (monitor-stages.js alertAboutExits).
+          const why = redactClip(err.message, 150);
+          try {
+            notify(
+              maybeSent ? `Trader: ${kind} sell of ${symbol} was sent but Alpaca's answer was lost (${why}); checking next run.`
+                : `Trader: ${kind} sell of ${symbol} failed: ${why}`,
+              {title: 'Trader alert', thread: 'ops', priority: 'high'},
+              {id: `sell_failed:${a.clientOrderId}`, durable: true},
+            );
+          } catch(e) {
+            journal.write('notify_failed', {symbol: a.symbol, error: redactClip(e.message, 200)});
+          }
         }
       }
+    }
+  }
+  if(lateBuys.length && notify) {
+    const list = lateBuys.map(([symbol]) => symbol).join(', ');
+    try {
+      notify(`Trader: ${list} buy${lateBuys.length === 1 ? '' : 's'} not sent: ${lateBuys[0][1]}.`, {title: 'Trader', thread: 'ops'});
+    } catch(e) {
+      journal.write('notify_failed', {symbols: list, error: redactClip(e.message, 200)});
     }
   }
   return submitted;
@@ -617,6 +697,7 @@ module.exports = {
   snapshotSleeve,
   sleeveEquity,
   loadAgentConfig,
+  stopNearClose,
   submitApproved,
   CYCLE_DEADLINE_MS,
 };

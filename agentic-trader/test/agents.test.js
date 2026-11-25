@@ -14,7 +14,7 @@ const {FixtureBroker} = require('../src/fixture-broker');
 const {readHalts} = require('../server/state-read');
 const {orderKind} = require('../server/activity-text');
 const {main} = require('../cli');
-const {NOW, makeLimits, makeSnapshot} = require('./helpers');
+const {NOW, makeLimits, makeDayLimits, makeSnapshot, openMarket} = require('./helpers');
 const {sessionFor} = require('./swing-fixture');
 
 const AGENT_DIR = path.join(__dirname, '..');
@@ -31,13 +31,13 @@ const IDS = ['swing', 'day'];
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'agt-agents-'));
 
 /**
- * @description A buy of SPY that the standard limits approve.
+ * @description A buy of SPY that both agents' limits approve.
  * @returns {Object} intent
  */
 const buy = () => ({
   symbol: 'SPY',
   side: 'buy',
-  qty: 0.5,
+  qty: 0.1,
   limit_price: 600,
   kind: 'entry',
   plan_entry_id: 'p1',
@@ -51,8 +51,10 @@ const buy = () => ({
  * @param {Object} [limits] Frozen limits.
  * @returns {Object} gate result
  */
-const gate = (opts = {}, limits = makeLimits()) =>
-  evaluate({intents: [buy()]}, makeSnapshot(), limits, {now: NOW, cycleId: 'c1', ...opts});
+const gate = (opts = {}, limits = opts.agent === getAgent('day') ? makeDayLimits() : makeLimits()) => {
+  const snapshot = makeSnapshot(opts.agent === getAgent('day') ? {agentId: 'day', lossFillTimes: {}} : {});
+  return evaluate({intents: [buy()]}, snapshot, limits, {now: NOW, cycleId: 'c1', ...opts});
+};
 
 /**
  * @description Copies the program (no state, logs, reports, config or kill switch) into a temp directory, so the default
@@ -231,7 +233,7 @@ test('snapshot and submit honor any of several kill switch files', async () => {
       return {};
     },
   };
-  const order = {approved: [{symbol: 'SPY'}], broker, journal, killSwitchPath};
+  const order = {approved: [{symbol: 'SPY'}], broker, journal, killSwitchPath, closing: openMarket()};
   const submit = () => submitApproved({...order, cycleStartedAt: Date.now()});
 
   const snapshot = async () => {
@@ -285,10 +287,13 @@ test('by default swing honors KILL_SWITCH and KILL_SWITCH_swing but not KILL_SWI
     (async () => {
       const session = await openAccountSession({broker: new FixtureBroker(), agent: getAgent('swing'), stateDir: 'state',
         logDir: 'logs', journal, alertCtx: {stateDir: 'state', journal, isDry: true}, persist: false});
-      const snap = await buildSnapshot(session, loadLimits().limits, {
+      const {limits} = loadLimits();
+      const snap = await buildSnapshot(session, limits, {
         symbols: ['SPY'], accountGuard: {reasons: []}, journal});
+      const clock = {is_open: true, next_close: new Date(Date.now() + 5 * 3600e3).toISOString()};
+      const closing = {snapshot: {takenAt: new Date().toISOString(), clock}, limits};
       const broker = {submitOrder: async () => ({})};
-      const sent = await submitApproved({approved: [{symbol: 'SPY'}], broker, journal, cycleStartedAt: Date.now()});
+      const sent = await submitApproved({approved: [{symbol: 'SPY'}], broker, journal, cycleStartedAt: Date.now(), closing});
       const fail = async () => { throw new Error('x'); };
       const alpaca = {getAccount: async () => ({}), getPositions: async () => [], getOpenOrders: async () => []};
       const api = await createStateRoutes().overview({
