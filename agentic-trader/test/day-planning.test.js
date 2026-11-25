@@ -229,8 +229,9 @@ test('a detached child outlives the runner\'s process group', async (t) => {
     const run = {stateDir: ${JSON.stringify(d.dirs.stateDir)}, logDir: ${JSON.stringify(d.dirs.logDir)}, config: {}, isDry: false,
       journal: {write: (e, x) => console.log(e, JSON.stringify(x))}, configError: null, deps: {planningArgs: ${JSON.stringify([CHILD, file])}}};
     console.log('started', startPlanning(run, rowsFor('2026-10-01', '2026-12-31')));
-    setInterval(() => {}, 1000);`;
+    setTimeout(() => {}, 30000);`;
   const parent = spawn(process.execPath, ['-e', script], {detached: true, stdio: ['ignore', 'pipe', 'inherit']});
+  t.after(() => parent.exitCode === null && parent.signalCode === null && parent.kill('SIGKILL'));
   let said = '';
   parent.stdout.on('data', (x) => {
     said += x;
