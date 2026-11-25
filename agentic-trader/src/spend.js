@@ -4,6 +4,7 @@
  * deliberately high rate so the cap errs on the side of stopping early.
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const {STATE_DIR} = require('./paths');
@@ -173,6 +174,89 @@ class SpendTracker {
   }
 
   /**
+   * @description Charges a call's worst case before it is sent: a process that dies meanwhile leaves it charged. settle
+   *   or release it afterwards.
+   * @param {number} costUsd Worst-case cost.
+   * @returns {{id: string, month: string, costUsd: number}|null} reservation; null when the usage file is unreadable
+   */
+  reserve(costUsd) {
+    const month = etMonth();
+    const s = this.read(month);
+    if(s.unreadable) {
+      return null;
+    }
+    const id = crypto.randomUUID();
+    this.save(month, {
+      ...s,
+      totalUsd: Number((s.totalUsd + costUsd).toFixed(6)),
+      calls: s.calls + 1,
+      pending: {...s.pending, [id]: costUsd},
+    });
+    return {id, month, costUsd};
+  }
+
+  /**
+   * @description Replaces a reservation with what the call cost. One that is not there is left alone.
+   * @param {Object} held From reserve.
+   * @param {number} costUsd What it cost (its worst case when that is unknown).
+   * @param {Object} usage Token usage ({} when unknown).
+   */
+  settle(held, costUsd, usage) {
+    this.close(held, s => SpendTracker.withUsage({...s, totalUsd: Number((s.totalUsd + costUsd).toFixed(6))}, usage));
+  }
+
+  /**
+   * @description Takes back a reservation: Claude was certainly not asked.
+   * @param {Object} held From reserve.
+   */
+  release(held) {
+    this.close(held, s => ({...s, calls: s.calls - 1}));
+  }
+
+  /**
+   * @description Removes a reservation and writes what next() makes of the month without it.
+   * @param {Object} held From reserve.
+   * @param {Function} next Called with the month's usage: the new one.
+   */
+  close({id, month}, next) {
+    const {pending = {}, ...s} = this.read(month);
+    if(s.unreadable || !Number.isFinite(pending[id])) {
+      return;
+    }
+    const {[id]: costUsd, ...others} = pending;
+    const left = {...s, totalUsd: Number(Math.max(s.totalUsd - costUsd, 0).toFixed(6))};
+    this.save(month, {...next(left), ...Object.keys(others).length ? {pending: others} : {}});
+  }
+
+  /**
+   * @description A month's usage with a call's tokens added.
+   * @param {Object} s Usage.
+   * @param {Object} usage Token usage ({} when unknown).
+   * @returns {Object} usage
+   */
+  static withUsage(s, usage) {
+    const inputTokens = (usage.input_tokens || 0) + (usage.cache_creation_input_tokens || 0)
+      + (usage.cache_read_input_tokens || 0);
+    return {
+      ...s,
+      inputTokens: (s.inputTokens || 0) + inputTokens,
+      outputTokens: (s.outputTokens || 0) + (usage.output_tokens || 0),
+      webSearchRequests: (s.webSearchRequests || 0) + webSearchesOf(usage),
+    };
+  }
+
+  /**
+   * @description Writes a month's file, atomically.
+   * @param {string} month YYYY-MM (ET).
+   * @param {Object} s Usage.
+   */
+  save(month, s) {
+    const tmp = `${this.file(month)}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
+    fs.renameSync(tmp, this.file(month));
+  }
+
+  /**
    * @description Adds one call to the month's file.
    * @param {number} cost USD.
    * @param {Object} usage Token usage ({} when unknown).
@@ -185,14 +269,7 @@ class SpendTracker {
     }
     s.totalUsd = Number((s.totalUsd + cost).toFixed(6));
     s.calls += 1;
-    const inputTokens = (usage.input_tokens || 0) + (usage.cache_creation_input_tokens || 0)
-      + (usage.cache_read_input_tokens || 0);
-    s.inputTokens = (s.inputTokens || 0) + inputTokens;
-    s.outputTokens = (s.outputTokens || 0) + (usage.output_tokens || 0);
-    s.webSearchRequests = (s.webSearchRequests || 0) + webSearchesOf(usage);
-    const tmp = `${this.file()}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
-    fs.renameSync(tmp, this.file());
+    this.save(etMonth(), SpendTracker.withUsage(s, usage));
   }
 }
 
@@ -204,13 +281,15 @@ class SpendTracker {
  * @param {Object} [web]
  * @param {number} [web.searches] - web_search max_uses
  * @param {number} [web.fetches] - web_fetch max_uses
+ * @param {number} [web.searchTokens] - worst-case input tokens of one search
  * @returns {number}
  */
-function worstCaseCost(model, estInputTokens, maxTokens, {searches = 0, fetches = 0} = {}) {
+function worstCaseCost(model, estInputTokens, maxTokens, web = {}) {
+  const {searches = 0, fetches = 0, searchTokens = WORST_CASE_TOKENS_PER_SEARCH} = web;
   const [inP, outP] = priceFor(model);
   // Server-side fallbacks may run a second model; budget the conservative price for the whole call.
   const [uIn, uOut] = UNKNOWN_PRICE;
-  const input = estInputTokens + (searches * WORST_CASE_TOKENS_PER_SEARCH) + (fetches * WORST_CASE_TOKENS_PER_FETCH);
+  const input = estInputTokens + (searches * searchTokens) + (fetches * WORST_CASE_TOKENS_PER_FETCH);
   const tokens = ((input * Math.max(inP, uIn / 2)) + (maxTokens * Math.max(outP, uOut / 2))) / 1e6;
   return tokens + (searches * WEB_SEARCH_USD_PER_REQUEST);
 }

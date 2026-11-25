@@ -8,7 +8,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const {DecisionEngine, StubDecisionEngine} = require('../decision-engine');
-const {contextFor, dayConfig, dueSession, runDaySession, sessionsFor} = require('../src/day-session');
+const {contextFor, dayConfig, dueSession, pacedUsd, runDaySession, sessionsFor} = require('../src/day-session');
 const {createAlertQueue} = require('../src/alert-queue');
 const {FixtureBroker} = require('../src/fixture-broker');
 const {getAgent} = require('../src/agents');
@@ -99,6 +99,17 @@ test('config: the cap is at most 30 and the calls at most 5; what is not a numbe
   }
   const example = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'agents', 'day', 'config.example.json'), 'utf8'));
   assert.deepEqual(dayConfig(example).universe.pinnedSymbols, ['ANT']);
+  // What is shown: hard maximums, and nothing that is not a count.
+  const universe = {maxUnheldCandidates: 99, newsPerSymbol: 9, maxNewsItems: 999};
+  const wild = {llm: {planningMaxTokens: 1e6}, web: {planningSearchMaxUses: 9}, universe};
+  for(const raw of [wild, example, {}, {universe: {maxUnheldCandidates: 'x', newsPerSymbol: -1, maxNewsItems: null}}]) {
+    const {llm, web, universe: u} = dayConfig(raw);
+    const shownAtMost = [u.maxUnheldCandidates, u.newsPerSymbol, u.maxNewsItems];
+    const all = [llm.planningMaxTokens, web.planningSearchMaxUses, ...shownAtMost];
+    assert.deepEqual(all, [10000, 2, 25, 2, 20]);
+  }
+  const few = dayConfig({universe: {maxUnheldCandidates: 5, newsPerSymbol: 1, maxNewsItems: 3}}).universe;
+  assert.deepEqual([few.maxUnheldCandidates, few.newsPerSymbol, few.maxNewsItems], [5, 1, 3]);
 });
 
 // ---------------------------------------------------------------- a run
@@ -466,9 +477,14 @@ test('the spend is the day agent\'s own file, and a call that would go over the 
   assert.equal(bodies[0].output_config.effort, 'medium');
 
   // Over the cap before anything is gathered: not even a data request, and it is alerted once a day.
-  const worst = worstCaseCost('claude-opus-5-5', 0, 16000, {searches: 3});
+  const worst = worstCaseCost('claude-opus-5-5', 0, 10000, {searches: 2, searchTokens: 8000});
+  // On the month's last trading day, when its pace allows all of the cap.
+  const last = '2026-11-30T14:46:00.000Z';
+  const clock = {is_open: true, next_close: '2026-11-30T21:00:00.000Z'};
+  const real = {engine: undefined, deps: {engine: undefined, clientOptions}};
+  const lastDay = {...real, now: last, snapshot: daySnapshot({clock})};
   const over = {llm: {monthlySpendCapUsd: 300}};
-  const poor = setup({engine: undefined, deps: {engine: undefined, clientOptions}, config: over});
+  const poor = setup({...lastDay, config: over});
   new SpendTracker({monthlyCapUsd: 30, dir: poor.dir}).recordWorstCase(30 - worst);
   await poor.run();
   const again = await poor.run();
@@ -476,7 +492,7 @@ test('the spend is the day agent\'s own file, and a call that would go over the 
   assert.equal(poor.of('day_session_skipped').length, 1);
   assert.match(poor.notes[0].message, /cap/);
   // Over it only with the context: nothing is sent, and it does not count as a call.
-  const close = setup({engine: undefined, deps: {engine: undefined, clientOptions}});
+  const close = setup(lastDay);
   let floor = 0;
   const canSpend = (usd) => {
     floor = usd;
@@ -631,7 +647,7 @@ test('an aborted call is charged at its worst case, as swing\'s are', async () =
   const s = setup({engine: undefined, deps: {engine: undefined, clientOptions, deadlines}});
   const res = await s.run();
   assert.equal(res.status, 'failed');
-  assert.ok(new SpendTracker({monthlyCapUsd: 30, dir: s.dir}).read().totalUsd > 0.4);
+  assert.ok(new SpendTracker({monthlyCapUsd: 30, dir: s.dir}).read().totalUsd > 0.3);
 });
 
 test('the plan is saved only over the one the call started from; marks made meanwhile are no reason', async () => {
@@ -836,7 +852,6 @@ test('what Claude is shown', async () => {
   assert.deepEqual([context.kind, context.today, context.session, context.closesAt], ['day_session', MON, '09:45', '2026-11-23T21:00:00.000Z']);
   assert.deepEqual(context.sleeve, {
     sleeveKnown: true,
-    reasons: [],
     sleeveEquityUsd: 994,
     sleeveCashAvailableUsd: 900,
     sleeveStartingCapitalUsd: 1000,
@@ -871,12 +886,12 @@ test('what Claude is shown', async () => {
   });
   const nvda = context.candidates.find(c => c.symbol === 'NVDA');
   assert.deepEqual(Object.keys(nvda), ['symbol', 'name', 'held', 'eligible', 'features', 'intraday']);
-  assert.deepEqual(Object.keys(nvda.intraday), ['gapPct', 'dayChangePct', 'vsVwapPct', 'relVolume', 'trend30mPct', 'range10dPct']);
+  assert.deepEqual(Object.keys(nvda.intraday), ['gapPct', 'dayChangePct', 'relVolume', 'trend30mPct', 'range10dPct'], 'no nulls');
   assert.equal(context.candidates.find(c => c.symbol === 'MSFT').held, true);
-  assert.deepEqual(context.news.map(n => [n.id, n.symbols]), [['news:1', ['NVDA']], ['news:3', ['MSFT', 'NVDA']]], 'today\'s');
+  assert.deepEqual(context.news.map(n => [n.id, n.symbols]), [['news:3', ['MSFT', 'NVDA']], ['news:1', ['NVDA']]], 'today\'s, a holding\'s first');
   assert.deepEqual(context.filings, [{id: 'edgar:1', symbol: 'MSFT', form: '8-K', description: 'Other Events'}]);
   assert.deepEqual([context.newsUnknown, context.filingsUnknown], [[], []]);
-  assert.deepEqual(context.sourceIds, ['news:1', 'news:3', 'edgar:1'], 'nothing else can be cited');
+  assert.deepEqual(context.sourceIds, ['news:3', 'news:1', 'edgar:1'], 'nothing else can be cited');
 });
 
 test('news and filings that could not be read are said to be unknown, and cost their own time only', async () => {
@@ -904,7 +919,7 @@ test('news and filings that could not be read are said to be unknown, and cost t
   const many = Array.from({length: 60}, (_, i) => item(i, {symbols: ['NVDA']}));
   const full = (await shown({broker: new Market({news: many})})).context;
   assert.ok(full.newsUnknown.includes('AAPL') && !full.newsUnknown.includes('NVDA'));
-  assert.equal(full.news.length, 3);
+  assert.equal(full.news.length, 2);
 });
 
 test('candidates that take too long: the session goes on with what is held', async () => {
@@ -959,7 +974,7 @@ test('property: whatever swing, the owner and the account have, Claude is shown 
     const over = {
       positions: [{...POSITION, symbol, qty: String(n()), market_value: String(n())}, POSITION],
       account: {equity: String(n()), cash: String(n()), buying_power: String(n()), last_equity: String(n()), account_number: `PA${seed}`},
-      settledCashUsd: n(),
+      settledCashUsd: next() < 0.5 ? n() : Number((next() * 100).toFixed(2)), // often less than the sleeve's cash
       cashDetail: {cash: n(), unsettledSales: n()},
       allOpenOrders: [swing, owner],
       openOrders: [swing, owner],
@@ -1025,4 +1040,262 @@ test('nothing but market data is read, and nothing is ever submitted or cancelle
   assert.equal((await s.run()).status, 'saved'); // the Market throws on anything else
   const source = fs.readFileSync(path.join(__dirname, '..', 'src', 'day-session.js'), 'utf8');
   assert.ok(!/submitOrder|cancelOrder|approveCancel|evaluate\(|patchAccount/.test(source));
+});
+
+// ---------------------------------------------------------------- fix round 1
+
+test('a late answer is not saved: past the deadline, on another day, or when the next session has begun', async () => {
+  const cases = {
+    'past the deadline': [AT_946, plus(AT_946, 4 + (11 / 60))],
+    'the next day': [AT_946, '2026-11-24T14:46:00.000Z'],
+    'much later': [AT_946, '2026-11-23T16:00:00.000Z'],
+  };
+  for(const [name, [start, end]] of Object.entries(cases)) {
+    let clock = start;
+    const s = setup({
+      ...planned(),
+      engine: fakeEngine(() => {
+        clock = end;
+        return [buy('NVDA')];
+      }),
+    });
+    const before = s.planText();
+    // eslint-disable-next-line no-await-in-loop
+    const res = await s.run({now: () => at(clock)});
+    assert.deepEqual([res.status, s.planText(), res.costUsd], ['failed', before, 0.2], name);
+    assert.match(res.reason, /too late/, name);
+    assert.equal(s.of('day_session_failed').length, 1, name);
+    assert.equal(s.marks().sessions['09:45'].outcome, 'failed', name);
+  }
+  // The same while waiting for the lock: the last look is under it.
+  let clock = AT_946;
+  const s = setup({
+    ...planned(),
+    deps: {
+      accountLock: {
+        waitMs: 5000,
+        sleep: async () => {
+          clock = plus(AT_946, 10);
+          lock.release(); // eslint-disable-line no-use-before-define
+        },
+      },
+    },
+    engine: fakeEngine(() => {
+      lock = acquireLock(path.join(s.dir, 'cycle.lock'), {label: 'x'}); // eslint-disable-line no-use-before-define
+      return [buy('NVDA')];
+    }),
+  });
+  let lock;
+  const res = await s.run({now: () => at(clock)});
+  assert.match(res.reason, /too late/);
+});
+
+test('when the next session has begun, whatever the deadline says', async () => {
+  let clock = '2026-11-23T16:00:00.000Z';
+  const s = setup({
+    deps: {deadlines: {daySessionMs: 3 * 3600e3}},
+    engine: fakeEngine(() => {
+      clock = '2026-11-23T17:15:00.000Z';
+      return [buy('NVDA')];
+    }),
+  });
+  assert.match((await s.run({now: () => at(clock)})).reason, /too late/);
+  // After the day's last session there is no next one: another date is enough.
+  let evening = '2026-11-23T19:46:00.000Z';
+  const last = setup({
+    deps: {deadlines: {daySessionMs: 24 * 3600e3}},
+    engine: fakeEngine(() => {
+      evening = '2026-11-24T13:00:00.000Z';
+      return [buy('NVDA')];
+    }),
+  });
+  assert.match((await last.run({now: () => at(evening)})).reason, /too late/);
+});
+
+test('an entry\'s time is when the answer arrived, not when it was saved', async () => {
+  let clock = AT_946;
+  let lock;
+  const s = setup({
+    deps: {
+      accountLock: {
+        waitMs: 5000,
+        sleep: async () => {
+          clock = plus(AT_946, 1);
+          lock.release();
+        },
+      },
+    },
+    engine: fakeEngine(() => {
+      clock = plus(AT_946, 0.5);
+      lock = acquireLock(path.join(s.dir, 'cycle.lock'), {label: 'x'});
+      return [buy('NVDA')];
+    }),
+  });
+  assert.equal((await s.run({now: () => at(clock)})).status, 'saved');
+  assert.equal(loadPlan(s.dir).entries[0].createdAt, plus(AT_946, 0.5));
+});
+
+test('a buy more than 3% above the candidate\'s last price is rejected', async () => {
+  const entry = {limit_price_max: 186, valid_until: MON};
+  const s = setup({engine: fakeEngine([buy('NVDA', {entry})])}); // 180
+  assert.equal((await s.run()).accepted, 0);
+  assert.match(s.of('plan_rejected')[0].reasons.join(), /3% above/);
+});
+
+test('cash is the sleeve\'s alone, whatever the account has settled', async () => {
+  for(const settledCashUsd of [0, 12.34, NaN, 50000]) {
+    // eslint-disable-next-line no-await-in-loop
+    const {context} = await shown({snapshot: daySnapshot({settledCashUsd})});
+    assert.deepEqual([context.buying.cashUsd, context.sleeve.sleeveCashAvailableUsd], [900, 900]);
+  }
+  const sleeve = {known: false, reasons: ['account check: ABC short'], cashUsd: null, equityUsd: null};
+  const stateDir = tmp();
+  own(stateDir);
+  const snapshot = daySnapshot({sleeve, positions: [POSITION]});
+  const {context} = await shown({stateDir, holdings: [HOLDING], snapshot});
+  const unknown = {sleeveKnown: false, sleeveEquityUsd: null, sleeveCashAvailableUsd: 0};
+  assert.deepEqual(context.sleeve, {...unknown, sleeveStartingCapitalUsd: 1000});
+});
+
+test('an adjustment is not a trade', () => {
+  const line = {v: 1, agent: 'day', symbol: 'MSFT', qty: '1', price: '400'};
+  const fill = {type: 'fill', orderId: 'o', clientOrderId: 'c', planEntryId: null, kind: 'entry'};
+  const lines = [
+    {...line, ...fill, fillId: 'f1', side: 'buy', time: '2026-11-23T14:40:00Z'},
+    {...line, type: 'adjustment', id: 'a1', side: 'buy', time: '2026-11-23T14:41:00Z', reason: 'r'},
+    {...line, type: 'adjustment', id: 'a2', side: 'sell', price: '1', time: '2026-11-23T14:42:00Z', reason: 'r'},
+    {...line, ...fill, fillId: 'f2', side: 'sell', price: '410', time: '2026-11-23T14:43:00Z', kind: 'target'},
+  ];
+  const context = contextFor({
+    now: at(AT_946),
+    session: {id: '09:45'},
+    calendar,
+    snapshot: daySnapshot(),
+    holdings: [],
+    lines,
+    candidates: [],
+    news: {},
+    newsUnknown: [],
+    filings: {},
+    filingsUnknown: [],
+    limits,
+  });
+  const {buys, sales, realizedPnlUsd} = context.tradesToday;
+  assert.deepEqual([buys.length, sales.map(x => x.pnlUsd), realizedPnlUsd], [1, [10], 10]);
+});
+
+test('dust is not a holding: halted with nothing but dust there is no call', async () => {
+  const over = {
+    dailyHaltActive: true,
+    quotes: {MSFT: {price: 420, timestamp: AT_946}},
+    snapshots: {MSFT: {prevDailyBar: {c: 418}}},
+  };
+  const snapshotOf = qty => daySnapshot({...over, positions: [{...POSITION, qty, qty_available: qty}]});
+  const dusty = qty => ({holdings: [{...HOLDING, qty}], snapshot: snapshotOf(qty)});
+  const of = async (args) => {
+    const s = setup();
+    own(s.dir);
+    const res = await s.run(args);
+    return [res.reason, s.engine.calls.length];
+  };
+  assert.deepEqual(await of(dusty('0.0024')), ['buys_halted', 0]); // $1.008
+  assert.equal((await of(dusty('0.2')))[1], 1);
+  const unpriced = dusty('0.0024');
+  unpriced.snapshot.quotes = {};
+  assert.equal((await of(unpriced))[1], 1, 'not known to be dust');
+});
+
+test('stale buys do not take the place of others', async () => {
+  const symbols = Array.from({length: 12}, (_, i) => `SY${String.fromCharCode(65 + i)}`);
+  const stateDir = tmp();
+  const first = setup({stateDir, engine: fakeEngine(symbols.slice(0, 2).map(s => buy(s)))});
+  await first.run();
+  const s = setup({
+    stateDir,
+    now: '2026-11-23T16:01:00.000Z',
+    engine: fakeEngine(() => {
+      const file = path.join(stateDir, 'plan.json');
+      const plan = JSON.parse(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, JSON.stringify({...plan, entries: plan.entries.map(e => ({...e, status: 'filled'}))}));
+      return symbols.map(x => buy(x));
+    }),
+  });
+  assert.equal((await s.run()).accepted, 10);
+});
+
+test('at most 25 unheld candidates, in order, and all held ones; features at 2 decimals, without nulls', async () => {
+  const prices = Object.fromEntries(Array.from({length: 60}, (_, i) => [`C${String.fromCharCode(65 + Math.floor(i / 26), 65 + (i % 26))}`, 50 + i]));
+  const broker = new Market({news: []});
+  Object.assign(broker.state.prices, prices);
+  const symbols = Object.keys(prices);
+  broker.getMostActives = async () => ({most_actives: symbols.map(symbol => ({symbol}))});
+  broker.getMovers = async () => ({gainers: [], losers: []});
+  const {context} = await shown({...planned(), broker, engine: fakeEngine([])});
+  assert.deepEqual(context.candidates.map(c => c.symbol), ['MSFT', ...symbols.slice(0, 25)]);
+  const numbers = context.candidates.flatMap(c => [...Object.values(c.features), ...Object.values(c.intraday)]);
+  assert.ok(numbers.every(v => typeof v === 'number' && Math.abs((v * 100) - Math.round(v * 100)) < 1e-4));
+  const few = (await shown({broker, engine: fakeEngine([]), config: {universe: {maxUnheldCandidates: 3}}})).context;
+  assert.equal(few.candidates.length, 3);
+});
+
+test('news: 2 per symbol and 20 in all, held symbols\' first, a headline and one sentence; what is cut is unknown', () => {
+  const base = {
+    now: at(AT_946),
+    session: {id: '09:45'},
+    calendar,
+    snapshot: daySnapshot({positions: [POSITION]}),
+    holdings: [HOLDING],
+    lines: [],
+    candidates: [],
+    newsUnknown: ['ZZZ'],
+    filings: {},
+    filingsUnknown: [],
+    limits,
+  };
+  const row = (id, createdAt) => ({id: `news:${id}`, headline: 'h', summary: 'One sentence. Another one.', createdAt, source: null});
+  const news = {MSFT: [1, 2, 3].map(i => row(`m${i}`, '2026-11-23T11:00:00Z'))};
+  for(let i = 0; i < 30; i += 1) {
+    news[`S${String.fromCharCode(65 + (i % 26), 65 + Math.floor(i / 26))}`] = [row(i, '2026-11-23T13:00:00Z')];
+  }
+  const context = contextFor({...base, news});
+  assert.equal(context.news.length, 20);
+  assert.deepEqual(context.news.slice(0, 2).map(n => n.id), ['news:m1', 'news:m2']);
+  assert.ok(context.news.every(n => n.summary === 'One sentence.'));
+  assert.equal(context.newsUnknown.length, 1 + 12);
+  assert.ok(context.newsUnknown.includes('ZZZ') && !context.newsUnknown.includes('MSFT'));
+  const long = contextFor({...base, news: {MSFT: [{...row(1, '2026-11-23T11:00:00Z'), summary: 'x'.repeat(400)}]}});
+  assert.ok(long.news[0].summary.length <= 140);
+  assert.equal(contextFor({...base, news, caps: {newsPerSymbol: 1, maxNewsItems: 3}}).news.length, 3);
+});
+
+test('pacing: month-to-date is at most the cap\'s share of the trading days so far; else skipped, with one alert a day', async () => {
+  assert.equal(pacedUsd({capUsd: 30, today: MON, calendar: rowsFor('2026-10-20', '2026-12-04')}), 30 * (16 / 20));
+  assert.equal(pacedUsd({capUsd: 30, today: '2026-11-02', calendar: rowsFor('2026-10-20', '2026-12-04')}), 30 / 20);
+  assert.equal(pacedUsd({capUsd: 30, today: '2026-11-30', calendar: rowsFor('2026-10-20', '2026-12-04')}), 30);
+  for(const cal of [null, [], rowsFor('2026-11-10', '2026-12-04'), rowsFor('2026-10-20', '2026-11-27')]) {
+    assert.equal(pacedUsd({capUsd: 30, today: MON, calendar: cal}), 30 * (23 / 30), 'calendar days');
+  }
+  const spent = async (usd) => {
+    const s = setup();
+    // The month of the session.
+    fs.writeFileSync(path.join(s.dir, 'anthropic-usage-2026-11.json'), JSON.stringify({month: '2026-11', totalUsd: usd, calls: 1}));
+    const first = await s.run();
+    return {s, first, second: await s.run()};
+  };
+  const ok = await spent(24);
+  assert.equal(ok.first.status, 'saved');
+  const over = await spent(24.01);
+  assert.deepEqual([over.first.reason, over.second.reason], ['pacing', 'pacing']);
+  assert.deepEqual([over.s.engine.calls.length, over.s.of('day_session_skipped').length, over.s.notes.length], [0, 1, 1]);
+  assert.match(over.s.notes[0].message, /pace/);
+  assert.equal(over.s.args.broker.asked.length, 0);
+});
+
+test('the journal has each session\'s duration and token usage', async () => {
+  const usage = {input_tokens: 9, output_tokens: 8};
+  const s = setup({engine: fakeEngine({output: output([buy('NVDA')]), meta: {model: 'm', costUsd: 0.1, usage}})});
+  await s.run();
+  const [e] = s.of('llm_decision');
+  assert.deepEqual([e.usage, e.session], [usage, '09:45']);
+  assert.ok(Number.isFinite(e.callMs) && Number.isFinite(e.sessionMs) && e.sessionMs >= e.callMs);
 });

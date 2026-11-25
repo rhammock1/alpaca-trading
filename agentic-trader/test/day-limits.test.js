@@ -193,7 +193,7 @@ test('every swing preset has the new keys, with what swing did before them; the 
 test('the day agent\'s config example has no limits in it', () => {
   const config = readJson(path.join(ROOT, 'agents', 'day', 'config.example.json'));
   assert.deepEqual([config.llm.model, config.llm.planningEffort, config.llm.monthlySpendCapUsd], ['claude-opus-5-5', 'medium', 30]);
-  assert.deepEqual([config.llm.maxCallsPerDay, config.web.planningSearchMaxUses, config.universe.pinnedSymbols], [5, 3, ['ANT']]);
+  assert.deepEqual([config.llm.maxCallsPerDay, config.web.planningSearchMaxUses, config.universe.pinnedSymbols], [5, 2, ['ANT']]);
   assert.deepEqual(Object.keys(config).filter(k => k in dayFile() && k !== '_comment'), []);
 });
 

@@ -412,7 +412,7 @@ function repriceCancels(c, symbol, {price, reason, h}) {
 /**
  * @description Whether a holding is dust: worth less than Alpaca's smallest order at a recent price that the previous
  *   close says is no bad tick. Without either it is not known to be, and is a holding like any other.
- * @param {Object} c Context.
+ * @param {{snapshot: Object, limits: Object, nowMs: number}} c Context (or that much of one).
  * @param {Object} pos Position.
  * @returns {boolean} whether it is
  */
@@ -577,6 +577,12 @@ function entryBuy(c, e) {
     event('entry_not_reached', symbol, {ref, limitPriceMax: max});
     return null;
   }
+  const {stop, target} = entryFacts(e);
+  if(ref <= stop || ref >= target) {
+    // It would be sold at once.
+    event('entry_past_exit', symbol, {id: e.id, ref, stop, target});
+    return null;
+  }
   const want = Math.min(targetUsd, maxPositionUsdFor(confidence, limits));
   if(!(want >= limits.minOrderNotionalUsd)) {
     event('below_min_order', symbol, {want, min: limits.minOrderNotionalUsd});
@@ -647,7 +653,8 @@ function entryBuys(c) {
  *     or targetPrice, isContinued}; suspected_split_or_bad_tick; no_quote; exit_stale (an exit from before the
  *     holding); exit_waiting (nothing available); exit_repriced {from, to, kind}; holding_tightened {changes};
  *     looser_ignored {ignored}; trim_ignored; add_ignored; entry_invalid; entry_blocked {reason}; entry_expired;
- *     entry_not_reached; below_min_order; entry_order_expired (an open buy to be cancelled).
+ *     entry_not_reached; entry_past_exit {ref, stop, target}; below_min_order; entry_order_expired (an open buy to be
+ *     cancelled).
  */
 function dayIntents(args) {
   assertLimitsOf(getAgent('day'), args.limits);
@@ -686,4 +693,4 @@ function dayIntents(args) {
   };
 }
 
-module.exports = {dayIntents, exitFactsOf, exitLimit};
+module.exports = {DUST, dayIntents, exitFactsOf, exitLimit, isTooSmall};

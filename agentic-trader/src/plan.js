@@ -5,7 +5,7 @@
  *
  * The day agent's plans (validatePlanOutput with `day`, saveDayPlan) differ: buy, hold and exit only; every entry has a
  * `horizon` (a buy's is required); an entry's validUntil is an instant that code sets; a stop is at most 8% under the
- * entry.
+ * entry; review_by is ignored (it is today).
  */
 
 const fs = require('fs');
@@ -32,6 +32,7 @@ const MAX_SOURCES = 10;
 const PLAN_FILE = 'plan.json';
 const DAY_ACTIONS = ['buy', 'hold', 'exit'];
 const DAY_MAX_STOP_PCT = 0.08;
+const DAY_MAX_ABOVE_LAST = 0.03;
 const PRICE_EPSILON = 1e-9;
 const INSTANT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
 
@@ -210,12 +211,23 @@ function security(symbol, c) {
 }
 
 /**
+ * @description Reasons an exit plan's review_by is invalid. The day agent's is ignored.
+ * @param {Object} ep exit_plan
+ * @param {Object} c validation context
+ * @returns {string[]} reasons
+ */
+function reviewByReasons(ep, c) {
+  return c.day ? [] : dateWindowReasons(ep.review_by, 'review_by', c.today, MAX_REVIEW_DAYS);
+}
+
+/**
  * @description What the day agent's rules say of a shape-valid action, besides the checks both agents share.
  * @param {Object} a Action.
  * @param {boolean} held Whether its symbol is held.
+ * @param {Object} c validation context
  * @returns {string[]} reasons
  */
-function dayReasons(a, held) {
+function dayReasons(a, held, {day}) {
   const {action, horizon = null} = a;
   if(!DAY_ACTIONS.includes(action)) {
     return [`"${action}" is not allowed for the day agent (only ${DAY_ACTIONS.join(', ')})`];
@@ -227,6 +239,11 @@ function dayReasons(a, held) {
   const mayBeNull = action !== 'buy';
   if(action !== 'exit' && !(mayBeNull && horizon === null) && !isHorizon(horizon)) {
     reasons.push(`horizon must be same_day or two_day${mayBeNull ? ', or null' : ''}`);
+  }
+  const last = day.lastPrices ? day.lastPrices.get(a.symbol) : null;
+  if(action === 'buy' && a.entry !== null && isNum(last)
+    && a.entry.limit_price_max > (last * (1 + DAY_MAX_ABOVE_LAST)) + PRICE_EPSILON) {
+    reasons.push(`limit_price_max is more than ${DAY_MAX_ABOVE_LAST * 100}% above the last price ${last}`);
   }
   if(action === 'buy' && a.entry !== null && a.exit_plan !== null) {
     const lowest = a.entry.limit_price_max * (1 - DAY_MAX_STOP_PCT);
@@ -279,7 +296,7 @@ function semanticReasons(a, c, held) {
       reasons.push('exit_plan required');
     } else {
       reasons.push(...exitPlanReasons(a.exit_plan));
-      reasons.push(...dateWindowReasons(a.exit_plan.review_by, 'review_by', c.today, MAX_REVIEW_DAYS));
+      reasons.push(...reviewByReasons(a.exit_plan, c));
       if(a.entry !== null && !(a.exit_plan.stop_price < a.entry.limit_price_max
         && a.entry.limit_price_max < a.exit_plan.target_price)) {
         reasons.push('need stop_price < limit_price_max < target_price');
@@ -295,7 +312,7 @@ function semanticReasons(a, c, held) {
   }
   if((action === 'hold' || action === 'trim') && a.exit_plan !== null) {
     reasons.push(...exitPlanReasons(a.exit_plan));
-    reasons.push(...dateWindowReasons(a.exit_plan.review_by, 'review_by', c.today, MAX_REVIEW_DAYS));
+    reasons.push(...reviewByReasons(a.exit_plan, c));
   }
   return {reasons, sources};
 }
@@ -314,6 +331,7 @@ function toEntry(a, sources, id, c) {
   const keepsPlan = a.action !== 'exit';
   const isBuy = a.action === 'buy' || a.action === 'add';
   const warnings = [];
+  const reviewBy = c.day ? c.today : (a.exit_plan || {}).review_by;
   if(!isBuy && a.entry !== null) {
     warnings.push('ignored field entry');
   }
@@ -331,7 +349,7 @@ function toEntry(a, sources, id, c) {
     entry: isBuy
       ? {limitPriceMax: a.entry.limit_price_max, validUntil: c.day ? c.day.validUntil : a.entry.valid_until} : null,
     exitPlan: keepsPlan && a.exit_plan
-      ? {stopPrice: a.exit_plan.stop_price, targetPrice: a.exit_plan.target_price, reviewBy: a.exit_plan.review_by}
+      ? {stopPrice: a.exit_plan.stop_price, targetPrice: a.exit_plan.target_price, reviewBy}
       : null,
     thesis: a.thesis.slice(0, MAX_THESIS),
     confidence: a.confidence,
@@ -366,11 +384,12 @@ function dropExtraBuys({result, actions}, max) {
  * @description Validates Claude's plan output. Untrusted: every action is checked independently. A buy or add of an
  *   excluded symbol or name is rejected and excluded symbols are dropped from researchNext; hold, trim and exit are not
  *   affected. assetNames (symbol -> asset name) is optional: for a symbol missing from it only the symbol is checked.
- *   day ({validUntil: instant, maxBuys}): the day agent's rules apply, and every entry has a horizon (null: none said).
+ *   day ({validUntil: instant, maxBuys, lastPrices (symbol -> last price; optional), staleOf (entry => why it is out of
+ *   date, or null; optional)}): the day agent's rules apply, and every entry has a horizon (null: none said).
  * @param {*} output
  * @param {{contextIds: Set<string>, retrievedUrls: Set<string>, domains: string[], limits: Object, today: string,
  *   heldSymbols: Set<string>, assetNames?: Map<string, string>, reviewId?: string, origin?: string, now?: string,
- *   day?: {validUntil: string, maxBuys: number}}} c
+ *   day?: {validUntil: string, maxBuys: number, lastPrices?: Map<string, number>, staleOf?: Function}}} c
  * @returns {{accepted: Object[], rejected: Array<{action: *, reasons: string[]}>, researchNext: string[],
  *   notes: string, marketView: string}}
  */
@@ -399,7 +418,7 @@ function validatePlanOutput(output, c) {
         reasons = ['duplicate symbol'];
       } else {
         const held = c.heldSymbols.has(a.symbol);
-        const day = c.day ? dayReasons(a, held) : [];
+        const day = c.day ? dayReasons(a, held, c) : [];
         ({reasons, sources} = semanticReasons(a, c, held));
         reasons = [...day, ...reasons];
       }
@@ -410,6 +429,11 @@ function validatePlanOutput(output, c) {
     }
     seen.add(a.symbol);
     const entry = toEntry(a, sources, `${reviewId}-${result.accepted.length + 1}`, c);
+    const stale = c.day && c.day.staleOf ? c.day.staleOf(entry) : null;
+    if(stale) {
+      result.rejected.push({action: a, reasons: [stale]});
+      return;
+    }
     actions.set(entry.id, a);
     result.accepted.push(entry);
   });

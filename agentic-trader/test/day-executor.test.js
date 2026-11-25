@@ -803,7 +803,8 @@ test('an entry: sized, priced and shaped as swing\'s, with the day limits', () =
   assert.equal(run({entries: [buyEntry({entry: {limitPriceMax: 100.5, validUntil: 'x'}})]}).intents[0].limit_price, 100.5);
   assert.deepEqual(types(run({entries: [buyEntry({entry: {limitPriceMax: 99, validUntil: 'x'}})]})), ['entry_not_reached']);
   const whole = {QQQ: {...res.snapshot.assets.QQQ, fractionable: false}};
-  assert.deepEqual(run({entries: [buyEntry()], assets: whole, prices: {QQQ: 30}}).intents.map(i => i.qty), [2]);
+  const cheap = buyEntry({exitPlan: {stopPrice: 28, targetPrice: 40}});
+  assert.deepEqual(run({entries: [cheap], assets: whole, prices: {QQQ: 30}}).intents.map(i => i.qty), [2]);
   assert.deepEqual(exitFactsOf({entries: [buyEntry(), holdEntry()]}), new Map([['e1', {horizon: 'same_day', stop: 95, target: 120}]]));
   assert.deepEqual(exitFactsOf(null), new Map());
 });
@@ -1222,4 +1223,17 @@ test('however little fills: no holding past its deadline ends a session without 
   });
   const text = JSON.stringify({...sums, resting});
   assert.ok(sums.reprices > 100 && sums.kept > 100 && resting > 10 && sums.flagged > 100, text);
+});
+
+test('an entry is not bought at or below its stop, nor at or above its target', () => {
+  const entryAt = (price, e = {}) => run({prices: {QQQ: price}, entries: [buyEntry(e)]});
+  for(const price of [95.01, 100, 109.9]) {
+    assert.equal(entryAt(price).intents.length, 1, String(price));
+  }
+  for(const price of [95, 94.99, 50]) {
+    const {intents, events} = entryAt(price);
+    assert.deepEqual([intents, events], [[], [{type: 'entry_past_exit', symbol: 'QQQ', detail: {id: 'e1', ref: price, stop: 95, target: 120}}]]);
+  }
+  const wide = {entry: {limitPriceMax: 130, validUntil: 'x'}};
+  assert.deepEqual([119.9, 120, 121].map(price => entryAt(price, wide).intents.length), [1, 0, 0]);
 });

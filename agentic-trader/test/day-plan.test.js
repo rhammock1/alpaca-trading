@@ -152,6 +152,33 @@ test('a hold may say a horizon, a stop and a target; an exit\'s are ignored', ()
   assert.deepEqual([exit.horizon, exit.exitPlan], [null, null], 'an exit is not lost for it');
 });
 
+test('review_by is ignored: the day agent has no use for it', () => {
+  for(const review_by of ['2020-01-01', '2099-01-01', '', 'soon']) {
+    const {accepted, rejected} = judge([buy({exit_plan: {stop_price: 96, target_price: 104, review_by}}),
+      simple('hold', {exit_plan: {stop_price: 98, target_price: 120, review_by}})]);
+    assert.deepEqual([rejected, accepted.map(e => e.exitPlan.reviewBy)], [[], [TODAY, TODAY]]);
+  }
+});
+
+test('a buy whose limit is more than 3% above the candidate\'s last price is rejected', () => {
+  const day = last => ({day: {validUntil: UNTIL, maxBuys: 10, lastPrices: new Map([['NVDA', last]])}});
+  assert.equal(reasonsOf(buy(), day(100)), '');
+  assert.equal(reasonsOf(buy(), day(100 / 1.03)), '');
+  assert.match(reasonsOf(buy(), day(97)), /3% above the last price 97/);
+  assert.equal(reasonsOf(buy(), day(null)), '', 'unknown');
+  assert.equal(reasonsOf(buy({symbol: 'AMD'}), day(1)), '');
+});
+
+test('stale buys are left out before the 10 are counted', () => {
+  const symbols = Array.from({length: 12}, (_, i) => `SY${String.fromCharCode(65 + i)}`);
+  const staleOf = e => (e.symbol < 'SYC' ? 'changed meanwhile' : null);
+  const day = {validUntil: UNTIL, maxBuys: 10, staleOf};
+  const {accepted, rejected} = judge(symbols.map(symbol => buy({symbol})), {day});
+  assert.deepEqual(accepted.map(e => e.symbol), symbols.slice(2));
+  assert.deepEqual(rejected.map(r => r.reasons), [['changed meanwhile'], ['changed meanwhile']]);
+  assert.equal(new Set(accepted.map(e => e.id)).size, 10);
+});
+
 test('grounding, confidence and the owner\'s exclusions are swing\'s', () => {
   assert.match(reasonsOf(buy({sources: []})), /no sources cited/);
   assert.match(reasonsOf(buy({sources: [{type: 'id', value: 'news:2'}]})), /not in the provided context/);
@@ -282,10 +309,10 @@ const CTX = {candidates: [], holdings: [], sourceIds: [ID]};
 
 /**
  * @description An engine on a fetch that answers with canned messages.
- * @param {Object} o {replies ({content, stop_reason}), llm, web, cap}.
+ * @param {Object} o {replies ({content, stop_reason, usage, broken (events instead of the answer), fail}), llm, web, cap}.
  * @returns {{engine: DecisionEngine, bodies: Object[], spend: SpendTracker}} engine, its requests and its spend
  */
-function dayEngine({replies, llm = {}, web, cap = 30} = {}) {
+function dayEngine({replies, llm = {}, web, cap = 30, maxRetries = 0, onRequest = () => {}} = {}) {
   const bodies = [];
   const spend = new SpendTracker({monthlyCapUsd: cap, dir: tmp()});
   const fetchImpl = async (url, init) => {
@@ -295,19 +322,27 @@ function dayEngine({replies, llm = {}, web, cap = 30} = {}) {
       const error = {type: 'error', error: {type: 'invalid_request_error', message: reply.message}};
       return new Response(JSON.stringify(error), {status: reply.status, headers: {'content-type': 'application/json'}});
     }
-    const {content, stop_reason = 'end_turn'} = reply;
-    const base = {id: 'm', type: 'message', role: 'assistant', model: MODEL, stop_sequence: null, usage: USAGE};
+    if(reply.fail) {
+      throw reply.fail;
+    }
+    onRequest();
+    const {content, stop_reason = 'end_turn', usage = USAGE, broken = null} = reply;
+    const base = {id: 'm', type: 'message', role: 'assistant', model: MODEL, stop_sequence: null, usage};
     const events = [{type: 'message_start', message: {...base, content: [], stop_reason: null}}];
     content.forEach((block, index) => {
-      events.push({type: 'content_block_start', index, content_block: {type: 'text', text: ''}});
-      events.push({type: 'content_block_delta', index, delta: {type: 'text_delta', text: block.text}});
+      const isText = block.type === 'text';
+      events.push({type: 'content_block_start', index, content_block: isText ? {type: 'text', text: ''} : block});
+      events.push(...isText ? [{type: 'content_block_delta', index, delta: {type: 'text_delta', text: block.text}}] : []);
       events.push({type: 'content_block_stop', index});
     });
-    events.push({type: 'message_delta', delta: {stop_reason, stop_sequence: null}, usage: USAGE}, {type: 'message_stop'});
+    events.push({type: 'message_delta', delta: {stop_reason, stop_sequence: null}, usage}, {type: 'message_stop'});
+    if(broken !== null) {
+      events.splice(2, events.length, ...broken);
+    }
     const sse = events.map(e => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join('');
     return new Response(sse, {status: 200, headers: {'content-type': 'text/event-stream'}});
   };
-  const clientOptions = {fetch: fetchImpl, maxRetries: 0};
+  const clientOptions = {fetch: fetchImpl, maxRetries};
   const llmConfig = {model: MODEL, ...llm};
   const engine = new DecisionEngine({apiKey: 'sk-test', llmConfig, webConfig: web, spend, domains: ['sec.gov'], clientOptions});
   return {engine, bodies, spend};
@@ -315,25 +350,26 @@ function dayEngine({replies, llm = {}, web, cap = 30} = {}) {
 
 const answer = {content: [{type: 'text', text: JSON.stringify(DAY_OUTPUT)}]};
 
-test('planDay: medium effort, 3 searches on the approved domains, no fetch, its own cached prompt and schema', async () => {
+test('planDay: medium effort, 2 searches on the approved domains, no fetch, its own cached prompt and schema', async () => {
   const {engine, bodies} = dayEngine({replies: [answer]});
   const res = await engine.planDay(CTX);
   assert.deepEqual(res.output, DAY_OUTPUT);
   const [body] = bodies;
   assert.equal(body.model, MODEL);
   assert.equal(body.output_config.effort, 'medium');
-  assert.equal(body.max_tokens, 16000);
+  assert.equal(body.max_tokens, 10000);
   assert.deepEqual(body.output_config.format.schema, JSON.parse(JSON.stringify(DAY_PLAN_SCHEMA)));
   assert.deepEqual(body.system, [{type: 'text', text: DAY_SYSTEM_PROMPT, cache_control: {type: 'ephemeral'}}]);
-  const tool = {type: 'web_search_20260209', name: 'web_search', max_uses: 3, allowed_domains: ['sec.gov']};
+  const tool = {type: 'web_search_20260209', name: 'web_search', max_uses: 2, allowed_domains: ['sec.gov']};
   assert.deepEqual(body.tools, [tool]);
   assert.match(body.messages[0].content, /planning session/);
 });
 
-test('planDay never searches more than 3 times, whatever the config says', async () => {
-  const {engine, bodies} = dayEngine({replies: [answer], web: {planningSearchMaxUses: 50}});
+test('planDay never searches more than twice nor writes more than 10000 tokens, whatever the config says', async () => {
+  const llm = {planningMaxTokens: 64000};
+  const {engine, bodies} = dayEngine({replies: [answer], llm, web: {planningSearchMaxUses: 50}});
   await engine.planDay(CTX);
-  assert.equal(bodies[0].tools[0].max_uses, 3);
+  assert.deepEqual([bodies[0].tools[0].max_uses, bodies[0].max_tokens], [2, 10000]);
 });
 
 test('planDay falls back to the strict tool with the day schema, and is capped by its own worst case', async () => {
@@ -342,7 +378,7 @@ test('planDay falls back to the strict tool with the day schema, and is capped b
   assert.match(res.error, /submit_plan/, 'the canned answer is text');
   assert.equal(bodies[1].tools.find(t => t.name === 'submit_plan').strict, true);
   assert.deepEqual(bodies[1].tools.find(t => t.name === 'submit_plan').input_schema, JSON.parse(JSON.stringify(DAY_PLAN_SCHEMA)));
-  const floor = worstCaseCost(MODEL, 0, 16000, {searches: 3});
+  const floor = worstCaseCost(MODEL, 0, 10000, {searches: 2, searchTokens: 8000});
   const poor = dayEngine({replies: [answer], cap: floor});
   const skipped = await poor.engine.planDay(CTX);
   assert.deepEqual([skipped.skipped, poor.bodies.length, poor.spend.read().totalUsd], [true, 0, 0]);
@@ -365,6 +401,117 @@ test('a refusal, a truncated answer and one that is not JSON have no output and 
     assert.match(res.error, error);
     assert.ok(spend.read().totalUsd > 0);
   }
+});
+
+const apiError = {type: 'error', error: {type: 'overloaded_error', message: 'Overloaded'}};
+const WORST = Symbol('worst');
+
+test('a stream that breaks off is charged at its worst case; a refusal before it began is not; nothing is sent twice', async () => {
+  const cases = {
+    'an error event': [{content: [], broken: [apiError]}, WORST],
+    'no end': [{content: [], broken: []}, WORST],
+    'connection lost': [{fail: new TypeError('fetch failed')}, WORST],
+    'http 400': [{status: 400, message: 'bad thing'}, 0],
+    'http 429': [{status: 429, message: 'slow down'}, 0],
+    'http 500': [{status: 500, message: 'oops'}, 0],
+    'http 529': [{status: 529, message: 'overloaded'}, 0],
+  };
+  for(const [name, [reply, expected]] of Object.entries(cases)) {
+    const {engine, bodies, spend} = dayEngine({replies: [reply], maxRetries: 2});
+    // eslint-disable-next-line no-await-in-loop
+    const res = await engine.planDay(CTX);
+    const usage = spend.read();
+    const floor = worstCaseCost(MODEL, 0, 10000, {searches: 2, searchTokens: 8000});
+    assert.equal(res.output, null, name);
+    assert.equal(bodies.length, 1, `${name}: one request`);
+    assert.ok(expected === 0 ? usage.totalUsd === 0 : usage.totalUsd > floor, `${name}: ${usage.totalUsd}`);
+    assert.ok(Math.abs(res.meta.costUsd - usage.totalUsd) < 1e-4, name);
+    assert.equal(usage.pending, undefined, name);
+    assert.equal(usage.calls, expected === 0 ? 0 : 1, name);
+  }
+});
+
+test('the reservation is on disk while the request runs, so a killed process leaves it charged', async () => {
+  let seen = null;
+  const made = dayEngine({
+    replies: [answer],
+    onRequest: () => {
+      seen = made.spend.read();
+    },
+  });
+  await made.engine.planDay(CTX);
+  assert.ok(seen.totalUsd > 0.3 && Object.keys(seen.pending).length === 1);
+  const after = made.spend.read();
+  assert.deepEqual([after.totalUsd, after.pending, after.calls, after.inputTokens], [0.032, undefined, 1, 3000]);
+  // What a kill leaves behind counts toward the cap.
+  const dir = tmp();
+  const spend = new SpendTracker({monthlyCapUsd: 1, dir});
+  spend.reserve(0.9);
+  assert.equal(new SpendTracker({monthlyCapUsd: 1, dir}).canSpend(0.2).allowed, false);
+  fs.writeFileSync(spend.file(), 'x');
+  assert.equal(spend.reserve(0.1), null, 'an unreadable file: nothing is reserved, so nothing is sent');
+});
+
+test('an answer whose usage is missing, or leaves out a fallback, stays charged at its worst case', async () => {
+  for(const usage of [{}, {...USAGE, iterations: [{type: 'message'}, {type: 'fallback_message'}]}]) {
+    const {engine, spend} = dayEngine({replies: [{...answer, usage}]});
+    // eslint-disable-next-line no-await-in-loop
+    const res = await engine.planDay(CTX);
+    assert.ok(spend.read().totalUsd > 0.3 && res.meta.costUsd > 0.3, JSON.stringify(usage));
+  }
+});
+
+test('a paused turn: at most one continuation, with the searches and output that are left', async () => {
+  const paused = (searches, output_tokens) => ({
+    content: [{type: 'server_tool_use', id: 's1', name: 'web_search', input: {query: 'q'}}],
+    stop_reason: 'pause_turn',
+    usage: {...USAGE, output_tokens, server_tool_use: {web_search_requests: searches, web_fetch_requests: 0}},
+  });
+  const one = dayEngine({replies: [paused(1, 4000), answer]});
+  assert.deepEqual((await one.engine.planDay(CTX)).output, DAY_OUTPUT);
+  assert.deepEqual([one.bodies[1].tools[0].max_uses, one.bodies[1].max_tokens], [1, 6000]);
+  const none = dayEngine({replies: [paused(2, 4000), answer]});
+  await none.engine.planDay(CTX);
+  assert.equal(none.bodies[1].tools, undefined, 'no searches left: no tool');
+  const twice = dayEngine({replies: [paused(1, 1000)]});
+  assert.match((await twice.engine.planDay(CTX)).error, /pause_turn/);
+  assert.equal(twice.bodies.length, 2);
+  const spent = dayEngine({replies: [paused(1, 9900), answer]});
+  assert.match((await spent.engine.planDay(CTX)).error, /output/);
+  assert.equal(spent.bodies.length, 1);
+  // A search that usage does not report is counted by its block.
+  const unreported = dayEngine({replies: [{...paused(0, 100)}, answer]});
+  await unreported.engine.planDay(CTX);
+  assert.equal(unreported.bodies[1].tools[0].max_uses, 1);
+});
+
+test('swing\'s continuations and charges are what they were', async () => {
+  const pause = {content: [{type: 'text', text: 'x'}], stop_reason: 'pause_turn'};
+  const {engine, bodies, spend} = dayEngine({replies: [pause]});
+  await engine.review(CTX);
+  assert.equal(bodies.length, 4);
+  assert.ok(bodies.every(b => b.tools[0].max_uses === 8 && b.max_tokens === 32000));
+  assert.equal(spend.read().pending, undefined);
+  const failed = dayEngine({replies: [{content: [], broken: [apiError]}]});
+  await failed.engine.review(CTX);
+  assert.equal(failed.spend.read().totalUsd, 0);
+});
+
+test('the reservation of a day call: 2.5 characters a token, the context twice, 8000 tokens a search', () => {
+  let worst = 0;
+  const {engine} = dayEngine({replies: [answer]});
+  engine.spend = {
+    canSpend: (usd) => {
+      worst = usd;
+      return {allowed: true};
+    },
+  };
+  engine.budgetFor('day', {});
+  const small = worst;
+  engine.budgetFor('day', {text: 'x'.repeat(25000)});
+  const tokens = 2 * ((25000 + '"text":""'.length) / 2.5);
+  assert.ok(Math.abs((worst - small) - ((tokens * 5) / 1e6)) < 2e-5, `${worst - small}`);
+  assert.ok(small > worstCaseCost(MODEL, 0, 10000, {searches: 2, searchTokens: 8000}));
 });
 
 test('the day schema is swing\'s plus a required horizon; every object is closed', () => {
