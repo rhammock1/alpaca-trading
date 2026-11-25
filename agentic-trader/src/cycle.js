@@ -547,8 +547,8 @@ function isOrderRefusal(err) {
 /**
  * @description Why an order may not be sent any more: too little of the session is left (limits.noSellsMinutesBeforeClose,
  *   noNewBuysMinutesBeforeClose). The gate has checked that, but the orders and cancels before this one took their time. The
- *   time is Alpaca's clock as the snapshot read it plus what has passed here since its answer arrived (since the snapshot began,
- *   when that is not known), or this Mac's own when that is later. Unknown is too late.
+ *   time is Alpaca's clock as the snapshot read it plus what has passed here since its answer arrived (since the
+ *   snapshot began, when that is not known), or this Mac's own when that is later. Unknown is too late.
  * @param {string} side Order side; anything but 'sell' is a buy.
  * @param {*} closing {snapshot (clock, clockReadAt, takenAt), limits}.
  * @param {number} nowMs Clock reading.

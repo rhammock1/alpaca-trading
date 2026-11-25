@@ -47,7 +47,7 @@ const {redactClip} = require('./journal');
 const {loadSleeve, writeFileAtomic} = require('./ledger');
 const {AVG_COST_TOLERANCE, costBasisDiffs} = require('./ledger-agreement');
 const {appendDecisions, readDecisions} = require('./ledger-drops');
-const {holdingsOf} = require('./holdings');
+const {holdingsOf, readFacts} = require('./holdings');
 const {recordOrderPlan, readOrderPlans} = require('./order-plan');
 const {etMidnight} = require('./time');
 const {
@@ -784,13 +784,16 @@ const isRejection = err => err instanceof BrokerError && err.mayHaveArrived !== 
  * @param {Object} [p.journal] {write(event, data)}.
  * @param {Function} [p.now] Clock, returns a Date.
  * @param {Object} [p.deadlines] See deadline.js (lookupMs, lookupTotalMs).
+ * @param {Function} [p.alert] (key, message): tells the owner at once (order-plan.js).
  * @returns {Object} Frozen view. agentId; the broker's get* methods, with getPositions, getOpenOrders, getOrdersSince and
  *   getFillActivitiesSince narrowed to this agent; mode, patchAccountConfigurations, submitOrder and cancelOrder pass
- *   through; plus sync, book, lots, holdings, setExitFacts, ledgerFills, ledgerLines, ledgerSummary, lagging, unbooked, laggingOrders, unattributed, heldBackFills,
+ *   through; plus sync, book, lots, holdings, setExitFacts, ledgerFills,
+ *   ledgerLines, ledgerSummary, lagging, unbooked, laggingOrders, unattributed, heldBackFills,
  *   droppedFills, releasedOrders, possibleDoubleCounts, doubtfulOrders, checkDouble, settleDouble, inconsistentSymbols, dropHeldBack, checkRelease and releaseOrder.
  */
 function createAgentView(options) {
   const {broker, agent, stateDir, journal = NO_JOURNAL, now = () => new Date(), deadlines = deadlinesFor()} = options;
+  const {alert = () => {}} = options;
   assertKnownAgent(agent);
   // This agent's orders seen by this view: order id -> {side, symbol, qty, filled (bigints), isFinal, submittedAt (ms), raw};
   // symbol, qty and filled are null when unreadable; raw holds ORDER_FIELDS.
@@ -1535,8 +1538,9 @@ function createAgentView(options) {
     },
 
     /**
-     * @description Says what the buys of plan entries are recorded with when they are submitted (holdings.js, day-executor.js
-     *   exitFactsOf). Replaces what was said before.
+     * @description Says what the buys of plan entries are recorded with when they are submitted (holdings.js,
+     *   day-executor.js exitFactsOf). Replaces what was said before. A new view (session.check() may make one) knows
+     *   none.
      * @param {Map<string, Object>} facts Plan entry id -> {horizon, stop, target}.
      */
     setExitFacts(facts) {
@@ -1544,18 +1548,25 @@ function createAgentView(options) {
     },
 
     /**
-     * @description Records which plan entry the order is for (a buy's with its exit facts, if it has any), then passes it through, and reserves the shares of a sell at
-     *   once. When the answer is an error that may have reached Alpaca, or is not this order, the whole approved quantity
-     *   stays reserved until the order is seen. A record that cannot be written stops a buy (NotSentError), never a sell.
+     * @description Records which plan entry the order is for (a buy's with its exit facts), then passes it through, and
+     *   reserves the shares of a sell at once. When the answer is an error that may have reached Alpaca, or is not this
+     *   order, the whole approved quantity stays reserved until the order is seen. What cannot be recorded, and a
+     *   sandbox-only agent's buy without usable facts (its exit would be lost), stops a buy (NotSentError), never a
+     *   sell.
      * @param {Object} approved Gate-approved order.
      * @returns {Promise<Object>} Alpaca order
      */
     async submitOrder(...args) {
       const [approved] = args;
       if(isGateApproved(approved)) {
+        const {side, clientOrderId, planEntryId} = approved;
+        const exit = side === 'sell' ? null : readFacts(exitFacts.get(planEntryId));
+        if(agent.sandboxOnly && side !== 'sell' && exit === null) {
+          journal.write('exit_facts_unusable', {clientOrderId, planEntryId});
+          throw new NotSentError('refusing to submit: the buy has no usable horizon, stop and target');
+        }
         try {
-          const exit = approved.side === 'buy' ? exitFacts.get(approved.planEntryId) : null;
-          recordOrderPlan(stateDir, approved, {now: now(), journal, exit: exit || null});
+          recordOrderPlan(stateDir, approved, {now: now(), journal, exit, alert});
         } catch(err) {
           journal.write('order_plan_write_failed', {clientOrderId: approved.clientOrderId, error: clip(err.message)});
           if(approved.side !== 'sell') {
@@ -1653,12 +1664,12 @@ function createAgentView(options) {
     },
 
     /**
-     * @description This agent's holdings with the facts recorded when they were bought (holdings.js holdingsOf): dayIntents'
-     *   openLots. The records are read anew.
-     * @returns {Object[]} {symbol, qty, firstFillTime, horizon, stop, target, planEntryId}
+     * @description This agent's holdings with the facts recorded when they were bought (holdings.js holdingsOf):
+     *   dayIntents' openLots. The records are read anew.
+     * @returns {Object[]} see holdingsOf
      */
     holdings() {
-      return holdingsOf(requireSync().lines, readOrderPlans(stateDir, journal));
+      return holdingsOf(requireSync().lines, readOrderPlans(stateDir, journal), attribution.clientOrderIds);
     },
 
     /**

@@ -1,9 +1,11 @@
 /*
- * Trading days, closes, holding deadlines and planning-session times, from Alpaca's calendar rows ({date, open, close} in New York
- * time; a day without a session has no row). Pure: callers read the calendar (broker.getCalendar) and pass the rows.
+ * Trading days, closes, holding deadlines and planning-session times, from Alpaca's calendar rows ({date, open, close}
+ * in New York time; a day without a session has no row). Pure: callers read the calendar (broker.getCalendar) and pass
+ * the rows.
  *
- * Rows say nothing about days before the first or after the last of them. What a calendar cannot say is assumed at its earliest:
- * every weekday is a trading day, and it closes at 13:00. So a deadline is never later than it would be with the calendar.
+ * Rows say nothing about days before the first or after the last of them. What a calendar cannot say is assumed at its
+ * earliest: every weekday is a trading day, and it closes at 13:00. So a deadline is never later than it would be with
+ * the calendar.
  */
 
 const {ET_TZ, etDate} = require('./time');
@@ -145,13 +147,15 @@ function weekdayAfter(day, count) {
 }
 
 /**
- * @description The deadline of a holding bought at a time, and the close of that day. Anything that is not a horizon is same_day. An
- *   unreadable time gives a deadline long past. A purchase on a day without a session is due at once when it is same_day.
+ * @description The deadline of a holding bought at a time, and the close of that day. Anything that is not a horizon
+ *   is same_day. An unreadable time gives a deadline long past. A purchase on a day without a session is due at once
+ *   when it is same_day.
  * @param {string|Date} firstFillTime When the holding's first fill was.
  * @param {string} horizon same_day or two_day.
  * @param {*} calendar Rows, untrusted.
  * @param {{maxTradingDays?: number}} [opts] The most trading days after the purchase day (limits.maxHoldTradingDays).
- * @returns {{at: Date, closeAt: Date, isAssumed: boolean}} isAssumed: the calendar does not say, so it is the earliest it can be
+ * @returns {{at: Date, closeAt: Date, isAssumed: boolean}} isAssumed: the calendar does not say, so it is the earliest
+ *   it can be
  */
 function deadlineOf(firstFillTime, horizon, calendar, {maxTradingDays = 2} = {}) {
   const hasTime = typeof firstFillTime === 'string' || firstFillTime instanceof Date;
@@ -177,8 +181,8 @@ function deadlineOf(firstFillTime, horizon, calendar, {maxTradingDays = 2} = {})
 }
 
 /**
- * @description When a holding must be sold from: 30 minutes before the close of the purchase day (same_day), or of the second
- *   trading day after it (two_day). See deadlineOf.
+ * @description When a holding must be sold from: 30 minutes before the close of the purchase day (same_day), or of the
+ *   second trading day after it (two_day). See deadlineOf.
  * @param {string|Date} firstFillTime When the holding's first fill was.
  * @param {string} horizon same_day or two_day.
  * @param {*} calendar Rows, untrusted.
@@ -187,7 +191,8 @@ function deadlineOf(firstFillTime, horizon, calendar, {maxTradingDays = 2} = {})
 const deadlineFor = (firstFillTime, horizon, calendar) => deadlineOf(firstFillTime, horizon, calendar).at;
 
 /**
- * @description The planning sessions of a day: five on a full day; on a half day as long before its close, none before 9:45.
+ * @description The planning sessions of a day: five on a full day; on a half day as long before its close, none before
+ *   9:45.
  * @param {string} day ET date.
  * @param {*} calendar Rows, untrusted.
  * @returns {Date[]} their starts, in order; none when the day has no session, or that is not known

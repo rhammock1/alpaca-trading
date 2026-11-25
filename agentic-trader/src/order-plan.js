@@ -2,8 +2,11 @@
  * Which plan entry each order came from: state/order-plan.json, {[client order id]: {planEntryId, kind, at}}. Alpaca keeps
  * neither, so it is written before the order is sent; the fill ledger takes it from here (agent-view.js).
  *
- * A day buy's record also has the holding's {horizon, stop, target (or null)}, which last as long as the holding does (holdings.js)
- * and are only ever tightened.
+ * A day buy's record also has the holding's {horizon, stop, target (or null)}, which last as long as the holding does
+ * (holdings.js) and are only ever tightened; shortenedAt says when its horizon was.
+ *
+ * A read that fails is not a file that is gone: nothing is written over what could not be read. What is not JSON is
+ * kept aside (order-plan.json.bad), and the owner told, before the file begins again.
  */
 
 const fs = require('fs');
@@ -31,24 +34,75 @@ const isRecord = r => !!r && typeof r === 'object' && isText(r.planEntryId) && i
   && !Number.isNaN(Date.parse(r.at));
 
 /**
- * @description Reads the records. A file that cannot be read counts as empty, journaled: it only describes orders.
- * @param {string} stateDir State directory.
- * @param {Object} journal Journal.
- * @returns {Map<string, {planEntryId: string, kind: string, at: string}>} records by client order id; holdings.js readFacts reads the
- *   rest of a record
+ * @description Reads the file.
+ * @param {string} file Path.
+ * @returns {{records: Map<string, Object>, isDamaged: boolean, error: (Error|null)}} isDamaged: it was read but is not
+ *   the records (error says why). Throws when it cannot be read; a file that does not exist has no records.
  */
-function readOrderPlans(stateDir, journal) {
+function readFile(file) {
+  let text;
   try {
-    const raw = JSON.parse(fs.readFileSync(path.join(stateDir, ORDER_PLAN_FILE), 'utf8'));
+    text = fs.readFileSync(file, 'utf8');
+  } catch(err) {
+    if(err.code === 'ENOENT') {
+      return {records: new Map(), isDamaged: false, error: null};
+    }
+    throw err;
+  }
+  try {
+    const raw = JSON.parse(text);
     if(!raw || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new Error('not an object');
     }
-    return new Map(Object.entries(raw).filter(([, r]) => isRecord(r)));
+    return {records: new Map(Object.entries(raw).filter(([, r]) => isRecord(r))), isDamaged: false, error: null};
+  } catch(error) {
+    return {records: new Map(), isDamaged: true, error};
+  }
+}
+
+/**
+ * @description Reads the records. A file that cannot be read counts as empty, journaled: it only describes orders.
+ * @param {string} stateDir State directory.
+ * @param {Object} journal Journal.
+ * @returns {Map<string, {planEntryId: string, kind: string, at: string}>} records by client order id; holdings.js
+ *   readFacts reads the rest of a record
+ */
+function readOrderPlans(stateDir, journal) {
+  let error;
+  let records = new Map();
+  try {
+    ({records, error} = readFile(path.join(stateDir, ORDER_PLAN_FILE)));
   } catch(err) {
-    if(err.code !== 'ENOENT') {
-      journal.write('order_plan_unreadable', {error: redactClip(err.message, 120)});
-    }
-    return new Map();
+    error = err;
+  }
+  if(error) {
+    journal.write('order_plan_unreadable', {error: redactClip(error.message, 120)});
+  }
+  return records;
+}
+
+/**
+ * @description Moves a damaged file aside, replacing none moved before, and alerts.
+ * @param {string} file Path.
+ * @param {{error: Error, now: Date, journal: Object, alert: Function}} o What is wrong with it, and see
+ *   recordOrderPlan.
+ */
+function setAside(file, {error, now, journal, alert}) {
+  let kept = `${file}.bad`;
+  for(let n = now.getTime(); fs.existsSync(kept); n += 1) {
+    kept = `${file}.bad-${n}`;
+  }
+  fs.renameSync(file, kept);
+  const name = path.basename(kept);
+  journal.write('order_plan_unreadable', {error: redactClip(error.message, 120), kept: name});
+  try {
+    alert(
+      'order_plan_damaged',
+      `Trader: ${ORDER_PLAN_FILE} was damaged. It is kept as ${name} and begun again. The plan entries of earlier orders are `
+        + 'lost from it, and so are the day trader\'s exit plans: what it holds is sold the same day.',
+    );
+  } catch(err) {
+    journal.write('notify_failed', {error: redactClip(err.message, 200)});
   }
 }
 
@@ -63,38 +117,52 @@ function writeOrderPlans(stateDir, records) {
 }
 
 /**
- * @description Records an order that is about to be sent, atomically, and forgets records older than 400 days. Facts that are not
- *   usable are left out and journaled: the holding is then one without a record.
+ * @description Records an order that is about to be sent, atomically, and forgets records older than 400 days. Throws,
+ *   writing nothing, when the file cannot be read. Facts that are not usable are left out.
  * @param {string} stateDir State directory.
  * @param {Object} approved Gate-approved order {clientOrderId, planEntryId, kind}.
- * @param {{now: Date, journal: Object, exit?: Object}} o Clock reading, journal, and (a day buy's) facts {horizon, stop, target}.
+ * @param {Object} o
+ * @param {Date} o.now Clock reading.
+ * @param {Object} o.journal Journal.
+ * @param {Object} [o.exit] A day buy's facts {horizon, stop, target}.
+ * @param {Function} [o.alert] (key, message): the owner is to be told at once.
  */
-function recordOrderPlan(stateDir, {clientOrderId, planEntryId, kind}, {now, journal, exit = null}) {
+function recordOrderPlan(stateDir, {clientOrderId, planEntryId, kind}, {now, journal, exit = null, alert = () => {}}) {
+  const file = path.join(stateDir, ORDER_PLAN_FILE);
   const oldest = now.getTime() - KEEP_MS;
-  const records = new Map([...readOrderPlans(stateDir, journal)].filter(([, r]) => Date.parse(r.at) >= oldest));
-  const facts = readFacts(exit);
-  if(exit !== null && facts === null) {
-    journal.write('exit_facts_unusable', {clientOrderId, planEntryId});
+  const {records: all, isDamaged, error} = readFile(file);
+  if(isDamaged) {
+    setAside(file, {error, now, journal, alert});
   }
-  records.set(clientOrderId, {planEntryId, kind, at: now.toISOString(), ...facts});
+  const records = new Map([...all].filter(([, r]) => Date.parse(r.at) >= oldest));
+  records.set(clientOrderId, {planEntryId, kind, at: now.toISOString(), ...readFacts(exit)});
   writeOrderPlans(stateDir, records);
 }
 
 /**
- * @description Tightens the facts recorded for the buys of a plan entry, atomically: an earlier horizon, a higher stop, a lower
- *   target. Nothing is ever loosened, and a record without facts gets none.
+ * @description Tightens the facts recorded for a holding's buys, atomically: an earlier horizon (and when that was
+ *   said), a higher stop, a lower target. Nothing is ever loosened, and a record without facts gets none. Throws,
+ *   writing nothing, when the file cannot be read; a damaged one has nothing to tighten.
  * @param {string} stateDir State directory.
- * @param {{planEntryId: string, horizon?: string, stop?: number, target?: number}} tighter From dayIntents (day-executor.js).
+ * @param {{clientOrderIds: string[], horizon?: string, stop?: number, target?: number, shortenedAt?: string}} tighter
+ *   From dayIntents (day-executor.js).
  * @param {{journal: Object}} o Journal.
  */
-function tightenOrderPlan(stateDir, {planEntryId, ...tighter}, {journal}) {
+function tightenOrderPlan(stateDir, {clientOrderIds, shortenedAt, ...tighter}, {journal}) {
+  const {records, error} = readFile(path.join(stateDir, ORDER_PLAN_FILE));
+  if(error) {
+    journal.write('order_plan_unreadable', {error: redactClip(error.message, 120)});
+  }
   let isChanged = false;
-  const records = new Map([...readOrderPlans(stateDir, journal)].map(([id, r]) => {
-    const held = r.planEntryId === planEntryId ? readFacts(r) : null;
+  for(const id of clientOrderIds) {
+    const held = readFacts(records.get(id));
     const {facts, changes} = held ? tightenFacts(held, tighter) : {facts: null, changes: []};
-    isChanged = isChanged || changes.length > 0;
-    return [id, changes.length ? {...r, ...facts} : r];
-  }));
+    if(changes.length) {
+      isChanged = true;
+      const isShortened = changes.some(x => x.field === 'horizon') && isText(shortenedAt);
+      records.set(id, {...records.get(id), ...facts, ...isShortened ? {shortenedAt} : {}});
+    }
+  }
   if(isChanged) {
     writeOrderPlans(stateDir, records);
   }

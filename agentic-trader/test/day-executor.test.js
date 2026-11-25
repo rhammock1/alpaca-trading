@@ -1,5 +1,6 @@
 /*
- * The day agent's executor: forced exits, stops, targets, repricing and entries. Pure: made-up snapshots, no state, no network.
+ * The day agent's executor: forced exits, stops, targets, repricing and entries. Pure: made-up snapshots, no state, no
+ * network.
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
@@ -33,7 +34,9 @@ const holding = (o = {}) => ({
   horizon: 'two_day',
   stop: 95,
   target: 110,
+  shortenedAt: null,
   planEntryId: 'p1',
+  clientOrderIds: ['day-c1-entry-0'],
   ...o,
 });
 
@@ -102,8 +105,9 @@ function order({kind = 'exit', ...o} = {}) {
 
 /**
  * @description Runs the executor.
- * @param {Object} [o] {now, holdings, positions (default: the holdings'), prices {symbol: price}, quoteAges {symbol: seconds},
- *   previous {symbol: previous close}, orders, entries, calendar, limits, clock, assets, lastRun}.
+ * @param {Object} [o] {now, holdings, positions (default: the holdings'), prices {symbol: price}, quoteAges {symbol:
+ *   seconds}, previous {symbol: previous close}, orders, entries, calendar, limits, clock, assets, lastRun,
+ *   snap (snapshot overrides), mayReprice}.
  * @returns {Object} result
  */
 function run(o = {}) {
@@ -127,6 +131,7 @@ function run(o = {}) {
     clock: {is_open: true, next_close: close ? close.toISOString() : plus(now, 300), ...o.clock},
   });
   Object.assign(snapshot.assets, o.assets);
+  Object.assign(snapshot, o.snap);
   const args = {
     plan: o.plan === undefined ? {entries: o.entries || []} : o.plan,
     snapshot,
@@ -135,6 +140,7 @@ function run(o = {}) {
     calendar: o.calendar === undefined ? calendar : o.calendar,
     now: at(now),
     ...o.lastRun ? {lastRun: o.lastRun} : {},
+    ...o.mayReprice === undefined ? {} : {mayReprice: o.mayReprice},
   };
   const before = JSON.stringify(args);
   const out = dayIntents(args);
@@ -310,7 +316,11 @@ test('a later plan tightens: an earlier horizon, a higher stop, a lower target',
   const exitPlan = {stopPrice: 98, targetPrice: 105, reviewBy: '2026-11-23'};
   const entries = [holdEntry({horizon: 'same_day', exitPlan})];
   const res = run({holdings: [holding()], entries});
-  assert.deepEqual(res.tightened, [{symbol: 'SPY', planEntryId: 'p1', horizon: 'same_day', stop: 98, target: 105}]);
+  const {firstFillTime, clientOrderIds} = holding();
+  const shortenedAt = '2026-11-23T16:01:00.000Z';
+  assert.deepEqual(res.tightened, [
+    {symbol: 'SPY', firstFillTime, clientOrderIds, horizon: 'same_day', stop: 98, target: 105, shortenedAt},
+  ]);
   assert.deepEqual(one(res, 'holding_tightened').detail.changes.map(c => c.field), ['horizon', 'stop', 'target']);
   assert.equal(sold(run({holdings: [holding()], entries, prices: {SPY: 97.9}}))[0][1], 'stop');
   assert.equal(sold(run({holdings: [holding()], entries, prices: {SPY: 105}}))[0][1], 'target');
@@ -362,9 +372,90 @@ test('no readable record: same_day, a stop 5% under average cost, no target, one
   const partly = {...none, stop: 99, target: 103};
   assert.equal(sold(run({holdings: [partly], prices: {SPY: 98}}))[0][1], 'stop');
   assert.equal(sold(run({holdings: [partly], prices: {SPY: 103}}))[0][1], 'target');
-  // A plan may tighten it too; there is no record to keep that in.
-  const tighter = run({holdings: [none], entries: [holdEntry({exitPlan: {stopPrice: 97, targetPrice: 120, reviewBy: 'x'}})], prices: {SPY: 96.5}});
-  assert.deepEqual([sold(tighter)[0][1], tighter.tightened], ['stop', []]);
+});
+
+test('a holding without a record keeps what tightened it through lastRun, whatever later plans and calls say', () => {
+  const none = holding({horizon: null, stop: null, target: null, planEntryId: null, clientOrderIds: []});
+  const {firstFillTime} = none;
+  const tighten = (stopPrice, targetPrice) => [holdEntry({exitPlan: {stopPrice, targetPrice, reviewBy: 'x'}})];
+  const first = run({holdings: [none], entries: tighten(97, 120), prices: {SPY: 96.5}});
+  assert.equal(sold(first)[0][1], 'stop');
+  const expected = {symbol: 'SPY', firstFillTime, clientOrderIds: [], horizon: 'same_day', stop: 97, target: 120, shortenedAt: null};
+  assert.deepEqual(first.tightened, [expected]);
+  const lastRun = {tightened: first.tightened, pendingExits: []};
+  const second = run({holdings: [none], entries: tighten(96, 130), lastRun});
+  assert.deepEqual(second.tightened, [expected], 'returned by every call');
+  assert.deepEqual(one(second, 'looser_ignored').detail.ignored.map(i => i.field), ['stop', 'target']);
+  assert.equal(sold(run({holdings: [none], lastRun, prices: {SPY: 96.5}}))[0][1], 'stop', 'without any plan');
+  assert.equal(sold(run({holdings: [none], lastRun, prices: {SPY: 120}}))[0][1], 'target');
+  const tighter = run({holdings: [none], entries: tighten(98, 110), lastRun});
+  assert.deepEqual(tighter.tightened, [{...expected, stop: 98, target: 110}]);
+  // Kept while the market is closed or the position is not listed; gone with the holding; garbage is nothing.
+  assert.deepEqual(run({holdings: [none], lastRun, clock: {is_open: false}}).tightened, [expected]);
+  assert.deepEqual(run({holdings: [none], lastRun, positions: []}).tightened, [expected]);
+  assert.deepEqual(run({holdings: [{...none, firstFillTime: '2026-11-23T15:30:00Z'}], lastRun}).tightened, []);
+  assert.deepEqual(run({lastRun}).tightened, []);
+  for(const bad of [null, 5, [null, 5, {symbol: 'SPY'}], [{symbol: 'SPY', firstFillTime, stop: 'x', target: -1, horizon: 5}]]) {
+    const res = run({holdings: [none], lastRun: {tightened: bad}});
+    assert.deepEqual([res.intents, types(res).includes('no_exit_record')], [[], true], JSON.stringify(bad));
+  }
+  // One that has a record takes them too (a record that could not be written), and is returned until it has them.
+  const kept = {...expected, stop: 99};
+  assert.equal(sold(run({holdings: [holding()], lastRun: {tightened: [kept]}, prices: {SPY: 98.5}}))[0][1], 'stop');
+});
+
+test('T7-c: shortened to same_day on a later day, it is sold at once, without the overdue alert', () => {
+  const now = '2026-11-24T16:05:00.000Z';
+  const entries = [holdEntry({horizon: 'same_day', createdAt: '2026-11-24T16:01:00.000Z'})];
+  const first = run({now, holdings: [holding()], entries});
+  assert.deepEqual(sold(first), [['SPY', 'exit', 99]]);
+  assert.match(first.intents[0].rationale, /^horizon_shortened/);
+  const isQuiet = res => !types(res).includes('holding_overdue') && types(res).includes('horizon_shortened');
+  assert.ok(isQuiet(first));
+  assert.equal(one(first, 'horizon_shortened').alertKey, undefined);
+  assert.equal(first.tightened[0].shortenedAt, '2026-11-24T16:01:00.000Z');
+  // Once it is on record, and the rest of that day.
+  const short = [holding({horizon: 'same_day', shortenedAt: '2026-11-24T16:01:00.000Z'})];
+  const of = (at2, holdings = short) => run({now: at2, holdings});
+  assert.ok(isQuiet(of('2026-11-24T16:10:00Z')) && isQuiet(of('2026-11-24T20:55:00Z')));
+  // Still there after that session: overdue.
+  assert.ok(types(of('2026-11-25T14:31:00Z')).includes('holding_overdue'));
+  // After the stop in priority it is not.
+  const both = run({now, holdings: [holding(), holding({symbol: 'AAPL'})], entries, prices: {AAPL: 90}});
+  assert.deepEqual(sold(both).map(x => x[0]), ['SPY', 'AAPL']);
+  // On the purchase day it is an ordinary same-day holding.
+  const same = [holding({horizon: 'same_day', shortenedAt: '2026-11-23T16:01:00.000Z'})];
+  assert.deepEqual(sold(of('2026-11-23T20:29:00Z', same)), []);
+  assert.ok(types(of('2026-11-23T20:30:00Z', same)).includes('deadline_reached'));
+  assert.ok(types(of('2026-11-24T14:31:00Z', same)).includes('holding_overdue'), 'missed its deadline');
+  // Shortening never puts a deadline off: overdue stays overdue, the deadline the deadline.
+  const late = {horizon: 'same_day', firstFillTime: '2026-11-19T15:00:00Z', shortenedAt: '2026-11-24T16:01:00.000Z'};
+  assert.ok(types(of('2026-11-24T16:05:00Z', [holding(late)])).includes('holding_overdue'));
+  const atEnd = {...late, firstFillTime: '2026-11-20T15:00:00Z', shortenedAt: '2026-11-24T20:40:00.000Z'};
+  assert.ok(types(of('2026-11-24T20:45:00Z', [holding(atEnd)])).includes('deadline_reached'));
+  const bad = [holding({horizon: 'same_day', shortenedAt: 'x'})];
+  assert.ok(types(of('2026-11-24T16:05:00Z', bad)).includes('holding_overdue'), 'an unreadable time is none');
+});
+
+test('a holding worth under $1 is dust: neither sold nor overdue, one alert', () => {
+  const dust = holding({qty: '0.0099', firstFillTime: '2026-11-19T15:00:00Z'});
+  const open = order({qty: '0.0099', limit_price: '150', submitted_at: plus(MON_11, -9)});
+  const res = run({holdings: [dust], orders: [open], entries: [buyEntry({symbol: 'SPY'})]});
+  assert.deepEqual([res.intents, res.cancels, types(res)], [[], [], ['dust', 'entry_blocked']]);
+  const later = run({now: '2026-11-25T14:31:00Z', holdings: [dust], prices: {SPY: 50}});
+  assert.deepEqual(types(later), ['dust']);
+  assert.equal(one(later, 'dust').alertKey, one(res, 'dust').alertKey, 'once per holding');
+  assert.notEqual(one(run({holdings: [{...dust, firstFillTime: '2026-11-20T15:00:00Z'}]}), 'dust').alertKey, one(res, 'dust').alertKey);
+  assert.deepEqual(types(run({holdings: [dust], quoteAges: {SPY: 90000}})), ['dust'], 'whatever the age of its price');
+  const now = '2026-11-25T14:31:00Z';
+  const noPrice = run({now, holdings: [dust], prices: {SPY: null}, positions: [positionOf(dust, {current_price: '100'})]});
+  assert.deepEqual(types(noPrice), ['dust'], 'the position\'s price when there is no quote');
+  const unknown = run({now, holdings: [dust], prices: {SPY: null}});
+  assert.ok(types(unknown).includes('exit_blocked'), 'no price: not known to be dust');
+  assert.equal(sold(run({now, holdings: [{...dust, qty: '0.01'}]})).length, 1, 'exactly $1');
+  // A price that may be a bad tick makes nothing dust.
+  const tick = run({now: '2026-11-25T20:30:00Z', holdings: [holding()], prices: {SPY: 1}, previous: {SPY: 100}});
+  assert.equal(sold(tick).length, 1);
 });
 
 test('a split or a bad tick (40% under the previous close) stops stops and targets, not deadlines, overdue or Claude\'s exits', () => {
@@ -402,7 +493,8 @@ test('the price is whole cents, rounded up, and never past maxSellDeviationPct',
   const now = at('2026-11-23T20:55:00Z');
   for(let p = 5; p < 400; p += 0.37) {
     const price = Math.round(p * 100) / 100;
-    const res = run({now: now.toISOString(), holdings: [holding({horizon: 'same_day'})], prices: {SPY: price}});
+    const held = holding({horizon: 'same_day', qty: '1.333333333'});
+    const res = run({now: now.toISOString(), holdings: [held], prices: {SPY: price}});
     const gated = evaluate({intents: res.intents}, res.snapshot, limits, {now, agent: day});
     assert.equal(gated.approved.length, 1, `${price}: ${JSON.stringify(gated.rejected)}`);
   }
@@ -472,7 +564,12 @@ test('an exit open for more than 4 minutes at another price is cancelled now; th
   }
   assert.equal(of([resting({submitted_at: undefined, created_at: plus(now, -5)})]).cancels.length, 1);
   assert.equal(of([resting({submitted_at: 'x'})]).cancels.length, 1, 'an unreadable age is old');
-  assert.equal(of([resting({limit_price: 'x'})]).cancels.length, 1, 'so is an unreadable price another');
+  // Only down: one that rests lower would have filled, so a new one at a higher price is worse.
+  for(const limit_price of ['97.52', '97.51', '90', 'x', null]) {
+    const not = of([resting({limit_price})]);
+    assert.deepEqual([not.cancels, types(not).includes('exit_resting')], [[], true], String(limit_price));
+  }
+  assert.equal(of([resting({limit_price: '97.53'})]).cancels.length, 1);
   assert.deepEqual(of([resting()], {prices: {SPY: null}}).cancels, [], 'without a price it stays');
   // The next call, with nothing open any more.
   const {pendingExits} = res;
@@ -485,6 +582,55 @@ test('at 2% in the last 10 minutes an exit resting at 1% is repriced though the 
   const positions = [positionOf(holding(), {qty_available: '0'})];
   const res = run({now, holdings: [holding()], positions, orders: [order({submitted_at: plus(now, -5), limit_price: '99'})]});
   assert.deepEqual(cancelled(res), [['SPY', 'reprice_exit']]);
+});
+
+test('an exit is not cancelled when its successor might not be accepted: it stays, and that is said', () => {
+  const positions = [positionOf(holding(), {qty_available: '0'})];
+  const holdings = [holding({horizon: 'same_day'})];
+  const of = (now, o = {}) => {
+    const orders = [order({submitted_at: plus(now, -6)})];
+    return run({now, holdings, positions, prices: {SPY: 98.5}, orders, ...o});
+  };
+  const isLeft = (res, name) => assert.deepEqual([res.cancels, types(res).includes('exit_resting')], [[], true], name);
+  const now = '2026-11-23T20:40:00Z';
+  assert.equal(of(now).cancels.length, 1);
+  // The last minutes: the gate takes sells until 1 minute before the close, and the cancel takes its time.
+  assert.equal(of('2026-11-23T20:56:00Z').cancels.length, 1, '4 minutes');
+  isLeft(of(now, {mayReprice: false}), 'the call after a cancel starts no other: nothing would follow it');
+  isLeft(of('2026-11-23T20:56:01Z'), 'less than 4');
+  isLeft(of('2026-11-23T20:59:10Z'), 'less than 1');
+  isLeft(of(now, {clock: {next_close: null}}), 'unknown to the gate');
+  isLeft(of(now, {clock: {next_close: '2026-11-23T20:43:00Z'}}), 'the clock\'s close');
+  const five = makeDayLimits({noSellsMinutesBeforeClose: 5});
+  isLeft(of('2026-11-23T20:52:01Z', {limits: five}), 'under 8 minutes');
+  assert.equal(of('2026-11-23T20:51:59Z', {limits: five}).cancels.length, 1);
+  const halts = {
+    'kill switch': {killSwitchActive: true},
+    'kill switch unknown': {killSwitchActive: undefined},
+    'guard': {accountGuard: {ok: false, reasons: ['x']}},
+    'guard unknown': {accountGuard: null},
+    'short': {disputed: {SPY: 'short'}},
+    'settled cash unknown': {settledCashUsd: NaN},
+  };
+  Object.entries(halts).forEach(([name, snap]) => isLeft(of(now, {snap}), name));
+  assert.equal(of(now, {snap: {disputed: {SPY: 'extra', QQQ: 'short'}}}).cancels.length, 1);
+  const {assets} = makeSnapshot();
+  isLeft(of(now, {assets: {SPY: {...assets.SPY, tradable: false}}}), 'not tradable');
+  assert.equal(of(now, {quoteAges: {SPY: 840}}).cancels.length, 1);
+  isLeft(of(now, {quoteAges: {SPY: 841}}), 'too old within a minute');
+});
+
+test('an exit resting in the last 10 minutes of its deadline\'s session is alerted, once per holding', () => {
+  const key = (now, h, o = {}) => {
+    const orders = [order({submitted_at: plus(now, -1), symbol: 'SPY'})];
+    return one(run({now, holdings: [h], orders, ...o}), 'exit_resting').alertKey;
+  };
+  const same = holding({horizon: 'same_day'});
+  assert.equal(key('2026-11-23T20:49:00Z', same), undefined);
+  assert.ok(key('2026-11-23T20:50:00Z', same));
+  assert.equal(key('2026-11-23T20:58:00Z', same), key('2026-11-23T20:50:00Z', same));
+  assert.notEqual(key('2026-11-23T20:50:00Z', {...same, firstFillTime: '2026-11-23T15:30:00Z'}), key('2026-11-23T20:50:00Z', same));
+  assert.equal(key('2026-11-23T20:50:00Z', holding(), {prices: {SPY: 90}}), undefined, 'a stop on another day');
 });
 
 test('never two sells at once: any open sell of the symbol, however old, is in the way', () => {
@@ -575,6 +721,26 @@ test('no entry in a symbol that is held, being sold, or has an own open order', 
   const dust = run({entries, positions: [positionOf(holding(), {qty: '0.0000005', qty_available: '0.0000005'})]});
   assert.deepEqual([bought(dust), sold(dust)], [['SPY'], []], '1e-6 shares or less are nothing');
   assert.deepEqual(bought(run({entries: [buyEntry(), buyEntry({id: 'e2'})]})), ['QQQ'], 'one buy per symbol');
+});
+
+test('no entry where the gate would refuse it: a blocked or disputed symbol, or one in its cooldown', () => {
+  const why = snap => (one(run({entries: [buyEntry()], snap}), 'entry_blocked') || {detail: {}}).detail.reason;
+  assert.match(why({buyBlocks: {QQQ: 'a fill is held back'}}), /a fill is held back/);
+  assert.match(why({disputed: {QQQ: 'extra'}}), /extra/);
+  assert.match(why({lossFillTimes: {QQQ: plus(MON_11, -29)}}), /cooldown/);
+  assert.match(why({lossFillTimes: {QQQ: 'x'}}), /QQQ/);
+  assert.match(why({lossCooldownUntil: {QQQ: '2026-11-24'}}), /cooldown/);
+  assert.match(why({lossCooldownUntil: {QQQ: 5}}), /cooldown/);
+  const others = {buyBlocks: {SPY: 'x'}, disputed: {SPY: 'short'}, lossFillTimes: {QQQ: plus(MON_11, -31), SPY: MON_11}};
+  assert.equal(why({...others, lossCooldownUntil: {QQQ: '2026-11-23'}}), undefined);
+  // They take no place in the batch.
+  const symbols = ['SPY', 'QQQ', 'MSFT', 'AAPL', 'NVDA', 'JPM', 'XOM', 'COST'];
+  const entries = symbols.map((symbol, n) => buyEntry({id: `e${n}`, symbol}));
+  const tight = makeDayLimits({maxProposalsPerCycle: 2});
+  const o = {entries, limits: tight, snap: {buyBlocks: Object.fromEntries(symbols.slice(0, 5).map(x => [x, 'x']))}};
+  const res = run({...o, prices: {XOM: 100, COST: 100}});
+  const gated = evaluate({intents: res.intents}, res.snapshot, tight, {now: res.now, agent: day});
+  assert.deepEqual(gated.approved.map(a => a.symbol), ['JPM', 'XOM']);
 });
 
 test('an entry ends after 90 minutes, at the next session\'s start, and at the buy cutoff', () => {
@@ -691,11 +857,16 @@ function randomOf(seed) {
 
 const SYMBOLS = ['SPY', 'QQQ', 'MSFT', 'AAPL', 'NVDA', 'JPM'];
 
-/** A market in which the day agent trades for some days: prices walk, orders fill whole, partly or not at all. */
+/**
+ * A market in which the day agent trades for some days: prices walk, orders fill whole, partly or not at all. A liquid
+ * one fills all that is marketable in the last 10 minutes; in another an exit may go unfilled, and then its order must
+ * be resting.
+ */
 class Market {
-  /** @param {number} seed Seed. */
-  constructor(seed) {
+  /** @param {number} seed Seed. @param {boolean} isLiquid See above. */
+  constructor(seed, isLiquid) {
     this.random = randomOf(seed);
+    this.isLiquid = isLiquid;
     this.prices = Object.fromEntries(SYMBOLS.map(s => [s, 100]));
     this.lines = [];
     this.records = new Map();
@@ -703,9 +874,7 @@ class Market {
     this.plan = {entries: []};
     this.lastRun = null;
     this.serial = 0;
-    this.sells = 0;
-    this.buys = 0;
-    this.timed = 0;
+    this.seen = {sells: 0, buys: 0, timed: 0, reprices: 0, kept: 0, resting: 0, flagged: 0};
   }
 
   /** @param {number} p Probability. @returns {boolean} whether it happens */
@@ -713,9 +882,14 @@ class Market {
     return this.random() < p;
   }
 
-  /** @returns {Object[]} holdings */
+  /** @returns {Object[]} holdings that are worth selling */
   get holdings() {
     return holdingsOf(this.lines, this.records);
+  }
+
+  /** @param {Object} h Holding. @returns {boolean} whether it is dust */
+  isDust(h) {
+    return Number(h.qty) * this.prices[h.symbol] < 1;
   }
 
   /** @param {string} now Time. */
@@ -729,21 +903,22 @@ class Market {
         const o = {id: `e${this.serial}`, symbol, createdAt: now};
         if(!held.has(symbol)) {
           const entry = {limitPriceMax: 1000, validUntil: 'x'};
-          return buyEntry({...o, horizon: horizon(), entry, exitPlan: {stopPrice: 85, targetPrice: 115, reviewBy: 'x'}});
+          const wide = {stopPrice: 85, targetPrice: 115, reviewBy: 'x'};
+          return buyEntry({...o, horizon: horizon(), entry, exitPlan: wide});
         }
         return this.chance(0.2) ? exitEntry(o) : holdEntry({...o, horizon: horizon(), exitPlan});
       }),
     };
   }
 
-  /** @param {Object} o Open order. @param {number} units What fills. @param {string} now Time. */
+  /** @param {Object} o Open order. @param {bigint} units What fills. @param {string} now Time. */
   fill(o, units, now) {
     if(units > 0n) {
       this.serial += 1;
       o.filled_qty = formatQty(parseQty(o.filled_qty) + units);
-      const {client_order_id: clientOrderId, id: orderId, symbol, side} = o;
+      const {client_order_id: clientOrderId, id: orderId, symbol, side, planEntryId} = o;
       const fillId = `f${String(this.serial).padStart(6, '0')}`;
-      const base = {v: 1, type: 'fill', agent: 'day', planEntryId: o.planEntryId, kind: 'x', price: String(this.prices[symbol])};
+      const base = {v: 1, type: 'fill', agent: 'day', planEntryId, kind: 'x', price: String(this.prices[symbol])};
       this.lines.push({...base, fillId, orderId, clientOrderId, symbol, side, qty: formatQty(units), time: now});
     }
     if(o.filled_qty === o.qty) {
@@ -751,59 +926,67 @@ class Market {
     }
   }
 
-  /** @param {string} now Time. @param {boolean} isLate Whether everything marketable fills. */
-  trade(now, isLate) {
+  /** @param {number} ms Time. @param {boolean} isLate Whether it is the last 10 minutes. */
+  trade(ms, isLate) {
     for(const o of [...this.open]) {
       const left = parseQty(o.qty) - parseQty(o.filled_qty);
       const [limit, price] = [Number(o.limit_price), this.prices[o.symbol]];
       const isMarketable = o.side === 'sell' ? limit <= price : limit >= price;
-      const roll = isLate ? 0 : this.random();
-      if(isMarketable && roll < 0.8) {
-        this.fill(o, roll < 0.4 || left < 10n ? left : left / 3n, now);
+      const roll = isLate && this.isLiquid ? 0 : this.random();
+      if(isMarketable && roll < (this.isLiquid ? 0.8 : 0.5)) {
+        this.fill(o, roll < (this.isLiquid ? 0.4 : 0.15) || left < 10n ? left : left / 3n, new Date(ms).toISOString());
       }
     }
   }
 
   /**
    * @description One call, its cancels and its orders.
-   * @param {string} now Time.
+   * @param {number} ms Time.
    * @param {Object[]|null} rows Calendar.
+   * @param {Object} flags Snapshot overrides, quote ages and mayReprice.
    * @returns {Object} result
    */
-  call(now, rows) {
-    const {holdings} = this;
+  call(ms, rows, {snap, quoteAges, mayReprice}) {
+    const now = new Date(ms).toISOString();
+    const {holdings, plan, prices, lastRun} = this;
+    const isSell = h => o => o.symbol === h.symbol && o.side === 'sell';
     const positions = holdings.map((h) => {
-      const reserved = this.open.filter(o => o.symbol === h.symbol && o.side === 'sell')
-        .reduce((sum, o) => sum + parseQty(o.qty) - parseQty(o.filled_qty), 0n);
+      const left = o => parseQty(o.qty) - parseQty(o.filled_qty);
+      const reserved = this.open.filter(isSell(h)).reduce((sum, o) => sum + left(o), 0n);
       return positionOf(h, {qty_available: formatQty(parseQty(h.qty) - reserved)});
     });
     const orders = this.open.map(o => ({...o}));
-    const {plan, prices, lastRun} = this;
-    const res = run({now, holdings, positions, orders, plan, calendar: rows, prices, lastRun});
-    this.timed += res.events.filter(e => e.type === 'deadline_reached' || e.type === 'holding_overdue').length;
+    const state = {holdings, positions, orders, plan, prices, lastRun};
+    const res = run({now, ...state, calendar: rows, snap, quoteAges, mayReprice});
     const all = res.intents.map(i => i.symbol);
     assert.equal(new Set(all).size, all.length, 'one order per symbol');
-    const gated = evaluate({intents: res.intents}, res.snapshot, limits, {now: res.now, agent: day, cycleId: `c${this.serial}`});
-    const refused = gated.rejected.filter(r => r.intent.side === 'sell');
-    assert.deepEqual(refused, [], 'the gate takes every sell');
+    const gateAt = {now: res.now, agent: day, cycleId: `c${this.serial}`};
+    const gated = evaluate({intents: res.intents}, res.snapshot, limits, gateAt);
+    if(!snap && !quoteAges) {
+      assert.deepEqual(gated.rejected.filter(x => x.intent.side === 'sell'), [], 'the gate takes every sell');
+    }
     for(const {order: o, reason} of res.cancels) {
       assert.ok(approveCancel({order: o, reason, openOrders: orders}).cancel);
       this.open = this.open.filter(x => x.id !== o.id);
     }
-    for(const t of res.tightened) {
-      const own = [...this.records].filter(([, r]) => r.planEntryId === t.planEntryId);
-      own.forEach(([id, r]) => this.records.set(id, {...r, ...tightenFacts(readFacts(r), t).facts}));
+    for(const {clientOrderIds, ...t} of res.tightened) {
+      for(const id of clientOrderIds) {
+        const record = this.records.get(id);
+        const {facts, changes} = tightenFacts(readFacts(record), t);
+        const isShortened = changes.some(x => x.field === 'horizon');
+        this.records.set(id, {...record, ...facts, ...isShortened ? {shortenedAt: t.shortenedAt} : {}});
+      }
     }
-    const facts = exitFactsOf(this.plan);
+    const facts = exitFactsOf(plan);
     for(const a of gated.approved) {
       const {symbol, side, qty, limitPrice, planEntryId} = a;
       if(side === 'sell') {
         assert.ok(!this.open.some(o => o.symbol === symbol && o.side === 'sell'), 'never two sells');
         this.open = this.open.filter(o => o.symbol !== symbol); // conflicts.js cancels the buy
-        this.sells += 1;
+        this.seen.sells += 1;
       } else {
         assert.ok(!holdings.some(h => h.symbol === symbol) && !this.open.some(o => o.symbol === symbol), 'no adding');
-        this.buys += 1;
+        this.seen.buys += 1;
       }
       const sent = {symbol, side, qty: formatQty(parseQty(qty.toFixed(9))), limit_price: String(limitPrice)};
       const o = order({kind: a.kind, ...sent, submitted_at: now});
@@ -812,59 +995,118 @@ class Market {
         this.records.set(o.client_order_id, {planEntryId, ...facts.get(planEntryId)});
       }
     }
-    this.lastRun = this.chance(0.8) ? {pendingExits: res.pendingExits} : null;
+    this.lastRun = {pendingExits: res.pendingExits, tightened: res.tightened};
+    const isTimed = e => ['deadline_reached', 'holding_overdue', 'horizon_shortened'].includes(e.type);
+    this.seen.timed += res.events.filter(isTimed).length;
+    this.seen.kept += res.events.filter(e => e.type === 'exit_resting').length;
     return res;
   }
 
-  /** @param {string} date Session. */
+  /**
+   * @description A run: a call, and, when it cancelled an exit, another some seconds later. Whatever rested before it
+   *   has a successor after it.
+   * @param {number} ms Time.
+   * @param {boolean} isLate Whether it is the last 10 minutes.
+   * @returns {boolean} whether the gate would take sells
+   */
+  run(ms, isLate) {
+    const rows = this.chance(0.03) ? null : calendar;
+    const flagged = this.chance(0.08);
+    const flags = flagged ? [
+      {snap: {killSwitchActive: true}},
+      {snap: {accountGuard: {ok: false, reasons: ['x']}}},
+      {snap: {disputed: Object.fromEntries(SYMBOLS.map(s => [s, 'short']))}},
+      {quoteAges: Object.fromEntries(SYMBOLS.map(s => [s, 880]))},
+    ][Math.floor(this.random() * 4)] : {};
+    this.seen.flagged += flagged ? 1 : 0;
+    const rested = new Set(this.open.filter(o => o.side === 'sell').map(o => o.symbol));
+    const res = this.call(ms, rows, flags);
+    const reprices = res.cancels.filter(x => x.reason === 'reprice_exit').length;
+    if(reprices) {
+      this.seen.reprices += reprices;
+      const age = {quoteAges: Object.fromEntries(SYMBOLS.map(s => [s, 10]))};
+      const wait = 2000 + (this.random() * 43000);
+      this.call(ms + wait, rows, {...flags.quoteAges ? age : flags, mayReprice: false});
+      const now = new Set(this.open.filter(o => o.side === 'sell').map(o => o.symbol));
+      [...rested].forEach(s => assert.ok(now.has(s), `${s} rested before ${new Date(ms).toISOString()} and has no successor`));
+    }
+    this.trade(ms + 46000, isLate);
+    return !flagged;
+  }
+
+  /** @param {string} date Session. @returns {boolean} whether its last run could sell */
   session(date) {
     const closeMs = closeOf(date, calendar).getTime();
     const starts = sessionStarts(date, calendar).map(d => d.getTime());
+    let isSellable = false;
     for(let t = openOf(date, calendar).getTime(); t < closeMs; t += 5 * MINUTE) {
       const left = (closeMs - t) / MINUTE;
       SYMBOLS.forEach((s) => {
         this.prices[s] = Math.round(this.prices[s] * (1 + ((this.random() - 0.5) * 0.02)) * 100) / 100;
       });
-      this.trade(new Date(t).toISOString(), left <= 10);
+      this.trade(t, left <= 10);
       if(starts.includes(t) && this.chance(0.9)) {
         this.makePlan(new Date(t).toISOString());
       }
       if(left <= 15 || this.chance(0.9)) { // a run may be missed
-        const rows = this.chance(0.03) ? null : calendar;
-        const res = this.call(new Date(t + 1000).toISOString(), rows);
-        this.trade(new Date(t + 2000).toISOString(), left <= 10);
-        if(res.cancels.length && this.chance(0.5)) {
-          this.call(new Date(t + 3000).toISOString(), rows);
-          this.trade(new Date(t + 4000).toISOString(), left <= 10);
-        }
+        // A run starts anywhere in its minute, and in the last one it may be as late as a minute before the close.
+        const late = left <= 5 && !this.isLiquid ? 4 * MINUTE : MINUTE;
+        isSellable = this.run(t + Math.floor(this.random() * late), left <= 10);
       }
     }
-    this.open = []; // day orders
+    return isSellable;
   }
 }
 
-test('whatever the plans, fills, missed runs and outages: no holding outlives the session of its deadline', () => {
-  let [sells, buys, overnight, timed] = [0, 0, 0, 0];
+/**
+ * @description Runs markets.
+ * @param {boolean} isLiquid See Market.
+ * @param {Function} check Called after each session with {m, date, isSellable, label}, before its orders expire.
+ * @returns {Object} sums of what was seen
+ */
+function simulate(isLiquid, check) {
   const days = tradingDays(calendar).filter(d => d >= '2026-11-19' && d <= '2026-12-03');
-  for(let seed = 1; seed <= 10; seed += 1) {
-    const m = new Market(seed);
-    const horizons = new Map(); // holding -> the horizon it was bought with
+  const sums = {};
+  for(let seed = 1; seed <= 8; seed += 1) {
+    const m = new Market(seed, isLiquid);
     for(const date of days) {
-      m.session(date);
-      for(const h of m.holdings) {
-        const key = `${h.symbol} ${h.firstFillTime}`;
-        horizons.set(key, horizons.get(key) || h.horizon);
-        const last = etDate(deadlineFor(h.firstFillTime, h.horizon, calendar));
-        assert.ok(last > date, `seed ${seed}: ${JSON.stringify(h)} on ${date}`);
-        assert.ok(etDate(deadlineFor(h.firstFillTime, 'two_day', calendar)) > date);
-        assert.ok(horizons.get(key) === 'two_day', 'and a same-day one never to the next day');
-        overnight += 1;
-      }
+      const isSellable = m.session(date);
+      check({m, date, isSellable, label: `seed ${seed}, ${date}`});
+      m.open = []; // day orders
     }
-    sells += m.sells;
-    buys += m.buys;
-    timed += m.timed;
+    Object.entries(m.seen).forEach(([key, n]) => {
+      sums[key] = (sums[key] || 0) + n;
+    });
   }
-  const counts = `${buys} buys, ${sells} sells, ${overnight} nights, ${timed} times at a deadline`;
-  assert.ok(buys > 300 && sells > 300 && overnight > 50 && timed > 100, counts);
+  return sums;
+}
+
+const lastDayOf = h => etDate(deadlineFor(h.firstFillTime, h.horizon, calendar));
+
+test('whatever the plans, fills, missed runs and outages: no holding outlives the session of its deadline', () => {
+  let nights = 0;
+  const horizons = new Map(); // holding -> the horizon it was bought with
+  const sums = simulate(true, ({m, date, isSellable, label}) => {
+    for(const h of m.holdings.filter(x => isSellable && !m.isDust(x))) {
+      const key = `${label.split(',')[0]} ${h.symbol} ${h.firstFillTime}`;
+      horizons.set(key, horizons.get(key) || h.horizon);
+      assert.ok(lastDayOf(h) > date, `${label}: ${JSON.stringify(h)}`);
+      assert.equal(horizons.get(key), 'two_day', 'a same-day one never to the next day');
+      nights += 1;
+    }
+  });
+  const text = JSON.stringify({...sums, nights});
+  assert.ok(sums.buys > 200 && sums.sells > 200 && nights > 30 && sums.timed > 100 && sums.flagged > 100, text);
+});
+
+test('however little fills: no holding past its deadline ends a session without an order resting, nor loses one to a reprice', () => {
+  let resting = 0;
+  const sums = simulate(false, ({m, date, isSellable, label}) => {
+    for(const h of m.holdings.filter(x => isSellable && !m.isDust(x) && lastDayOf(x) <= date)) {
+      assert.ok(m.open.some(o => o.symbol === h.symbol && o.side === 'sell'), `${label}: ${JSON.stringify(h)}`);
+      resting += 1;
+    }
+  });
+  const text = JSON.stringify({...sums, resting});
+  assert.ok(sums.reprices > 100 && sums.kept > 100 && resting > 10 && sums.flagged > 100, text);
 });

@@ -243,10 +243,11 @@ test('I2: a day sync that hangs is given up: buys wait, the stop goes; it is not
 });
 
 test('I2: a day sync that answered late is not made a second time', async () => {
-  for(const [delay, times] of [[8, 1], [0, 2]]) {
+  // Slow is far from fast in both cases, however busy this Mac is.
+  for(const [delay, otherSlowMs, times] of [[40, 5, 1], [0, 20000, 2]]) {
     const ex = both();
     ex.extra.SPY = 1; // a second look is due
-    const s = monitorOn(ex, {deadlines: {...FAST, otherSyncMs: 2000}});
+    const s = monitorOn(ex, {deadlines: {...FAST, otherSyncMs: 20000, otherSlowMs}});
     const inner = ex.getOrdersSince.bind(ex);
     let n = 0;
     ex.getOrdersSince = async (...a) => {

@@ -542,6 +542,30 @@ function rebuyReasons(symbol, {lossFillTimes}, {rebuyCooldownMinutes: minutes}, 
 }
 
 /**
+ * @description Why a symbol may not be bought yet after a loss on it: until a date (lossCooldownUntil) or for some
+ *   minutes.
+ * @param {string} symbol Symbol.
+ * @param {Object} snapshot Snapshot (lossCooldownUntil, lossFillTimes, todayEtDate).
+ * @param {Object} limits Frozen limits.
+ * @param {Date} now Current time.
+ * @returns {string[]} reasons
+ */
+function cooldownReasons(symbol, snapshot, limits, now) {
+  const reasons = [];
+  const cooldowns = snapshot.lossCooldownUntil;
+  if(isPlainObject(cooldowns) && Object.prototype.hasOwnProperty.call(cooldowns, symbol)) {
+    const until = cooldowns[symbol];
+    if(typeof until !== 'string' || !DATE_RE.test(until)) {
+      reasons.push(`loss cooldown state for ${symbol} is invalid`);
+    } else if(until > snapshot.todayEtDate) {
+      reasons.push(`loss rebuy cooldown until ${until}`);
+    }
+  }
+  reasons.push(...rebuyReasons(symbol, snapshot, limits, now));
+  return reasons;
+}
+
+/**
  * @description Buy-specific reasons (eligibility, confidence, sizing, cash, caps, cooldown).
  * @param {Object} ctx {p, asset, ref, qty, notional, snapshot, limits, state, now}
  * @returns {string[]} reasons
@@ -597,16 +621,7 @@ function buyReasons({p, asset, ref, qty, notional, snapshot, limits, state, now}
     && !(state.buySymbolsThisWeek.size + state.newWeeklySymbolsInBatch.size < limits.maxNewBuysPerWeek)) {
     reasons.push(`maxNewBuysPerWeek (${limits.maxNewBuysPerWeek}) reached`);
   }
-  const cooldowns = snapshot.lossCooldownUntil;
-  if(isPlainObject(cooldowns) && Object.prototype.hasOwnProperty.call(cooldowns, symbol)) {
-    const until = cooldowns[symbol];
-    if(typeof until !== 'string' || !DATE_RE.test(until)) {
-      reasons.push(`loss cooldown state for ${symbol} is invalid`);
-    } else if(until > snapshot.todayEtDate) {
-      reasons.push(`loss rebuy cooldown until ${until}`);
-    }
-  }
-  reasons.push(...rebuyReasons(symbol, snapshot, limits, now));
+  reasons.push(...cooldownReasons(symbol, snapshot, limits, now));
   return reasons;
 }
 
@@ -926,6 +941,7 @@ module.exports = {
   isGateApproved,
   approveCancel,
   isGateApprovedCancel,
+  cooldownReasons,
   shapeReasons,
   maxPositionUsdFor,
   buildClientOrderId,

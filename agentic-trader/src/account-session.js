@@ -315,7 +315,10 @@ async function openAccountSession(p) {
     raw.refreshAll();
     raw.shareOrders(true);
     try {
-      const fresh = createAgentView({broker: raw, agent, stateDir, journal: viewJournal, deadlines});
+      const tell = (key, message) => {
+        alert(key, message, {thread: 'ops', priority: 'high'}, true); // eslint-disable-line no-use-before-define
+      };
+      const fresh = createAgentView({broker: raw, agent, stateDir, journal: viewJournal, deadlines, alert: tell});
       const result = await syncOwn(fresh, persist, wait);
       if(!result.ok) {
         return {view: fresh, own: result, other: null};

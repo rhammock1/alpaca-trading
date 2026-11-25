@@ -1,17 +1,23 @@
 /*
- * The day agent's executor: turns its plan, its holdings and a code-built snapshot into order intents, cancels and events. Pure: no
- * I/O, no clock reads, no mutation of inputs. The risk gate decides what becomes an order (evaluate) or a cancel (approveCancel).
+ * The day agent's executor: turns its plan, its holdings and a code-built snapshot into order intents, cancels and
+ * events. Pure: no I/O, no clock reads, no mutation of inputs. The risk gate decides what becomes an order (evaluate)
+ * or a cancel (approveCancel).
  *
- * Every holding is sold by its deadline, whatever the plan says. The first of these that holds sells all that is sellable:
+ * Every holding is sold by its deadline, whatever the plan says. The first of these that holds sells all that is
+ * sellable:
  *   1. overdue: the session of its deadline is over (or it was bought after its own deadline);
  *   2. deadline: 30 minutes before the close of its last day (market-calendar.js), until it is gone;
- *   3. stop; 4. target: the holding's own, recorded when it was bought (holdings.js). A later plan only tightens them;
- *   5. Claude's exit.
- * Trims and adds do not exist. Sells go 1% under the last price, 2% in the last 10 minutes; one that rests at another price for more
- * than a check is cancelled, and its successor is sent by the next call. There is never a second sell beside an open one.
+ *   3. shortened: a plan of a later day than its purchase made it same_day, so it is sold at once;
+ *   4. stop; 5. target: the holding's own, recorded when it was bought (holdings.js). A later plan only tightens them;
+ *   6. Claude's exit.
+ * Trims and adds do not exist, and a holding worth less than Alpaca's smallest order ($1) is left alone. Sells go 1%
+ * under the last price, 2% in the last 10 minutes; one that rests above that for more than a check is cancelled, when
+ * its successor is sure to be taken, and that is sent by the next call. There is never a second sell beside an open
+ * one.
  *
- * Entries are the last planning session's: they end when the next one starts, after 90 minutes, or at the buy cutoff, and what is
- * still open of them then is cancelled. Nothing is bought that is held or has an open order, or while the calendar is unknown.
+ * Entries are the last planning session's: they end when the next one starts, after 90 minutes, or at the buy cutoff,
+ * and what is still open of them then is cancelled. Nothing is bought that is held, has an open order or is blocked,
+ * or while the calendar is unknown.
  */
 
 const {agentOfClientOrderId, getAgent} = require('./agents');
@@ -19,17 +25,22 @@ const {ceilCents, entrySize, isSuspectedSplit, makeIntent, num} = require('./exe
 const {DUST_UNITS, isPrice, readFacts, tightenFacts} = require('./holdings');
 const {assertLimitsOf} = require('./limits');
 const {closeOf, coversDay, deadlineOf, isHorizon, nextSessionStart} = require('./market-calendar');
-const {maxPositionUsdFor} = require('./risk-gate');
+const {cooldownReasons, maxPositionUsdFor} = require('./risk-gate');
 const {etDate} = require('./time');
 
 const MINUTE_MS = 60000;
 const DUST = Number(DUST_UNITS) / 1e9;
+// Alpaca refuses an order worth less.
+const MIN_NOTIONAL_USD = 1;
 // How far under the last price a sell goes, and in the last minutes before the close.
 const EXIT_PCT = 0.01;
 const LATE_EXIT_PCT = 0.02;
 const LATE_MINUTES = 10;
 // An exit older than this has had its check.
 const REPRICE_AFTER_MS = 4 * MINUTE_MS;
+// A cancel and its successor's approval take up to this long.
+const REPRICE_MINUTES = 3;
+const REPRICE_MS = MINUTE_MS;
 const ENTRY_MAX_AGE_MS = 90 * MINUTE_MS;
 // An order's time is Alpaca's, its entry's this Mac's.
 const CLOCK_SKEW_MS = MINUTE_MS;
@@ -39,13 +50,14 @@ const DEFAULT_STOP_PCT = 0.05;
 const MAX_ID_LENGTH = 100;
 // A position that no holding says anything about.
 const NO_FACTS = {horizon: null, stop: null, target: null};
-const UNKNOWN_HOLDING = Object.freeze({firstFillTime: null, planEntryId: null, ...NO_FACTS});
-const CLASSES = ['overdue', 'deadline', 'stop', 'target', 'exit'];
+const UNKNOWN_HOLDING = Object.freeze({firstFillTime: null, planEntryId: null, clientOrderIds: [], ...NO_FACTS});
+const CLASSES = ['overdue', 'deadline', 'shortened', 'stop', 'target', 'exit'];
+const KINDS = ['stop', 'target', 'exit'];
 const KIND_RE = /-(exit|stop|target)-\d+$/;
 
 /**
- * @description The limit price of a sell: 1% under a price, 2% in the last 10 minutes, never past maxSellDeviationPct, in whole cents
- *   (rounded up, as the gate does).
+ * @description The limit price of a sell: 1% under a price, 2% in the last 10 minutes, never past maxSellDeviationPct,
+ *   in whole cents (rounded up, as the gate does).
  * @param {number} price Last price.
  * @param {{left: (number|null), limits: Object}} o Minutes to the close (null: unknown) and limits.
  * @returns {number} limit price
@@ -96,16 +108,18 @@ function todaysClose(snapshot, calendar, today) {
  * @param {Object} args See dayIntents.
  * @returns {Object} context
  */
-function makeContext({plan, snapshot, limits, openLots, calendar, now, lastRun = null}) {
+function makeContext({plan, snapshot, limits, openLots, calendar, now, lastRun = null, mayReprice = true}) {
   const today = etDate(now);
   const nowMs = now.getTime();
   const close = todaysClose(snapshot, calendar, today);
   const orders = snapshot.openOrders || [];
   const events = [];
   const held = new Map(openLots.map(h => [h.symbol, h]));
-  const wasPending = (lastRun && Array.isArray(lastRun.pendingExits) ? lastRun.pendingExits : [])
-    .filter(p => p && held.has(p.symbol) && typeof p.firstFillTime === 'string' && CLASSES.includes(p.kind)
-      && held.get(p.symbol).firstFillTime === p.firstFillTime);
+  const ofHeld = list => (Array.isArray(list) ? list : [])
+    .filter(x => x && held.has(x.symbol) && typeof x.firstFillTime === 'string'
+      && held.get(x.symbol).firstFillTime === x.firstFillTime);
+  const {pendingExits, tightened} = lastRun || {};
+  const wasPending = ofHeld(pendingExits).filter(p => KINDS.includes(p.kind));
   return {
     snapshot,
     limits,
@@ -115,6 +129,7 @@ function makeContext({plan, snapshot, limits, openLots, calendar, now, lastRun =
     today,
     close,
     left: close.closeMs === null ? null : (close.closeMs - nowMs) / MINUTE_MS,
+    mayReprice,
     entries: (plan && plan.entries) || [],
     orders,
     // Whatever is not certainly a buy is in a sell's way.
@@ -123,7 +138,9 @@ function makeContext({plan, snapshot, limits, openLots, calendar, now, lastRun =
     pending: new Map(wasPending.map(({symbol, firstFillTime, kind}) => [symbol, {symbol, firstFillTime, kind}])),
     usedIds: new Set(),
     triggers: [],
-    tightened: [],
+    // What tightened the holdings earlier, and what does in this call (by symbol).
+    keptTight: new Map(ofHeld(tightened).map(t => [t.symbol, t])),
+    tightened: new Map(),
     events,
     event: (type, symbol, detail = {}, alertKey = null) => {
       events.push({type, symbol, detail, ...alertKey ? {alertKey} : {}});
@@ -136,93 +153,136 @@ function makeContext({plan, snapshot, limits, openLots, calendar, now, lastRun =
  * @param {Object} c Context.
  * @param {string} symbol Symbol.
  * @param {number} maxAgeSeconds Oldest.
+ * @param {number} [aheadMs] Whether it still will be after this long.
  * @returns {number|null} price, null when there is none
  */
-function priceOf({snapshot, nowMs}, symbol, maxAgeSeconds) {
+function priceOf({snapshot, nowMs}, symbol, maxAgeSeconds, aheadMs = 0) {
   const quote = (snapshot.quotes || {})[symbol] || {};
   const price = num(quote.price);
   const age = nowMs - Date.parse(quote.timestamp);
-  return isPrice(price) && age <= maxAgeSeconds * 1000 && age >= -FUTURE_MS ? price : null;
+  return isPrice(price) && age + aheadMs <= maxAgeSeconds * 1000 && age >= -FUTURE_MS ? price : null;
 }
 
 /**
- * @description The facts of a holding now: those on record (without a readable one: same_day, a stop 5% under average cost, no
- *   target), tightened by the plan's holds that were made after it was bought.
- * @param {Object} c Context.
+ * @description ET date of an instant.
+ * @param {number} ms Instant.
+ * @returns {string} YYYY-MM-DD, '' when it is not one
+ */
+const etDayOf = ms => (Number.isNaN(ms) ? '' : etDate(new Date(ms)));
+
+/**
+ * @description The facts of a holding without a readable record: same_day, a stop 5% under average cost (or a higher
+ *   one on record), no target (or the one on record).
  * @param {Object} h Holding.
  * @param {Object} pos Position.
  * @returns {{horizon: string, stop: (number|null), target: (number|null)}} facts
  */
-function factsNow(c, h, pos) {
-  const {symbol, stop, target} = h;
-  let facts = {horizon: h.horizon, stop, target};
-  const isRecorded = isHorizon(h.horizon);
-  if(!isRecorded) {
-    const base = num(pos.avg_entry_price) * (1 - DEFAULT_STOP_PCT);
-    const stops = [base, stop].filter(isPrice);
-    facts = {horizon: 'same_day', stop: stops.length ? Math.max(...stops) : null, target: isPrice(target) ? target : null};
-    c.event('no_exit_record', symbol, {...facts, firstFillTime: h.firstFillTime}, `no_exit_record:${symbol}:${h.firstFillTime}`);
-  }
-  const boughtMs = Date.parse(h.firstFillTime);
-  const isLater = e => e.symbol === symbol && (e.status === 'active' || e.status === 'filled')
-    && (e.action === 'hold' || e.action === 'trim') && Date.parse(e.createdAt) > boughtMs;
-  const recorded = facts;
-  for(const e of c.entries.filter(isLater)) {
-    const {stopPrice, targetPrice} = e.exitPlan || {};
-    const res = tightenFacts(facts, {horizon: e.horizon, stop: stopPrice, target: targetPrice});
-    ({facts} = res);
-    if(res.changes.length) {
-      c.event('holding_tightened', symbol, {entryId: e.id, changes: res.changes});
-    }
-    if(res.ignored.length) {
-      c.event('looser_ignored', symbol, {entryId: e.id, ignored: res.ignored});
-    }
-  }
-  if(facts !== recorded && isRecorded && h.planEntryId
-    && ['horizon', 'stop', 'target'].some(key => facts[key] !== recorded[key])) {
-    c.tightened.push({symbol, planEntryId: h.planEntryId, ...facts});
-  }
-  return facts;
+function defaultFacts({stop, target}, pos) {
+  const stops = [num(pos.avg_entry_price) * (1 - DEFAULT_STOP_PCT), stop].filter(isPrice);
+  return {horizon: 'same_day', stop: stops.length ? Math.max(...stops) : null, target: isPrice(target) ? target : null};
 }
 
 /**
- * @description Whether a holding is past its deadline, and how far.
+ * @description The facts of a holding now: those on record (or the defaults), tightened by what earlier calls returned
+ *   and by the plan's holds that were made after it was bought. What tightens them is kept in the context.
  * @param {Object} c Context.
  * @param {Object} h Holding.
- * @param {string} horizon Its horizon now.
- * @returns {{cls: (string|null), deadline: Date}} cls: 'overdue', 'deadline' or null
+ * @param {Object} pos Position.
+ * @returns {{horizon: string, stop: (number|null), target: (number|null), shortenedAt: (string|null)}} facts;
+ *   shortenedAt: when a plan made it same_day, null when none did
  */
-function dueOf(c, h, horizon) {
-  const {calendar, limits, close, nowMs, today} = c;
-  const due = deadlineOf(h.firstFillTime, horizon, calendar, {maxTradingDays: limits.maxHoldTradingDays});
-  let [atMs, closeMs] = [due.at.getTime(), due.closeAt.getTime()];
-  if(close.closeMs !== null && close.closeMs < closeMs && etDate(due.closeAt) === today) {
-    atMs -= closeMs - close.closeMs;
-    ({closeMs} = close);
+function factsNow(c, h, pos) {
+  const {symbol, firstFillTime} = h;
+  const isRecorded = isHorizon(h.horizon);
+  const recorded = isRecorded ? {horizon: h.horizon, stop: h.stop, target: h.target} : defaultFacts(h, pos);
+  if(!isRecorded) {
+    c.event('no_exit_record', symbol, {...recorded, firstFillTime}, `no_exit_record:${symbol}:${firstFillTime}`);
   }
-  const deadline = new Date(atMs);
-  if(nowMs >= closeMs || !(Date.parse(h.firstFillTime) <= atMs)) {
+  let facts = recorded;
+  let shortenedAt = h.shortenedAt || null;
+  const tighten = (next, at) => {
+    const res = tightenFacts(facts, next);
+    ({facts} = res);
+    if(res.changes.some(x => x.field === 'horizon')) {
+      shortenedAt = at;
+    }
+    return res;
+  };
+  const kept = c.keptTight.get(symbol);
+  if(kept) {
+    tighten(kept, kept.shortenedAt);
+  }
+  const boughtMs = Date.parse(firstFillTime);
+  const isLater = e => e.symbol === symbol && (e.status === 'active' || e.status === 'filled')
+    && (e.action === 'hold' || e.action === 'trim') && Date.parse(e.createdAt) > boughtMs;
+  for(const e of c.entries.filter(isLater)) {
+    const {stopPrice, targetPrice} = e.exitPlan || {};
+    const {changes, ignored} = tighten({horizon: e.horizon, stop: stopPrice, target: targetPrice}, e.createdAt);
+    if(changes.length) {
+      c.event('holding_tightened', symbol, {entryId: e.id, changes});
+    }
+    if(ignored.length) {
+      c.event('looser_ignored', symbol, {entryId: e.id, ignored});
+    }
+  }
+  if(['horizon', 'stop', 'target'].some(key => facts[key] !== recorded[key])) {
+    c.tightened.set(symbol, {symbol, firstFillTime, clientOrderIds: h.clientOrderIds || [], ...facts, shortenedAt});
+  }
+  return {...facts, shortenedAt};
+}
+
+/**
+ * @description Whether a holding is past its deadline, and how far. One that a later day's plan made same_day is due
+ *   since then, or since its two-day deadline if that was earlier.
+ * @param {Object} c Context.
+ * @param {Object} h Holding.
+ * @param {Object} facts From factsNow.
+ * @returns {{cls: (string|null), deadline: Date}} cls: 'overdue', 'deadline', 'shortened' or null
+ */
+function dueOf(c, h, {horizon, shortenedAt}) {
+  const {calendar, limits, close, nowMs, today} = c;
+  const of = (time, name) => {
+    const due = deadlineOf(time, name, calendar, {maxTradingDays: limits.maxHoldTradingDays});
+    let [atMs, closeMs] = [due.at.getTime(), due.closeAt.getTime()];
+    if(close.closeMs !== null && close.closeMs < closeMs && etDate(due.closeAt) === today) {
+      atMs -= closeMs - close.closeMs;
+      ({closeMs} = close);
+    }
+    return {atMs, closeMs};
+  };
+  const boughtMs = Date.parse(h.firstFillTime);
+  const shortenedMs = horizon === 'same_day' ? Date.parse(shortenedAt) : NaN;
+  const isShortened = etDayOf(shortenedMs) > etDayOf(boughtMs);
+  const {atMs, closeMs} = of(h.firstFillTime, isShortened ? 'two_day' : horizon);
+  const endMs = isShortened ? Math.min(closeMs, of(shortenedAt, 'same_day').closeMs) : closeMs;
+  const deadline = new Date(isShortened ? Math.min(atMs, shortenedMs) : atMs);
+  if(nowMs >= endMs || !(boughtMs <= atMs)) {
     return {cls: 'overdue', deadline};
   }
-  return {cls: nowMs >= atMs ? 'deadline' : null, deadline};
+  if(nowMs >= atMs) {
+    return {cls: 'deadline', deadline};
+  }
+  return {cls: isShortened ? 'shortened' : null, deadline};
 }
 
 /**
  * @description Why a holding is to be sold now, if it is: the first reason in order of priority.
  * @param {Object} c Context.
  * @param {Object} h Holding.
- * @param {Object} facts From factsNow.
- * @param {number|null} price Last price.
- * @returns {{cls: string, kind: string, rationale: string, entryId: (string|undefined)}|null} reason; kind is the intent's
+ * @param {{facts: Object, due: Object, price: (number|null)}} o From factsNow and dueOf, and the last price.
+ * @returns {{cls: string, kind: string, rationale: string, entryId: (string|undefined)}|null} reason; kind is the
+ *   intent's
  */
-function exitReason(c, h, facts, price) {
-  const {symbol} = h;
-  const {cls, deadline} = dueOf(c, h, facts.horizon);
+function exitReason(c, h, {facts, due, price}) {
+  const {symbol, firstFillTime} = h;
+  const {cls, deadline} = due;
   if(cls) {
-    const detail = {deadline: deadline.toISOString(), firstFillTime: h.firstFillTime, horizon: facts.horizon};
-    const key = cls === 'overdue' ? `overdue:${symbol}:${c.today}` : null;
-    c.event(cls === 'overdue' ? 'holding_overdue' : 'deadline_reached', symbol, detail, key);
-    return {cls, kind: 'exit', rationale: `${cls}: to be sold by ${detail.deadline} (${facts.horizon})`};
+    const {horizon, shortenedAt} = facts;
+    const detail = {deadline: deadline.toISOString(), firstFillTime, horizon, shortenedAt};
+    const type = {overdue: 'holding_overdue', deadline: 'deadline_reached', shortened: 'horizon_shortened'}[cls];
+    c.event(type, symbol, detail, cls === 'overdue' ? `overdue:${symbol}:${c.today}` : null);
+    const name = cls === 'shortened' ? 'horizon_shortened' : cls;
+    return {cls, kind: 'exit', rationale: `${name}: to be sold by ${detail.deadline} (${horizon})`};
   }
   const exits = c.entries.filter(e => e.symbol === symbol && e.status === 'active' && e.action === 'exit');
   const isStale = e => Date.parse(e.createdAt) < Date.parse(h.firstFillTime);
@@ -267,28 +327,62 @@ function idFor(c, symbol, id) {
 }
 
 /**
- * @description The cancels of a symbol's resting sells that have had their check and are not at the price they would go at now.
+ * @description Whether a sell sent within the next minute or so would be taken, so that the one resting may be
+ *   cancelled for it: enough of the session is left, nothing halts sells, and the price will still be recent.
  * @param {Object} c Context.
  * @param {string} symbol Symbol.
- * @param {{price: (number|null), reason: (Object|null), h: (Object|undefined)}} o Last price, why it is to be sold, its holding.
+ * @returns {boolean} whether it would, as far as is known
+ */
+function canResell(c, symbol) {
+  const {snapshot, limits, close, left} = c;
+  const {killSwitchActive, accountGuard, disputed, settledCashUsd, assets} = snapshot;
+  const isInTime = close.clockMs !== null && left >= limits.noSellsMinutesBeforeClose + REPRICE_MINUTES;
+  const isGuarded = !!accountGuard && accountGuard.ok === true;
+  const isHalted = killSwitchActive !== false || !isGuarded || !(num(settledCashUsd) >= 0);
+  const isRefused = (disputed || {})[symbol] === 'short' || ((assets || {})[symbol] || {}).tradable === false;
+  const mayResell = c.mayReprice && isInTime && !isHalted && !isRefused;
+  return mayResell && priceOf(c, symbol, limits.maxSellQuoteAgeSeconds, REPRICE_MS) !== null;
+}
+
+/**
+ * @description The cancels of a symbol's resting sells that have had their check and are above the price they would go
+ *   at now.
+ * @param {Object} c Context.
+ * @param {string} symbol Symbol.
+ * @param {{price: (number|null), reason: (Object|null), h: Object}} o Last price, why it is to be sold, its holding.
  * @returns {Object[]} {order, reason}
  */
 function repriceCancels(c, symbol, {price, reason, h}) {
-  if(price === null || (!reason && isSuspectedSplit(c.snapshot, symbol, price).isSuspected)) {
+  if(price === null || (!reason && isSuspectedSplit(c.snapshot, symbol, price).isSuspected) || !canResell(c, symbol)) {
     return [];
   }
   const to = exitLimit(price, c);
   const isOld = o => !(c.nowMs - Date.parse(o.submitted_at || o.created_at) <= REPRICE_AFTER_MS);
   const isOwn = o => o.symbol === symbol && o.side === 'sell' && agentOfClientOrderId(o.client_order_id) === 'day';
-  const isElsewhere = o => !(Math.abs(num(o.limit_price) - to) < 1e-9);
-  return c.orders.filter(o => isOwn(o) && o.status !== 'pending_cancel' && isOld(o) && isElsewhere(o)).map((order) => {
+  const isAbove = o => num(o.limit_price) - to > 1e-9;
+  return c.orders.filter(o => isOwn(o) && o.status !== 'pending_cancel' && isOld(o) && isAbove(o)).map((order) => {
     const [, kind = 'exit'] = KIND_RE.exec(order.client_order_id) || [];
     c.event('exit_repriced', symbol, {from: num(order.limit_price), to, kind});
-    if(h && typeof h.firstFillTime === 'string') {
+    if(typeof h.firstFillTime === 'string') {
       c.pending.set(symbol, {symbol, firstFillTime: h.firstFillTime, kind});
     }
     return {order, reason: 'reprice_exit'};
   });
+}
+
+/**
+ * @description Whether a holding is worth less than Alpaca's smallest order at its last price, whatever that price's
+ *   age. A price that may be a bad tick, or none, says nothing.
+ * @param {Object} c Context.
+ * @param {Object} pos Position.
+ * @returns {boolean} whether it is
+ */
+function isTooSmall({snapshot}, pos) {
+  const {symbol} = pos;
+  const prices = [num(((snapshot.quotes || {})[symbol] || {}).price), num(pos.current_price)];
+  const price = prices.find(isPrice);
+  return price !== undefined && num(pos.qty) * price < MIN_NOTIONAL_USD
+    && !isSuspectedSplit(snapshot, symbol, price).isSuspected;
 }
 
 /**
@@ -300,47 +394,54 @@ function repriceCancels(c, symbol, {price, reason, h}) {
 function exitOf(c, pos) {
   const {symbol} = pos;
   const h = c.held.get(symbol) || {...UNKNOWN_HOLDING, symbol};
+  if(isTooSmall(c, pos)) {
+    c.event('dust', symbol, {qty: pos.qty}, `dust:${symbol}:${h.firstFillTime}`);
+    return {cancels: []};
+  }
   const facts = factsNow(c, h, pos);
+  const due = dueOf(c, h, facts);
   const price = priceOf(c, symbol, c.limits.maxSellQuoteAgeSeconds);
-  const reason = exitReason(c, h, facts, price);
+  const reason = exitReason(c, h, {facts, due, price});
   const id = idFor(c, symbol, h.planEntryId);
   c.triggers.push({id, symbol, exitPlan: {stopPrice: facts.stop, targetPrice: facts.target}});
-  const cancels = c.openSells.has(symbol) ? repriceCancels(c, symbol, {price, reason, h}) : [];
-  if(!reason) {
-    return {cancels};
-  }
-  const {cls, kind, rationale, entryId} = reason;
+  const {cls = null, kind, rationale, entryId} = reason || {};
+  const isLate = c.left !== null && c.left <= LATE_MINUTES;
   const isResting = c.openSells.has(symbol);
   const blocked = why =>
     c.event('exit_blocked', symbol, {reason: why, cls, isResting}, `exit_blocked:${symbol}:${c.today}`);
-  if(price === null) {
+  if(reason && price === null) {
     blocked('no recent price');
-    return {cancels};
+    return {cancels: []};
   }
   if(isResting) {
+    const cancels = repriceCancels(c, symbol, {price, reason, h});
     if(!cancels.length) {
-      c.event('exit_resting', symbol, {cls, kind});
+      const isLastChance = isLate && due.cls !== null && etDate(due.deadline) === c.today;
+      c.event('exit_resting', symbol, {cls}, isLastChance ? `exit_resting:${symbol}:${h.firstFillTime}` : null);
     }
     return {cancels};
+  }
+  if(!reason) {
+    return {cancels: []};
   }
   const qty = Math.min(num(pos.qty_available), num(pos.qty));
   if(!(qty > 0)) {
     // Mostly a sell whose fill is not in the books yet.
-    if(cls === 'overdue' || (c.left !== null && c.left <= LATE_MINUTES)) {
+    if(cls === 'overdue' || isLate) {
       blocked('nothing available to sell');
     } else {
       c.event('exit_waiting', symbol, {cls, qty: pos.qty_available === undefined ? null : pos.qty_available});
     }
-    return {cancels};
+    return {cancels: []};
   }
   const entry = {id: entryId === undefined ? id : idFor(c, symbol, entryId), thesis: rationale};
   const intent = makeIntent({symbol, side: 'sell', qty, limit: exitLimit(price, c), kind, entry});
-  return {cls, intent, cancels};
+  return {cls, intent, cancels: []};
 }
 
 /**
- * @description Whether what was made at a time (an entry, or the order of one) is over: the next session has started, 90 minutes have
- *   passed, or the buy cutoff has. An unreadable or future time is over.
+ * @description Whether what was made at a time (an entry, or the order of one) is over: the next session has started,
+ *   90 minutes have passed, or the buy cutoff has. An unreadable or future time is over.
  * @param {Object} c Context.
  * @param {number} madeMs When.
  * @param {number} [skewMs] How far in the future its clock may be.
@@ -387,7 +488,18 @@ function buyBlock(c, symbol) {
   if(isHeld) {
     return 'held';
   }
-  return c.orders.some(o => o.symbol === symbol) ? 'open order' : null;
+  if(c.orders.some(o => o.symbol === symbol)) {
+    return 'open order';
+  }
+  // The gate refuses these, and a refused buy takes the place of another in its batch.
+  const {disputed, buyBlocks} = c.snapshot;
+  const own = (o, key) => (o && Object.prototype.hasOwnProperty.call(o, key) ? o[key] : undefined);
+  const why = [
+    own(disputed, symbol) === undefined ? null : `account check: ${own(disputed, symbol)}`,
+    own(buyBlocks, symbol) === undefined ? null : String(own(buyBlocks, symbol)),
+    ...cooldownReasons(symbol, c.snapshot, c.limits, c.now),
+  ];
+  return why.find(x => x !== null) || null;
 }
 
 /**
@@ -458,32 +570,41 @@ function entryBuys(c) {
 /**
  * @description Decides what the day agent does now.
  * @param {Object} args
- * @param {Object|null} args.plan Plan (its buys have a `horizon`; an entry of action hold may tighten a holding with `horizon` and
- *   `exitPlan`). Null: exits only.
+ * @param {Object|null} args.plan Plan (its buys have a `horizon`; an entry of action hold may tighten a holding with
+ *   `horizon` and `exitPlan`). Null: exits only.
  * @param {Object} args.snapshot The day agent's snapshot (cycle.js buildSnapshot).
  * @param {Object} args.limits Its limits.
- * @param {Object[]} args.openLots Its holdings (agent-view.js holdings()): {symbol, qty, firstFillTime, horizon, stop, target,
- *   planEntryId}.
- * @param {*} args.calendar Alpaca's calendar rows, from 10 days before today to 10 after it (broker.getCalendar); null when they
- *   could not be read.
+ * @param {Object[]} args.openLots Its holdings (agent-view.js holdings()).
+ * @param {*} args.calendar Alpaca's calendar rows, from 10 days before today to 10 after it (broker.getCalendar); null
+ *   when they could not be read.
  * @param {Date} args.now Clock reading.
- * @param {{pendingExits: Object[]}} [args.lastRun] What an earlier call returned as pendingExits: exits that were decided and whose
- *   order was cancelled to be priced again. They go on until the holding is gone, whatever its price does.
- * @returns {{intents: Object[], cancels: Object[], events: Object[], triggers: Object, tightened: Object[], pendingExits: Object[]}}
+ * @param {{pendingExits: Object[], tightened: Object[]}} [args.lastRun] What an earlier call returned (stored by the
+ *   caller). pendingExits: exits that were decided and whose order was cancelled to be priced again; they go on until
+ *   the holding is gone, whatever its price does. tightened: applied before the plan, so a later one cannot undo it.
+ * @param {boolean} [args.mayReprice] False in a run's second call, which must not cancel an exit that no call follows
+ *   up.
+ * @returns {{intents: Object[], cancels: Object[], events: Object[], triggers: Object, tightened: Object[],
+ *   pendingExits: Object[]}}
  *   intents: for the gate, in order of priority (a batch in which every symbol occurs at most once);
- *   cancels: {order, reason} for approveCancel: 'entry_expired' (an own buy) or 'reprice_exit' (an own sell; nothing is sold in its
- *     place until a call with a snapshot taken after the cancel is confirmed);
- *   triggers: {entries: [{id, symbol, exitPlan: {stopPrice, targetPrice}}]}, the stops and targets that hold now, by the
- *     plan_entry_id of the sells: the second look's `plan`;
- *   tightened: {symbol, planEntryId, horizon, stop, target}, for order-plan.js tightenOrderPlan, so a later plan cannot undo it;
+ *   cancels: {order, reason} for approveCancel: 'entry_expired' (an own buy) or 'reprice_exit' (an own sell). Once a
+ *     reprice_exit's cancel is confirmed the caller takes a new snapshot and calls again in the same run, with lastRun
+ *     and mayReprice false: until then the holding has no exit order;
+ *   triggers: {entries: [{id, symbol, exitPlan: {stopPrice, targetPrice}}]}, the stops and targets that hold now, by
+ *     the plan_entry_id of the sells: the second look's `plan`;
+ *   tightened: {symbol, firstFillTime, clientOrderIds, horizon, stop, target, shortenedAt} of every holding that is
+ *     tighter than its record. With clientOrderIds: for order-plan.js tightenOrderPlan. Always for the caller to store, by
+ *     symbol and firstFillTime, as the next call's lastRun.tightened: without a record (no clientOrderIds) that is the
+ *     only place;
  *   pendingExits: for the next call's lastRun: {symbol, firstFillTime, kind};
- *   events: {type, symbol (null for the account's), detail, alertKey?}. One with an alertKey is to be alerted, once per key:
- *     calendar_unreadable (a day), no_exit_record (a holding), holding_overdue and exit_blocked {reason, cls, isResting} (a symbol and
- *     session). Without one, for the journal (repeated by every call while it lasts): market_closed; deadline_reached; stop_hit,
- *     target_hit {ref, stopPrice or targetPrice, isContinued}; suspected_split_or_bad_tick; no_quote; exit_stale (an exit from before
- *     the holding); exit_resting (its sell is open); exit_waiting (nothing available); exit_repriced {from, to, kind};
- *     holding_tightened {changes}; looser_ignored {ignored}; trim_ignored; add_ignored; entry_invalid; entry_blocked {reason};
- *     entry_expired; entry_not_reached; below_min_order; entry_order_expired (an open buy to be cancelled).
+ *   events: {type, symbol (null for the account's), detail, alertKey?}. One with an alertKey is to be alerted, once
+ *     per key: calendar_unreadable (a day); no_exit_record and dust (a holding); holding_overdue and exit_blocked {reason, cls,
+ *     isResting} (a symbol and session); exit_resting {cls}, its sell is open, in the last 10 minutes of its
+ *     deadline's session (a holding). Without one, for the journal (repeated by every call while it lasts):
+ *     exit_resting otherwise; market_closed; deadline_reached; horizon_shortened; stop_hit, target_hit {ref, stopPrice
+ *     or targetPrice, isContinued}; suspected_split_or_bad_tick; no_quote; exit_stale (an exit from before the
+ *     holding); exit_waiting (nothing available); exit_repriced {from, to, kind}; holding_tightened {changes};
+ *     looser_ignored {ignored}; trim_ignored; add_ignored; entry_invalid; entry_blocked {reason}; entry_expired;
+ *     entry_not_reached; below_min_order; entry_order_expired (an open buy to be cancelled).
  */
 function dayIntents(args) {
   assertLimitsOf(getAgent('day'), args.limits);
@@ -513,7 +634,8 @@ function dayIntents(args) {
     cancels,
     events: c.events,
     triggers: {entries: c.triggers},
-    tightened: c.tightened,
+    // What was kept and was not looked at now (no position, a closed market) stays kept.
+    tightened: [...new Map([...c.keptTight, ...c.tightened]).values()],
     pendingExits: [...c.pending.values()],
   };
 }
