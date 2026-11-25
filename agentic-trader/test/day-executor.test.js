@@ -437,7 +437,56 @@ test('T7-c: shortened to same_day on a later day, it is sold at once, without th
   assert.ok(types(of('2026-11-24T16:05:00Z', bad)).includes('holding_overdue'), 'an unreadable time is none');
 });
 
-test('a holding worth under $1 is dust: neither sold nor overdue, one alert', () => {
+test('records that could not be read: bought today same_day, earlier two_day; 5% stop, no target; one alert a day', () => {
+  const unread = o => holding({horizon: null, stop: null, target: null, clientOrderIds: [], isUnread: true, ...o});
+  const today = unread();
+  const older = unread({symbol: 'AAPL', firstFillTime: '2026-11-20T15:00:00Z'});
+  const res = run({holdings: [today, older]});
+  assert.deepEqual([res.intents, types(res)], [[], ['exit_records_unread']], 'nothing is sold as overdue');
+  assert.equal(one(res, 'exit_records_unread').symbol, null);
+  assert.match(one(res, 'exit_records_unread').alertKey, /2026-11-23$/);
+  const keyOf = now => one(run({now, holdings: [today]}), 'exit_records_unread').alertKey;
+  assert.equal(keyOf(plus(MON_11, 5)), one(res, 'exit_records_unread').alertKey);
+  assert.notEqual(keyOf('2026-11-24T15:00:00Z'), keyOf(MON_11));
+  // Today's is due today; the older one (Friday's) on Tuesday.
+  assert.deepEqual(sold(run({now: '2026-11-23T20:30:00Z', holdings: [today, older]})).map(x => x[0]), ['SPY']);
+  assert.deepEqual(sold(run({now: '2026-11-24T20:29:00Z', holdings: [today, older]})), []);
+  assert.deepEqual(sold(run({now: '2026-11-24T20:30:00Z', holdings: [today, older]})).map(x => x[0]), ['AAPL']);
+  const late = run({now: '2026-11-25T14:31:00Z', holdings: [older]});
+  assert.deepEqual([sold(late).length, types(late).includes('holding_overdue')], [1, true], 'that deadline still holds');
+  assert.equal(sold(run({holdings: [today], prices: {SPY: 95}}))[0][1], 'stop');
+  assert.deepEqual(sold(run({holdings: [today], prices: {SPY: 95.01}})), []);
+  assert.deepEqual(sold(run({holdings: [today], prices: {SPY: 500}})), []);
+  assert.equal(one(run({}), 'exit_records_unread'), undefined);
+});
+
+test('what is assumed while the records cannot be read is never kept for when they can', () => {
+  const unread = holding({horizon: null, stop: null, target: null, clientOrderIds: [], isUnread: true});
+  const {firstFillTime} = unread;
+  const entries = [holdEntry({exitPlan: {stopPrice: 97, targetPrice: 120, reviewBy: 'x'}})];
+  const first = run({holdings: [unread], entries});
+  assert.deepEqual(first.tightened, [{symbol: 'SPY', firstFillTime, clientOrderIds: [], stop: 97, target: 120}], 'the plan\'s alone');
+  const next = run({now: '2026-11-23T20:40:00Z', holdings: [holding()], lastRun: {tightened: first.tightened}});
+  assert.deepEqual([next.intents, next.triggers.entries[0].exitPlan], [[], {stopPrice: 97, targetPrice: 110}], 'two_day again');
+  // What was kept from before counts meanwhile, and stays kept.
+  const kept = {symbol: 'SPY', firstFillTime, clientOrderIds: ['day-c1-entry-0'], horizon: 'same_day', stop: 98, target: 105};
+  const before = {...kept, shortenedAt: '2026-11-24T16:01:00.000Z'};
+  const now = '2026-11-24T16:05:00.000Z';
+  const res = run({now, holdings: [unread], lastRun: {tightened: [before]}});
+  assert.ok(types(res).includes('horizon_shortened'));
+  assert.deepEqual(res.tightened, [before]);
+  const higher = [holdEntry({exitPlan: {stopPrice: 99, targetPrice: 130}})];
+  const more = run({now, holdings: [unread], entries: higher, lastRun: {tightened: [before]}});
+  assert.deepEqual(more.tightened, [{...before, stop: 99}]);
+  // A plan's own shortening of an older one is the plan's.
+  const shorter = [holdEntry({horizon: 'same_day', createdAt: '2026-11-24T16:01:00.000Z'})];
+  const short = run({now, holdings: [unread], entries: shorter});
+  assert.deepEqual(short.tightened, [
+    {symbol: 'SPY', firstFillTime, clientOrderIds: [], horizon: 'same_day', shortenedAt: '2026-11-24T16:01:00.000Z'},
+  ]);
+});
+
+test('a holding worth under $1.05 is dust: neither sold nor overdue, one alert', () => {
   const dust = holding({qty: '0.0099', firstFillTime: '2026-11-19T15:00:00Z'});
   const open = order({qty: '0.0099', limit_price: '150', submitted_at: plus(MON_11, -9)});
   const res = run({holdings: [dust], orders: [open], entries: [buyEntry({symbol: 'SPY'})]});
@@ -452,7 +501,8 @@ test('a holding worth under $1 is dust: neither sold nor overdue, one alert', ()
   assert.deepEqual(types(noPrice), ['dust'], 'the position\'s price when there is no quote');
   const unknown = run({now, holdings: [dust], prices: {SPY: null}});
   assert.ok(types(unknown).includes('exit_blocked'), 'no price: not known to be dust');
-  assert.equal(sold(run({now, holdings: [{...dust, qty: '0.01'}]})).length, 1, 'exactly $1');
+  assert.deepEqual(types(run({now, holdings: [{...dust, qty: '0.0104'}]})), ['dust'], '$1.04: 2% under it and the cents below');
+  assert.equal(sold(run({now, holdings: [{...dust, qty: '0.0105'}]})).length, 1, 'exactly $1.05');
   // A price that may be a bad tick makes nothing dust.
   const tick = run({now: '2026-11-25T20:30:00Z', holdings: [holding()], prices: {SPY: 1}, previous: {SPY: 100}});
   assert.equal(sold(tick).length, 1);
@@ -889,7 +939,7 @@ class Market {
 
   /** @param {Object} h Holding. @returns {boolean} whether it is dust */
   isDust(h) {
-    return Number(h.qty) * this.prices[h.symbol] < 1;
+    return Number(h.qty) * this.prices[h.symbol] < 1.05;
   }
 
   /** @param {string} now Time. */

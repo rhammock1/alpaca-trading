@@ -48,7 +48,7 @@ const {loadSleeve, writeFileAtomic} = require('./ledger');
 const {AVG_COST_TOLERANCE, costBasisDiffs} = require('./ledger-agreement');
 const {appendDecisions, readDecisions} = require('./ledger-drops');
 const {holdingsOf, readFacts} = require('./holdings');
-const {recordOrderPlan, readOrderPlans} = require('./order-plan');
+const {loadOrderPlans, recordOrderPlan, readOrderPlans} = require('./order-plan');
 const {etMidnight} = require('./time');
 const {
   LEDGER_FILE, appendLines, createLedger, fingerprint, formatQty, isSymbol, loadLedger, orderedLines, parsePrice,
@@ -1665,11 +1665,14 @@ function createAgentView(options) {
 
     /**
      * @description This agent's holdings with the facts recorded when they were bought (holdings.js holdingsOf):
-     *   dayIntents' openLots. The records are read anew.
+     *   dayIntents' openLots. The records are read anew; when they cannot be read, every holding has isUnread true.
      * @returns {Object[]} see holdingsOf
      */
     holdings() {
-      return holdingsOf(requireSync().lines, readOrderPlans(stateDir, journal), attribution.clientOrderIds);
+      const {lines} = requireSync();
+      const {records, isUnread} = loadOrderPlans(stateDir, journal);
+      const found = holdingsOf(lines, records, attribution.clientOrderIds);
+      return isUnread ? found.map(h => ({...h, isUnread})) : found;
     },
 
     /**

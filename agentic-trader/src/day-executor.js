@@ -10,10 +10,10 @@
  *   3. shortened: a plan of a later day than its purchase made it same_day, so it is sold at once;
  *   4. stop; 5. target: the holding's own, recorded when it was bought (holdings.js). A later plan only tightens them;
  *   6. Claude's exit.
- * Trims and adds do not exist, and a holding worth less than Alpaca's smallest order ($1) is left alone. Sells go 1%
- * under the last price, 2% in the last 10 minutes; one that rests above that for more than a check is cancelled, when
- * its successor is sure to be taken, and that is sent by the next call. There is never a second sell beside an open
- * one.
+ * Trims and adds do not exist, and a holding worth under $1.05 (Alpaca's smallest order is $1) is left alone. Sells go
+ * 1% under the last price, 2% in the last 10 minutes; one that rests above that for more than a check is cancelled,
+ * when its successor is sure to be taken, and that is sent by the next call. There is never a second sell beside an
+ * open one.
  *
  * Entries are the last planning session's: they end when the next one starts, after 90 minutes, or at the buy cutoff,
  * and what is still open of them then is cancelled. Nothing is bought that is held, has an open order or is blocked,
@@ -30,8 +30,8 @@ const {etDate} = require('./time');
 
 const MINUTE_MS = 60000;
 const DUST = Number(DUST_UNITS) / 1e9;
-// Alpaca refuses an order worth less.
-const MIN_NOTIONAL_USD = 1;
+// Alpaca refuses an order worth less than $1, and a sell goes up to 2% under the last price.
+const MIN_HOLDING_USD = 1.05;
 // How far under the last price a sell goes, and in the last minutes before the close.
 const EXIT_PCT = 0.01;
 const LATE_EXIT_PCT = 0.02;
@@ -172,14 +172,21 @@ const etDayOf = ms => (Number.isNaN(ms) ? '' : etDate(new Date(ms)));
 
 /**
  * @description The facts of a holding without a readable record: same_day, a stop 5% under average cost (or a higher
- *   one on record), no target (or the one on record).
+ *   one on record), no target (or the one on record). When the records could not be read at all, one bought before
+ *   today is two_day: a failed read is no reason to sell what may well be.
  * @param {Object} h Holding.
  * @param {Object} pos Position.
+ * @param {string} today ET date.
  * @returns {{horizon: string, stop: (number|null), target: (number|null)}} facts
  */
-function defaultFacts({stop, target}, pos) {
+function defaultFacts({stop, target, isUnread, firstFillTime}, pos, today) {
   const stops = [num(pos.avg_entry_price) * (1 - DEFAULT_STOP_PCT), stop].filter(isPrice);
-  return {horizon: 'same_day', stop: stops.length ? Math.max(...stops) : null, target: isPrice(target) ? target : null};
+  const isOlder = etDayOf(Date.parse(firstFillTime)) < today;
+  return {
+    horizon: isUnread && isOlder ? 'two_day' : 'same_day',
+    stop: stops.length ? Math.max(...stops) : null,
+    target: isPrice(target) ? target : null,
+  };
 }
 
 /**
@@ -194,8 +201,8 @@ function defaultFacts({stop, target}, pos) {
 function factsNow(c, h, pos) {
   const {symbol, firstFillTime} = h;
   const isRecorded = isHorizon(h.horizon);
-  const recorded = isRecorded ? {horizon: h.horizon, stop: h.stop, target: h.target} : defaultFacts(h, pos);
-  if(!isRecorded) {
+  const recorded = isRecorded ? {horizon: h.horizon, stop: h.stop, target: h.target} : defaultFacts(h, pos, c.today);
+  if(!isRecorded && !h.isUnread) {
     c.event('no_exit_record', symbol, {...recorded, firstFillTime}, `no_exit_record:${symbol}:${firstFillTime}`);
   }
   let facts = recorded;
@@ -225,8 +232,15 @@ function factsNow(c, h, pos) {
       c.event('looser_ignored', symbol, {entryId: e.id, ignored});
     }
   }
-  if(['horizon', 'stop', 'target'].some(key => facts[key] !== recorded[key])) {
-    c.tightened.set(symbol, {symbol, firstFillTime, clientOrderIds: h.clientOrderIds || [], ...facts, shortenedAt});
+  const changed = ['horizon', 'stop', 'target'].filter(key => facts[key] !== recorded[key]);
+  const clientOrderIds = h.clientOrderIds || [];
+  if(changed.length && h.isUnread) {
+    // Only what a plan has said: the rest is assumed, and the record may be looser.
+    const said = Object.fromEntries(changed.map(key => [key, facts[key]]));
+    const at = changed.includes('horizon') ? {shortenedAt} : {};
+    c.tightened.set(symbol, {symbol, firstFillTime, clientOrderIds, ...kept, ...said, ...at});
+  } else if(changed.length) {
+    c.tightened.set(symbol, {symbol, firstFillTime, clientOrderIds, ...facts, shortenedAt});
   }
   return {...facts, shortenedAt};
 }
@@ -381,7 +395,7 @@ function isTooSmall({snapshot}, pos) {
   const {symbol} = pos;
   const prices = [num(((snapshot.quotes || {})[symbol] || {}).price), num(pos.current_price)];
   const price = prices.find(isPrice);
-  return price !== undefined && num(pos.qty) * price < MIN_NOTIONAL_USD
+  return price !== undefined && num(pos.qty) * price < MIN_HOLDING_USD - 1e-9
     && !isSuspectedSplit(snapshot, symbol, price).isSuspected;
 }
 
@@ -592,13 +606,14 @@ function entryBuys(c) {
  *   triggers: {entries: [{id, symbol, exitPlan: {stopPrice, targetPrice}}]}, the stops and targets that hold now, by
  *     the plan_entry_id of the sells: the second look's `plan`;
  *   tightened: {symbol, firstFillTime, clientOrderIds, horizon, stop, target, shortenedAt} of every holding that is
- *     tighter than its record. With clientOrderIds: for order-plan.js tightenOrderPlan. Always for the caller to store, by
- *     symbol and firstFillTime, as the next call's lastRun.tightened: without a record (no clientOrderIds) that is the
- *     only place;
+ *     tighter than its record. With clientOrderIds: for order-plan.js tightenOrderPlan. Always for the caller to store,
+ *     by symbol and firstFillTime, as the next call's lastRun.tightened: without a record (no clientOrderIds) that is
+ *     the only place;
  *   pendingExits: for the next call's lastRun: {symbol, firstFillTime, kind};
  *   events: {type, symbol (null for the account's), detail, alertKey?}. One with an alertKey is to be alerted, once
- *     per key: calendar_unreadable (a day); no_exit_record and dust (a holding); holding_overdue and exit_blocked {reason, cls,
- *     isResting} (a symbol and session); exit_resting {cls}, its sell is open, in the last 10 minutes of its
+ *     per key: calendar_unreadable and exit_records_unread ("exit records could not be read"), a day;
+ *     no_exit_record and dust (a holding); holding_overdue and exit_blocked {reason, cls, isResting} (a symbol and
+ *     session); exit_resting {cls}, its sell is open, in the last 10 minutes of its
  *     deadline's session (a holding). Without one, for the journal (repeated by every call while it lasts):
  *     exit_resting otherwise; market_closed; deadline_reached; horizon_shortened; stop_hit, target_hit {ref, stopPrice
  *     or targetPrice, isContinued}; suspected_split_or_bad_tick; no_quote; exit_stale (an exit from before the
@@ -615,6 +630,9 @@ function dayIntents(args) {
   const isOpen = (c.snapshot.clock || {}).is_open === true;
   if(!coversDay(c.today, c.calendar) || (isOpen && c.close.calendarMs === null)) {
     c.event('calendar_unreadable', null, {today: c.today}, `calendar_unreadable:${c.today}`);
+  }
+  if(args.openLots.some(h => h.isUnread)) {
+    c.event('exit_records_unread', null, {today: c.today}, `exit_records_unread:${c.today}`);
   }
   const cancels = entryCancels(c);
   const sells = [];

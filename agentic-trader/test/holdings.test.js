@@ -216,15 +216,19 @@ test('a holding\'s shortenedAt: only when every same-day record of it was shorte
 /**
  * @description Makes the next reads of order-plan.json fail, as a busy Mac's do.
  * @param {Object} t Test context.
+ * @param {number} [times] How many of them.
+ * @returns {number[]} when each was made (ms)
  */
-function failReads(t) {
+function failReads(t, times = Infinity) {
   const read = fs.readFileSync;
+  const made = [];
   t.mock.method(fs, 'readFileSync', (f, ...a) => {
-    if(String(f).endsWith(ORDER_PLAN_FILE)) {
+    if(String(f).endsWith(ORDER_PLAN_FILE) && made.push(Date.now()) <= times) {
       throw Object.assign(new Error('EMFILE: too many open files'), {code: 'EMFILE'});
     }
     return read(f, ...a);
   });
+  return made;
 }
 
 test('order-plan.json: a read that fails overwrites nothing; a file that is no JSON is kept aside, alerted, and begun again', (t) => {
@@ -378,4 +382,31 @@ test('the view: a read that fails stops a buy and not a sell; a file that is no 
   assert.equal(notes.length, 1);
   assert.match(notes[0][0], /order-plan\.json/);
   assert.deepEqual([notes[0][1].priority, notes[0][2].durable], ['high', true]);
+});
+
+test('holdings(): a read that fails is tried twice more, and then is a state of its own, not a missing record', async (t) => {
+  const {dir, journal, session} = await daySession();
+  const file = path.join(dir, ORDER_PLAN_FILE);
+  fs.writeFileSync(file, JSON.stringify({'day-c0-entry-0': {planEntryId: 'p0', kind: 'entry', at: NOW.toISOString(), ...FACTS}}));
+  const [known] = session.view.holdings();
+  assert.deepEqual([known.horizon, known.isUnread], ['two_day', undefined]);
+  const twice = failReads(t, 2);
+  assert.deepEqual(session.view.holdings(), [known], 'the third read works');
+  assert.equal(twice.length, 3);
+  assert.ok(twice[1] - twice[0] >= 95 && twice[2] - twice[1] >= 95, 'about 100 ms apart');
+  t.mock.restoreAll();
+  assert.equal(journal.of('order_plan_unreadable').length, 0);
+  const thrice = failReads(t, 3);
+  const [unread] = session.view.holdings();
+  assert.equal(thrice.length, 3);
+  const none = {horizon: null, stop: null, target: null, shortenedAt: null, clientOrderIds: []};
+  assert.deepEqual(unread, {...known, ...none, isUnread: true});
+  assert.equal(journal.of('order_plan_unreadable').length, 1);
+  t.mock.restoreAll();
+  assert.deepEqual(session.view.holdings(), [known], 'for that run only');
+  // Damaged or gone is no record, as before.
+  fs.writeFileSync(file, '{garbage');
+  assert.deepEqual(session.view.holdings(), [{...known, ...none}]);
+  fs.rmSync(file);
+  assert.deepEqual(session.view.holdings(), [{...known, ...none}]);
 });

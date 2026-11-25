@@ -17,6 +17,9 @@ const {redactClip} = require('./journal');
 
 const ORDER_PLAN_FILE = 'order-plan.json';
 const KEEP_MS = 400 * 86400e3;
+// A read that fails is tried again this often, this far apart.
+const READ_RETRIES = 2;
+const RETRY_WAIT_MS = 100;
 
 /**
  * @description True for a non-empty string.
@@ -34,20 +37,38 @@ const isRecord = r => !!r && typeof r === 'object' && isText(r.planEntryId) && i
   && !Number.isNaN(Date.parse(r.at));
 
 /**
+ * @description Reads the file's text. A read that fails (a missing file's does not count) is tried again, waiting
+ *   in between.
+ * @param {string} file Path.
+ * @returns {string|null} text; null when there is no file. Throws when it cannot be read.
+ */
+function readText(file) {
+  for(let retries = READ_RETRIES; ; retries -= 1) {
+    try {
+      return fs.readFileSync(file, 'utf8');
+    } catch(err) {
+      if(err.code === 'ENOENT') {
+        return null;
+      }
+      if(retries === 0) {
+        throw err;
+      }
+      // Callers are synchronous, and hold the account lock: nothing else is to run meanwhile.
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, RETRY_WAIT_MS);
+    }
+  }
+}
+
+/**
  * @description Reads the file.
  * @param {string} file Path.
  * @returns {{records: Map<string, Object>, isDamaged: boolean, error: (Error|null)}} isDamaged: it was read but is not
  *   the records (error says why). Throws when it cannot be read; a file that does not exist has no records.
  */
 function readFile(file) {
-  let text;
-  try {
-    text = fs.readFileSync(file, 'utf8');
-  } catch(err) {
-    if(err.code === 'ENOENT') {
-      return {records: new Map(), isDamaged: false, error: null};
-    }
-    throw err;
+  const text = readText(file);
+  if(text === null) {
+    return {records: new Map(), isDamaged: false, error: null};
   }
   try {
     const raw = JSON.parse(text);
@@ -61,25 +82,36 @@ function readFile(file) {
 }
 
 /**
+ * @description Reads the records, and whether they could be read. What is wrong is journaled.
+ * @param {string} stateDir State directory.
+ * @param {Object} journal Journal.
+ * @returns {{records: Map<string, Object>, isUnread: boolean}} records by client order id, none when the file does not
+ *   exist, is damaged or cannot be read; isUnread: it cannot be read, so it says nothing about what is on record
+ */
+function loadOrderPlans(stateDir, journal) {
+  let error;
+  let records = new Map();
+  let isUnread = false;
+  try {
+    ({records, error} = readFile(path.join(stateDir, ORDER_PLAN_FILE)));
+  } catch(err) {
+    error = err;
+    isUnread = true;
+  }
+  if(error) {
+    journal.write('order_plan_unreadable', {error: redactClip(error.message, 120)});
+  }
+  return {records, isUnread};
+}
+
+/**
  * @description Reads the records. A file that cannot be read counts as empty, journaled: it only describes orders.
  * @param {string} stateDir State directory.
  * @param {Object} journal Journal.
  * @returns {Map<string, {planEntryId: string, kind: string, at: string}>} records by client order id; holdings.js
  *   readFacts reads the rest of a record
  */
-function readOrderPlans(stateDir, journal) {
-  let error;
-  let records = new Map();
-  try {
-    ({records, error} = readFile(path.join(stateDir, ORDER_PLAN_FILE)));
-  } catch(err) {
-    error = err;
-  }
-  if(error) {
-    journal.write('order_plan_unreadable', {error: redactClip(error.message, 120)});
-  }
-  return records;
-}
+const readOrderPlans = (stateDir, journal) => loadOrderPlans(stateDir, journal).records;
 
 /**
  * @description Moves a damaged file aside, replacing none moved before, and alerts.
@@ -168,4 +200,4 @@ function tightenOrderPlan(stateDir, {clientOrderIds, shortenedAt, ...tighter}, {
   }
 }
 
-module.exports = {ORDER_PLAN_FILE, readOrderPlans, recordOrderPlan, tightenOrderPlan};
+module.exports = {ORDER_PLAN_FILE, loadOrderPlans, readOrderPlans, recordOrderPlan, tightenOrderPlan};
