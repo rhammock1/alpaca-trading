@@ -193,9 +193,11 @@ function markDelivered(stateDir, {file, key, keys = [key], value}, journal) {
  * @param {string} title Title.
  * @param {Object} [extra] {thread, priority} passed through to notify.
  * @param {boolean} [durable] Must survive a crash before it is sent (see alert-queue.js).
+ * @param {string} [value] Once per value of the key rather than once per key; the last one sent is kept.
  * @returns {boolean} whether the alert was sent (or queued) now
  */
-function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, title, extra = {}, durable = false) {
+function notifyOnce(ctx, fileName, key, message, title, extra = {}, durable = false, value = undefined) {
+  const {stateDir, journal, isDry, notify} = ctx;
   const text = redact(String(message));
   if(isDry) {
     journal.write('alert_dry_run', {key, message: text});
@@ -209,13 +211,14 @@ function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, 
     journal.write('alert_state_unreadable', {file: fileName, error: err.message});
     state = {};
   }
-  if(state[key]) {
+  if(value === undefined ? state[key] : state[key] === value) {
     return false;
   }
+  const id = `${fileName}:${key}${value === undefined ? '' : `:${value}`}`;
   let res;
   try {
-    const mark = {file: fileName, key};
-    res = notify(text, {title, ...extra}, {id: `${fileName}:${key}`, mark, durable});
+    const mark = {file: fileName, key, ...value === undefined ? {} : {value}};
+    res = notify(text, {title, ...extra}, {id, mark, durable});
     if(res && res.flagsUnsupported) {
       journal.write('notify_flags_unsupported', {key});
     }
@@ -230,7 +233,7 @@ function notifyOnce({stateDir, journal, isDry, notify}, fileName, key, message, 
     journal.write('notify_failed', {key, error: redactClip(res.reason, 200)});
   }
   if(!res || !res.deferred) {
-    markAlertSent(stateDir, fileName, key, journal);
+    markAlertSent(stateDir, fileName, key, journal, value);
   }
   return true;
 }

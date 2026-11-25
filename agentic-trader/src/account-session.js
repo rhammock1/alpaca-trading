@@ -14,24 +14,31 @@
  * the view can prove; when the sync cannot complete at all there are none, so nothing can be sold.
  *
  * Alerts and the journal: each held-back fill, lost line and so on at most once a day. What lagging fills cause is not
- * alerted before a second run sees it.
+ * alerted before a second run sees it. Shares that are extra: see tellExtra.
  */
 
 const fs = require('fs');
+const path = require('path');
 const {createAgentView, costBasisDiffs} = require('./agent-view');
 const {checkAccount} = require('./account-check');
 const {accountLockPathFor} = require('./account-lock');
 const {getAgent, agentOfClientOrderId} = require('./agents');
-const {reconcileFillsAndLedger, recordOrderFills} = require('./ledger');
+const {reconcileFillsAndLedger, recordOrderFills, writeFileAtomic} = require('./ledger');
+const {formatQty, parseQty, parseSignedQty} = require('./lots');
 const {ACCOUNT_LOCK_PATH} = require('./paths');
 const {readJournal, redactClip} = require('./journal');
-const {alertDaily, notifyOnce} = require('./notify');
+const {alertDaily, markAlertSent, notifyOnce} = require('./notify');
 const {deadlinesFor, withDeadline} = require('./deadline');
 const {startAll} = require('./start-all');
 const {etDate} = require('./time');
 
 const OTHER = Object.freeze({swing: 'day', day: 'swing'});
 const HIGH = Object.freeze({thread: 'ops', priority: 'high'});
+const EPSILON_UNITS = 1000n; // 1e-6 shares
+// How many shares more than the agents own were last alerted about, by `account_extra:<symbol>`. Kept until it adds up again.
+const EXTRA_FILE = 'extra-alerts.json';
+// Shares that are nobody's are the owner's, as a rule: one agent says so, the other one only when their number changes.
+const QUIET_ABOUT_EXTRA = 'day';
 // View events journaled at most once a day, and the fields that tell them apart.
 const DAILY_EVENTS = Object.freeze({
   fill_held_back: ['fillId', 'orderId', 'symbol'],
@@ -40,7 +47,7 @@ const DAILY_EVENTS = Object.freeze({
   ledger_incomplete: [],
   adjustment_mismatch: ['id'],
   possible_double_count: ['symbol', 'orderId'],
-  account_disputed: ['symbol', 'status'],
+  account_disputed: ['symbol', 'status', 'excess'],
   account_unreadable: [],
   attribution_sync_failed: ['sells'],
   other_agent_unreadable: [],
@@ -60,6 +67,48 @@ const LISTS_SHARED = Object.freeze({getOrdersSince: 'submitted_at', getFillActiv
  */
 function otherStateDirFor(agent, stateDir) {
   return accountLockPathFor(stateDir) === ACCOUNT_LOCK_PATH ? getAgent(OTHER[agent.id]).stateDir : null;
+}
+
+/**
+ * @description A row of the account check; one that is extra says by how much.
+ * @param {Object} r Row.
+ * @returns {Object} row
+ */
+function withExcess(r) {
+  if(r.status !== 'extra') {
+    return r;
+  }
+  const owned = parseQty(r.swing) + parseQty(r.day) + parseSignedQty(r.lagging);
+  return {...r, excess: formatQty(parseSignedQty(r.alpaca) - owned)};
+}
+
+/**
+ * @description Whether two quantities are the same, within 1e-6.
+ * @param {*} a Quantity string; anything else is not the same.
+ * @param {string} b Quantity string.
+ * @returns {boolean} whether they are
+ */
+function isSameQty(a, b) {
+  try {
+    const diff = parseQty(a) - parseQty(b);
+    return diff <= EPSILON_UNITS && diff >= -EPSILON_UNITS;
+  } catch(err) {
+    return false;
+  }
+}
+
+/**
+ * @description What was last alerted about shares that are extra.
+ * @param {string} stateDir State directory.
+ * @returns {Object} key -> quantity; {} when there is nothing, or it cannot be read (then it is said again)
+ */
+function readExtra(stateDir) {
+  try {
+    const told = JSON.parse(fs.readFileSync(path.join(stateDir, EXTRA_FILE), 'utf8'));
+    return told && typeof told === 'object' && !Array.isArray(told) ? told : {};
+  } catch(err) {
+    return {};
+  }
 }
 
 /**
@@ -351,7 +400,8 @@ async function openAccountSession(p) {
     if(other.state !== 'unreadable') {
       try {
         const result = checkWith(other);
-        return {rows: result.symbols.filter(s => s.status !== 'ok'), isUnreadable: result.unreadable, error};
+        const found = result.symbols.filter(s => s.status !== 'ok').map(withExcess);
+        return {rows: found, isUnreadable: result.unreadable, error};
       } catch(err) {
         error = redactClip(err.message, 200);
       }
@@ -523,6 +573,54 @@ async function openAccountSession(p) {
   };
 
   /**
+   * @description Says that there are more shares than the agents own: once, and again only when their number has changed and
+   *   a second run still sees it. Not by the day agent, which begins with what it first sees twice, unless it is alone.
+   * @param {Object} r Row (excess).
+   * @param {string} owned Text.
+   */
+  const tellExtra = (r, owned) => {
+    const key = `account_extra:${r.symbol}`;
+    const told = readExtra(stateDir)[key];
+    const isKnown = told !== undefined;
+    const isSeenTwice = daily.wasWritten('account_disputed', r);
+    if(isSameQty(told, r.excess) || (isKnown && !isSeenTwice)) {
+      return;
+    }
+    if(!isKnown && agent.id === QUIET_ABOUT_EXTRA && other.state !== 'none') {
+      if(isSeenTwice && !alertCtx.isDry) {
+        markAlertSent(stateDir, EXTRA_FILE, key, journal, r.excess);
+      }
+      return;
+    }
+    if(!raised.has(`${key}:${r.excess}`)) {
+      raised.add(`${key}:${r.excess}`);
+      const changed = isKnown ? `, and the number has changed (${told} more before, ${r.excess} now)` : '';
+      const message = `Trader: ${r.symbol} is disputed: Alpaca holds more shares than the agents own${changed} (${owned}). `
+        + 'No buys of it; sells continue.';
+      notifyOnce(alertCtx, EXTRA_FILE, key, message, 'Trader alert', {thread: 'ops'}, true, r.excess);
+    }
+  };
+
+  /**
+   * @description Forgets what was said about shares that add up again.
+   */
+  const forgetExtra = () => {
+    const isWhole = isChecked && !checkError && !isUnreadable && other.state !== 'unreadable';
+    if(!isWhole || alertCtx.isDry) {
+      return;
+    }
+    const all = Object.entries(readExtra(stateDir));
+    const isStill = ([key]) => rows.some(r => key === `account_extra:${r.symbol}`);
+    if(!all.every(isStill)) {
+      try {
+        writeFileAtomic(path.join(stateDir, EXTRA_FILE), `${JSON.stringify(Object.fromEntries(all.filter(isStill)))}\n`);
+      } catch(err) {
+        journal.write('alert_state_write_failed', {file: EXTRA_FILE, error: redactClip(err.message, 200)});
+      }
+    }
+  };
+
+  /**
    * @description Alerts about the sync and the account check. Can be called again after more reads.
    */
   const raiseAlerts = () => {
@@ -551,12 +649,14 @@ async function openAccountSession(p) {
           HIGH,
           true,
         );
+      } else if(r.status === 'extra') {
+        tellExtra(r, owned);
       } else if(r.lagging !== null || r.alpaca === null || daily.wasWritten('account_disputed', r)) {
-        const what = r.status === 'extra' ? 'Alpaca holds more shares than the agents own' : `it cannot be checked (${r.error})`;
-        const message = `Trader: ${r.symbol} is disputed: ${what} (${owned}). No buys of it; sells continue.`;
+        const message = `Trader: ${r.symbol} is disputed: it cannot be checked (${r.error}) (${owned}). No buys of it; sells continue.`;
         alert(`account_${r.status}:${r.symbol}`, message);
       }
     });
+    forgetExtra();
     if(other.state === 'unreadable') {
       const why = redactClip(other.error, 100);
       const what = `the ${otherId} agent's books could not be read (${why})`;

@@ -85,10 +85,10 @@ function stateOf(dir) {
     let value = name.endsWith('.jsonl') ? rows.map(r => JSON.parse(r)) : JSON.parse(text);
     if(name === 'order-agent.json') {
       value = Object.fromEntries(Object.entries(value).filter(isSwingAnswer));
-    } else if(/^alerts-/.test(name)) {
+    } else if(/^(extra-)?alerts(-|\.)/.test(name)) {
       value = Object.fromEntries(Object.entries(value).filter(([k]) => !isAccountKey(k)));
     }
-    if(!/^alerts-/.test(name) || Object.keys(value).length) {
+    if(!/^(extra-)?alerts(-|\.)/.test(name) || Object.keys(value).length) {
       out[normal(name)] = sorted(value);
     }
   }

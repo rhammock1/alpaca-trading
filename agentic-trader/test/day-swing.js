@@ -22,7 +22,7 @@ function swingHolds(ex) {
  * @description Swing on the same exchange.
  * @param {Object} ex Exchange.
  * @param {Object} o {dayDir, entries}.
- * @returns {Object} {dirs, notes, run, sent}
+ * @returns {Object} {dirs, notes, deps, run, sent}
  */
 function swingBeside(ex, {dayDir = null, entries = [hold('MSFT', 350, 500), hold('NVDA', 100, 500)]}) {
   const dirs = {stateDir: migratedState(ex, 'swing'), logDir: tmp()};
@@ -47,6 +47,7 @@ function swingBeside(ex, {dayDir = null, entries = [hold('MSFT', 350, 500), hold
   return {
     dirs,
     notes,
+    deps,
     run: () => runMonitor({dirs, deps}),
     sent: () => mine().map(o => [o.symbol, o.side, o.kind, o.qty, o.limitPrice]),
   };
