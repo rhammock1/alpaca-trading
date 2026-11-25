@@ -299,16 +299,23 @@ written when the books changed while you were typing. The account lock isn't hel
 | `ledger adjust --symbol S --side buy\|sell --qty Q --price P [--order-id ID \| --none-of-these] --reason "..."` | Records shares the books miss or have too many of, at a price (0 to write off), as a line in `ledger.jsonl`, and books it into `cost-basis.json` like a fill (P&L, cooldown and loss alert included). Copies both files to `state/backups/` first. `--order-id` is required while an order or row of that symbol is unsettled (they are listed): the adjustment then stands for that order's missing shares, is dated when it filled, and a late fill of it isn't counted again. When only dropped fills and released orders are open, `--none-of-these` says it stands for none of them: should one fill after all, its fill is held back, buys of the symbol stop and you are alerted (possible double count). Refused when a quantity would become negative, and while an earlier adjustment is not booked yet. |
 | `ledger drop-held-back --key KEY --reason "..."` | Drops one held-back fill for good (`state/ledger-drops.jsonl`): it is never counted and blocks nothing any more. If it was the agent's after all, its order shows as unsettled until `adjust --order-id`. |
 | `ledger release-order --order-id ID --reason "..."` | For an own order that Alpaca no longer has (404), or that is finished with an unreadable filled quantity: it no longer reserves shares. Refused for anything Alpaca still lists as open, or can say the filled quantity of. |
-| `ledger settle-double --order-id ID --adjustment ID [--not-double] --reason "..."` | Ends a possible double count. They are the same shares: the adjustment stands for the order, which books nothing (refused, saying what to adjust first, if the order filled more). With `--not-double` they are others: the order's fills are booked (refused if a quantity would become negative). |
+| `ledger settle-double --order-id ID --adjustment ID [--not-double] --reason "..."` | Ends a possible double count (or the lag of a finished order whose shares an adjustment of the symbol and side, with shares left, already stands for). They are the same shares: the adjustment stands for the order, which books nothing (refused, saying what to adjust first, if the order filled more). With `--not-double` they are others: the order's fills are booked (refused if a quantity would become negative). |
 | `ledger migrate [--apply]` | Swing only, once: see [Migration](#migration). |
 
 When a share is missing (status `short`): find out whose it was (the owner sold by hand, a reverse split), then
 `ledger adjust --agent <whose> --symbol S --side sell ...` for each agent that lost some. After a crash between the two
 files, `adjust` says so: the next run books the line, so don't repeat the command.
 
-A **possible double count**: an order filled that an adjustment was said not to be for. Its fill isn't booked, buys of the symbol
-stop, shares that a sell of it may have taken stay reserved, and you are alerted; the rest goes on. `ledger check` prints the
+A **possible double count**: an order filled that an adjustment was said not to be for (or more than the adjustments for it
+cover). Its fill isn't booked, buys of the symbol stop, and you are alerted; the sleeve stays known. A sell of it counts as sold
+in the account check, and the shares it may have taken stay reserved; a buy counts nowhere. Until it is settled, no bought
+shares of the symbol are adjusted into either agent's books (except for that order itself). `ledger check` prints the
 `settle-double` command for it. Decide whether the order and the adjustment are the same shares; either way ends all of it.
+
+What no check can tell: an adjustment for one agent of shares that are really the other's. If `check` says a symbol is `short`,
+find out from Alpaca's order history whose shares are gone before adjusting either book. An adjustment of the wrong agent's book
+makes the numbers add up, so nothing is flagged any more, and the agent with too many on its book can sell the other's shares.
+The refusal above only helps once an order is in doubt: it can't see a false adjustment made before that.
 
 While Alpaca doesn't find an order (404), nobody can tell whose its fill is, so it is held back in both agents' views: each
 needs its own `drop-held-back --agent swing` and `--agent day` (or the order's return).

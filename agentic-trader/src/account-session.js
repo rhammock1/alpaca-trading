@@ -403,9 +403,9 @@ async function openAccountSession(p) {
       return {disputed: null, buyBlocks: {}, buyHalts: ['fills could not be attributed (sync failed)'], lagging: null};
     }
     const held = view.heldBackFills();
-    const lagging = view.lagging();
+    const unbooked = view.unbooked();
     const buyBlocks = {};
-    Object.keys(lagging || {}).forEach((s) => {
+    (unbooked || []).forEach((s) => {
       buyBlocks[s] = 'its latest fills are not in the ledger yet';
     });
     view.inconsistentSymbols().forEach((s) => {
@@ -427,7 +427,7 @@ async function openAccountSession(p) {
       ...disagrees ? ['cost-basis.json and ledger.jsonl disagree'] : [],
     ];
     const disputed = isChecked ? Object.fromEntries(rows.map(r => [r.symbol, r.status])) : null;
-    return {disputed, buyBlocks, buyHalts, lagging: lagging && Object.keys(lagging).sort()};
+    return {disputed, buyBlocks, buyHalts, lagging: unbooked};
   };
 
   /**

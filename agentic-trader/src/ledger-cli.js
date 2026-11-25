@@ -354,6 +354,24 @@ function rowText(f) {
   return `fill held back: ${what}, ${f.time || 'no time'}, order ${f.orderId || 'unknown'} (${f.reason}); key "${f.key}"`;
 }
 
+/**
+ * @description What to do about an order in doubt, one line per adjustment it may be.
+ * @param {string} agentId Agent id.
+ * @param {Object} d From view.doubtfulOrders().
+ * @returns {string[]} lines
+ */
+function settleCommands(agentId, d) {
+  const what = `${d.missingQty === null ? '?' : d.missingQty} of order ${d.orderId}`;
+  const excluding = d.adjustments.filter(l => l.isExcluding);
+  const symbol = d.symbol || 'an unreadable symbol';
+  if(!excluding.length) {
+    return [`shares of ${symbol} filled beyond what its adjustments cover (${what}): ledger adjust --agent ${agentId} --order-id `
+      + `${d.orderId}, or ledger settle-double`];
+  }
+  return excluding.map(l => `shares of ${symbol} may be counted twice (${what}, ${l.qty} of an adjustment): ledger settle-double `
+    + `--agent ${agentId} --order-id ${d.orderId} --adjustment ${l.id}`);
+}
+
 // ---------------------------------------------------------------- check
 
 /**
@@ -381,9 +399,7 @@ async function readAgent(run) {
     }
     view.heldBackFills().forEach(f => wrong(rowText(f)));
     view.laggingOrders().forEach(o => wrong(orderText(o)));
-    view.doubtfulOrders().forEach(d => d.adjustments.forEach(l => wrong(`shares of ${d.symbol || 'an unreadable symbol'} may be `
-      + `counted twice (${d.missingQty === null ? '?' : d.missingQty} of an order, ${l.qty} of an adjustment): `
-      + `ledger settle-double --order-id ${d.orderId} --adjustment ${l.id}`)));
+    view.doubtfulOrders().filter(d => d.isInDoubt).forEach(d => settleCommands(id, d).forEach(text => wrong(text)));
     view.inconsistentSymbols().forEach(s => wrong(`${s} is inconsistent: it sold more than it bought, or Alpaca changed a fill`));
   } catch(err) {
     view = null;
@@ -485,37 +501,46 @@ function outstanding(view, agent, symbol, lines) {
   const concerns = s => s === symbol || s === null;
   const mayBeOurs = owner => owner === null || owner === agent.id;
   const entry = over => ({time: null, most: null, isOpen: false, isOptional: false, ...over});
+  const has = id => lines.filter(l => l.orderId === id).reduce((sum, l) => sum + parseQty(l.qty), 0n);
+  const left = (id, qty) => {
+    const units = qty === null ? null : parseQty(qty) - has(id);
+    return units === null ? null : formatQty(units > 0n ? units : 0n);
+  };
   const orders = view.laggingOrders().filter(o => concerns(o.symbol)).map(o => entry({
     id: o.orderId,
     side: o.side,
     text: orderText(o),
     time: o.submittedAt,
     // What a finished order filled is known; one that vanished while it was open may have filled all it was for.
-    most: o.isFinal ? o.missingQty : o.qty,
+    most: o.isFinal ? o.missingQty : left(o.orderId, o.qty),
     isOpen: o.isOpen,
     isOptional: o.isDoubtful,
   }));
-  const rows = view.heldBackFills().filter(f => concerns(f.symbol) && mayBeOurs(f.owner))
-    .map(f => entry({
-      id: f.orderId,
-      side: f.side,
-      text: rowText(f),
-      time: f.time,
-      most: f.isDoubtful ? f.qty : null,
-      isOptional: f.isDoubtful,
-    }));
-  const has = id => lines.filter(l => l.orderId === id).reduce((sum, l) => sum + parseQty(l.qty), 0n);
+  const held = view.heldBackFills().filter(f => concerns(f.symbol) && mayBeOurs(f.owner));
+  const rows = held.filter(f => !f.isDoubtful)
+    .map(f => entry({id: f.orderId, side: f.side, text: rowText(f), time: f.time}));
+  // An order's doubtful fills are one thing, less what its adjustments cover.
+  const inDoubt = view.doubtfulOrders().filter(d => d.isInDoubt && !d.isListed && concerns(d.symbol)).map((d) => {
+    const fills = held.filter(f => f.isDoubtful && f.orderId === d.orderId);
+    return entry({
+      id: d.orderId,
+      side: d.side,
+      text: `order ${d.orderId} in doubt, ${d.missingQty} of it not booked: ${fills.map(rowText).join('; ')}`,
+      time: fills[0].time,
+      most: d.missingQty,
+      isOptional: true,
+    });
+  });
   const named = new Set(lines.filter(l => l.type === 'adjustment').map(l => l.orderId));
   const released = view.releasedOrders()
     .filter(r => concerns(r.symbol) && !named.has(r.orderId))
-    .map(r => ({...r, left: r.qty === null ? null : parseQty(r.qty) - has(r.orderId)}))
-    .filter(r => r.left === null || r.left > 0n)
+    .map(r => ({...r, left: left(r.orderId, r.qty)})).filter(r => r.left !== '0')
     .map(r => entry({
       id: r.orderId,
       side: r.side,
       text: `order released: ${r.orderId}: ${r.symbol || 'unreadable symbol'} ${r.side} ${r.qty === null ? '?' : r.qty}`,
       time: r.submittedAt,
-      most: r.left === null ? null : formatQty(r.left),
+      most: r.left,
       isOptional: true,
     }));
   const inLedger = new Set(lines.map(l => l.orderId));
@@ -528,7 +553,7 @@ function outstanding(view, agent, symbol, lines) {
       isOptional: true,
     }));
   // An order once, as the most binding of these.
-  const all = [...orders, ...rows, ...released, ...dropped];
+  const all = [...orders, ...rows, ...inDoubt, ...released, ...dropped];
   return all.filter((x, i) => x.id === null || all.findIndex(y => y.id === x.id) === i);
 }
 
@@ -627,6 +652,37 @@ function figures(summary, symbol) {
 const printOf = values => fingerprint(values.map(v => JSON.stringify(v))).sha256;
 
 /**
+ * @description Refuses a bought adjustment while an order of either agent in the symbol is in doubt (or might be in it): its
+ *   shares may be the ones that seem to be without an owner, and would then be in the books twice. The order the adjustment
+ *   names itself is no reason.
+ * @param {Object} run Run.
+ * @param {Object} view Synced view of the run's agent.
+ */
+async function refuseWhileInDoubt(run, view) {
+  const {agent, broker, otherStateDir, opts: {symbol, orderId}} = run;
+  const otherId = OTHER[agent.id];
+  const views = [[agent.id, view]];
+  if(otherStateDir && fs.existsSync(otherStateDir)) {
+    try {
+      const other = createAgentView({broker, agent: getAgent(otherId), stateDir: otherStateDir, now: run.now});
+      await other.sync({persist: false});
+      views.push([otherId, other]);
+    } catch(err) {
+      throw new Error(`the ${otherId} agent's books cannot be read (${redactClip(err.message, 150)}): no bought shares are adjusted until `
+        + 'they can');
+    }
+  }
+  const texts = views.flatMap(([id, v]) => v.doubtfulOrders()
+    .filter(d => d.isInDoubt && (d.symbol === symbol || d.symbol === null))
+    .filter(d => !(id === agent.id && d.orderId === orderId))
+    .flatMap(d => settleCommands(id, d)));
+  if(texts.length) {
+    const list = texts.map(t => `\n  ${t}`).join('');
+    throw new Error(`no bought shares of ${symbol} are adjusted while an order in it is in doubt:${list}`);
+  }
+}
+
+/**
  * @description Works out an adjustment without writing anything. Throws when it must not be made.
  * @param {Object} run Run.
  * @returns {Promise<Object>} {line, time (when it happened; null: now), before, after, diffs, named, notFor, books, token}: books is the
@@ -648,6 +704,9 @@ async function planAdjustment(run) {
   const view = await syncedView(run, noteJournal(), false);
   const lines = view.ledgerLines();
   const {symbol, side, qty, price, reason} = opts;
+  if(side === 'buy') {
+    await refuseWhileInDoubt(run, view);
+  }
   const {named, notFor} = namedOrder({list: outstanding(view, agent, symbol, lines), opts, agentId: agent.id});
   const time = await adjustmentTime(run, named);
   const line = {
