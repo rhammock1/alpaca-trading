@@ -3,7 +3,7 @@
  */
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const {timeOf} = require('../src/alpaca-clock');
+const {adoptTime, timeOf} = require('../src/alpaca-clock');
 const {DayMarket, buyOf, dayOn, et} = require('./day-market');
 const {swingBeside, swingHolds} = require('./day-swing');
 const h = require('./account-run-helpers');
@@ -27,41 +27,44 @@ const taken = ({said = 0, tookMs = 0, trades = {}}) => ({
 });
 const offsetOf = o => timeOf(taken(o), NOW).offsetMs;
 
-test('N-1: the corrected time is never earlier than the newest trade of the snapshot', () => {
+test('no trade moves the time: it is Alpaca\'s, or the Mac\'s', () => {
   const old = {NVDA: -90e3, MSFT: -30e3};
+  for(const said of [0, 10e3, -10e3, 20 * 60e3, -20 * 60e3]) {
+    for(const trades of [{}, {NVDA: -25 * 60e3}, {NVDA: said, MSFT: said + 4000}]) {
+      assert.equal(offsetOf({said, trades}), said);
+    }
+  }
+  assert.equal(offsetOf({said: -20 * 60e3, trades: {NVDA: -21 * 60e3}}), -20 * 60e3);
   assert.equal(offsetOf({trades: old}), 0);
-  assert.equal(offsetOf({said: 10e3, trades: old}), 10e3);
-  assert.equal(offsetOf({said: -10e3, trades: old}), -10e3, 'trades older than it do not contradict it');
-  // Newer than the corrected time, by little or by a minute.
-  assert.equal(offsetOf({trades: {NVDA: 800, MSFT: -30e3}}), 800);
-  assert.equal(offsetOf({said: 10e3, trades: {NVDA: 12e3}}), 12e3);
-  assert.equal(offsetOf({said: -3000, trades: {NVDA: -1000}}), -1000);
-  // Its answer took 40 s, so that anything fits: the trades say more.
-  assert.equal(offsetOf({said: 35e3, tookMs: 40e3, trades: {NVDA: 25e3}}), 25e3);
-  assert.equal(offsetOf({trades: {NVDA: 4 * 60e3}}), 4 * 60e3);
-  assert.equal(offsetOf({trades: {NVDA: 10 * 60e3, MSFT: (10 * 60e3) - 5000, XOM: -5000}}), 10 * 60e3, 'two stocks agree');
+  assert.equal(offsetOf({trades: {NVDA: 4000}}), 0);
+  assert.equal(offsetOf({said: 35e3, tookMs: 40e3, trades: {NVDA: 25e3}}), 0, 'a slow answer is no clock that is off');
+  // In the future of both clocks, however many of them, near or far: nothing is made of it.
+  for(const ms of [6000, 4 * 60e3, 60 * 60e3]) {
+    for(const said of [0, -10e3, -20 * 60e3]) {
+      assert.equal(offsetOf({said, trades: {NVDA: ms, MSFT: ms, XOM: ms, JPM: -25 * 60e3}}), said, `${ms} ${said}`);
+    }
+    assert.equal(offsetOf({said: 10e3, trades: {NVDA: 10e3 + ms}}), 10e3);
+  }
 });
 
-test('N-1: one trade that neither clock nor another stock supports does not set the time', () => {
-  const trades = {NVDA: 60 * 60e3, MSFT: -5000, XOM: -90e3};
-  assert.equal(offsetOf({trades}), 0);
-  assert.equal(offsetOf({said: 10e3, trades}), 10e3);
-  assert.equal(offsetOf({said: -10e3, trades: {NVDA: 60 * 60e3, MSFT: -30e3}}), -10e3);
-  assert.equal(offsetOf({trades: {NVDA: 60 * 60e3}}), 0);
+test('Alpaca\'s answer is not used when trades are more than 5 s in its future and not in the Mac\'s', () => {
+  for(const said of [-10e3, -60e3, -20 * 60e3]) {
+    for(const trade of [said + 5001, -1000, 0, 4999]) {
+      if(trade > said + 5000) {
+        const time = timeOf(taken({said, trades: {NVDA: trade, MSFT: -80 * 60e3}}), NOW);
+        assert.deepEqual([time.offsetMs, time.saidMs, time.isContradicted], [0, said, true], `${said} ${trade}`);
+      }
+    }
+    assert.equal(timeOf(taken({said, trades: {NVDA: said + 5000}}), NOW).isContradicted, false);
+    // A bad stamp beside it changes nothing about that.
+    assert.equal(offsetOf({said, trades: {NVDA: -1000, MSFT: 60 * 60e3}}), 0);
+  }
+  for(const said of [0, 60e3]) {
+    assert.equal(timeOf(taken({said, trades: {NVDA: said + 60e3, MSFT: -61e3}}), NOW).isContradicted, false);
+  }
   const odd = {...taken({said: 7000}), quotes: {NVDA: {price: 1, timestamp: 'soon'}, MSFT: null}};
   assert.equal(timeOf(odd, NOW).offsetMs, 7000);
   assert.equal(timeOf({...odd, quotes: undefined, clock: null}, NOW).offsetMs, 0);
-});
-
-test('N-1: an earlier clock that the trades contradict is ignored, and said to be', () => {
-  for(const said of [-10e3, -60e3, -20 * 60e3]) {
-    const time = timeOf(taken({said, trades: {NVDA: -1000, MSFT: -80e3}}), NOW);
-    assert.deepEqual([time.offsetMs, time.saidMs, time.isContradicted], [0, said, true]);
-  }
-  const both = timeOf(taken({said: -60e3, trades: {NVDA: 9000}}), NOW);
-  assert.deepEqual([both.offsetMs, both.isContradicted], [9000, true]);
-  assert.equal(timeOf(taken({said: -60e3, trades: {NVDA: -61e3}}), NOW).isContradicted, false);
-  assert.equal(timeOf(taken({said: 60e3, trades: {NVDA: -61e3}}), NOW).isContradicted, false);
 });
 
 /**
@@ -87,7 +90,7 @@ async function lied(t, lieMs) {
   return d;
 }
 
-test('N-1: an Alpaca clock that stands still delays no exit, and the owner is not told to set the Mac\'s', async (t) => {
+test('an Alpaca clock that stands still delays no exit, and the owner is not told to set the Mac\'s', async (t) => {
   const d = await lied(t, -20 * 60e3);
   d.ex.state.prices.XOM = 96;
   await d.runAt(MON, '14:00');
@@ -96,31 +99,43 @@ test('N-1: an Alpaca clock that stands still delays no exit, and the owner is no
   assert.deepEqual(d.sent().slice(4).map(x => x[0]).sort(), ['MSFT', 'NVDA'], 'due by the Mac\'s clock and the trades');
   const said = d.notes.filter(n => /clock/.test(n.message));
   assert.equal(said.length, 1);
-  assert.match(said[0].message, /^Day trader: Alpaca's clock is 1200 s behind the Mac's, but trades are newer/);
+  assert.match(said[0].message, /^Day trader: Alpaca's clock answer looked old/);
   assert.doesNotMatch(said[0].message, /Set the Mac/);
   assert.equal(said[0].priority, 'high');
   const [e] = d.events('alpaca_clock_contradicted');
-  assert.deepEqual([e.saidMs, e.offsetMs], [-20 * 60e3, 0]);
+  assert.deepEqual([e.saidMs, e.newestTrade], [-20 * 60e3, iso(et(MON, '14:00'))]);
   assert.equal(d.events('clock_offset').length, 0);
 });
 
-test('N-1: trades ahead of both clocks are what time it is, and of the Mac that is said', async (t) => {
+test('trades in the future of both clocks: only those symbols are refused, and the time stays', async (t) => {
   const d = await lied(t, 0);
   const snapshots = d.ex.getSnapshots;
   d.ex.getSnapshots = async (...a) => {
     const out = await snapshots(...a);
-    Object.values(out).forEach((row) => {
-      row.latestTrade.t = iso(Date.parse(row.latestTrade.t) + 60e3);
-    });
+    if(out.XOM) {
+      out.XOM.latestTrade.t = iso(Date.parse(out.XOM.latestTrade.t) + 60e3);
+    }
     return out;
   };
-  d.ex.state.prices.XOM = 96;
+  Object.assign(d.ex.state.prices, {XOM: 96, NVDA: 170});
   await d.runAt(MON, '14:00');
-  assert.deepEqual(d.sent().slice(3), [['XOM', 'sell', 'stop']], JSON.stringify(d.events('gate_rejected').slice(-1)));
+  assert.deepEqual(d.sent().slice(3), [['NVDA', 'sell', 'stop']]);
   await d.runAt(MON, '15:29');
-  assert.equal(d.sent().length, 6, 'it is 15:30 by the trades');
-  const said = d.notes.filter(n => /clock/.test(n.message));
-  assert.deepEqual(said.map(n => /60 s behind the trades/.test(n.message)), [true], said.map(n => n.message).join());
+  assert.equal(d.sent().length, 4, 'it is 15:29');
+  assert.deepEqual(d.notes.filter(n => /clock/.test(n.message)), []);
+  await d.runAt(MON, '15:30');
+  assert.deepEqual(d.sent().slice(4).map(x => x[0]), ['MSFT']);
+  assert.ok(d.events('exits_failed').some(e => e.exits.XOM), 'and that is said');
+});
+
+test('a run that goes by the Mac\'s clock does so to its end', async (t) => {
+  t.mock.timers.enable({apis: ['Date'], now: NOW});
+  const run = {time: {offsetMs: 0}, journal: {write: () => {}}, isDry: true, notify: () => {}};
+  adoptTime(run, taken({said: -60e3, trades: {NVDA: -1000}}));
+  assert.deepEqual(run.time, {offsetMs: 0, isMac: true});
+  const again = adoptTime(run, taken({said: -60e3, trades: {NVDA: -90e3}}));
+  assert.deepEqual([run.time.offsetMs, again.takenAt], [0, iso(NOW)]);
+  t.mock.timers.reset();
 });
 
 // ---------------------------------------------------------------- swing
@@ -173,7 +188,7 @@ test('swing: a Mac clock that is off refuses no stop, whichever way, and is jour
   }
 });
 
-test('a trade a moment newer than the answer is no other clock; a full read for an exit sent again goes by it', async (t) => {
+test('a full read for an exit sent again goes by Alpaca\'s clock; a trade a moment newer than the answer is no other', async (t) => {
   const s = swing(t, 10e3);
   const clock = s.ex.getClock;
   s.ex.getClock = async () => {
@@ -239,7 +254,7 @@ test('swing: an Alpaca clock that the trades contradict is not used', async (t) 
   assert.equal(s.sent().length, 1);
   assert.equal(s.events('alpaca_clock_contradicted').length, 1);
   assert.deepEqual(s.notes.filter(n => /Set the Mac/.test(n.message)), []);
-  assert.match(s.notes[0].message, /^Trader: Alpaca's clock is 1200 s behind the Mac's/);
+  assert.match(s.notes[0].message, /^Trader: Alpaca's clock answer looked old: 1200 s/);
 });
 
 test('swing: the gate after a check-in goes by Alpaca\'s clock, too', async () => {
@@ -262,42 +277,53 @@ test('swing: the gate after a check-in goes by Alpaca\'s clock, too', async () =
   }
 });
 
-test('second look: a trade newer than the corrected time is what time it is, for both agents', async (t) => {
-  // Alpaca's clock took long to answer, so that any difference fits; the first trade is old, the second is 10 s ahead of the Mac.
-  const later = (ex) => {
-    const {getSnapshots} = ex;
-    ex.getSnapshots = async (symbols, o = {}) => {
-      const out = await getSnapshots.call(ex, symbols, o);
-      Object.values(out).forEach((row) => {
-        row.latestTrade.t = iso(Date.now() + (o.quick ? 10e3 : -60e3));
-      });
-      return out;
-    };
-  };
-  const s = swing(t, 0, 60e3);
-  later(s.ex);
-  s.ex.state.prices.MSFT = 340;
-  await s.run();
-  assert.equal(s.sent().length, 1, JSON.stringify(s.events('gate_rejected')));
-  const d = await lied(t, 0);
-  later(d.ex);
-  d.ex.state.prices.XOM = 96;
-  await d.runAt(MON, '14:00');
-  assert.equal(d.sent().length, 4, JSON.stringify(d.events('gate_rejected').slice(-1)));
-  // One an hour ahead, which nothing supports, is refused.
-  const far = swing(t, 0, 60e3);
-  const {getSnapshots} = far.ex;
-  far.ex.getSnapshots = async (symbols, o = {}) => {
-    const out = await getSnapshots.call(far.ex, symbols, o);
-    Object.values(out).filter(() => o.quick).forEach((row) => {
-      row.latestTrade.t = iso(Date.now() + 3600e3);
+/**
+ * @description A market whose second look shows a trade at another time than its first.
+ * @param {Object} ex Market.
+ * @param {number} firstMs The first's time, from the Mac's now.
+ * @param {number} laterMs The second's.
+ */
+function twoLooks(ex, firstMs, laterMs) {
+  const {getSnapshots} = ex;
+  ex.getSnapshots = async (symbols, o = {}) => {
+    const out = await getSnapshots.call(ex, symbols, o);
+    Object.values(out).forEach((row) => {
+      row.latestTrade.t = iso(Date.now() + (o.quick ? laterMs : firstMs));
     });
     return out;
   };
-  far.ex.state.prices.MSFT = 340;
-  await far.run();
-  assert.equal(far.sent().length, 0);
-  assert.ok(far.events('gate_rejected')[0].reasons.includes('reference price timestamp is in the future'));
+}
+
+test('second look: a trade in the future of both clocks is refused; one that contradicts only Alpaca\'s makes it the Mac\'s', async (t) => {
+  for(const laterMs of [10e3, 3600e3]) {
+    const s = swing(t, 0, 60e3);
+    twoLooks(s.ex, -60e3, laterMs);
+    s.ex.state.prices.MSFT = 340;
+    // eslint-disable-next-line no-await-in-loop
+    await s.run();
+    assert.equal(s.sent().length, 0);
+    assert.ok(s.events('gate_rejected')[0].reasons.includes('reference price timestamp is in the future'));
+  }
+  // Alpaca's clock says it is 10 minutes ago; the first trade is older than that, the second is of now.
+  const slow = (ex) => {
+    const {getClock} = ex;
+    ex.getClock = async () => {
+      const c = await getClock.call(ex);
+      return {...c, timestamp: iso(Date.parse(c.timestamp) - (10 * 60e3))};
+    };
+  };
+  const s = swing(t, 0);
+  slow(s.ex);
+  twoLooks(s.ex, -11 * 60e3, -1000);
+  s.ex.state.prices.MSFT = 340;
+  await s.run();
+  assert.equal(s.sent().length, 1, JSON.stringify(s.events('gate_rejected')));
+  const d = await lied(t, -10 * 60e3);
+  twoLooks(d.ex, -11 * 60e3, -1000);
+  d.ex.state.prices.XOM = 96;
+  await d.runAt(MON, '14:00');
+  assert.equal(d.sent().length, 4, JSON.stringify(d.events('gate_rejected').slice(-1)));
+  assert.equal(d.notes.filter(n => /clock answer looked old/.test(n.message)).length, 1);
 });
 
 test('review: it judges no price\'s age, and journals how far the Mac\'s clock is off', async () => {

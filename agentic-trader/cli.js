@@ -7,6 +7,7 @@
  *   node agentic-trader/cli.js report [--agent swing|day] [--scheduled] [--no-notify]
  *   node agentic-trader/cli.js day-run [--in-window] [--dry-run [--offline]] [--no-notify]
  *   node agentic-trader/cli.js day-session [--dry-run [--offline]] [--no-notify]
+ *   node agentic-trader/cli.js day-session --rehearse [--off-hours]
  *   node agentic-trader/cli.js check [--agent swing|day]
  *   node agentic-trader/cli.js limits use <conservative|standard|aggressive>
  *   node agentic-trader/cli.js limits show [--agent swing|day]
@@ -40,6 +41,10 @@
  *   --offline      (dry-run only) use built-in fixture data instead of Alpaca
  * day-session      the planning session that is due, if one is: one Claude call, then one trading pass. Started by day-run;
  *                  --dry-run asks the stub and saves nothing
+ *   --rehearse     a real Claude call on real data, which costs and counts as one (monthly cap, calls of the day); prints what it
+ *                  proposes and saves nothing else: no plan, marks, orders or alerts. Refused while a kill switch is on and
+ *                  outside market hours
+ *   --off-hours    (with --rehearse) also outside market hours
  * check            read-only: validate limits, credentials, account configuration and state
  * limits use      interactive (TTY) only: replace risk-limits.json with a preset after typing its name. The day agent has no
  *                  presets, so it refuses it
@@ -162,11 +167,28 @@ async function check(agent) {
 }
 
 /**
+ * @description Rehearses a planning session of the day agent.
+ * @param {Set<string>} flags Its flags.
+ */
+async function rehearseCommand(flags) {
+  const extra = [...flags].filter(f => !['--rehearse', '--off-hours'].includes(f));
+  if(extra.length) {
+    throw new Error(`${extra[0]} is not supported by --rehearse`);
+  }
+  const {runRehearsal} = require('./src/day-rehearsal'); // eslint-disable-line global-require
+  console.log(JSON.stringify(await runRehearsal({offHours: flags.has('--off-hours')}), null, 2));
+}
+
+/**
  * @description Runs one of the day agent's commands.
  * @param {string} cmd day-run or day-session.
  * @param {Set<string>} flags Its flags.
  */
 async function dayCommand(cmd, flags) {
+  if(flags.has('--rehearse')) {
+    await rehearseCommand(flags);
+    return;
+  }
   const extra = [...flags].filter(f => !['--in-window', '--dry-run', '--offline', '--no-notify'].includes(f));
   if(extra.length) {
     throw new Error(`${extra[0]} is not supported by ${cmd}`);
@@ -206,7 +228,7 @@ async function main(argv) {
   const positional = rest.filter(a => !a.startsWith('--'));
   const flags = new Set(rest.filter(a => a.startsWith('--')));
   const known = new Set(['--in-window', '--scheduled', '--dry-run', '--llm', '--simulate-open', '--offline', '--no-notify',
-    '--allow-loopback-for-test']);
+    '--allow-loopback-for-test', '--rehearse', '--off-hours']);
   for(const f of flags) {
     if(!known.has(f)) {
       throw new Error(`unknown flag ${f}`);
@@ -229,6 +251,12 @@ async function main(argv) {
   }
   if(flags.has('--in-window') && cmd !== 'monitor' && cmd !== 'day-run') {
     throw new Error('--in-window is only for monitor and day-run');
+  }
+  if(flags.has('--rehearse') && cmd !== 'day-session') {
+    throw new Error('--rehearse is only for day-session');
+  }
+  if(flags.has('--off-hours') && !flags.has('--rehearse')) {
+    throw new Error('--off-hours is only for day-session --rehearse');
   }
   if(DAY_COMMANDS.has(cmd)) {
     await dayCommand(cmd, flags);
@@ -348,7 +376,7 @@ async function main(argv) {
     await check(agent);
   } else {
     console.log('usage: node agentic-trader/cli.js monitor [--in-window] [--dry-run [--simulate-open] [--offline]] [--no-notify] '
-      + '| day-run [--in-window] [--dry-run [--offline]] [--no-notify] | day-session [--dry-run [--offline]] [--no-notify] '
+      + '| day-run [--in-window] [--dry-run [--offline]] [--no-notify] | day-session [--dry-run [--offline]] [--no-notify] | day-session --rehearse [--off-hours] '
       + '| review [--scheduled] [--dry-run [--llm] [--offline]] [--no-notify] | report [--agent swing|day] [--scheduled] [--no-notify] | check [--agent swing|day] '
       + '| limits use <preset> | limits show [--agent swing|day] | resume [--agent swing|day] '
       + '| ledger check|adjust|drop-held-back|release-order|settle-double|migrate | enforce-account | serve [--allow-loopback-for-test]');

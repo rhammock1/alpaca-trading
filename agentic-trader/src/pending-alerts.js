@@ -9,7 +9,8 @@
  * written.
  *
  * An alert leaves the file when it was sent, after MAX_FAILURES sends that failed or timed out (one that timed out may have
- * arrived: a duplicate is accepted), or after three days. What it was about is in the journal either way.
+ * arrived: a duplicate is accepted), after MAX_TRIES sends in all, {cut} lines (those that were not given their time) included,
+ * or after three days. What it was about is in the journal either way.
  */
 
 const fs = require('fs');
@@ -19,6 +20,7 @@ const {redact} = require('./journal');
 const PENDING_FILE = 'pending-alerts.jsonl';
 const MAX_AGE_MS = 3 * 86400e3;
 const MAX_FAILURES = 3;
+const MAX_TRIES = 12;
 const CLEAR_AFTER_MS = 3600e3;
 
 /**
@@ -71,15 +73,18 @@ function readPending(stateDir) {
   for(const line of readLines(stateDir, PENDING_FILE)) {
     const {add} = line;
     if(add && typeof add.id === 'string' && typeof add.message === 'string' && !open.has(add.id)) {
-      open.set(add.id, {...add, failures: 0});
+      open.set(add.id, {...add, failures: 0, cuts: 0});
     } else if(typeof line.done === 'string') {
       open.delete(line.done);
     } else if(typeof line.failed === 'string' && open.has(line.failed)) {
       open.get(line.failed).failures += 1;
+    } else if(typeof line.cut === 'string' && open.has(line.cut)) {
+      open.get(line.cut).cuts += 1;
     }
   }
   const oldest = Date.now() - MAX_AGE_MS;
-  return [...open.values()].filter(p => p.failures < MAX_FAILURES && Date.parse(p.at) >= oldest)
+  const isOver = p => p.failures >= MAX_FAILURES || p.failures + p.cuts >= MAX_TRIES || Date.parse(p.at) < oldest;
+  return [...open.values()].filter(p => !isOver(p))
     .map(({id, at, pid, message, opts, mark}) => ({id, at, pid, message, opts, mark}));
 }
 
@@ -110,6 +115,14 @@ const donePending = (stateDir, id) => appendLine(stateDir, {done: redact(id)}, P
 const failPending = (stateDir, id) => appendLine(stateDir, {failed: redact(id)}, PENDING_FILE);
 
 /**
+ * @description Records a send that ran out of the little time it was given.
+ * @param {string} stateDir State directory.
+ * @param {string} id Alert id.
+ * @returns {void}
+ */
+const cutPending = (stateDir, id) => appendLine(stateDir, {cut: redact(id)}, PENDING_FILE);
+
+/**
  * @description Removes the file when nothing in it is pending and it has been left alone for an hour.
  * @param {string} stateDir State directory.
  * @returns {void}
@@ -127,9 +140,11 @@ module.exports = {
   appendLine,
   donePending,
   failPending,
+  cutPending,
   readLines,
   readPending,
   clearIfEmpty,
   PENDING_FILE,
   MAX_FAILURES,
+  MAX_TRIES,
 };

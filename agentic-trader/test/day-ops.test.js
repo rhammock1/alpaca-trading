@@ -7,9 +7,11 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const path = require('path');
 const {BrokerError} = require('../src/broker');
+const {createAlertQueue} = require('../src/alert-queue');
 const {acquireLock} = require('../src/lock');
-const {addPending, readPending} = require('../src/pending-alerts');
-const {readLosses} = require('../src/loss-alerts');
+const {NO_NOTIFY} = require('../src/notify');
+const {addPending, cutPending, failPending, readPending} = require('../src/pending-alerts');
+const {createLossAlerts, readLosses} = require('../src/loss-alerts');
 const {createDayRun} = require('../src/day-run');
 const {sendNotification} = require('../src/notify');
 const {dayRunDue} = require('../src/schedule-window');
@@ -297,6 +299,104 @@ test('N-3: a loss alert that ran out of time keeps its distance, as it may have 
   await d.runAt(MON, '10:45');
   assert.equal(tried.filter(m => /Loss/.test(m)).length, 2);
   assert.equal(readLosses(d.dirs.stateDir).pending.length, 1);
+});
+
+test('an alert whose sends keep running out of time is given up after 12 tries, and that is journaled', async (t) => {
+  const tried = [];
+  const notify = (message, opts) => {
+    tried.push(message);
+    t.mock.timers.setTime(Date.now() + opts.timeoutMs);
+    return {sent: false, timedOut: true, reason: 'ETIMEDOUT'};
+  };
+  const d = await holding(t, ['NVDA'], {notify});
+  const file = path.join(d.dirs.stateDir, 'pending-alerts.jsonl');
+  addPending(d.dirs.stateDir, {id: 'x', message: 'left', opts: {}, mark: {file: 'marks.json', key: 'k'}});
+  fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replaceAll(`"pid":${process.pid}`, '"pid":99999999'));
+  const of = () => tried.filter(m => /left/.test(m)).length;
+  for(let i = 0; i < 16; i += 1) {
+    const minutes = 5 + (5 * i);
+    // eslint-disable-next-line no-await-in-loop
+    await d.runAt(MON, `1${Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`);
+    assert.equal(of(), Math.min(i + 1, 12), `run ${i + 1}`);
+    assert.equal(readPending(d.dirs.stateDir).some(p => p.id === 'x'), i < 11);
+  }
+  const given = d.events('alert_given_up');
+  assert.deepEqual(given.map(e => [e.id, e.tries]), [['x', 12]]);
+  assert.match(given[0].message, /left/);
+  assert.ok(d.state('marks.json').k, 'so that a lasting condition does not raise it again today');
+});
+
+test('an alert that the drain has tried is not tried again by the same run', () => {
+  const dir = tmp();
+  let n = 0;
+  const send = () => {
+    n += 1;
+    return {...NO_NOTIFY, timedOut: true};
+  };
+  const queue = createAlertQueue(send, {write: () => {}}, {stateDir: dir});
+  addPending(dir, {id: 'x', message: 'left', opts: {}});
+  queue.drain();
+  queue.hold();
+  queue.notify('left', {}, {id: 'x', durable: true});
+  queue.release();
+  assert.equal(n, 1);
+});
+
+test('12 tries in all: those that failed outright count among them, but three of those alone are enough as ever', async () => {
+  const dir = tmp();
+  const left = () => readPending(dir).map(p => p.id);
+  addPending(dir, {id: 'a', message: 'a'});
+  addPending(dir, {id: 'b', message: 'b'});
+  for(let i = 0; i < 2; i += 1) {
+    failPending(dir, 'a');
+  }
+  for(let i = 0; i < 9; i += 1) {
+    cutPending(dir, 'a');
+    cutPending(dir, 'b');
+  }
+  assert.deepEqual(left(), ['a', 'b']);
+  cutPending(dir, 'a');
+  cutPending(dir, 'b');
+  assert.deepEqual(left(), ['b']);
+  failPending(dir, 'b');
+  assert.deepEqual(left(), ['b']);
+  failPending(dir, 'b');
+  assert.deepEqual(left(), []);
+});
+
+test('a loss alert whose sends keep running out of time is given up after 12 tries, too', async (t) => {
+  let n = 0;
+  const notify = (message, opts) => {
+    n += /Loss/.test(message) ? 1 : 0;
+    t.mock.timers.setTime(Date.now() + opts.timeoutMs);
+    return {sent: false, timedOut: true, reason: 'ETIMEDOUT'};
+  };
+  const d = await holding(t, ['NVDA'], {notify});
+  d.ex.state.prices.NVDA = 170;
+  for(let i = 0; i < 14; i += 1) {
+    const minutes = 5 + (35 * i);
+    // eslint-disable-next-line no-await-in-loop
+    await d.runAt(MON, `${10 + Math.floor(minutes / 60)}:${String(minutes % 60).padStart(2, '0')}`);
+    // eslint-disable-next-line no-await-in-loop
+    await d.run();
+  }
+  assert.equal(n, 12);
+  assert.deepEqual(readLosses(d.dirs.stateDir).pending, []);
+  assert.ok(d.events('alert_given_up').some(e => /NVDA/.test(e.message)));
+  // Sends that failed outright are none of the 12, however many.
+  const dir = tmp();
+  const down = {n: 0};
+  const losses = createLossAlerts({
+    stateDir: dir,
+    journal: {write: () => {}},
+    send: () => {
+      down.n += 1;
+      return down.n < 20 ? {sent: false, reason: 'down'} : {sent: false, timedOut: true, reason: 'late'};
+    },
+  });
+  losses.record('a', {symbol: 'XOM', pnlUsd: -1});
+  Array.from({length: 20}).forEach(() => losses.flush({isLast: true}));
+  assert.deepEqual([down.n, readLosses(dir).pending[0].tries], [20, 1]);
 });
 
 test('N-3: a hung probe under a short budget keeps the priority and the thread', () => {

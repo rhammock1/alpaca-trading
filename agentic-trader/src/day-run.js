@@ -192,7 +192,8 @@ function brokerFor(run) {
   if(deps.broker) {
     return deps.broker;
   }
-  const creds = offline ? null : loadAlpacaPaperCredentials();
+  const known = () => ('alpacaCredentials' in deps ? deps.alpacaCredentials : loadAlpacaPaperCredentials());
+  const creds = offline ? null : known();
   if(creds) {
     return new PaperBroker(creds);
   }

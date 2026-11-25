@@ -264,4 +264,4 @@ async function runDayPlanning({dryRun = false, offline = false, dirs = {}, deps 
   return out;
 }
 
-module.exports = {CLI_PATH, runDayPlanning, startPlanning};
+module.exports = {CLI_PATH, look, runDayPlanning, startPlanning};

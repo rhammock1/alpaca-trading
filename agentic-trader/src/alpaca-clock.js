@@ -6,11 +6,12 @@
  * A snapshot says when Alpaca's clock was asked, when its answer arrived, and what it said. The difference is known only
  * within the time the answer took, so the smallest that fits is taken: a slow answer is not a clock that is off.
  *
- * The trades of the snapshot have the last word, as nothing trades in the future: the time is never earlier than the newest of
- * them, and a clock of Alpaca's that says it is, by more than a few seconds, is not used (the Mac's is). A trade time that neither
- * clock nor another stock's trade comes near is not believed, and its price is refused by the gate as before.
+ * There are these two clocks and no third: no trade ever moves the time. Trades only say when Alpaca's answer is old: one that is
+ * more than 5 s in the future of that answer and not of the Mac's clock. Then the Mac's is used for the run, and that is said. A
+ * trade in the future of both says nothing, and the gate refuses its price, and only that.
  *
- * A run has one offset (run.time.offsetMs), taken from its snapshot (adoptTime) and raised by what it reads later (inTimeOf).
+ * A run has one offset (run.time), taken from its snapshot (adoptTime); the prices of its second look may still show that Alpaca's
+ * answer is old (inTimeOf).
  */
 
 const {alertDaily} = require('./notify');
@@ -19,8 +20,6 @@ const {alertDaily} = require('./notify');
 const JOURNAL_MS = 1000;
 // What the gate, too, takes for a difference between two clocks.
 const TOLERANCE_MS = 5000;
-// How far a trade may be ahead of both clocks, or of another stock's trade, to be believed.
-const SUPPORT_MS = 5 * 60e3;
 
 /**
  * @description How far Alpaca's clock is ahead of the Mac's, as far as it says.
@@ -56,33 +55,30 @@ function atAlpacaTime(snapshot, offsetMs) {
 }
 
 /**
- * @description The newest trade of a snapshot that can be believed: one that is not much later than the latest clock, or that
- *   another stock's trade comes near.
+ * @description The newest trade that is in the future of a clock of Alpaca's but not of the Mac's.
  * @param {*} quotes Snapshot's quotes.
- * @param {number} latestMs The later of the two clocks.
- * @returns {number} ms; -Infinity when there is none
+ * @param {number} saidMs How far that clock is ahead of the Mac's.
+ * @param {number} nowMs The Mac's clock.
+ * @returns {string|null} its time; null: none contradicts Alpaca's clock
  */
-function newestTradeMs(quotes, latestMs) {
-  const read = Object.values(quotes || {}).map(q => Date.parse(q && q.timestamp));
-  const times = read.filter(Number.isFinite).sort((a, b) => b - a);
-  const isSupported = (ms, i) => ms <= latestMs + SUPPORT_MS || times[i + 1] >= ms - SUPPORT_MS;
-  const newest = times.find(isSupported);
-  return newest === undefined ? -Infinity : newest;
+function contradiction(quotes, saidMs, nowMs) {
+  const times = Object.values(quotes || {}).map(q => Date.parse(q && q.timestamp));
+  const found = times.filter(ms => ms > nowMs + saidMs + TOLERANCE_MS && ms <= nowMs + TOLERANCE_MS);
+  return found.length ? new Date(Math.max(...found)).toISOString() : null;
 }
 
 /**
  * @description What time it is.
  * @param {Object} snapshot Snapshot.
  * @param {number} nowMs The Mac's clock, once the snapshot is there.
- * @returns {{offsetMs: number, saidMs: number, newestMs: number, isContradicted: boolean}} offsetMs: to be added to the Mac's
- *   clock; saidMs: what Alpaca's clock said it is; newestMs: the newest trade; isContradicted: that trade is later than that clock
+ * @returns {{offsetMs: number, saidMs: number, newestTrade: (string|null), isContradicted: boolean}} offsetMs: to be added to the
+ *   Mac's clock; saidMs: what Alpaca's clock said it is; isContradicted: newestTrade shows that answer to be old
  */
 function timeOf(snapshot, nowMs) {
   const saidMs = saidOffsetMs(snapshot);
-  const newestMs = newestTradeMs(snapshot.quotes, nowMs + Math.max(saidMs, 0));
-  const isContradicted = saidMs < 0 && newestMs - (nowMs + saidMs) > TOLERANCE_MS;
-  const offsetMs = Math.max(isContradicted ? 0 : saidMs, newestMs - nowMs);
-  return {offsetMs, saidMs, newestMs, isContradicted};
+  const newestTrade = contradiction(snapshot.quotes, saidMs, nowMs);
+  const isContradicted = newestTrade !== null;
+  return {offsetMs: isContradicted ? 0 : saidMs, saidMs, newestTrade, isContradicted};
 }
 
 /**
@@ -90,7 +86,7 @@ function timeOf(snapshot, nowMs) {
  * @param {Object} run Run state {journal, stateDir, isDry, notify, today}.
  * @param {Object} time From timeOf.
  */
-function noteTime(run, {offsetMs, saidMs, newestMs, isContradicted}) {
+function noteTime(run, {offsetMs, saidMs, newestTrade, isContradicted}) {
   const {journal} = run;
   const seconds = ms => Math.round(Math.abs(ms) / 1000);
   const high = {thread: 'ops', priority: 'high'};
@@ -98,42 +94,46 @@ function noteTime(run, {offsetMs, saidMs, newestMs, isContradicted}) {
     journal.write('clock_offset', {offsetMs, saidMs});
   }
   if(isContradicted) {
-    journal.write('alpaca_clock_contradicted', {saidMs, offsetMs, newestTrade: new Date(newestMs).toISOString()});
-    const message = `Trader: Alpaca's clock is ${seconds(saidMs)} s behind the Mac's, but trades are newer than it says. It is not `
-      + 'used: exits go by the Mac\'s clock and the trades. There is nothing to set.';
+    journal.write('alpaca_clock_contradicted', {saidMs, newestTrade});
+    const message = `Trader: Alpaca's clock answer looked old: ${seconds(saidMs)} s behind the Mac's, and trades are newer. `
+      + 'Exits go by the Mac\'s clock in such a run. There is nothing to set.';
     alertDaily(run, 'alpaca_clock_contradicted', message, high);
   } else if(Math.abs(offsetMs) > TOLERANCE_MS) {
-    // A trade is often a little newer than an answer that took its time.
-    const whose = offsetMs - saidMs > TOLERANCE_MS ? 'the trades' : 'Alpaca\'s';
-    const than = `${seconds(offsetMs)} s ${offsetMs > 0 ? 'behind' : 'ahead of'} ${whose}`;
-    alertDaily(run, 'mac_clock_off', `Trader: the Mac's clock is ${than}. Exits go by ${whose}. Set the Mac's time.`, high);
+    const than = `${seconds(offsetMs)} s ${offsetMs > 0 ? 'behind' : 'ahead of'} Alpaca's`;
+    alertDaily(run, 'mac_clock_off', `Trader: the Mac's clock is ${than}. Exits go by Alpaca's. Set the Mac's time.`, high);
   }
 }
 
 /**
- * @description Makes the time of a run what a snapshot of it says, and says so when a clock is off.
- * @param {Object} run Run state {time: {offsetMs} (changed), journal, ...}.
+ * @description Makes the time of a run what a snapshot of it says, and says so when a clock is off. Once a run goes by the Mac's
+ *   clock it does to its end.
+ * @param {Object} run Run state {time: {offsetMs, isMac} (changed), journal, ...}.
  * @param {Object} snapshot Snapshot, just taken.
  * @returns {Object} the snapshot, its times by that clock
  */
 function adoptTime(run, snapshot) {
-  const time = timeOf(snapshot, Date.now());
-  noteTime(run, time);
-  run.time.offsetMs = time.offsetMs;
-  return atAlpacaTime(snapshot, time.offsetMs);
+  if(!run.time.isMac) {
+    const time = timeOf(snapshot, Date.now());
+    noteTime(run, time);
+    Object.assign(run.time, {offsetMs: time.offsetMs, isMac: time.isContradicted});
+  }
+  return atAlpacaTime(snapshot, run.time.offsetMs);
 }
 
 /**
- * @description A snapshot by the time of the run it is gated in, which is never earlier than the newest of its trades: prices may have
- *   been read again since it was taken.
- * @param {Object} run Run state {time: {offsetMs} (changed)}.
+ * @description A snapshot by the time of the run it is gated in. Its prices may have been read again since it was taken: should they
+ *   show that Alpaca's answer is old, the run goes by the Mac's clock.
+ * @param {Object} run Run state {time (changed), journal, ...}.
  * @param {Object} snapshot Snapshot.
  * @returns {Object} snapshot
  */
-function inTimeOf({time}, snapshot) {
-  const nowMs = Date.now();
-  const newestMs = newestTradeMs(snapshot.quotes, nowMs + Math.max(time.offsetMs, 0));
-  time.offsetMs = Math.max(time.offsetMs, newestMs - nowMs);
+function inTimeOf(run, snapshot) {
+  const {time} = run;
+  const newestTrade = time.isMac ? null : contradiction(snapshot.quotes, time.offsetMs, Date.now());
+  if(newestTrade !== null) {
+    noteTime(run, {offsetMs: 0, saidMs: time.offsetMs, newestTrade, isContradicted: true});
+    Object.assign(time, {offsetMs: 0, isMac: true});
+  }
   return atAlpacaTime(snapshot, time.offsetMs);
 }
 

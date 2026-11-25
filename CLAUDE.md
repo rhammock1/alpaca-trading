@@ -89,7 +89,7 @@ See `agentic-trader/README.md`. Invariants to preserve when editing:
 - The Anthropic key is read from the macOS Keychain (`anthropic-api-key`). Never export `ANTHROPIC_API_KEY` or edit shell rc files.
 - Live trading is intentionally unimplemented. Run `npm run agent:test` after any change to the gate, limits, broker or account guard.
 - How old prices are and how long there is to the close go by Alpaca's clock (`src/alpaca-clock.js`), for both agents; how long a run
-  may go on by the Mac's. Never loosen the age limits to work around a clock.
+  may go on by the Mac's. No trade's time ever moves either. Never loosen the age limits to work around a clock.
 
 ### The day agent (`agentic-trader/agents/day/`, paper sandbox)
 
@@ -109,4 +109,5 @@ See the README's "The day trader". What holds for swing above holds for it, and:
   durable, start with "Day trader", and may never hold up exits; losses are grouped (`loss-alerts.js`).
 - The report (`day-report.js`) places and cancels nothing, records the sleeve's close by swing's rules and only after the session, and
   says "unknown" rather than a number it cannot prove. Trades and P&L there are FIFO lots; adjustments are in no figure.
-- A dry run writes, sends, cancels and orders nothing, and takes no lock.
+- A dry run writes, sends, cancels and orders nothing, and takes no lock. A rehearsal (`day-session --rehearse`) is one that really asks
+  Claude: it writes its cost and that it was a call, and nothing else.

@@ -37,7 +37,8 @@ const {etDate} = require('./time');
 // Nothing waits for this report: its alerts have all the time they may take.
 const ALERTS_MS = 10 * 60e3;
 // Journal events of the day agent's own that are listed under "Alerts", besides swing's.
-const ALERT_EVENTS = new Set([...HALT_EVENTS, 'alert_state_write_failed', 'alpaca_clock_contradicted', 'at_risk_unknown',
+const ALERT_EVENTS = new Set([...HALT_EVENTS, 'alert_given_up', 'alert_state_write_failed',
+  'alpaca_clock_contradicted', 'at_risk_unknown',
   'buys_left_for_next_run', 'cancel_refused', 'day_calendar_unread', 'day_config_unreadable', 'day_marks_unreadable',
   'day_run_error', 'day_run_expired', 'day_run_unreadable', 'day_run_write_failed', 'day_session_failed',
   'day_session_spawn_failed', 'exit_facts_unusable', 'exit_not_replaced', 'exits_at_risk', 'exits_blocked_by_lock',
@@ -121,7 +122,7 @@ function tradeFacts(lines, day) {
 /**
  * @description The day's planning sessions, from their marks and the journal.
  * @param {Object} o {records (today's), stateDir, day, calendar, config}.
- * @returns {Object} {calls, maxCalls, isUnread, unanswered, accepted, rejected, rows ({id, outcome, accepted, rejected}),
+ * @returns {Object} {calls, maxCalls, rehearsals, isUnread, unanswered, accepted, rejected, rows ({id, outcome, accepted, rejected}),
  *   topRejections}; of buys
  */
 function sessionFacts({records, stateDir, day, calendar, config}) {
@@ -132,8 +133,9 @@ function sessionFacts({records, stateDir, day, calendar, config}) {
   const rejected = records.filter(r => r.event === 'plan_rejected' && isBuy(r.action));
   const of = (list, id) => list.filter(r => sessionOf.get(r.cycleId) === id).length;
   let marks = null;
+  let rehearsals = {calls: 0, costUsd: 0};
   try {
-    marks = readMarks(stateDir, day).sessions;
+    ({sessions: marks, rehearsals} = readMarks(stateDir, day));
   } catch(err) {
     // said below
   }
@@ -164,7 +166,8 @@ function sessionFacts({records, stateDir, day, calendar, config}) {
   const known = [...sessionsFor(row).map(s => s.id), ...Object.keys(marks || {}), ...asked.map(r => r.session)];
   const ids = uniq(known).sort();
   return {
-    calls: marks === null ? asked.length : callsOf(marks),
+    calls: marks === null ? asked.length : callsOf({sessions: marks, rehearsals}),
+    rehearsals,
     maxCalls: config.llm.maxCallsPerDay,
     isUnread: marks === null,
     unanswered: Object.values(marks || {}).filter(m => m.outcome === undefined).length,
@@ -226,7 +229,7 @@ function detailOf(r) {
     return Object.entries(r.exits).map(([s, why]) => `${s} (${why})`).join(', ');
   }
   const symbols = Array.isArray(r.symbols) ? r.symbols.join(', ') : r.symbol;
-  const why = r.reason || r.error || (r.detail && typeof r.detail === 'object' && r.detail.reason);
+  const why = r.reason || r.error || r.message || (r.detail && typeof r.detail === 'object' && r.detail.reason);
   return [symbols, why].filter(x => typeof x === 'string' && x).join(': ');
 }
 
@@ -302,7 +305,7 @@ async function gatherFacts(run, {day, calendar, market}) {
     trades: tradeFacts(lines, day),
     sessions,
     claude: {
-      todayUsd: j.llmCostUsd,
+      todayUsd: j.llmCostUsd + sessions.rehearsals.costUsd,
       monthUsd: spend.unreadable ? null : spend.totalUsd,
       capUsd: config.llm.monthlySpendCapUsd,
       unanswered: sessions.unanswered,

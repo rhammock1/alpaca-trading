@@ -828,6 +828,7 @@ const FILTERED_EVENTS = Object.freeze({
   context: 'weekly review research bookkeeping',
   alpaca_clock_contradicted: 'which clock a run went by; nothing traded or halted',
   clock_offset: 'which clock a run went by; nothing traded or halted',
+  alert_given_up: 'the day agent\'s own runs; Activity shows swing only',
   at_risk_unknown: 'the day agent\'s own runs; Activity shows swing only',
   day_assets_not_kept: 'the day agent\'s own runs; Activity shows swing only',
   exits_at_risk: 'the day agent\'s own runs; Activity shows swing only',

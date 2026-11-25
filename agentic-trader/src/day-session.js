@@ -17,11 +17,13 @@
  */
 
 const fs = require('fs');
+const os = require('os');
 const path = require('path');
 const {accountPhase} = require('./account-phase');
 const {activeKillSwitch, getAgent} = require('./agents');
 const {staleReason} = require('./check-in');
 const {loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credentials');
+const {ensureDirs} = require('./day-dirs');
 const {DUST, isTooSmall} = require('./day-executor');
 const {deadlinesFor, withDeadline} = require('./deadline');
 const {holdingsOf} = require('./holdings');
@@ -52,6 +54,8 @@ const MAX_CALLS_PER_DAY = 5;
 const MAX_MONTHLY_USD = 30;
 const MAX_NEW_BUYS = 10;
 const MARKS_FILE = 'day-sessions.json';
+// Rehearsals of today (day-rehearsal.js): {date, calls, costUsd}. They count as calls, and are no sessions.
+const REHEARSALS_FILE = 'day-rehearsals.json';
 // What has been journaled: apart from the marks, which are only ever written under review.lock.
 const NOTES_FILE = 'day-session-notes.json';
 const NEWS_CHUNK = 10;
@@ -151,11 +155,12 @@ function sessionsFor(calendarRow) {
 }
 
 /**
- * @description How many Claude calls a day's sessions were. One without an outcome counts: it may have been one.
- * @param {Object} sessions Marks: {[id]: {startedAt, outcome}}.
+ * @description How many Claude calls a day's sessions and rehearsals were. A session without an outcome counts: it may have been one.
+ * @param {Object} marks {sessions: {[id]: {startedAt, outcome}}, rehearsals: {calls}}.
  * @returns {number} calls
  */
-const callsOf = sessions => Object.values(sessions).filter(m => !NO_CALL_OUTCOMES.has(m.outcome)).length;
+const callsOf = ({sessions = {}, rehearsals = {calls: 0}}) => rehearsals.calls
+  + Object.values(sessions).filter(m => !NO_CALL_OUTCOMES.has(m.outcome)).length;
 
 /**
  * @description The session that is due now.
@@ -190,7 +195,8 @@ function dueSession({now, calendar, marks, maxCalls = MAX_CALLS_PER_DAY}) {
   if(isLate(last)) {
     return none('missed');
   }
-  return callsOf(ran) < Math.min(maxCalls, MAX_CALLS_PER_DAY) ? {session: last, reason: 'due', missed} : none('call_limit');
+  const {rehearsals} = isObj(marks) ? marks : {};
+  return callsOf({sessions: ran, rehearsals}) < Math.min(maxCalls, MAX_CALLS_PER_DAY) ? {session: last, reason: 'due', missed} : none('call_limit');
 }
 
 /**
@@ -401,21 +407,53 @@ function contextFor(o) {
 }
 
 /**
+ * @description The text of a state file.
+ * @param {string} stateDir State directory.
+ * @param {string} name File.
+ * @returns {string|null} null when there is none. Throws when it cannot be read.
+ */
+function readState(stateDir, name) {
+  try {
+    return fs.readFileSync(path.join(stateDir, name), 'utf8');
+  } catch(err) {
+    if(err.code === 'ENOENT') {
+      return null;
+    }
+    throw err;
+  }
+}
+
+/**
+ * @description The day's rehearsals.
+ * @param {string} stateDir State directory.
+ * @param {string} today ET date.
+ * @returns {{date: string, calls: number, costUsd: number}} Throws when the file is there and cannot be read.
+ */
+function readRehearsals(stateDir, today) {
+  const none = {date: today, calls: 0, costUsd: 0};
+  const text = readState(stateDir, REHEARSALS_FILE);
+  if(text === null) {
+    return none;
+  }
+  const {date, calls, costUsd} = JSON.parse(text) || {};
+  if(typeof date !== 'string' || !Number.isInteger(calls) || calls < 0 || !Number.isFinite(costUsd)) {
+    throw new Error(`${REHEARSALS_FILE} has an invalid shape`);
+  }
+  return date === today ? {date, calls, costUsd} : none;
+}
+
+/**
  * @description Reads the day's marks.
  * @param {string} stateDir State directory.
  * @param {string} today ET date.
- * @returns {Object} {date, sessions}. Throws when the file is there and cannot be read.
+ * @returns {Object} {date, sessions, rehearsals}. Throws when a file is there and cannot be read.
  */
 function readMarks(stateDir, today) {
-  const fresh = {date: today, sessions: {}};
-  let text;
-  try {
-    text = fs.readFileSync(path.join(stateDir, MARKS_FILE), 'utf8');
-  } catch(err) {
-    if(err.code === 'ENOENT') {
-      return fresh;
-    }
-    throw err;
+  const rehearsals = readRehearsals(stateDir, today);
+  const fresh = {date: today, sessions: {}, rehearsals};
+  const text = readState(stateDir, MARKS_FILE);
+  if(text === null) {
+    return fresh;
   }
   const marks = JSON.parse(text);
   const isUsable = isObj(marks) && typeof marks.date === 'string' && isObj(marks.sessions)
@@ -423,7 +461,7 @@ function readMarks(stateDir, today) {
   if(!isUsable) {
     throw new Error(`${MARKS_FILE} has an invalid shape`);
   }
-  return marks.date === today ? marks : fresh;
+  return marks.date === today ? {...marks, rehearsals} : fresh;
 }
 
 /**
@@ -437,9 +475,22 @@ function mark({stateDir, today, isDry}, id, fields) {
     return;
   }
   const marks = readMarks(stateDir, today);
+  delete marks.rehearsals; // have their own file
   const sessions = {...marks.sessions, [id]: {...marks.sessions[id], ...fields}};
   fs.mkdirSync(stateDir, {recursive: true});
   writeFileAtomic(path.join(stateDir, MARKS_FILE), `${JSON.stringify({...marks, sessions})}\n`);
+}
+
+/**
+ * @description Adds to the day's rehearsals, atomically. Called while holding review.lock.
+ * @param {Object} run Run state.
+ * @param {{calls?: number, costUsd?: number}} more What to add.
+ */
+function addRehearsal({stateDir, today}, {calls = 0, costUsd = 0}) {
+  const was = readRehearsals(stateDir, today);
+  const now = {date: today, calls: was.calls + calls, costUsd: Number((was.costUsd + costUsd).toFixed(6))};
+  ensureDirs({stateDir});
+  writeFileAtomic(path.join(stateDir, REHEARSALS_FILE), `${JSON.stringify(now)}\n`);
 }
 
 /**
@@ -539,7 +590,7 @@ function isHoldingAny({snapshot, holdings, limits, now}) {
  * @returns {{reason: string, detail: Object}|null} null: nothing stands in its way
  */
 function blockOf(run) {
-  const {snapshot, killSwitchPaths, deps, isDry} = run;
+  const {snapshot, killSwitchPaths, deps, isDry, isRehearsal} = run;
   const block = (reason, detail = {}) => ({reason, detail});
   const killSwitch = activeKillSwitch(killSwitchPaths);
   if(killSwitch) {
@@ -549,11 +600,12 @@ function blockOf(run) {
     const {reasons = []} = (isObj(snapshot) && snapshot.accountGuard) || {};
     return block('account_guard', {reasons});
   }
-  run.isHalted = areBuysHalted(run);
+  // A rehearsal is to see what Claude would say when there is something to decide.
+  run.isHalted = !isRehearsal && areBuysHalted(run);
   if(run.isHalted && !isHoldingAny(run)) {
     return block('buys_halted');
   }
-  if(deps.engine && deps.engine.kind === 'stub' && !isDry) {
+  if(deps.engine && deps.engine.kind === 'stub' && (!isDry || isRehearsal)) {
     return block('stub_engine');
   }
   return null;
@@ -580,11 +632,11 @@ function aheadOfPace({config, stateDir, journal, today, calendar}) {
  * @param {string} apiKey Anthropic key.
  * @returns {Object} engine
  */
-function engineFor({deps, isDry, config, stateDir, journal, domains}, apiKey) {
+function engineFor({deps, isDry, isRehearsal, config, stateDir, journal, domains}, apiKey) {
   if(deps.engine) {
     return deps.engine;
   }
-  if(isDry) {
+  if(isDry && !isRehearsal) {
     return new StubDecisionEngine();
   }
   const spend = new SpendTracker({monthlyCapUsd: config.llm.monthlySpendCapUsd, dir: stateDir, journal});
@@ -698,16 +750,18 @@ function newsFor(run, symbols) {
  * @returns {Promise<{found: Object, unknown: string[]}>} see gatherWithin
  */
 async function filingsFor(run, symbols) {
-  const {deps, isOffline, stateDir, journal, today} = run;
+  const {deps, isDry, isOffline, stateDir, journal, today} = run;
   const {secUserAgent} = deps.edgar || isOffline ? {} : deps.dataSourceConfig || loadDataSourceConfig();
   if(isOffline || (!deps.edgar && !secUserAgent)) {
     journal.write('edgar_skipped', {reason: isOffline ? 'offline mode' : 'SEC_USER_AGENT not set'});
     return {found: {}, unknown: symbols};
   }
   const {fetchImpl} = deps;
-  const cacheDir = path.join(stateDir, 'cache');
+  // A dry run's is thrown away.
+  const temp = isDry ? fs.mkdtempSync(path.join(os.tmpdir(), 'day-edgar-')) : null;
+  const cacheDir = temp || path.join(stateDir, 'cache');
   const edgar = deps.edgar || new EdgarClient({userAgent: secUserAgent, fetchImpl, cacheDir});
-  return gatherWithin(run, 'filings', symbols, async ({signal, found, unknown, journal: quiet}) => {
+  const got = await gatherWithin(run, 'filings', symbols, async ({signal, found, unknown, journal: quiet}) => {
     const queue = [...symbols];
     const lane = async () => {
       while(queue.length) {
@@ -715,10 +769,10 @@ async function filingsFor(run, symbols) {
         const failed = new Set();
         const read = () => gatherEdgar(edgar, [symbol], quiet, {only: ['filings'], failed});
         // eslint-disable-next-line no-await-in-loop
-        const got = await abortable(signal, read);
+        const said = await abortable(signal, read);
         if(!failed.size) {
           unknown.delete(symbol);
-          const list = ((got[symbol] || {}).filings || []).filter(f => f.filedAt === today);
+          const list = ((said[symbol] || {}).filings || []).filter(f => f.filedAt === today);
           if(list.length) {
             found[symbol] = list;
           }
@@ -727,6 +781,10 @@ async function filingsFor(run, symbols) {
     };
     await Promise.all(Array.from({length: EDGAR_LANES}, lane));
   });
+  if(temp) {
+    fs.rmSync(temp, {recursive: true, force: true});
+  }
+  return got;
 }
 
 /**
@@ -780,10 +838,12 @@ const heldNow = stateDir => holdingsOf(readLedger(stateDir), new Map()).map(({sy
  *   rejected}
  */
 function saveAnswer(run, {session, context, decision, offered, before, answeredAt: at, endAt}) {
-  const {stateDir, journal, limits, domains, calendar, now, isDry} = run;
+  const {stateDir, journal, limits, domains, calendar, now, isDry, isRehearsal} = run;
   const following = nextSessionStart(session.at, calendar);
   const atSave = now();
-  if(atSave > endAt.getTime() + SAVE_SLACK_MS || etDate(atSave) !== run.today || (following && following <= atSave)) {
+  const isLate = atSave > endAt.getTime() + SAVE_SLACK_MS || etDate(atSave) !== run.today
+    || (following && following <= atSave);
+  if(isLate && !isRehearsal) {
     return {failure: 'the answer came too late'};
   }
   const killSwitch = activeKillSwitch(run.killSwitchPaths);
@@ -792,7 +852,7 @@ function saveAnswer(run, {session, context, decision, offered, before, answeredA
     return {status: 'skipped', session: session.id, reason: 'kill_switch'};
   }
   const disk = planOnDisk(stateDir);
-  if(!isSamePlan(before.disk, disk)) {
+  if(!isSamePlan(before.disk, disk) && !isRehearsal) {
     return {failure: 'the plan changed during the call'};
   }
   if(disk.error !== null) {
@@ -834,6 +894,7 @@ function saveAnswer(run, {session, context, decision, offered, before, answeredA
   result.rejected.forEach(r => journal.write('plan_rejected', {action: r.action, reasons: r.reasons}));
   const counts = {session: session.id, accepted: entries.length, rejected: result.rejected.length};
   if(isDry) {
+    Object.assign(run.seen, {accepted: entries, rejected: result.rejected});
     journal.write('plan_dry_run', {accepted: entries.length});
     return {status: 'dry_run', ...counts};
   }
@@ -853,7 +914,8 @@ function saveAnswer(run, {session, context, decision, offered, before, answeredA
  * @returns {Promise<Object>} result ({failure: reason} when it came to nothing)
  */
 async function conduct(run, session, engine) {
-  const {stateDir, journal, alerts, deps, now, deadlines, isDry, snapshot, holdings, calendar, limits} = run;
+  const {stateDir, journal, alerts, deps, now, deadlines, isDry, isRehearsal, snapshot} = run;
+  const {holdings, calendar, limits} = run;
   const startedMs = Date.now();
   const endMs = startedMs + deadlines.daySessionMs;
   const endAt = new Date(now().getTime() + deadlines.daySessionMs);
@@ -872,6 +934,7 @@ async function conduct(run, session, engine) {
   const {isHalted, config: {universe: caps}} = run;
   const shown = {now: now(), session, calendar, snapshot, holdings, lines, limits, isHalted, caps};
   const context = contextFor({...shown, ...data});
+  run.seen.context = context;
   journal.write('context', {
     session: session.id,
     candidates: context.candidates.map(c => c.symbol),
@@ -889,6 +952,9 @@ async function conduct(run, session, engine) {
   if(callMs < deadlines.dayMinCallMs) {
     return {...skip(run, session.id, 'no_time', {callMs}), outcome: 'skipped_late'};
   }
+  if(isRehearsal) {
+    addRehearsal(run, {calls: 1});
+  }
   const calledMs = Date.now();
   const answer = await withDeadline(callMs, deadlines.graceMs, signal => engine.planDay(context, {signal}));
   const answeredAt = now();
@@ -900,14 +966,19 @@ async function conduct(run, session, engine) {
   const took = {callMs: Date.now() - calledMs, sessionMs: Date.now() - startedMs};
   const call = {kind: 'day', session: session.id, engine: engine.kind, meta, usage: meta.usage, ...took};
   journal.write('llm_decision', {...call, error, skipped});
+  Object.assign(run.seen, {tokens: meta.usage || null, callMs: took.callMs});
   // The cap may also stop a continuation: then Claude was asked, and it is a call that failed.
-  if(decision.skipped && !answer.expired && !(meta.requests > 0)) {
+  const isUnasked = decision.skipped && !answer.expired && !(meta.requests > 0);
+  if(isRehearsal) {
+    addRehearsal(run, {calls: isUnasked ? -1 : 0, costUsd: run.costUsd});
+  }
+  if(isUnasked) {
     return {...skipForCost(run, session.id, String(decision.error || 'monthly cap')), outcome: 'skipped_cost'};
   }
   if(!decision.output) {
     return {failure: String(decision.error || 'no model output')};
   }
-  if(meta.model === 'stub' && !isDry) {
+  if(meta.model === 'stub' && (!isDry || isRehearsal)) {
     return {failure: 'stub output in a paper run'};
   }
   const opts = {waitMs: Math.max(endMs - Date.now(), MIN_LOCK_WAIT_MS), ...deps.accountLock};
@@ -961,6 +1032,35 @@ async function once(run, session, engine) {
 }
 
 /**
+ * @description The state of a session.
+ * @param {Object} args See runDaySession.
+ * @returns {Object} run state
+ */
+function makeRun(args) {
+  const day = getAgent('day');
+  const {now = () => new Date(), stateDir = day.stateDir, killSwitchPaths = day.killSwitchPaths} = args;
+  const {deps = {}, buyHalts = [], isDry = false, isOffline = false, isRehearsal = false, holdings = [], broker} = args;
+  return {
+    ...args,
+    now,
+    stateDir,
+    killSwitchPaths,
+    deps,
+    buyHalts,
+    isDry,
+    isOffline,
+    isRehearsal,
+    holdings,
+    today: etDate(now()),
+    costUsd: 0,
+    seen: {}, // what a rehearsal prints
+    config: dayConfig(args.config),
+    deadlines: deadlinesFor(deps.deadlines),
+    market: Object.fromEntries(MARKET_READS.map(name => [name, (...a) => broker[name](...a)])),
+  };
+}
+
+/**
  * @description Runs the planning session that is due, if one is. Call it without the account lock, on every run, after
  *   the first stage. Never submits an order. Never throws.
  * @param {Object} args
@@ -978,6 +1078,7 @@ async function once(run, session, engine) {
  * @param {Object} args.alerts The run's alert queue (alert-queue.js).
  * @param {string[]} [args.buyHalts] Why the run itself halts buys (reconcile failed, for example).
  * @param {boolean} [args.isDry] Ask the stub, save and mark nothing.
+ * @param {boolean} [args.isRehearsal] See rehearseDaySession.
  * @param {boolean} [args.isOffline] No EDGAR.
  * @param {string[]} [args.killSwitchPaths] Kill switches.
  * @param {Object} [args.deps] For tests: engine, edgar, fetchImpl, dataSourceConfig, anthropicKey (key, null or
@@ -989,28 +1090,11 @@ async function once(run, session, engine) {
  *   the executor is to run again
  */
 async function runDaySession(args) {
-  const day = getAgent('day');
-  const {now = () => new Date(), stateDir = day.stateDir, killSwitchPaths = day.killSwitchPaths} = args;
-  const {deps = {}, buyHalts = [], isDry = false, isOffline = false, holdings = [], broker} = args;
-  const run = {
-    ...args,
-    now,
-    stateDir,
-    killSwitchPaths,
-    deps,
-    buyHalts,
-    isDry,
-    isOffline,
-    holdings,
-    today: etDate(now()),
-    costUsd: 0,
-    config: dayConfig(args.config),
-    deadlines: deadlinesFor(deps.deadlines),
-    market: Object.fromEntries(MARKET_READS.map(name => [name, (...a) => broker[name](...a)])),
-  };
+  const run = makeRun(args);
+  const {now, stateDir, deps, isDry} = run;
   let id = null;
   try {
-    assertLimitsOf(day, args.limits);
+    assertLimitsOf(getAgent('day'), args.limits);
     let marks;
     try {
       marks = readMarks(stateDir, run.today);
@@ -1049,6 +1133,70 @@ async function runDaySession(args) {
   }
 }
 
+/**
+ * @description A session that is none: Claude is asked as in one, with real data and at its real cost, which counts toward the caps
+ *   and the calls of the day, and nothing else is saved. Call it without the account lock. Never throws.
+ * @param {Object} args See runDaySession; journal and alerts that keep nothing.
+ * @returns {Promise<Object>} {status: rehearsed, refused or failed, reason?, costUsd, seen: {context, accepted, rejected, tokens,
+ *   callMs}}
+ */
+async function rehearseDaySession(args) {
+  const run = makeRun({...args, isDry: true, isRehearsal: true});
+  const {now, stateDir, deps, config, journal, today, seen} = run;
+  const end = (status, reason) => ({status, ...reason === undefined ? {} : {reason}, costUsd: run.costUsd, seen});
+  const refuse = reason => end('refused', reason);
+  let lock = null;
+  try {
+    assertLimitsOf(getAgent('day'), args.limits);
+    const block = blockOf(run);
+    if(block) {
+      return refuse(block.reason);
+    }
+    const apiKey = keyOf(deps);
+    if(!apiKey) {
+      return refuse('no_key');
+    }
+    if(aheadOfPace(run)) {
+      return refuse('pacing');
+    }
+    const engine = engineFor(run, apiKey);
+    const budget = engine.budgetFor ? engine.budgetFor('day', {}) : {allowed: true};
+    if(!budget.allowed) {
+      return refuse('monthly_cap');
+    }
+    // The lock needs its directory. A refusal above has made none.
+    ensureDirs({stateDir});
+    lock = acquireReviewLock(stateDir, 'day rehearsal', journal);
+    if(!lock.acquired) {
+      return refuse('busy');
+    }
+    let marks;
+    try {
+      marks = readMarks(stateDir, today);
+    } catch(err) {
+      return refuse('marks_unreadable');
+    }
+    if(callsOf(marks) >= Math.min(config.llm.maxCallsPerDay, MAX_CALLS_PER_DAY)) {
+      return refuse('call_limit');
+    }
+    const {failure, status, reason} = await conduct(run, {id: 'rehearsal', at: now()}, engine);
+    if(failure !== undefined) {
+      return end('failed', failure);
+    }
+    if(status === 'dry_run') {
+      return end('rehearsed');
+    }
+    // Claude may have been asked already when it ended.
+    return seen.callMs === undefined || reason === 'monthly_cap' ? refuse(reason) : end('failed', reason);
+  } catch(err) {
+    return end('failed', errorText(err));
+  } finally {
+    if(lock && lock.acquired) {
+      lock.release();
+    }
+  }
+}
+
 module.exports = {
   callsOf,
   contextFor,
@@ -1056,6 +1204,7 @@ module.exports = {
   dueSession,
   pacedUsd,
   readMarks,
+  rehearseDaySession,
   runDaySession,
   sellByOf,
   sessionsFor,

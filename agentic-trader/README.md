@@ -73,8 +73,8 @@ only, no same-day sells).
   at a loss is blocked from re-buying for `lossRebuyCooldownDays`, and for `rebuyCooldownMinutes` from the loss's fill if that is set.
 - **Sell**: only a symbol held long, at most `min(qty, qty_available)`, at most `maxSellDeviationPct` under the last price, until
   `noSellsMinutesBeforeClose` before the close, on a price at most `maxSellQuoteAgeSeconds` old (buys: `maxQuoteAgeSeconds`). Both
-  are judged by Alpaca's clock, and never earlier than the newest trade read (`src/alpaca-clock.js`), so a Mac whose clock is off
-  refuses no sell. It is
+  are judged by Alpaca's clock, or by the Mac's when trades show Alpaca's answer to be old (`src/alpaca-clock.js`), so a Mac whose clock
+  is off refuses no sell. It is
   refused for its asset only when Alpaca says that is not tradable. With `blockSameDaySells`, shares bought today stay:
   at most that less the quantity bought today (from the fill ledger, exactly) may be sold, and the rest the next day; where
   that quantity is unknown, nothing of the symbol. When an exit is due but all of it was bought today, the trader's own open
@@ -152,7 +152,7 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/journal.js` | JSONL journal with secret redaction |
 | `src/alpaca-clock.js` | Alpaca's time for both agents, whatever the Mac's clock says |
 | `src/day-runner.js`, `src/day-pass.js`, `src/day-run.js`, `src/day-cancels.js`, `src/run-account.js`, `src/run-orders.js`, `src/run-lock.js` | the day runner: one trading pass; its set-up, its cancels; what it shares with the monitor |
-| `src/day-planning.js`, `src/day-session.js`, `src/intraday.js` | the day agent's planning sessions: their own process, the call, the indicators |
+| `src/day-planning.js`, `src/day-session.js`, `src/day-rehearsal.js`, `src/intraday.js` | the day agent's planning sessions: their own process, the call, its rehearsal, the indicators |
 | `src/day-executor.js`, `src/holdings.js`, `src/market-calendar.js` | its plan and holdings to intents; exits and deadlines; trading days and closes |
 | `src/day-state.js`, `src/day-dirs.js`, `src/day-events.js`, `src/day-failures.js`, `src/loss-alerts.js` | what it keeps between runs, its directories, its alerts |
 | `src/day-report.js`, `src/day-report-text.js`, `src/day-trades.js` | its daily report; the trades in its ledger |
@@ -533,6 +533,7 @@ The sleeve starts with the first non-dry `day-run`, `day-session` or `report --a
 | `node agentic-trader/cli.js day-run [--dry-run [--offline]] [--no-notify]` (`npm run agent:day`, `agent:day:dry`) | One trading pass. `--dry-run` reads the account and prints the intents, cancels and orders it would make: no lock, nothing written, sent, cancelled or ordered. |
 | `... day-run --in-window` | What launchd runs: nothing outside the schedule. |
 | `... day-session [--dry-run [--offline]] [--no-notify]` | The planning session that is due, if one is. `--dry-run` asks the stub engine and saves nothing. |
+| `... day-session --rehearse [--off-hours]` | A real Claude call on real data that prints what it proposes (accepted and rejected), the size of the context, tokens, cost and time, and saves nothing but what it cost and that it was a call: it counts toward the month's cap and the 5 calls of the day, so it can cost the day a session. Refused while a kill switch is on, without Alpaca's keys, and outside market hours unless `--off-hours`. What halts buys is printed and not shown to Claude. |
 | `... report --agent day [--scheduled] [--no-notify]` | The report. By hand at any time; the close is recorded only once the session has ended, and only once a day. |
 | `... check --agent day`, `limits show --agent day` | Read-only. (`limits use --agent day` is refused: there are no presets. Edit the file.) |
 | `... resume --agent day` | Ends its drawdown halt and restarts its high-water mark. |
@@ -560,8 +561,9 @@ kill switch or an unsafe account is, for 20 minutes.
 
 ### What its alerts mean
 
-All start with "Day trader" and survive a crash until they are sent (`agents/day/state/pending-alerts.jsonl`); a send that ran out of
-the little time a run has for alerts counts as no attempt, so it may reach you twice.
+All start with "Day trader" and survive a crash until they are sent (`agents/day/state/pending-alerts.jsonl`). A send that ran out of
+the little time a run has for alerts is tried again by the next run, so it may reach you more than once; after 12 tries it is given
+up (`alert_given_up` in the journal and the report).
 
 | Alert | Meaning, and what to do |
 |---|---|
@@ -583,7 +585,7 @@ the little time a run has for alerts counts as no attempt, so it may reach you t
 | `price ... far below previous close (split or bad tick?)` | Its stop and target are suspended, its time exit is not. Look at it. |
 | `what is left of X ... It stays.` | Dust worth under $1.05 cannot be sold. X is not bought again. |
 | `the Mac's clock is N s behind/ahead` | Exits go by Alpaca's time all the same. Set the Mac's clock (buys need it within 5 s). |
-| `Alpaca's clock is N s behind ..., but trades are newer` | Alpaca's clock is wrong and is ignored. Nothing to set. |
+| `Alpaca's clock answer looked old` | Trades are newer than Alpaca's clock said; the Mac's is used in such a run. Nothing to set. |
 | `daily report failed` | See the reason; the schedule tries again, 4 times in all. |
 
 ### Stopping it
@@ -620,8 +622,8 @@ The controller does 1-3 and the owner decides; nothing is loaded before 5.
 1. `npm run agent:test` (one known failure), the limits files and `sources.json` mode 444, `config.json` copied, directories made.
 2. `ledger check` for both agents: everything adds up. `check --agent day`.
 3. During market hours, against real data, with no orders: `npm run agent:day:dry` (account check balanced, no unexplained halts,
-   candidates sensible) and `day-session --dry-run` (the stub). One real Claude session that saves nothing, its cost noted: no
-   command does that (`day-session` has no `--llm`), so the controller arranges it.
+   candidates sensible) and `day-session --dry-run` (the stub). Then `day-session --rehearse`: one real Claude call, its proposals
+   and its cost looked at.
 4. Owner, about 9:35 on a full trading day: `npm run agent:day` by hand. Expect `halted` absent, no intents, the sleeve started at
    $1,000, and at 9:45 or after it a planning session started (`planning` in the summary; `logs/day-session.out.log`).
 5. Load the schedules (above) and watch: a run in `agents/day/logs/<date>.jsonl` every 5 minutes (`day_run_end` without `halted`),

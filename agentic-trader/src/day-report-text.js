@@ -165,10 +165,11 @@ function reasonLines({trades}) {
  * @returns {string[]} lines
  */
 function sessionLines({sessions}) {
-  const {calls, maxCalls, isUnread, accepted, rejected, rows, topRejections} = sessions;
+  const {calls, maxCalls, rehearsals, isUnread, accepted, rejected, rows, topRejections} = sessions;
   const ofBuys = r => (r.accepted || r.rejected ? `, buys ${r.accepted} accepted, ${r.rejected} rejected` : '');
   return [
-    `- Claude calls: ${calls} of ${maxCalls}${isUnread ? ' (by the journal: session marks unreadable)' : ''}`,
+    `- Claude calls: ${calls} of ${maxCalls}${isUnread ? ' (by the journal: session marks unreadable)' : ''}`
+      + `${rehearsals.calls ? ` (${rehearsals.calls} of them rehearsals)` : ''}`,
     `- Buys: ${accepted} accepted, ${rejected} rejected`,
     ...topRejections.map(([why, n]) => `  - ${n}x ${clip(why, 100)}`),
     ...rows.map(r => `- ${r.id}: ${clip(r.outcome, 120)}${ofBuys(r)}`),

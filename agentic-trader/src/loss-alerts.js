@@ -4,7 +4,7 @@
  *
  * state/loss-alerts.jsonl is an append-only log of {loss}, {tried}, {failed} and {sent} lines, written as pending-alerts.js
  * writes its own. A loss is in it, fsynced, before the books say that it was booked (ledger.js calls notify first), and
- * stays pending until an alert with it was sent: a crash can only repeat one. Losses are recorded under the account lock
+ * stays pending until an alert with it was sent, or timed out 12 times: a crash can only repeat one. Losses are recorded under the account lock
  * and sent after it, by one process at a time (loss-alerts.lock). What does not fit into one message waits for the next.
  */
 
@@ -13,7 +13,7 @@ const path = require('path');
 const {redactClip} = require('./journal');
 const {acquireLock} = require('./lock');
 const {NO_NOTIFY} = require('./notify');
-const {appendLine, readLines} = require('./pending-alerts');
+const {appendLine, readLines, MAX_TRIES} = require('./pending-alerts');
 
 const LOSS_FILE = 'loss-alerts.jsonl';
 const LOCK_FILE = 'loss-alerts.lock';
@@ -25,21 +25,30 @@ const MAX_TEXT = 900;
 /**
  * @description What the log says. Lines that cannot be read are left out.
  * @param {string} stateDir State directory.
- * @returns {{pending: Object[], lastAt: number}} pending: {id, symbol, pnlUsd, isRestated}, oldest first; lastAt: when an
+ * @returns {{pending: Object[], lastAt: number}} pending: {id, symbol, pnlUsd, isRestated, tries}, oldest first; lastAt: when an
  *   alert was last sent, or may have been (ms; -Infinity: never)
  */
 function readLosses(stateDir) {
   const pending = new Map();
   let lastAt = -Infinity;
   let before = -Infinity;
-  for(const {loss, tried, failed, sent} of readLines(stateDir, LOSS_FILE)) {
+  let last = []; // the losses in the last try
+  for(const {loss, tried, ids, failed, sent} of readLines(stateDir, LOSS_FILE)) {
     if(loss && typeof loss.id === 'string' && Number.isFinite(loss.pnlUsd)) {
-      pending.set(loss.id, loss);
+      pending.set(loss.id, {...loss, tries: 0});
     } else if(typeof tried === 'string') {
       before = lastAt;
       lastAt = Date.parse(tried) || lastAt;
+      last = (Array.isArray(ids) ? ids : []).map(id => pending.get(id)).filter(Boolean);
+      last.forEach((l) => {
+        l.tries += 1;
+      });
     } else if(typeof failed === 'string') {
       lastAt = before;
+      last.forEach((l) => {
+        l.tries -= 1;
+      });
+      last = [];
     } else if(Array.isArray(sent)) {
       sent.forEach(id => pending.delete(id));
     }
@@ -115,7 +124,7 @@ function createLossAlerts({stateDir, journal, send}) {
     }
     const {message, ids} = groupText(pending);
     // First: should this process end in between, the next alert still keeps its distance.
-    append({tried: new Date().toISOString()});
+    append({tried: new Date().toISOString(), ids});
     let error = null;
     let timedOut = false;
     try {
@@ -135,6 +144,11 @@ function createLossAlerts({stateDir, journal, send}) {
     }
     if(error !== NO_NOTIFY.reason) {
       journal.write('notify_failed', {title: 'Trader loss', error: redactClip(error, 200)});
+    }
+    const over = timedOut ? readLosses(stateDir).pending.filter(l => l.tries >= MAX_TRIES).map(l => l.id) : [];
+    if(over.length) {
+      append({sent: over, at: new Date().toISOString()}); // given up: it may have arrived every time
+      journal.write('alert_given_up', {id: 'losses', tries: MAX_TRIES, message: redactClip(message, 200)});
     }
   };
 

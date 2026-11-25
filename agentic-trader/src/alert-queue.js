@@ -10,7 +10,7 @@
 const {redact, redactClip} = require('./journal');
 const {markAlertSent, NO_NOTIFY} = require('./notify');
 const {pidAlive} = require('./lock');
-const {addPending, donePending, failPending, readPending, clearIfEmpty} = require('./pending-alerts');
+const {addPending, cutPending, donePending, failPending, readPending, clearIfEmpty, MAX_TRIES} = require('./pending-alerts');
 
 // The notify CLI is probed (5 s at most) and run, the run bounded by these: an urgent flush comes before the watchdog's
 // hard exit; a drain before the exits of a run, but outside the lock, and it stops at the first send that fails.
@@ -54,13 +54,30 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
   };
 
   /**
+   * @description Ends an alert that has used up its sends without being given its time.
+   * @param {Object} item {id, message, mark}.
+   * @returns {void}
+   */
+  const giveUpIfOver = ({id, message, mark}) => {
+    if(readPending(stateDir).some(p => p.id === id)) {
+      return;
+    }
+    donePending(stateDir, id);
+    journal.write('alert_given_up', {id, tries: MAX_TRIES, message: redactClip(message, 200)});
+    if(mark) {
+      markAlertSent(stateDir, mark.file, mark.key, journal);
+    }
+  };
+
+  /**
    * @description Sends one alert and records the outcome. Never throws. A send that timed out may have been delivered: it is
    *   recorded as sent, except that a durable alert counts it as one of its attempts (a duplicate is better than a loss).
    *   A durable alert that has used up its attempts is given up, and marked, so that a lasting condition does not raise it
-   *   every run. A muted sender (--no-notify) is no attempt: nothing is recorded, a durable alert stays pending.
+   *   every run. A muted sender (--no-notify) is no attempt: nothing is recorded, a durable alert stays pending. One that ran out
+   *   of the little time it was given is none either, but after MAX_TRIES sends in all the alert is given up.
    * @param {Object} item {message, opts, id, durable, mark}.
    * @param {Object} [extra] Extra send options.
-   * @returns {string} 'sent', 'timedOut', 'failed' or 'muted'
+   * @returns {string} 'sent', 'timedOut', 'failed', 'cut' or 'muted'
    */
   const deliver = (item, extra = {}) => {
     let res;
@@ -75,7 +92,14 @@ function createAlertQueue(send, journal, {stateDir = null, isDry = false} = {}) 
     }
     inFlight.delete(item.id);
     if(error === NO_NOTIFY.reason) {
-      return 'muted';
+      const isCut = res.timedOut === true;
+      if(isCut && item.durable) {
+        tryWrite(() => {
+          cutPending(stateDir, item.id);
+          giveUpIfOver(item);
+        });
+      }
+      return isCut ? 'cut' : 'muted';
     }
     const timedOut = !!res && res.timedOut === true;
     const isSent = error === null || (timedOut && !item.durable);
