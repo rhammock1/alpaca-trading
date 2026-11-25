@@ -93,7 +93,7 @@ const sellable = async view => (await view.getPositions())[0].qty_available;
 const cacheOf = dir => path.join(dir, 'order-agent.json');
 const contents = dir => Object.fromEntries(fs.readdirSync(dir).sort().map(f => [f, fs.readFileSync(path.join(dir, f), 'utf8')]));
 const drop = (key, over = {}) => ({v: 1, type: 'drop', key, fillId: null, orderId: null, symbol: null, side: null, reason: 'r', at: '2026-11-24T16:00:00.000Z', ...over});
-const settled = (orderId, over = {}) => ({v: 1, type: 'settled', orderId, symbol: 'SPY', side: 'sell', reason: 'r', at: '2026-11-24T16:00:00.000Z', ...over});
+const settled = (orderId, over = {}) => ({v: 1, type: 'settled', orderId, symbol: 'SPY', side: 'sell', qty: '1', submittedAt: null, reason: 'r', at: '2026-11-24T16:00:00.000Z', ...over});
 
 // ---------------------------------------------------------------- the file
 
@@ -129,7 +129,7 @@ test('the file: appended, fsynced, read back; a torn tail is ignored and repaire
   appendDecisions(dir, [drop('id g10')]);
   assert.deepEqual([...readDecisions(dir).drops.keys()], ['id g9', 'id g10']);
   for(const bad of ['', '{', '[]', JSON.stringify({...drop('k'), v: 2}), JSON.stringify(drop('')), JSON.stringify({...drop('k'), reason: ''}),
-    JSON.stringify(settled('')), JSON.stringify({...drop('k'), type: 'x'}), JSON.stringify({...drop('k'), at: 'x'})]) {
+    JSON.stringify(settled('')), JSON.stringify(settled('o', {qty: 5})), JSON.stringify({...drop('k'), type: 'x'}), JSON.stringify({...drop('k'), at: 'x'})]) {
     fs.writeFileSync(file, `${bad}\n${JSON.stringify(drop('id g1'))}\n`);
     assert.throws(() => readDecisions(dir), /ledger-drops\.jsonl line 1/, bad);
   }
@@ -399,6 +399,112 @@ test('a held-back sell of a released order still reserves', async () => {
   const {view} = await run(broker, dir, {date: '2026-11-25'});
   await view.releaseOrder({orderId: 'v1', reason: 'r'});
   assert.equal(await sellable(view), '2');
+});
+
+// ---------------------------------------------------------------- adjustments said not to be for an order
+
+const adjustmentLine = (over = {}) => ({
+  v: 1,
+  type: 'adjustment',
+  id: 'adj',
+  agent: 'swing',
+  symbol: 'SPY',
+  side: 'buy',
+  qty: '2',
+  price: '600',
+  time: '2026-11-25T17:00:00Z',
+  reason: 'r',
+  ...over,
+});
+
+/**
+ * @description Swing has 3 SPY; its order of 2, open at the first sync, is gone from Alpaca and released.
+ * @param {string} side Side of the order.
+ * @returns {Promise<Object>} {broker, dir, late (its fill)}
+ */
+async function releasedOrder(side) {
+  const gone = order('v1', 'swg-v-add-0', {side, qty: '2', filled_qty: '0', status: 'new', submitted_at: '2026-11-24T15:00:00Z'});
+  const broker = brokerWith({open: [gone]});
+  const dir = stateDir();
+  await run(broker, dir);
+  broker.state.openOrders = [];
+  const {view} = await run(broker, dir, {date: '2026-11-25'});
+  await view.releaseOrder({orderId: 'v1', reason: 'r'});
+  assert.deepEqual(view.releasedOrders(), [{orderId: 'v1', symbol: 'SPY', side, qty: '2', submittedAt: '2026-11-24T15:00:00Z'}]);
+  return {broker, dir, gone, late: activity('late', 'v1', side, '2', {transaction_time: '2026-11-25T15:00:00Z'})};
+}
+
+test('a late fill of an order that an adjustment names counts once; of one it is said not to be for, it is held back', async () => {
+  for(const side of ['buy', 'sell']) {
+    /* eslint-disable no-await-in-loop */
+    const after = side === 'buy' ? '5' : '1';
+    const named = await releasedOrder(side);
+    appendFill(named.dir, adjustmentLine({side, orderId: 'v1'}));
+    named.broker.state.fills.push(named.late);
+    const once = await run(named.broker, named.dir, {date: '2026-11-26'});
+    assert.equal(once.view.book().SPY.qty, after);
+    assert.deepEqual([once.view.inconsistentSymbols(), once.view.possibleDoubleCounts()], [[], []]);
+
+    const other = await releasedOrder(side);
+    appendFill(other.dir, adjustmentLine({side, notFor: ['v1']}));
+    const quiet = await run(other.broker, other.dir, {date: '2026-11-26'});
+    assert.deepEqual([quiet.view.heldBackFills(), quiet.view.possibleDoubleCounts()], [[], []], 'nothing has turned up');
+    other.broker.state.fills.push(other.late);
+    for(const date of ['2026-11-26', '2026-11-27', '2026-12-27']) {
+      const {view, journal} = await run(other.broker, other.dir, {date});
+      assert.equal(view.book().SPY.qty, after, `${side} ${date}`);
+      assert.deepEqual(view.inconsistentSymbols(), []);
+      assert.deepEqual(view.heldBackFills().map(f => [f.fillId, f.owner, f.symbol]), [['late', 'swing', 'SPY']]);
+      assert.match(view.heldBackFills()[0].reason, /double/);
+      assert.deepEqual(view.possibleDoubleCounts(), ['SPY']);
+      assert.deepEqual(journal.of('possible_double_count').map(e => [e.symbol, e.orderId, e.adjustmentId]), [['SPY', 'v1', 'adj']]);
+      assert.equal(await sellable(view), side === 'buy' ? '5' : '0', 'a sell of it may have taken them');
+      const read = await view.getFillActivitiesSince(new Date('2026-11-19T00:00:00Z'));
+      assert.deepEqual(read.map(f => f.id), ['a1']);
+    }
+    // It was other shares after all: an adjustment that names it settles it, and the fill is not counted again.
+    if(side === 'buy') {
+      appendFill(other.dir, adjustmentLine({id: 'adj2', orderId: 'v1'}));
+      const both = await run(other.broker, other.dir, {date: '2026-12-28'});
+      assert.equal(both.view.book().SPY.qty, '7');
+      assert.deepEqual([both.view.heldBackFills(), both.view.possibleDoubleCounts()], [[], []]);
+    } else {
+      // It was the same shares: dropped.
+      const last = await run(other.broker, other.dir, {date: '2026-12-28'});
+      last.view.dropHeldBack({key: 'id late', reason: 'the same shares'});
+      const done = await run(other.broker, other.dir, {date: '2026-12-29'});
+      assert.deepEqual([done.view.book().SPY.qty, await sellable(done.view)], ['1', '1']);
+      assert.deepEqual([done.view.heldBackFills(), done.view.possibleDoubleCounts()], [[], []]);
+    }
+    /* eslint-enable no-await-in-loop */
+  }
+});
+
+test('an order said not to be meant that is listed as filled, or a dropped row\'s that turns out to be ours, is flagged', async () => {
+  const {broker, dir, gone} = await releasedOrder('buy');
+  appendFill(dir, adjustmentLine({notFor: ['v1']}));
+  broker.state.orders.push({...gone, status: 'canceled', filled_qty: '0'});
+  const nothing = await run(broker, dir, {date: '2026-11-25'});
+  assert.deepEqual([nothing.view.possibleDoubleCounts(), nothing.view.releasedOrders()], [[], []], 'it filled nothing');
+  broker.state.orders = broker.state.orders.map(o => (o.id === 'v1' ? {...gone, status: 'filled', filled_qty: '2'} : o));
+  const seen = await run(broker, dir, {date: '2026-11-25'});
+  assert.deepEqual(seen.view.possibleDoubleCounts(), ['SPY']);
+  assert.equal(seen.view.book().SPY.qty, '5');
+
+  const other = unreadable();
+  const where = stateDir();
+  (await run(other, where)).view.dropHeldBack({key: 'id g1', reason: 'r'});
+  appendFill(where, adjustmentLine({notFor: ['x1']}));
+  assert.deepEqual((await run(other, where, {date: '2026-11-25'})).view.possibleDoubleCounts(), []);
+  other.state.orders.push(order('x1', 'day-x-entry-0', {qty: '2', filled_qty: '2'}));
+  assert.deepEqual((await run(other, where, {date: '2026-11-25'})).view.possibleDoubleCounts(), [], 'the other agent\'s');
+  const own = stateDir();
+  const mine = unreadable();
+  (await run(mine, own)).view.dropHeldBack({key: 'id g1', reason: 'r'});
+  appendFill(own, adjustmentLine({notFor: ['x1']}));
+  mine.state.orders.push(order('x1', 'swg-x-entry-0', {qty: '2', filled_qty: '2'}));
+  const flagged = await run(mine, own, {date: '2026-11-25'});
+  assert.deepEqual([flagged.view.possibleDoubleCounts(), flagged.view.book().SPY.qty], [['SPY'], '5']);
 });
 
 // ---------------------------------------------------------------- migration

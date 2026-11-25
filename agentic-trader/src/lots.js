@@ -155,7 +155,8 @@ const textOrNull = (v, name) => (v === null ? null : requireText(v, name));
  * @returns {Object} the line with exactly the documented keys:
  *   fill: {v, type: 'fill', fillId, orderId, clientOrderId, agent, symbol, side, qty, price, time, planEntryId, kind};
  *   adjustment: {v, type: 'adjustment', id, agent, symbol, side, qty, price, time, reason}, plus orderId when it settles
- *   shares that order filled whose activity never appeared
+ *   shares that order filled whose activity never appeared, or notFor (order ids) when the owner said which unsettled orders
+ *   it does not stand for
  */
 function validateLine(line) {
   if(!line || typeof line !== 'object' || Array.isArray(line) || line.v !== 1) {
@@ -185,7 +186,16 @@ function validateLine(line) {
   const common = {agent, symbol, side, qty, price, time};
   if(type === 'adjustment') {
     const out = {v, type, id: requireText(line.id, 'id'), ...common, reason: requireText(line.reason, 'reason')};
-    return line.orderId === undefined ? out : {...out, orderId: requireText(line.orderId, 'orderId')};
+    if(line.orderId !== undefined) {
+      out.orderId = requireText(line.orderId, 'orderId');
+    }
+    if(line.notFor !== undefined) {
+      if(!Array.isArray(line.notFor) || !line.notFor.length) {
+        throw new Error('malformed notFor');
+      }
+      out.notFor = line.notFor.map(id => requireText(id, 'notFor'));
+    }
+    return out;
   }
   return {
     v,

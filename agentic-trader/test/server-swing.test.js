@@ -273,6 +273,25 @@ test('a held-back fill, and what stood in swing\'s way, name no one else\'s symb
   assert.equal(describeRecord({event: 'account_disputed', symbol: 'DAYA', status: 'extra'}, {isOurs: s => s === 'MSFT'}), null);
 });
 
+test('records from before the ledger name no one else\'s symbol either', async () => {
+  const records = [
+    {event: 'cost_basis_unknown', symbol: 'OWNB', qty: '7.5', price: '77.77', orderId: 'foreign-1'},
+    {event: 'sell_exceeds_book', symbol: 'DAYA', excessQty: 7.5, orderId: 'foreign-2'},
+    {event: 'fill_invalid', symbol: 'DAYC', side: 'buy', qty: '7.5', price: 'x', id: 'f'},
+    {event: 'cost_basis_unknown', symbol: 'MSFT', qty: '1', price: '400', orderId: 'o1'},
+    {event: 'sell_exceeds_book', symbol: 'XLE', excessQty: 1, orderId: 'o2'},
+    {event: 'fill_invalid', symbol: 'NVDA', side: 'buy', qty: 'x', price: '1', id: 'g'},
+    {event: 'fill_invalid', side: 'buy', qty: '7.5', price: '77.77', id: 'h'},
+  ];
+  await withSample({prepare: dirs => journal(dirs, records)}, async ({get}) => {
+    const {body, text} = await get('/v1/activity?days=1');
+    assert.ok(!/OWNB|DAYA|DAYC|7\.5|77\.77|foreign/.test(text), text);
+    const titles = body.items.map(i => i.title);
+    const ours = ['Cost basis unknown · MSFT', 'Sell larger than the book · XLE', 'Unusable fill · NVDA'];
+    ours.forEach(t => assert.ok(titles.includes(t), t));
+  });
+});
+
 // ---------------------------------------------------------------- figures
 
 test('positions, allocation and the sleeve are swing\'s shares at Alpaca\'s prices', async () => {

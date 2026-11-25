@@ -37,6 +37,7 @@ const DAILY_EVENTS = Object.freeze({
   fills_missing: ['orderId'],
   ledger_incomplete: [],
   adjustment_mismatch: ['id'],
+  possible_double_count: ['symbol', 'orderId'],
   account_disputed: ['symbol', 'status'],
   account_unreadable: [],
   attribution_sync_failed: ['sells'],
@@ -413,6 +414,9 @@ async function openAccountSession(p) {
     held.filter(f => f.symbol).forEach((f) => {
       buyBlocks[f.symbol] = `a fill is held back: ${f.reason}`;
     });
+    view.possibleDoubleCounts().forEach((s) => {
+      buyBlocks[s] = 'possible double count: an order has filled that an adjustment was said not to be for';
+    });
     const buyHalts = [
       ...own.error ? ['fills could not be saved (sync failed)'] : [],
       ...checkError ? [`account check: ${checkError}`] : [],
@@ -467,6 +471,9 @@ async function openAccountSession(p) {
         return `Trader: fills of an order in ${symbol} never arrived (${d.side} ${d.qty === null ? '?' : d.qty}). Check the dashboard.`;
       case 'ledger_incomplete':
         return 'Trader: ledger.jsonl lost or changed lines and is being rebuilt from Alpaca. Check the dashboard.';
+      case 'possible_double_count':
+        return `Trader: shares of ${symbol} may be counted twice: an order (${redactClip(d.orderId, 40)}) filled that a ledger `
+          + `adjustment was said not to be for. The fill is not booked, and no buys of ${symbol}, until you settle it (ledger check).`;
       case 'adjustment_mismatch':
         return `Trader: a ledger adjustment (${redactClip(d.id, 40)}) does not match the order it names and was not counted for it.`;
       default:

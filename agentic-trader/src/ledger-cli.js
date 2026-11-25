@@ -23,7 +23,7 @@ const {createAlertQueue} = require('./alert-queue');
 const {PaperBroker} = require('./broker');
 const {loadAlpacaPaperCredentials} = require('./credentials');
 const {Journal, readJournal, redact, redactClip} = require('./journal');
-const {loadSleeve, reconcileFillsAndLedger} = require('./ledger');
+const {loadSleeve, reconcileFillsAndLedger, unbookedAdjustments} = require('./ledger');
 const {costBasisDiffs} = require('./ledger-agreement');
 const {loadLimits} = require('./limits');
 const {LEDGER_FILE, appendLines, fingerprint, formatQty, isSymbol, loadLedger, parsePrice, parseQty, parseTime, summarize} = require('./lots');
@@ -34,14 +34,15 @@ const {etDate, etMidnight} = require('./time');
 
 const OTHER = Object.freeze({swing: 'day', day: 'swing'});
 const USAGE = `usage: ledger check [--agent swing|day --state-dir DIR]
-       ledger adjust --symbol S --side buy|sell --qty Q --price P [--order-id ID] --reason TEXT [--agent swing|day]
+       ledger adjust --symbol S --side buy|sell --qty Q --price P [--order-id ID | --none-of-these] --reason TEXT
+                     [--agent swing|day]
        ledger drop-held-back --key KEY --reason TEXT [--agent swing|day]
        ledger release-order --order-id ID --reason TEXT [--agent swing|day]
        ledger migrate [--apply] [--state-dir DIR]`;
 // Per action: options that take a value (true: required), and flags.
 const ACTIONS = Object.freeze({
   'check': {values: {'state-dir': false}, flags: []},
-  'adjust': {values: {'symbol': true, 'side': true, 'qty': true, 'price': true, 'order-id': false, 'reason': true}, flags: []},
+  'adjust': {values: {'symbol': true, 'side': true, 'qty': true, 'price': true, 'order-id': false, 'reason': true}, flags: ['none-of-these']},
   'drop-held-back': {values: {key: true, reason: true}, flags: []},
   'release-order': {values: {'order-id': true, 'reason': true}, flags: []},
   'migrate': {values: {'state-dir': false}, flags: ['apply']},
@@ -117,6 +118,9 @@ function parseLedgerArgs(args) {
   if(missing.length) {
     throw new Error(`ledger ${action} needs ${missing.map(name => `--${name}`).join(', ')}`);
   }
+  if(found['none-of-these'] && found['order-id'] !== undefined) {
+    throw new Error('--order-id and --none-of-these say opposite things');
+  }
   checkValues(found);
   const {'state-dir': stateDir, 'order-id': orderId, symbol, side, qty, price, key, reason} = found;
   return {
@@ -131,13 +135,14 @@ function parseLedgerArgs(args) {
       key,
       reason: reason && redactClip(reason.trim(), MAX_REASON),
       apply: found.apply === true,
+      noneOfThese: found['none-of-these'] === true,
     },
   };
 }
 
 /**
  * @description The directory of a copy of an agent's state. Throws for this program's own directories (and anything in them or
- *   around them), for a state directory of another checkout, and where a name inside it leads elsewhere.
+ *   around them), for anything in another checkout, and where a name inside it leads elsewhere.
  * @param {string} dir As given.
  * @returns {string} real path
  */
@@ -151,8 +156,17 @@ function copyDir(dir) {
     return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
   };
   const home = fs.realpathSync(AGENT_DIR);
-  // An agent's state directory, of any checkout, lies beside its limits.
-  const isLive = fs.existsSync(path.join(real, '..', path.basename(RISK_LIMITS_PATH)));
+  // Any checkout: an agent's state lies beside its limits, and all of it below an agentic-trader directory.
+  const marks = [path.basename(RISK_LIMITS_PATH), ...['cli.js', path.basename(RISK_LIMITS_PATH)]
+    .map(name => path.join(path.basename(AGENT_DIR), name))];
+  let isLive = false;
+  for(let at = real; !isLive; at = path.dirname(at)) {
+    const here = at;
+    isLive = marks.some(mark => fs.existsSync(path.join(here, mark)));
+    if(at === path.dirname(at)) {
+      break;
+    }
+  }
   if(isLive || isWithin(real, home) || isWithin(home, real)) {
     throw new Error('--state-dir is for a copy, outside agentic-trader');
   }
@@ -216,16 +230,18 @@ function phone(message, o = {}) {
 }
 
 /**
- * @description Asks for a typed line.
+ * @description Asks for a typed line. Rejects when the input ends first (Ctrl-D, Ctrl-C, a closed terminal).
  * @param {string} text What is shown.
+ * @param {Object} [streams] {input, output}, for tests.
  * @returns {Promise<string>} what was typed
  */
-function ask(text) {
-  const rl = readline.createInterface({input: process.stdin, output: process.stdout});
-  return new Promise((resolve) => {
-    rl.question(`${text} `, (a) => {
+function ask(text, {input = process.stdin, output = process.stdout} = {}) {
+  const rl = readline.createInterface({input, output});
+  return new Promise((resolve, reject) => {
+    rl.once('close', () => reject(new Error('confirmation failed (the input ended): nothing was changed')));
+    rl.question(`${text} `, (typed) => {
+      resolve(typed);
       rl.close();
-      resolve(a);
     });
   });
 }
@@ -359,6 +375,8 @@ async function readAgent(run) {
     }
     view.heldBackFills().forEach(f => wrong(rowText(f)));
     view.laggingOrders().forEach(o => wrong(orderText(o)));
+    view.possibleDoubleCounts().forEach(s => wrong(`shares of ${s} may be counted twice: an order filled that an adjustment was said `
+      + 'not to be for'));
     view.inconsistentSymbols().forEach(s => wrong(`${s} is inconsistent: it sold more than it bought, or Alpaca changed a fill`));
   } catch(err) {
     view = null;
@@ -447,41 +465,85 @@ async function check(run) {
 // ---------------------------------------------------------------- adjust
 
 /**
- * @description What is not settled in a symbol: an adjustment there must say which of these it stands for.
+ * @description What is not settled in a symbol: an adjustment there must say which of these it stands for, or (dropped rows
+ *   and released orders only) that it stands for none.
  * @param {Object} view Synced view.
  * @param {Object} agent Profile.
  * @param {string} symbol Symbol.
  * @param {Object[]} lines Ledger lines.
- * @returns {Object[]} {id (order id, or null), side (or null), text, order (of laggingOrders, or null), time}
+ * @returns {Object[]} {id (order id, or null), side (or null), text, time, most (the most that can be missing, or null), isOpen,
+ *   isOptional (it may be said not to be meant)}
  */
 function outstanding(view, agent, symbol, lines) {
   const concerns = s => s === symbol || s === null;
   const mayBeOurs = owner => owner === null || owner === agent.id;
-  const orders = view.laggingOrders().filter(o => concerns(o.symbol))
-    .map(o => ({id: o.orderId, side: o.side, text: orderText(o), order: o, time: o.submittedAt}));
+  const entry = over => ({time: null, most: null, isOpen: false, isOptional: false, ...over});
+  const orders = view.laggingOrders().filter(o => concerns(o.symbol)).map(o => entry({
+    id: o.orderId,
+    side: o.side,
+    text: orderText(o),
+    time: o.submittedAt,
+    // What a finished order filled is known; one that vanished while it was open may have filled all it was for.
+    most: o.isFinal ? o.missingQty : o.qty,
+    isOpen: o.isOpen,
+  }));
   const rows = view.heldBackFills().filter(f => concerns(f.symbol) && mayBeOurs(f.owner))
-    .map(f => ({id: f.orderId, side: f.side, text: rowText(f), order: null, time: f.time}));
-  const settled = new Set(lines.map(l => l.orderId));
+    .map(f => entry({id: f.orderId, side: f.side, text: rowText(f), time: f.time}));
+  const has = id => lines.filter(l => l.orderId === id).reduce((sum, l) => sum + parseQty(l.qty), 0n);
+  const named = new Set(lines.filter(l => l.type === 'adjustment').map(l => l.orderId));
+  const released = view.releasedOrders()
+    .filter(r => concerns(r.symbol) && !named.has(r.orderId))
+    .map(r => ({...r, left: r.qty === null ? null : parseQty(r.qty) - has(r.orderId)}))
+    .filter(r => r.left === null || r.left > 0n)
+    .map(r => entry({
+      id: r.orderId,
+      side: r.side,
+      text: `order released: ${r.orderId}: ${r.symbol || 'unreadable symbol'} ${r.side} ${r.qty === null ? '?' : r.qty}`,
+      time: r.submittedAt,
+      most: r.left === null ? null : formatQty(r.left),
+      isOptional: true,
+    }));
+  const inLedger = new Set(lines.map(l => l.orderId));
   const dropped = view.droppedFills()
-    .filter(d => d.orderId && concerns(d.symbol) && mayBeOurs(d.owner) && !settled.has(d.orderId))
-    .map(d => ({id: d.orderId, side: d.side, text: `fill dropped: order ${d.orderId}; key "${d.key}"`, order: null, time: null}));
-  return [...orders, ...rows, ...dropped];
+    .filter(d => d.orderId && concerns(d.symbol) && mayBeOurs(d.owner) && !inLedger.has(d.orderId))
+    .map(d => entry({
+      id: d.orderId,
+      side: d.side,
+      text: `fill dropped: ${d.symbol || 'unreadable symbol'} ${d.side || '?'}, order ${d.orderId}; key "${d.key}"`,
+      isOptional: true,
+    }));
+  // An order once, as the most binding of these.
+  const all = [...orders, ...rows, ...released, ...dropped];
+  return all.filter((x, i) => x.id === null || all.findIndex(y => y.id === x.id) === i);
 }
 
 /**
- * @description Checks --order-id against what is not settled. Throws, listing it, when the id is missing or does not fit.
+ * @description Checks what --order-id and --none-of-these say against what is not settled. Throws, listing it, when they are
+ *   missing or do not fit.
  * @param {Object} p {list (from outstanding), opts, agentId}.
- * @returns {Object|null} the entry of the list the adjustment stands for
+ * @returns {{named: (Object|null), notFor: Object[]}} the entry of the list the adjustment stands for, and those it does not
  */
 function namedOrder({list, opts, agentId}) {
-  const {orderId, symbol, side, qty} = opts;
+  const {orderId, symbol, side, qty, noneOfThese} = opts;
   const texts = list.map(x => `\n  ${x.text}`).join('');
+  const must = list.filter(x => !x.isOptional);
+  if(noneOfThese) {
+    if(!list.length) {
+      throw new Error(`${agentId}: there is nothing unsettled in ${symbol} for --none-of-these to be about`);
+    }
+    if(must.length) {
+      throw new Error(`${agentId}: --none-of-these is for dropped fills and released orders; the others of ${symbol} need `
+        + `--order-id (a row that is nobody's: drop-held-back first)${texts}`);
+    }
+    return {named: null, notFor: list};
+  }
   if(orderId === undefined) {
     if(list.length) {
+      const or = must.length ? '(a row that is nobody\'s: drop-held-back first)' : 'or, if for none of them, --none-of-these';
       throw new Error(`${agentId}: ${symbol} has unsettled orders or fills: say with --order-id which of them this stands for `
-        + `(a row that is nobody's: drop-held-back first)${texts}`);
+        + `${or}${texts}`);
     }
-    return null;
+    return {named: null, notFor: []};
   }
   const named = list.find(x => x.id === orderId);
   if(!named) {
@@ -491,16 +553,13 @@ function namedOrder({list, opts, agentId}) {
   if(named.side !== null && named.side !== side) {
     throw new Error(`${agentId}: order ${orderId} is a ${named.side}, not a ${side}${texts}`);
   }
-  const {order} = named;
-  if(order && order.isOpen) {
+  if(named.isOpen) {
     throw new Error(`${agentId}: order ${orderId} is still open: its fills will come, or it can be cancelled in the dashboard`);
   }
-  // What a finished order filled is known; one that vanished while it was open may have filled all it was for.
-  const most = order && (order.isFinal ? order.missingQty : order.qty);
-  if(most && parseQty(qty) > parseQty(most)) {
-    throw new Error(`${agentId}: only ${most} of order ${orderId} can be missing${texts}`);
+  if(named.most !== null && parseQty(qty) > parseQty(named.most)) {
+    throw new Error(`${agentId}: only ${named.most} of order ${orderId} can be missing${texts}`);
   }
-  return named;
+  return {named, notFor: []};
 }
 
 /**
@@ -516,13 +575,11 @@ async function adjustmentTime(run, named) {
   }
   const nowMs = run.now().getTime();
   const candidates = [named.time];
-  if(named.order) {
-    try {
-      const o = await run.broker.getOrder(named.id);
-      candidates.unshift(o && o.id === named.id ? o.filled_at : null);
-    } catch(err) {
-      // what is known of it has to do
-    }
+  try {
+    const o = await run.broker.getOrder(named.id);
+    candidates.unshift(o && o.id === named.id ? o.filled_at : null);
+  } catch(err) {
+    // what is known of it has to do
   }
   const isUsable = (t) => {
     try {
@@ -557,7 +614,7 @@ const printOf = values => fingerprint(values.map(v => JSON.stringify(v))).sha256
 /**
  * @description Works out an adjustment without writing anything. Throws when it must not be made.
  * @param {Object} run Run.
- * @returns {Promise<Object>} {line, time (when it happened; null: now), before, after, diffs, named, books, token}: books is the
+ * @returns {Promise<Object>} {line, time (when it happened; null: now), before, after, diffs, named, notFor, books, token}: books is the
  *   fingerprint of the ledger it was based on, token of everything
  */
 async function planAdjustment(run) {
@@ -569,10 +626,14 @@ async function planAdjustment(run) {
   if(!loadLedger(stateDir).exists) {
     throw new Error(`${agent.id}: there is no ${LEDGER_FILE}: run ledger migrate first`);
   }
+  if(unbookedAdjustments(stateDir, loadLedger(stateDir).lines).length) {
+    throw new Error(`${agent.id}: an earlier adjustment is in ${LEDGER_FILE} but not booked in cost-basis.json yet: the next run `
+      + 'books it');
+  }
   const view = await syncedView(run, noteJournal(), false);
   const lines = view.ledgerLines();
   const {symbol, side, qty, price, reason} = opts;
-  const named = namedOrder({list: outstanding(view, agent, symbol, lines), opts, agentId: agent.id});
+  const {named, notFor} = namedOrder({list: outstanding(view, agent, symbol, lines), opts, agentId: agent.id});
   const time = await adjustmentTime(run, named);
   const line = {
     v: 1,
@@ -586,6 +647,7 @@ async function planAdjustment(run) {
     time: time || run.now().toISOString(),
     reason,
     ...named ? {orderId: named.id} : {},
+    ...notFor.length ? {notFor: [...new Set(notFor.map(x => x.id))]} : {},
   };
   const [before, after] = [lines, [...lines, line]].map(summarize);
   const excess = ({excess: list}) => list.filter(e => e.symbol === symbol)
@@ -594,9 +656,10 @@ async function planAdjustment(run) {
     throw new Error(`${agent.id}: that would make the quantity of ${symbol} negative (it has ${figures(before, symbol).qty})`);
   }
   const books = printOf(lines);
-  const token = printOf([books, time, named ? named.text : '']);
+  const token = printOf([books, time, named ? named.text : '', notFor.map(x => x.text)]);
   const diffs = costBasisDiffs(stateDir, summarize(loadLedger(stateDir).lines));
-  return {line, time, before: figures(before, symbol), after: figures(after, symbol), diffs, named, books, token};
+  const [was, is] = [before, after].map(x => figures(x, symbol));
+  return {line, time, before: was, after: is, diffs, named, notFor, books, token};
 }
 
 /**
@@ -609,17 +672,19 @@ async function adjust(run) {
   const {limits} = run.loadLimits();
   const shown = await locked(run, null, () => planAdjustment(run));
   const {symbol, side, price, reason} = opts;
-  const {line, time, before, after, diffs, named} = shown;
+  const {line, time, before, after, diffs, named, notFor} = shown;
   await confirmed(run, [
     `Adjustment of the ${agent.id} agent's books (${stateDir})`,
     `  ${side} ${line.qty} ${symbol} at $${price}, dated ${time || 'now'}`,
     ...named ? [`  for ${named.text}`] : [],
+    ...notFor.length ? ['  NOT for any of these (should one fill after all, its fill is held back and you are told):'] : [],
+    ...notFor.map(x => `    ${x.text}`),
     `  reason: ${reason}`,
     `  before -> ${symbol}: ${before.text}`,
     `  after  -> ${symbol}: ${after.text}`,
     ...diffs.length ? [`  NOTE: cost-basis.json and ${LEDGER_FILE} disagree already: ${diffs.join('; ')}`] : [],
     '  No order is placed or cancelled.',
-  ], `${symbol} ${line.qty}`);
+  ], `${symbol} ${line.qty}${notFor.length ? ' none of these' : ''}`);
   const journal = realJournal(run);
   return locked(run, journal, async (alerts) => {
     const changed = new Error('the books changed while you were typing: nothing was adjusted. Run the command again');
@@ -646,6 +711,7 @@ async function adjust(run) {
         qty: line.qty,
         price,
         orderId: line.orderId || null,
+        notFor: line.notFor || [],
         time: again.line.time,
         reason,
         beforeQty: before.qty,
@@ -705,6 +771,9 @@ async function dropHeldBack(run) {
     const notes = noteJournal(journal);
     const view = await syncedView(run, notes, true);
     const row = heldBackRow(view, run);
+    if(rowText(row) !== rowText(shown)) {
+      throw new Error('the fill changed while you were typing: nothing was dropped. Run the command again');
+    }
     view.dropHeldBack({key: row.key, reason});
     await syncedView(run, notes, true);
     run.print(`${agent.id}: dropped`);
@@ -719,11 +788,11 @@ async function dropHeldBack(run) {
  */
 async function releaseOrder(run) {
   const {agent, opts: {orderId, reason}} = run;
-  const shown = await locked(run, null, async () => {
-    const view = await syncedView(run, noteJournal(), false);
+  const look = async (view) => {
     const checked = await view.checkRelease(orderId);
     return {...checked, text: orderText(view.laggingOrders().find(o => o.orderId === orderId))};
-  });
+  };
+  const shown = await locked(run, null, async () => look(await syncedView(run, noteJournal(), false)));
   const missing = shown.missingQty === '0' ? null : shown.missingQty;
   await confirmed(run, [
     `Release an order of the ${agent.id} agent's: it no longer reserves shares`,
@@ -737,6 +806,9 @@ async function releaseOrder(run) {
   return locked(run, journal, async () => {
     const notes = noteJournal(journal);
     const view = await syncedView(run, notes, true);
+    if(JSON.stringify(await look(view)) !== JSON.stringify(shown)) {
+      throw new Error('the order changed while you were typing: nothing was released. Run the command again');
+    }
     await view.releaseOrder({orderId, reason});
     await syncedView(run, notes, true);
     run.print(`${agent.id}: released`);
@@ -834,19 +906,19 @@ async function closeSeed(run) {
   if(report.day < loadSleeve(stateDir).sleeve.startDate) {
     return wait(`${name} is from before the sleeve started`);
   }
-  if(report.day === today) {
-    const closesAt = await closeTime(broker, today);
-    if(closesAt === null) {
-      return wait(`${name} is from today, and today's close cannot be told`);
-    }
-    if(now.getTime() < closesAt || reportMadeAt(report, reportLogDir) < closesAt) {
-      return wait(`${name} was made before today's close`);
-    }
+  const closesAt = await closeTime(broker, report.day);
+  if(closesAt === null) {
+    return wait(`${name}: the close of that day cannot be told (no session, or Alpaca's calendar cannot be read)`);
+  }
+  const madeAt = reportMadeAt(report, reportLogDir);
+  const made = `made ${new Date(madeAt).toISOString()}`;
+  if(now.getTime() < closesAt || madeAt < closesAt) {
+    return wait(`${name}, ${made}, is from before the close of its day (${new Date(closesAt).toISOString()})`);
   }
   const close = {date: report.day, equityUsd: report.equityUsd};
   const oldest = etDate(new Date(Date.parse(`${today}T12:00:00Z`) - (MAX_AGE_DAYS * 24 * HOUR_MS)));
   const note = report.day < oldest ? `, but that is more than ${MAX_AGE_DAYS} days ago: buys will wait for the next daily report` : '';
-  return {close, text: `${CLOSE_FILE}: seeded with $${close.equityUsd}, the sleeve's equity in ${name}${note}`};
+  return {close, text: `${CLOSE_FILE}: seeded with $${close.equityUsd}, the sleeve's equity in ${name}, ${made}${note}`};
 }
 
 /**
@@ -966,4 +1038,4 @@ async function runLedger({agent, args, isTTY, deps = {}}) {
   return COMMANDS[action](run);
 }
 
-module.exports = {runLedger, parseLedgerArgs, USAGE};
+module.exports = {runLedger, parseLedgerArgs, ask, USAGE};

@@ -296,7 +296,7 @@ written when the books changed while you were typing. The account lock isn't hel
 | Command | What it does |
 |---|---|
 | `ledger check` | Read-only. Per symbol: swing, day, lagging, Alpaca, status. Held-back rows with their keys, unsettled orders with their ids, and whether each `ledger.jsonl` agrees with its `cost-basis.json`. Exits 1 when anything is wrong. (An order that filled seconds ago also shows as unsettled: run it again.) |
-| `ledger adjust --symbol S --side buy\|sell --qty Q --price P [--order-id ID] --reason "..."` | Records shares the books miss or have too many of, at a price (0 to write off), as a line in `ledger.jsonl`, and books it into `cost-basis.json` like a fill (P&L, cooldown and loss alert included). Copies both files to `state/backups/` first. `--order-id` is required while an order or row of that symbol is unsettled (they are listed): the adjustment then stands for that order's missing shares, is dated when it filled, and a late fill of it isn't counted again. Refused when a quantity would become negative. |
+| `ledger adjust --symbol S --side buy\|sell --qty Q --price P [--order-id ID \| --none-of-these] --reason "..."` | Records shares the books miss or have too many of, at a price (0 to write off), as a line in `ledger.jsonl`, and books it into `cost-basis.json` like a fill (P&L, cooldown and loss alert included). Copies both files to `state/backups/` first. `--order-id` is required while an order or row of that symbol is unsettled (they are listed): the adjustment then stands for that order's missing shares, is dated when it filled, and a late fill of it isn't counted again. When only dropped fills and released orders are open, `--none-of-these` says it stands for none of them: should one fill after all, its fill is held back, buys of the symbol stop and you are alerted (possible double count). Refused when a quantity would become negative, and while an earlier adjustment is not booked yet. |
 | `ledger drop-held-back --key KEY --reason "..."` | Drops one held-back fill for good (`state/ledger-drops.jsonl`): it is never counted and blocks nothing any more. If it was the agent's after all, its order shows as unsettled until `adjust --order-id`. |
 | `ledger release-order --order-id ID --reason "..."` | For an own order that Alpaca no longer has (404), or that is finished with an unreadable filled quantity: it no longer reserves shares. Refused for anything Alpaca still lists as open, or can say the filled quantity of. |
 | `ledger migrate [--apply]` | Swing only, once: see [Migration](#migration). |
@@ -305,24 +305,51 @@ When a share is missing (status `short`): find out whose it was (the owner sold 
 `ledger adjust --agent <whose> --symbol S --side sell ...` for each agent that lost some. After a crash between the two
 files, `adjust` says so: the next run books the line, so don't repeat the command.
 
+A **possible double count** (an order filled that an adjustment was said not to be for): if they were other shares, `adjust
+--order-id` with that order books them. If they were the same, and Alpaca doesn't list the order, `drop-held-back` its fill; if
+it does, `adjust --order-id` with the order and then adjust the same quantity the other way at the same price.
+
 ### Migration
 
 Swing's `ledger.jsonl` is built once from Alpaca's own fills since the sleeve started, before the first run of this version
 (without it a run halts, sells included, with an alert).
 
-1. Rehearse on a copy:
+The dry commands and `check` only read, and anybody may run them. The owner runs everything with `--apply` (it needs a
+terminal and typing) and every `launchctl` command.
+
+1. Rehearse on a fresh copy each time, outside any checkout:
    ```sh
-   cp -Rp agentic-trader/state /tmp/ledger-rehearsal && rm -f /tmp/ledger-rehearsal/cycle.lock
-   node agentic-trader/cli.js ledger migrate --state-dir /tmp/ledger-rehearsal            # dry: prints the proof
-   node agentic-trader/cli.js ledger migrate --state-dir /tmp/ledger-rehearsal --apply    # writes only inside the copy
-   node agentic-trader/cli.js ledger check --state-dir /tmp/ledger-rehearsal
+   REHEARSAL=$(mktemp -d)
+   cp -Rp agentic-trader/state/. "$REHEARSAL"/
+   rm -f "$REHEARSAL/cycle.lock"
+   node agentic-trader/cli.js ledger migrate --state-dir "$REHEARSAL"           # dry: prints the proof
+   node agentic-trader/cli.js ledger migrate --state-dir "$REHEARSAL" --apply   # owner; writes only inside the copy
+   node agentic-trader/cli.js ledger check --state-dir "$REHEARSAL"
    ```
-2. With the schedules unloaded, the same without `--state-dir`: `ledger migrate`, then `ledger migrate --apply`, then
-   `ledger check`.
+2. Owner, after the market's close: unload the schedules, migrate, check, load them again.
+   ```sh
+   for job in monitor review report; do launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.$job; done
+   node agentic-trader/cli.js ledger migrate
+   node agentic-trader/cli.js ledger migrate --apply
+   node agentic-trader/cli.js ledger check
+   for job in monitor review report; do
+     launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.$job.plist
+   done
+   ```
+3. To go back (owner), with the schedules unloaded as above:
+   ```sh
+   ls agentic-trader/state/backups/                          # pick the migrate.<time> directory
+   rm agentic-trader/state/ledger.jsonl
+   rm -f agentic-trader/state/sleeve-close.json              # only if the migration said it seeded it
+   cp -p agentic-trader/state/backups/migrate.<time>/* agentic-trader/state/
+   ```
+   Then check out the previous version, and load the schedules. All restored files are as they were at the migration, also the
+   plan, the halts and the spend: don't copy those you want to keep as they are now. Fills since then (of the last 5 days) are
+   booked again from Alpaca by the previous version's first run.
 
 It refuses unless the fills give exactly what `cost-basis.json` has (quantities to 1e-9, average costs to 1e-6, realized P&L to
 the cent) and never more was sold than bought. `--apply` copies the state directory's files to `state/backups/` first and
-seeds `sleeve-close.json` from the newest daily report, if that is from an earlier day or was made after today's close; if
+seeds `sleeve-close.json` from the newest daily report, if that was made after the close of its own day (it prints when); if
 not, it says so, and buys wait for the next daily report.
 
 ## Operating

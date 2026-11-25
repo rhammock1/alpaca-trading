@@ -112,6 +112,14 @@ const sym = r => text(r && r.symbol, 'unknown symbol');
  */
 const isOurSymbol = (r, ctx) => typeof r.symbol === 'string' && r.symbol !== '' && (!ctx || !ctx.isOurs || ctx.isOurs(r.symbol));
 
+/**
+ * @description Whether a record is about a symbol that is not swing's.
+ * @param {Object} r Journal record.
+ * @param {Object} ctx {isOurs}.
+ * @returns {boolean} whether it has a symbol, and it is not
+ */
+const isForeign = (r, ctx) => !!r.symbol && !isOurSymbol(r, ctx);
+
 // What the account check found (account-check.js), without anybody else's share counts.
 const DISPUTES = Object.freeze({
   short: 'Alpaca holds fewer shares than the agents own',
@@ -491,21 +499,22 @@ const EVENT_TEXT = Object.freeze({
   plan_mark_failed: r => ({kind: 'alert', title: 'Plan update failed', body: detail(r, 'Unknown error')}),
   notify_failed: r => ({kind: 'alert', title: 'Notification failed', body: detail(r, 'Unknown error')}),
   reconcile_error: r => ({kind: 'alert', title: 'Fill reconcile failed', body: detail(r, 'Unknown error')}),
-  cost_basis_unknown: r => ({
+  // These three are older than the ledger, when swing's runs booked every fill of the account.
+  cost_basis_unknown: (r, ctx) => (isForeign(r, ctx) ? null : {
     kind: 'alert',
     title: `Cost basis unknown · ${sym(r)}`,
     body: `${shares(r.qty)} sh at ${usd(r.price)} could not be matched to a cost basis`,
   }),
-  sell_exceeds_book: r => ({
+  sell_exceeds_book: (r, ctx) => (isForeign(r, ctx) ? null : {
     kind: 'alert',
     title: `Sell larger than the book · ${sym(r)}`,
     body: `${shares(r.excessQty)} sh more than the cost basis holds; realized P&L is now unknown`,
   }),
-  fill_invalid: r => ({
+  fill_invalid: (r, ctx) => (isForeign(r, ctx) ? null : {
     kind: 'alert',
-    title: `Unusable fill · ${sym(r)}`,
-    body: `Side ${text(r.side, '?')}, `
-    + `qty ${text(r.qty, '?')}, price ${text(r.price, '?')}`,
+    title: r.symbol ? `Unusable fill · ${sym(r)}` : 'Unusable fill',
+    body: r.symbol ? `Side ${text(r.side, '?')}, qty ${text(r.qty, '?')}, price ${text(r.price, '?')}`
+      : 'Its symbol could not be read',
   }),
   // The fill may be the day agent's or the owner's: named only when it is of a symbol of swing's.
   fill_held_back: (r, ctx) => ({
@@ -543,6 +552,11 @@ const EVENT_TEXT = Object.freeze({
     kind: 'alert',
     title: `Adjustment ignored for its order · ${sym(r)}`,
     body: 'It names an order of another symbol or side',
+  }),
+  possible_double_count: r => ({
+    kind: 'alert',
+    title: `Possible double count · ${sym(r)}`,
+    body: 'An order filled that an adjustment was said not to be for. Not booked; no buys of it until it is settled',
   }),
   fills_missing: r => ({
     kind: 'alert',
@@ -593,7 +607,7 @@ const EVENT_TEXT = Object.freeze({
     title: 'Fills could not be attributed',
     body: `${detail(r, 'Unknown error')}. No buys; sells: ${text(r.sells, 'unknown')}`,
   }),
-  account_disputed: (r, ctx) => (r.symbol && !isOurSymbol(r, ctx) ? null : {
+  account_disputed: (r, ctx) => (isForeign(r, ctx) ? null : {
     kind: 'alert',
     title: `Disputed shares · ${sym(r)}`,
     body: `${DISPUTES[r.status] || 'The account check could not be made'}; swing has ${text(r.swing, '?')}. `

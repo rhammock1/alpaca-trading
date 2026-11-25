@@ -6,8 +6,8 @@
  *
  *   {v: 1, type: 'drop', key, fillId, orderId, symbol, side, reason, at}: a held-back row that is never held back or applied
  *     again (key: its fill id, or its text; the others null where the row was unreadable)
- *   {v: 1, type: 'settled', orderId, symbol, side, reason, at}: an order that reserves nothing and is missing nothing, for as
- *     long as Alpaca says no more about it
+ *   {v: 1, type: 'settled', orderId, symbol, side, qty, submittedAt, reason, at}: an order that reserves nothing and is missing
+ *     nothing, for as long as Alpaca says no more about it (what it was for, null where unknown)
  */
 
 const path = require('path');
@@ -45,7 +45,8 @@ function validateDecision(line) {
   const [symbol, side] = ['symbol', 'side'].map(optional);
   if(type === 'settled') {
     check(isText(line.orderId), 'orderId');
-    return {v, type, orderId: line.orderId, symbol, side, reason, at};
+    const [qty, submittedAt] = ['qty', 'submittedAt'].map(optional);
+    return {v, type, orderId: line.orderId, symbol, side, qty, submittedAt, reason, at};
   }
   check(isText(line.key), 'key');
   return {v, type, key: line.key, fillId: optional('fillId'), orderId: optional('orderId'), symbol, side, reason, at};

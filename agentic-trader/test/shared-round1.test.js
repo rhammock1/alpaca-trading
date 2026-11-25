@@ -316,7 +316,7 @@ test('bought today is known from the ledger when the fills cannot be read again'
   const ex = both();
   const o = ex.place({tag: 'swg-c5-add-0', symbol: 'SPY', side: 'buy', qty: 0.1, limit: 560, at: daysAgo(1)});
   ex.fill(o);
-  const young = id => migratedState(ex, id, {startDaysAgo: 3});
+  const young = id => migratedState(ex, id, {startDaysAgo: 2});
   const s = monitorOn(ex, {stateDir: young('swing'), dayDir: young('day')});
   const inner = ex.getFillActivitiesSince.bind(ex);
   ex.getFillActivitiesSince = async (...a) => {
@@ -633,7 +633,7 @@ test('M2: settled-cash fills are read in windows, and a failed read is 0 settled
   assert.deepEqual(sides(many), [['SPY', 'sell'], ['NVDA', 'buy']]);
 
   const ex = both();
-  const young = id => migratedState(ex, id, {startDaysAgo: 3}); // no sync reads as far back as settled cash does
+  const young = id => migratedState(ex, id, {startDaysAgo: 2}); // no sync reads as far back as settled cash does
   const t = monitorOn(ex, {stateDir: young('swing'), dayDir: young('day')});
   const read = ex.getFillActivitiesSince.bind(ex);
   ex.getFillActivitiesSince = async (...a) => {

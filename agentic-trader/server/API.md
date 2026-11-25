@@ -221,7 +221,8 @@ The response is `{asOf, days, kind, items[]}`. Each item is `{id, time, kind, ti
 
 - Items are newest first.
 - Swing's journal also says what concerned its runs of the day agent's and the owner's orders. Records about an order that
-  isn't swing's are left out, and so are disputes of symbols that aren't in swing's ledger, cost basis or plan. Other records
+  isn't swing's are left out, and so are disputes, unknown costs and unusable fills of symbols that aren't in swing's ledger,
+  cost basis or plan. Other records
   don't name such a symbol.
 - `id` is `<ET date>-<line index>`. It's stable while the journal file only grows.
 - `plan_event` records repeat on every monitor run. Records with the same type and symbol collapse to the latest one
@@ -293,6 +294,7 @@ The titles below are for a sample record with symbol `SYM`. The text is built in
 | `ledger_order_released` | info | Order released · SYM (body: the owner's reason) |
 | `fill_covered_by_adjustment` | info | Late fill already adjusted · SYM |
 | `adjustment_mismatch` | alert | Adjustment ignored for its order · SYM |
+| `possible_double_count` | alert | Possible double count · SYM (a late fill is held back) |
 | `fills_missing` | alert | Fills missing · SYM |
 | `history_unread` | info | Older history could not be read |
 | `fill_conflict` | alert | Fill changed after it was counted |

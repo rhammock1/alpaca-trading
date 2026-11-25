@@ -323,6 +323,15 @@ test('any other malformed line throws', () => {
   }
 });
 
+test('an adjustment may say which orders it is not for', () => {
+  const dir = tmp();
+  appendFill(dir, adjustment({notFor: ['o1', 'o2']}));
+  assert.deepEqual(readLedger(dir)[0].notFor, ['o1', 'o2']);
+  for(const notFor of [[], 'o1', [''], [5], null]) {
+    assert.throws(() => appendFill(dir, adjustment({id: 'x', notFor})), /notFor/);
+  }
+});
+
 test('appending refuses a malformed line and writes nothing', () => {
   const dir = tmp();
   const bad = {...fill('buy', '1', '100', '14:30'), qty: 1};

@@ -155,6 +155,18 @@ function loadSleeve(stateDir) {
 }
 
 /**
+ * @description Adjustments of a ledger that cost-basis.json does not have yet (a crash between the two): the next reconcile
+ *   books them.
+ * @param {string} stateDir State directory.
+ * @param {Object[]} lines Ledger lines.
+ * @returns {Object[]} adjustment lines. Throws when cost-basis.json is corrupt.
+ */
+function unbookedAdjustments(stateDir, lines) {
+  const {applied} = loadLedgerState(stateDir, {});
+  return lines.filter(l => l.type === 'adjustment' && !applied[`adj:${l.id}`]);
+}
+
+/**
  * @description Applies one fill to a cost-basis book. Pure.
  * @param {Object} book - {[symbol]: {qty, avgCost}}
  * @param {{symbol: string, side: string, qty: (number|string), price: (number|string)}} fill
@@ -601,6 +613,7 @@ module.exports = {
   updateHighWaterMark,
   loadCooldowns,
   loadSleeve,
+  unbookedAdjustments,
   QTY_EPSILON,
   writeFileAtomic,
 };

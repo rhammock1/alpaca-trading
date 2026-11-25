@@ -650,6 +650,17 @@ const dropLine = ({key, reason, at}) => ({
 });
 
 /**
+ * @description Orders that the owner said an adjustment does not stand for, and that no adjustment names.
+ * @param {Object[]} lines Ledger lines.
+ * @returns {Map<string, Object>} the (last) such adjustment by order id
+ */
+function disclaimedOrders(lines) {
+  const adjustments = lines.filter(l => l.type === 'adjustment');
+  const named = new Set(adjustments.map(l => l.orderId));
+  return new Map(adjustments.flatMap(l => (l.notFor || []).map(id => [id, l])).filter(([id]) => !named.has(id)));
+}
+
+/**
  * @description Net signed quantity per symbol of the fills neither agent placed; null for a symbol that also has a fill
  *   that could not be attributed or read.
  * @param {Object} attributed {none, heldBack} from attributeFills.
@@ -735,7 +746,7 @@ const isRejection = err => err instanceof BrokerError
  * @returns {Object} Frozen view. The broker's get* methods, with getPositions, getOpenOrders, getOrdersSince and
  *   getFillActivitiesSince narrowed to this agent; mode, patchAccountConfigurations, submitOrder and cancelOrder pass
  *   through; plus sync, book, lots, ledgerFills, ledgerLines, ledgerSummary, lagging, laggingOrders, unattributed, heldBackFills,
- *   droppedFills, inconsistentSymbols, dropHeldBack, checkRelease and releaseOrder.
+ *   droppedFills, releasedOrders, possibleDoubleCounts, inconsistentSymbols, dropHeldBack, checkRelease and releaseOrder.
  */
 function createAgentView(options) {
   const {broker, agent, stateDir, journal = NO_JOURNAL, now = () => new Date(), deadlines = deadlinesFor()} = options;
@@ -1115,8 +1126,20 @@ function createAgentView(options) {
     // the order filled more than the ledger already has.
     const applied = unitsByOrder(lines);
     const covered = [];
+    const disclaimed = disclaimedOrders(lines);
+    const doubtful = [];
     const fresh = attributed.own.filter(isNew).filter((f) => {
       const o = orders.get(f.orderId);
+      if(disclaimed.has(f.orderId)) {
+        // Booking it might count the shares of that adjustment a second time: for the owner to say.
+        doubtful.push({
+          ...f,
+          owner: agent.id,
+          reason: `possible double count: adjustment ${disclaimed.get(f.orderId).id} was `
+          + 'made without its order',
+        });
+        return false;
+      }
       const sum = applied.get(f.orderId) || {fills: 0n, adjustments: []};
       const fits = !!o && o.filled !== null && appliedUnits(f.orderId, o, applied) + f.units <= o.filled;
       if(adjustmentsOf(f.orderId, o || f, applied).length && !fits) {
@@ -1144,9 +1167,18 @@ function createAgentView(options) {
       const o = f.owner === agent.id ? orders.get(f.orderId) : null;
       return !!o && o.isFinal && o.filled !== null && o.filled > 0n && lateUnits(f.orderId, o, applied) === 0n;
     };
-    const heldBack = attributed.heldBack.filter(f => isNew(f) && !isAccounted(f));
+    const heldBack = [...attributed.heldBack.filter(f => isNew(f) && !isAccounted(f)), ...doubtful];
     journalHeldBack(heldBack);
     const current = currentOrders(floor);
+    // Both are of this agent's own orders only.
+    const doubles = [...disclaimed]
+      .filter(([id]) => doubtful.some(f => f.orderId === id)
+        || current.some(([other, o]) => other === id && lateUnits(id, o, applied) !== 0n));
+    doubles.forEach(([id, l]) => journal.write('possible_double_count', {
+      symbol: l.symbol,
+      orderId: clip(id),
+      adjustmentId: clip(l.id),
+    }));
     const missing = current.filter(([id, o]) => lateUnits(id, o, applied) !== 0n);
     missing.filter(([, o]) => !(o.submittedAt >= startedMs - GRACE_MS)).forEach(([id, o]) => {
       const late = lateUnits(id, o, applied);
@@ -1192,6 +1224,7 @@ function createAgentView(options) {
       drops,
       dropped,
       covered: new Set(covered.map(activityKey)),
+      doubles: [...new Set(doubles.map(([, l]) => l.symbol))].sort(),
       heldBack: new Map(heldBack.map(f => [activityKey(f), f])),
       unattributed: netUnattributed({...attributed, heldBack}),
       // Malformed rows that are missing nothing, and conflicts with the ledger: not held back, also not by later reads.
@@ -1338,7 +1371,8 @@ function createAgentView(options) {
     const unseen = fresh.filter(f => !state.settled.has(activityKey(f)));
     journalHeldBack(unseen);
     unseen.forEach(f => state.heldBack.set(activityKey(f), f));
-    return attributed.own.filter(f => !state.covered.has(activityKey(f))).map(f => f.raw);
+    const isCounted = f => !state.covered.has(activityKey(f)) && !state.heldBack.has(activityKey(f));
+    return attributed.own.filter(isCounted).map(f => f.raw);
   }
 
   /**
@@ -1553,6 +1587,30 @@ function createAgentView(options) {
     },
 
     /**
+     * @description Orders the owner released, unless Alpaca has since said that nothing of them can be missing.
+     * @returns {Object[]} {orderId, symbol, side, qty, submittedAt}: null where unknown
+     */
+    releasedOrders() {
+      const state = requireSync();
+      const isOver = (id) => {
+        const o = orders.get(id);
+        return !!o && seen.has(id) && o.isFinal && lateUnits(id, o, state.applied) === 0n;
+      };
+      return [...released.values()].filter(r => !isOver(r.orderId))
+        .map(({orderId, symbol, side, qty, submittedAt}) => ({orderId, symbol, side, qty, submittedAt}));
+    },
+
+    /**
+     * @description Symbols of which shares may stand in the books once as an adjustment and again as an order's: the owner made
+     *   the adjustment saying it was not for that order (notFor), and the order has turned out to be this agent's and to have
+     *   filled. Its fills are held back, not booked. Callers must not buy them.
+     * @returns {string[]} symbols
+     */
+    possibleDoubleCounts() {
+      return [...requireSync().doubles];
+    },
+
+    /**
      * @description Net of the fills neither agent placed, among those the last sync read (its lookback, not all history).
      *   Informational. A symbol not listed had none.
      * @returns {Object} {[symbol]: signed quantity string, or null when unknown}
@@ -1683,8 +1741,9 @@ function createAgentView(options) {
         throw new Error('releaseOrder needs a reason');
       }
       const checked = await own.checkRelease(orderId);
-      const {symbol, side} = checked;
-      const line = {v: 1, type: 'settled', orderId, symbol, side, reason: clip(reason), at: now().toISOString()};
+      const {symbol, side, qty, submittedAt} = own.laggingOrders().find(o => o.orderId === orderId);
+      const at = now().toISOString();
+      const line = {v: 1, type: 'settled', orderId, symbol, side, qty, submittedAt, reason: clip(reason), at};
       appendDecisions(stateDir, [line], {journal});
       released = new Map([...released, [orderId, line]]);
       const {missingQty} = checked;
