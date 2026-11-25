@@ -268,6 +268,16 @@ function startQuotes(raw, symbols) {
 }
 
 /**
+ * @description Reads Alpaca's clock, and when its answer arrived here: a slow read's time is in its timestamp already.
+ * @param {Object} raw Session's broker.
+ * @returns {Promise<{answer: Object, at: string}>} the clock and the time (ISO)
+ */
+async function readClock(raw) {
+  const answer = await raw.getClock();
+  return {answer, at: new Date().toISOString()};
+}
+
+/**
  * @description Starts what a snapshot reads besides the positions and open orders, none of which depends on another: together
  *   with those, as one after the other they make the exits wait for half a minute when Alpaca is slow.
  * @param {Object} raw Session's broker.
@@ -281,7 +291,7 @@ function startSnapshotReads(raw, symbols, limits, {at, held}) {
   const all = [...new Set([...symbols, ...held])];
   const readFills = (after, until) => raw.getFillActivitiesSince(after, until);
   const [clock, account, week, fills] = startAll([
-    () => raw.getClock(),
+    () => readClock(raw),
     () => raw.getAccount(),
     () => raw.getOrdersAnew(etWeekStart(at)),
     () => readWindows(readFills, since.getTime(), at.getTime()),
@@ -380,7 +390,7 @@ async function buildSnapshot(session, limits, {
   const {view} = session;
   const {at: now, since} = reads;
   const today = etDate(now);
-  const [clock, account, positions, openOrders, ordersThisWeek, allOpenOrders] = await Promise.all([
+  const [clockRead, account, positions, openOrders, ordersThisWeek, allOpenOrders] = await Promise.all([
     reads.clock,
     reads.account,
     view.getPositions(),
@@ -467,7 +477,8 @@ async function buildSnapshot(session, limits, {
     sleeve,
     drawdownHaltActive: readDrawdownState(stateDir, sleeveEquity(sleeve), limits),
     accountGuard: {ok: guardReasons.length === 0, reasons: guardReasons, warnings: acct.warnings},
-    clock,
+    clock: clockRead.answer,
+    clockReadAt: clockRead.at,
     account,
     positions,
     openOrders,
@@ -536,21 +547,22 @@ function isOrderRefusal(err) {
 /**
  * @description Why an order may not be sent any more: too little of the session is left (limits.noSellsMinutesBeforeClose,
  *   noNewBuysMinutesBeforeClose). The gate has checked that, but the orders and cancels before this one took their time. The
- *   time is Alpaca's clock as the snapshot read it plus what has passed here since the snapshot began, or this Mac's own when that
- *   is later. Unknown is too late.
+ *   time is Alpaca's clock as the snapshot read it plus what has passed here since its answer arrived (since the snapshot began,
+ *   when that is not known), or this Mac's own when that is later. Unknown is too late.
  * @param {string} side Order side; anything but 'sell' is a buy.
- * @param {*} closing {snapshot (clock, takenAt), limits}.
+ * @param {*} closing {snapshot (clock, clockReadAt, takenAt), limits}.
  * @param {number} nowMs Clock reading.
  * @returns {string|null} reason; null when it may be sent
  */
 function nearCloseReason(side, closing, nowMs) {
   const {snapshot, limits} = closing || {};
-  const {clock, takenAt} = snapshot || {};
+  const {clock, clockReadAt, takenAt} = snapshot || {};
   const closeMs = Date.parse(clock && clock.next_close);
   if(!limits || !clock || clock.is_open !== true || Number.isNaN(closeMs)) {
     return 'market closed, or its close unknown';
   }
-  const alpacaMs = Date.parse(clock.timestamp) + (nowMs - Date.parse(takenAt));
+  const readMs = Date.parse(clockReadAt);
+  const alpacaMs = Date.parse(clock.timestamp) + (nowMs - (Number.isNaN(readMs) ? Date.parse(takenAt) : readMs));
   const left = (closeMs - (alpacaMs > nowMs ? alpacaMs : nowMs)) / 60000;
   const least = side === 'sell' ? limits.noSellsMinutesBeforeClose : limits.noNewBuysMinutesBeforeClose;
   if(!(left > 0)) {

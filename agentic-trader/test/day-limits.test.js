@@ -831,16 +831,17 @@ test('I1: a run, a report, the books and the server refuse another agent\'s limi
 /**
  * @description submitApproved over a fake clock.
  * @param {Object} o {orders (their sides), minutes (left when the snapshot was taken), takes (minutes each submit takes), agent limits,
- *   clock (overrides), closing}.
+ *   clock (overrides), closing, skew (Alpaca's clock, minutes ahead), snap (snapshot overrides)}.
  * @returns {Promise<Object>} {sent, events, notes, notSent}
  */
-async function submitNear({orders, minutes, takes = 0, limits = dayLimits, clock = {}, closing, skew = 0}) {
+async function submitNear({orders, minutes, takes = 0, limits = dayLimits, clock = {}, closing, skew = 0, snap = {}}) {
   let at = NOW.getTime();
   const out = {sent: [], events: [], notes: [], notSent: []};
   const approved = orders.map((side, i) => ({symbol: `S${i}`, side, kind: side === 'sell' ? 'stop' : 'entry', clientOrderId: `c${i}`}));
   const snapshot = {
     takenAt: NOW.toISOString(),
     clock: {is_open: true, next_close: later(minutes), timestamp: later(skew), ...clock},
+    ...snap,
   };
   await submitApproved({
     approved,
@@ -905,6 +906,36 @@ test('I2: the time is Alpaca\'s clock plus what has passed, or this Mac\'s if th
   // Alpaca's is moved on by what has passed since the snapshot began.
   const slow = await submitNear({orders: ['sell', 'sell'], minutes: 5, takes: 2, skew: 2.5});
   assert.deepEqual(slow.sent, ['S0'], 'Alpaca: 2.5 minutes left, then 0.5');
+});
+
+test('I2: what has passed counts from when the clock\'s answer arrived, so a slow read of it counts once', async () => {
+  const one = over => submitNear({orders: ['sell'], ...over}).then(r => r.sent.length);
+  // The snapshot began 2 minutes before the answer came; Alpaca's timestamp already has them.
+  const slow = {takenAt: later(-2), clockReadAt: later(0)};
+  assert.equal(await one({minutes: 2, snap: {...slow, clockReadAt: undefined}}), 0, 'no arrival time: from when the snapshot began');
+  assert.equal(await one({minutes: 2, snap: {...slow, clockReadAt: 'x'}}), 0, 'unreadable: the same');
+  assert.equal(await one({minutes: 2, snap: slow}), 1);
+  // Still the later of Alpaca's and this Mac's.
+  assert.equal(await one({minutes: 2, skew: 1.5, snap: slow}), 0);
+  assert.equal(await one({minutes: 0.5, skew: -5, snap: slow}), 0);
+  const two = await submitNear({orders: ['sell', 'sell'], minutes: 4, skew: 1, takes: 2.5, snap: slow});
+  assert.deepEqual(two.sent, ['S0'], 'time after the arrival counts');
+});
+
+test('I2: the snapshot says when the clock\'s answer arrived', async () => {
+  const ex = new Exchange({prices: {SPY: 600}});
+  const read = ex.getClock.bind(ex);
+  let answered = null;
+  ex.getClock = async () => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 60);
+    });
+    answered = Date.now();
+    return read();
+  };
+  const snap = await snapshotOf(ex, 'swing');
+  assert.ok(Date.parse(snap.clockReadAt) >= answered, `${snap.clockReadAt} vs ${answered}`);
+  assert.ok(Date.parse(snap.takenAt) < answered);
 });
 
 test('I2: the sell window is never under a minute, so a sell sent in it arrives before the close', () => {
