@@ -16,6 +16,7 @@ const {withDeadline} = require('./deadline');
 const {activeKillSwitch} = require('./agents');
 const {readPlan} = require('./check-in');
 const {recordOrderFills} = require('./run-account');
+const {inTimeOf} = require('./alpaca-clock');
 
 const EXIT_KINDS = new Set(['stop', 'target', 'exit', 'trim']);
 // Sells that one price triggers. The others (a plan's exit or trim) need no second look.
@@ -439,7 +440,8 @@ async function gateAndSubmit(run, wanted, taken, opts) {
   const {startedAt, cycleId, plan, afterGate = () => {}, isConfirmed = false} = opts;
   const {journal, summary, limits, session: {agent}} = run;
   const looked = isConfirmed ? {intents: wanted, snapshot: taken} : await secondLook(run, wanted, taken, plan);
-  const {intents, snapshot} = looked;
+  const {intents} = looked;
+  const snapshot = inTimeOf(run, looked.snapshot);
   const result = evaluate({intents}, snapshot, limits, {now: new Date(run.clockNow()), cycleId, agent});
   for(const r of result.rejected) {
     refuse(run, r.intent, r.reasons);

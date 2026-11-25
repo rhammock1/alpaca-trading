@@ -947,30 +947,33 @@ test('I2: the sell window is never under a minute, so a sell sent in it arrives 
   }
 });
 
-test('I2: no buy is cancelled for a sell that is too late to go', async () => {
+test('I2: no buy is cancelled for a sell that is too late to go', async (t) => {
   const run = async (minutes, dryRun = false) => {
+    t.mock.timers.reset();
+    t.mock.timers.enable({apis: ['Date'], now: Date.now()});
     const ex = new Exchange({prices: {SPY: 560, MSFT: 400}});
     ex.trade({tag: 'swg-c1-entry-0', symbol: 'SPY', side: 'buy', qty: 0.5, price: 600, at: daysAgo(4)});
     const s = swingOn(ex);
     s.deps.config = {...s.deps.config, triggers: {dropFromEntryPct: 90, dropOnDayPct: 90}};
     ex.place({tag: 'swg-c9-add-0', symbol: 'SPY', side: 'buy', qty: 0.1, limit: 500});
     h.writePlan(s.dirs, [h.hold('SPY', 570, 700)]);
-    // The gate goes by this Mac's clock; Alpaca's is 20 minutes ahead of it.
-    const at = Date.now();
-    ex.state.clock = {
-      is_open: true,
-      next_close: new Date(at + ((minutes + 20) * MINUTE)).toISOString(),
-      timestamp: new Date(at + (20 * MINUTE)).toISOString(),
-    };
+    ex.state.clock = {is_open: true, next_close: new Date(Date.now() + ((minutes + 1) * MINUTE)).toISOString()};
+    // A minute passes between the gate's approval and the submit.
+    const log = t.mock.method(console, 'log', (text) => {
+      if(/"gate_approved"/.test(text)) {
+        t.mock.timers.setTime(Date.now() + MINUTE);
+      }
+    });
     await runMonitorOn({...s, dryRun});
+    log.mock.restore();
     return {ex, s};
   };
-  const late = await run(5);
+  const late = await run(14.5);
   assert.deepEqual([late.ex.sent, late.ex.cancelled], [[], []]);
   assert.equal(h.events(late.s.dirs, 'order_not_sent_near_close').length, 1);
   const told = late.s.notes.filter(n => /stop sell of SPY not sent: within 15 minutes/.test(n.message));
   assert.equal(told.length, 1, JSON.stringify(late.s.notes));
-  const dry = await run(5, true);
+  const dry = await run(14.5, true);
   assert.equal(h.events(dry.s.dirs, 'order_not_sent_near_close').length, 1);
   assert.deepEqual(dry.s.notes, [], 'a dry run alerts nobody');
   const fine = await run(30);

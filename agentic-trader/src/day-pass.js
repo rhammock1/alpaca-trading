@@ -7,7 +7,7 @@
  * at stops and targets -> gate -> conflicts, own cancels -> sells -> cancels confirmed, exits to be priced again sent -> buys,
  * on the same snapshot, after a gate that still judges its age. A symbol is never ordered twice in a pass.
  *
- * Time: what is due, how old a price is and how long there is to the close go by Alpaca's clock (day-clock.js); how long the
+ * Time: what is due, how old a price is and how long there is to the close go by Alpaca's clock (alpaca-clock.js); how long the
  * pass may go on by the Mac's. Nothing is started so late that the watchdog could end the run before it is done.
  *
  * Everything that goes wrong on the way to the sells is either about buys alone (they are halted) or ends the pass with an
@@ -23,7 +23,7 @@ const {readOrderPlans, tightenOrderPlan} = require('./order-plan');
 const {dayIntents, exitFactsOf, exitLimit, minutesToClose} = require('./day-executor');
 const {loadDayCalendar, pruneAlertFiles, readDayRun, writeDayRun} = require('./day-state');
 const {noteEvents} = require('./day-events');
-const {adoptTime} = require('./day-clock');
+const {adoptTime} = require('./alpaca-clock');
 const {tellFailedExits} = require('./day-failures');
 const {CONFLICT_UNTIL_MS, SUBMIT_UNTIL_MS, resell, sendCancels} = require('./day-cancels');
 const {abortRun, haltIfKilled, journalSnapshot, openCheckedSession, reconcile} = require('./run-account');

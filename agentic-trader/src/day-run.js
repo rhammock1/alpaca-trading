@@ -210,7 +210,7 @@ function brokerFor(run) {
  * @returns {Object} fields of the run state
  */
 const freshPass = () => {
-  const time = {offsetMs: 0}; // what is to be added to the Mac's clock (day-clock.js)
+  const time = {offsetMs: 0}; // what is to be added to the Mac's clock (alpaca-clock.js)
   return {
     time,
     clockNow: () => Date.now() + time.offsetMs,

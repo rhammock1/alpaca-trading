@@ -70,7 +70,9 @@ only, no same-day sells).
   positions (`maxOpenPositions`) are those held plus the symbols not held that the agent has an open buy of. A symbol sold
   at a loss is blocked from re-buying for `lossRebuyCooldownDays`, and for `rebuyCooldownMinutes` from the loss's fill if that is set.
 - **Sell**: only a symbol held long, at most `min(qty, qty_available)`, at most `maxSellDeviationPct` under the last price, until
-  `noSellsMinutesBeforeClose` before the close, on a price at most `maxSellQuoteAgeSeconds` old (buys: `maxQuoteAgeSeconds`). It is
+  `noSellsMinutesBeforeClose` before the close, on a price at most `maxSellQuoteAgeSeconds` old (buys: `maxQuoteAgeSeconds`). Both
+  are judged by Alpaca's clock, and never earlier than the newest trade read (`src/alpaca-clock.js`), so a Mac whose clock is off
+  refuses no sell. It is
   refused for its asset only when Alpaca says that is not tradable. With `blockSameDaySells`, shares bought today stay:
   at most that less the quantity bought today (from the fill ledger, exactly) may be sold, and the rest the next day; where
   that quantity is unknown, nothing of the symbol. When an exit is due but all of it was bought today, the trader's own open

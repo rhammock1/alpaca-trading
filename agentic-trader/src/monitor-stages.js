@@ -5,7 +5,8 @@
  * Rules both stages keep:
  *  - Reconcile and the account configuration come BEFORE the account check, with which the snapshot begins; after the
  *    snapshot the only network read until the sells are decided is the short second look at the prices of stops and targets.
- *    So slow reads age nothing the gate looks at.
+ *    So slow reads age nothing the gate looks at. How old prices are and how long there is to the close go by Alpaca's clock
+ *    (alpaca-clock.js); how long a stage may go on by the Mac's.
  *  - Sells first: what they wait for is read in parallel where one read does not depend on another, and what only buys and the
  *    journal need (average volumes, order-level fills) is read once the sells are out. The gate still judges the snapshot's age
  *    when it decides the buys.
@@ -26,6 +27,7 @@ const {
   recordOrderFills, withOrderFills, reconcile, updateDrawdown,
 } = require('./run-account');
 const {allowedIntents, gateAndSubmit, gateBuys} = require('./run-orders');
+const {adoptTime} = require('./alpaca-clock');
 
 // Longer than the watchdog needs to end a hung holder (180 s, plus its hard exit), so a gate never gives up on a lock that
 // is about to be freed.
@@ -252,6 +254,7 @@ async function runFirstStage(run, data) {
     return {done: abortRun(run, 'snapshot failed', 'snapshot failed', err)};
   }
   journalSnapshot(journal, snapshot);
+  snapshot = adoptTime(run, snapshot);
   run.today = snapshot.todayEtDate;
   updateDrawdown(run, snapshot);
   const noPlan = await endWithoutPlan(run, read);
@@ -326,6 +329,7 @@ async function runLastStage(run, pending, {waitedMs}) {
   } catch(err) {
     return abortRun(run, 'pre-gate snapshot failed; nothing more submitted', 'pre-gate snapshot failed', err);
   }
+  snapshot = adoptTime(run, snapshot);
   run.today = snapshot.todayEtDate;
   updateDrawdown(run, snapshot);
   const noPlan = await endWithoutPlan(run, read);

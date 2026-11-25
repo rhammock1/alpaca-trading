@@ -33,6 +33,7 @@ const {enforceAccountConfig} = require('./account-guard');
 const {openAccountSession} = require('./account-session');
 const {loadAlpacaPaperCredentials, loadAnthropicKeyFromKeychain, loadDataSourceConfig} = require('./credentials');
 const {buildSnapshot, loadAgentConfig} = require('./cycle');
+const {noteTime, timeOf} = require('./alpaca-clock');
 const {loadCooldowns} = require('./ledger');
 const {sleeveContext} = require('./sleeve');
 const {buildCandidates} = require('./universe');
@@ -528,6 +529,8 @@ async function accountStage(run) {
     const opts = {symbols: [], accountGuard, journal, stateDir, logDir, killSwitchPath, beforeDailyHalt};
     snapshot = await buildSnapshot(session, limits, {...opts, persistHalt: !isDry});
     session.raiseAlerts(); // its reads may have held back more fills
+    // Nothing here depends on how old a price is; what the monitor will find is journaled, and said.
+    noteTime(alertCtx, timeOf(snapshot, Date.now()));
   } catch(err) {
     return {done: abortReview(alertCtx, 'snapshot failed', 'snapshot failed', err)};
   }
