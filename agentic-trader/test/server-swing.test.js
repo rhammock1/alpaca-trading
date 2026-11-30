@@ -11,6 +11,7 @@ const {spawnSync} = require('child_process');
 const {createLedger} = require('../src/lots');
 const {describeRecord} = require('../server/activity-text');
 const {startSample} = require('./record-server-fixtures');
+const {fsWrites} = require('./server-fs-spy');
 const {MONITOR_RUN, POSITIONS, SLEEVE_EQUITY, alpacaPosition, fakeAlpaca, sampleLedger} = require('./server-state-fixture');
 
 const TODAY = '2026-12-02';
@@ -662,6 +663,28 @@ test('the server writes nothing, whatever state it finds', async () => {
       assert.equal(treeHash(dirs.root), before, `state ${i}`);
     });
   }
+});
+
+test('swing\'s Claude spend is read without a write-class call (no mkdir), and an unreadable file is still flagged', async () => {
+  const states = [
+    () => {},
+    dirs => fs.rmSync(path.join(dirs.stateDir, 'anthropic-usage-2026-12.json')),
+    dirs => fs.writeFileSync(path.join(dirs.stateDir, 'anthropic-usage-2026-12.json'), '{torn'),
+    dirs => fs.writeFileSync(path.join(dirs.stateDir, 'anthropic-usage-2026-12.json'), '{"totalUsd": -1}'),
+  ];
+  const spends = [];
+  for(const prepare of states) {
+    // eslint-disable-next-line no-await-in-loop
+    await withSample({prepare}, async ({get}) => {
+      let body;
+      const writes = await fsWrites(async () => {
+        ({body} = await get('/v1/overview'));
+      });
+      assert.deepEqual(writes, []);
+      spends.push([body.spend.spentUsd, body.spend.unreadable]);
+    });
+  }
+  assert.deepEqual(spends, [[6.2, false], [0, false], [0, true], [0, true]]);
 });
 
 test('the server never loads what trades, syncs or repairs: broker, view, session, lock, ledger commands', () => {

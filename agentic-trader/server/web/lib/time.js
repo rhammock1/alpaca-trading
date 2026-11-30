@@ -301,3 +301,19 @@ export function sessionReason(reason, day) {
   }
   return SESSION_REASONS[reason] || String(reason).replace(/_/g, ' ');
 }
+
+/**
+ * @description What the refresh timer does now: load when the page is visible and the interval since the last load
+ * started has passed; wait for the rest of it when visible but not yet due (a timer can fire a little early, and
+ * stopping there would end the refresh); nothing while hidden (becoming visible checks again).
+ * @param { {visible: boolean, now: number, lastLoadAt: number, interval: number} } o Page visibility, the time now,
+ *   when the last load started and the refresh interval (ms).
+ * @returns { {load?: true, waitMs?: number} } step
+ */
+export function refreshStep({visible, now, lastLoadAt, interval}) {
+  if(!visible) {
+    return {};
+  }
+  const left = lastLoadAt + interval - now;
+  return left <= 0 ? {load: true} : {waitMs: left};
+}

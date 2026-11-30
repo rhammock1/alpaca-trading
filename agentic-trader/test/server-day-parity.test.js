@@ -4,6 +4,8 @@
  * with the server's on random inputs: the facts of a holding without a record and as later plans and the last run tightened
  * them (day-executor.js), when it is sold from, how many calls a day's marks count and the config's caps (day-session.js),
  * dust and what became of each planning session with its buy counts (day-report.js), and the drawdown state (cycle.js).
+ * One difference is known and checked as such: a session marked exactly "skipped" with nothing journaled (the kill switch
+ * appeared during the call) is "not held" in the day report and skipped for the kill switch in the app.
  * Functions the originals do not export are taken from their source text as it is.
  */
 const test = require('node:test');
@@ -132,7 +134,7 @@ for(let i = 0; i < 300; i += 1) {
   const starts = session.sessionsFor(fullCalendar.find(r => r.date === day));
   const anchor = pick(starts).at.getTime() + pick([LATE_MS, 0]);
   const now = new Date(anchor + Math.round((random() - 0.5) * 30 * 60e3) + pick([0, 1, -1, 1000, -1000]));
-  const outcomes = ['saved', 'failed', 'skipped_late', 'skipped_cost', undefined];
+  const outcomes = ['saved', 'failed', 'skipped', 'skipped_late', 'skipped_cost', undefined];
   const ran = Object.fromEntries(starts.filter(() => random() < 0.3).map(s => [s.id, {startedAt: 't', outcome: pick(outcomes)}]));
   const original = session.dueSession({now, calendar: fullCalendar, marks: {date: day, sessions: ran}}).missed;
   const records = Object.keys(ran).filter(id => ran[id].outcome === 'failed')
@@ -185,7 +187,13 @@ for(let i = 0; i < 120; i += 1) {
   const asked = records.filter(r => r.event === 'llm_decision' && typeof r.session === 'string');
   const known = read.rehearsals && read.sessions;
   const mine = original.rows.map(({id}) => ({id, outcome: server.sessionOutcome({id, marks: known, records, asked})}));
-  same('session outcomes', {records, marks, sessionsToday}, original.rows.map(r => ({id: r.id, outcome: r.outcome})), mine);
+  // The one known difference: a mark of exactly "skipped" with nothing journaled (the kill switch appeared during the
+  // call, day-session.js saveAnswer) is "not held" in the day report and skipped for the kill switch in the app.
+  const killed = r => r.outcome === 'not held' && known && known[r.id] && known[r.id].outcome === 'skipped';
+  original.rows.filter(killed).forEach(r => same('kill switch during the call', r, 'skipped: kill_switch',
+    mine.find(x => x.id === r.id).outcome));
+  const expected = original.rows.map(r => ({id: r.id, outcome: killed(r) ? 'skipped: kill_switch' : r.outcome}));
+  same('session outcomes', {records, marks, sessionsToday}, expected, mine);
   const counted = calendarLib.coversDay(day, calendar) && calendar.some(r => r.date === day)
     ? server.sessionRows({date: day, rows: calendar, records, sessions: known, now: new Date('2026-12-03T00:00:00Z'), isToday: false})
     : null;
@@ -211,6 +219,7 @@ test('parity: every rule the server restates gives what the day agent\'s own cod
   assert.deepEqual(bad, [], JSON.stringify(bad, null, 1));
   const rules = ['defaultFacts', 'sellBy', 'callsOf', 'dayConfig', 'isDust', 'factsNow', 'drawdown', 'session outcomes',
     'session buys', 'session calls', 'missed'];
+  assert.ok(checks['kill switch during the call'] >= 3, `kill switch: ${checks['kill switch during the call']} checks`);
   for(const rule of rules) {
     assert.ok(checks[rule] >= 30, `${rule}: ${checks[rule]} checks`);
   }

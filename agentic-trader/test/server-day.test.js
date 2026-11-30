@@ -370,6 +370,41 @@ test('day sessions: failed, skipped and missed ones, and one begun without an an
   });
 });
 
+test('day sessions: a kill switch that appeared during the call (marked exactly "skipped") is skipped, with its cost', async () => {
+  const later = new Date('2026-12-02T17:00:00.000Z'); // 12:00 ET
+  const prepare = (dirs) => {
+    fs.writeFileSync(path.join(dirs.day.stateDir, 'day-sessions.json'), JSON.stringify({
+      date: '2026-12-02',
+      sessions: {
+        '09:45': {startedAt: '2026-12-02T14:45:05.000Z', outcome: 'saved'},
+        '11:00': {startedAt: '2026-12-02T16:00:05.000Z', outcome: 'skipped'},
+      },
+    }));
+    dayJournal(dirs, [
+      {event: 'llm_decision', cycleId: 'dp20261202160005', session: '11:00', meta: {costUsd: 0.27}},
+      {event: 'halt', cycleId: 'dp20261202160005', reason: 'kill switch appeared during the model call'},
+    ]);
+  };
+  await withSample({day: true, prepare, now: () => later}, async ({get}) => {
+    const s = (await get('/v1/day/sessions')).body;
+    const row = s.sessions.find(x => x.id === '11:00');
+    assert.deepEqual([row.state, row.reason, row.costUsd], ['skipped', 'kill_switch', 0.27]);
+    assert.equal(s.sessions.find(x => x.id === '12:15').state, 'next');
+  });
+});
+
+test('day sessions: an unreadable rehearsals file says why today\'s outcomes are from the journal', async () => {
+  const prepare = (dirs) => {
+    fs.writeFileSync(path.join(dirs.day.stateDir, 'day-rehearsals.json'), '{torn');
+  };
+  await withSample({day: true, prepare}, async ({get}) => {
+    const s = (await get('/v1/day/sessions')).body;
+    assert.equal(s.rehearsals, null);
+    assert.equal(s.calls, 1, 'from the journal, as the day report counts them');
+    assert.match(s.unknownReason || '', /day-rehearsals\.json is unreadable/);
+  });
+});
+
 // ---------------------------------------------------------------- symbol detail
 
 test('day symbol detail: the holding, why Claude bought it, and the day trader\'s own orders', async () => {

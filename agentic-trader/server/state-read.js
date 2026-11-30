@@ -10,7 +10,6 @@ const {readJournal} = require('../src/journal');
 const {loadSleeve} = require('../src/ledger');
 const {loadPlan} = require('../src/plan');
 const {num} = require('../src/sleeve');
-const {SpendTracker} = require('../src/spend');
 const {SYMBOL_RE} = require('../src/limits');
 const {etDate, etMonth} = require('../src/time');
 const {activeKillSwitch} = require('../src/agents');
@@ -240,8 +239,9 @@ function lastMonitorRun(journals, logDir, today) {
 }
 
 /**
- * @description This ET month's Claude spend. Read only: SpendTracker.read() never writes, and the tracker is only built
- *   when the state dir exists (its constructor would otherwise create it).
+ * @description This ET month's Claude spend, read from the usage file directly (as SpendTracker.read() judges it: a
+ *   missing file is 0; bad JSON or a total that is not a non-negative number is unreadable). No SpendTracker is built:
+ *   its constructor creates the state dir.
  * @param {Object} cache
  * @param {string} stateDir
  * @param {Date} now
@@ -251,12 +251,21 @@ function lastMonitorRun(journals, logDir, today) {
 function readSpend(cache, stateDir, now, capUsd) {
   const month = etMonth(now);
   const out = {month, spentUsd: 0, capUsd: numOrNull(capUsd), unreadable: false};
-  if(!fs.existsSync(stateDir)) {
+  const file = path.join(stateDir, `anthropic-usage-${month}.json`);
+  const reading = cache.read(file, (f) => {
+    try {
+      const v = JSON.parse(fs.readFileSync(f, 'utf8'));
+      const isUsable = v && typeof v === 'object' && Number.isFinite(v.totalUsd) && v.totalUsd >= 0;
+      return isUsable ? {totalUsd: v.totalUsd} : {unreadable: true};
+    } catch(err) {
+      // Removed between the stat and the read: none, as SpendTracker.read() says of a missing file.
+      return err.code === 'ENOENT' ? undefined : {unreadable: true};
+    }
+  });
+  if(reading === undefined) {
     return out;
   }
-  const tracker = new SpendTracker({monthlyCapUsd: out.capUsd, dir: stateDir, journal: {write: () => {}}});
-  const reading = cache.read(tracker.file(month), () => tracker.read(month)) || tracker.read(month);
-  return {...out, spentUsd: cents(reading.totalUsd) || 0, unreadable: !!reading.unreadable};
+  return {...out, spentUsd: reading.unreadable ? 0 : cents(reading.totalUsd) || 0, unreadable: !!reading.unreadable};
 }
 
 /**

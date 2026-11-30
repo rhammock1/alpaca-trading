@@ -7,7 +7,7 @@
 
 import {h, replace} from '{{asset:dom.js}}';
 import {get, signOut} from '{{asset:api.js}}';
-import {isStale, updatedLabel} from '{{asset:lib/time.js}}';
+import {isStale, refreshStep, updatedLabel} from '{{asset:lib/time.js}}';
 import {bannerState} from '{{asset:lib/alerts.js}}';
 import {alertBanner, card} from '{{asset:ui.js}}';
 import overview from '{{asset:views/overview.js}}';
@@ -322,11 +322,24 @@ async function load({quiet}) {
 }
 
 /**
- * @description Refreshes when the page is visible and a minute has passed since the last load started.
+ * @description Refreshes when the page is visible and a minute has passed since the last load started; when visible
+ * but not yet due (a timer that fired early, or the page just became visible), waits for the rest of the minute.
  */
 function maybeRefresh() {
-  if(document.visibilityState === 'visible' && state.route && state.route.view && Date.now() - state.lastLoadAt >= REFRESH_MS) {
+  if(!state.route || !state.route.view) {
+    return;
+  }
+  const step = refreshStep({
+    visible: document.visibilityState === 'visible',
+    now: Date.now(),
+    lastLoadAt: state.lastLoadAt,
+    interval: REFRESH_MS,
+  });
+  if(step.load) {
     load({quiet: true});
+  } else if(step.waitMs !== undefined) {
+    clearTimeout(state.refreshTimer);
+    state.refreshTimer = setTimeout(maybeRefresh, step.waitMs);
   }
 }
 

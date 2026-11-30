@@ -1,0 +1,303 @@
+/*
+ * Times for the web app, always in New York time (ET). Pure, no imports (unit-tested in Node by test/web-lib.test.js).
+ */
+
+export const TZ = 'America/New_York';
+const DASH = '—';
+const MINUTE = 60e3;
+const DAY = 86400e3;
+// Older data than this is marked stale.
+export const STALE_AFTER_MS = 3 * MINUTE;
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const WEEKDAYS = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+const PARTS = new Intl.DateTimeFormat('en-US', {
+  timeZone: TZ,
+  hourCycle: 'h23',
+  year: 'numeric',
+  month: '2-digit',
+  day: '2-digit',
+  hour: '2-digit',
+  minute: '2-digit',
+  second: '2-digit',
+});
+
+/**
+ * @description An instant in milliseconds, or NaN.
+ * @param {*} t ISO string, Date or milliseconds.
+ * @returns {number} ms
+ */
+export function msOf(t) {
+  if(typeof t === 'number') {
+    return t;
+  }
+  if(t instanceof Date) {
+    return t.getTime();
+  }
+  return typeof t === 'string' ? Date.parse(t) : Number.NaN;
+}
+
+/**
+ * @description The ET wall clock of an instant.
+ * @param {number} ms Instant.
+ * @returns { {year: number, month: number, day: number, hour: number, minute: number, second: number} } parts
+ */
+export function etParts(ms) {
+  const out = {};
+  for(const p of PARTS.formatToParts(new Date(ms))) {
+    if(p.type !== 'literal') {
+      out[p.type] = Number(p.value);
+    }
+  }
+  return out;
+}
+
+const pad2 = n => String(n).padStart(2, '0');
+
+/**
+ * @description The ET date of an instant, YYYY-MM-DD.
+ * @param {*} t Instant.
+ * @returns {string} date
+ */
+export function etDate(t) {
+  const p = etParts(msOf(t));
+  return `${p.year}-${pad2(p.month)}-${pad2(p.day)}`;
+}
+
+/**
+ * @description ET clock time, "9:52", "15:30"; a dash when unknown.
+ * @param {*} t Instant.
+ * @returns {string} text
+ */
+export function clock(t) {
+  const ms = msOf(t);
+  if(Number.isNaN(ms)) {
+    return DASH;
+  }
+  const p = etParts(ms);
+  return `${p.hour}:${pad2(p.minute)}`;
+}
+
+/**
+ * @description A calendar date (YYYY-MM-DD, or an instant's ET date) as {y, m, d} and its weekday.
+ * @param {*} dateOrInstant "2026-11-27" or an instant.
+ * @returns { {y: number, m: number, d: number, weekday: number} } date
+ */
+function calendarOf(dateOrInstant) {
+  const date = typeof dateOrInstant === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateOrInstant)
+    ? dateOrInstant
+    : etDate(dateOrInstant);
+  const [y, m, d] = date.split('-').map(Number);
+  return {y, m, d, weekday: new Date(Date.UTC(y, m - 1, d)).getUTCDay()};
+}
+
+/**
+ * @description "Nov 22".
+ * @param {*} dateOrInstant Date or instant.
+ * @returns {string} text
+ */
+export function shortDate(dateOrInstant) {
+  const c = calendarOf(dateOrInstant);
+  return Number.isNaN(c.m) ? DASH : `${MONTHS[c.m - 1]} ${c.d}`;
+}
+
+/**
+ * @description "Fri Nov 27".
+ * @param {*} dateOrInstant Date or instant.
+ * @returns {string} text
+ */
+export function weekdayDate(dateOrInstant) {
+  const c = calendarOf(dateOrInstant);
+  return Number.isNaN(c.m) ? DASH : `${WEEKDAYS[c.weekday]} ${MONTHS[c.m - 1]} ${c.d}`;
+}
+
+/**
+ * @description The month of "2026-11": "Nov".
+ * @param {string} month YYYY-MM.
+ * @returns {string} name
+ */
+export const monthName = month => MONTHS[Number(String(month).slice(5, 7)) - 1] || DASH;
+
+/**
+ * @description "Updated 12:02 ET".
+ * @param {*} asOf Instant.
+ * @returns {string} text
+ */
+export const updatedLabel = asOf => `Updated ${clock(asOf)} ET`;
+
+/**
+ * @description Days between two ET dates (b - a).
+ * @param {string} a YYYY-MM-DD.
+ * @param {string} b YYYY-MM-DD.
+ * @returns {number} days
+ */
+function daysBetween(a, b) {
+  return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / DAY);
+}
+
+/**
+ * @description When an instant is, said from now: "today 15:30", "tomorrow 15:30", "Wed 15:30", "Fri 10:20" (this
+ * week, either way), else "Dec 20 10:20".
+ * @param {*} t Instant.
+ * @param {number} nowMs Now.
+ * @returns {string} text
+ */
+export function when(t, nowMs) {
+  const ms = msOf(t);
+  if(Number.isNaN(ms)) {
+    return DASH;
+  }
+  const days = daysBetween(etDate(nowMs), etDate(ms));
+  if(days === 0) {
+    return `today ${clock(ms)}`;
+  }
+  if(days === 1) {
+    return `tomorrow ${clock(ms)}`;
+  }
+  if(Math.abs(days) < 7) {
+    return `${WEEKDAYS[calendarOf(ms).weekday]} ${clock(ms)}`;
+  }
+  return `${shortDate(ms)} ${clock(ms)}`;
+}
+
+/**
+ * @description The heading of a day in a feed: "Today · Mon Nov 30", "Yesterday · Sun Nov 29", "Fri Nov 27".
+ * @param {string} date YYYY-MM-DD.
+ * @param {number} nowMs Now.
+ * @returns {string} text
+ */
+export function dayHeading(date, nowMs) {
+  const days = daysBetween(date, etDate(nowMs));
+  if(days === 0) {
+    return `Today · ${weekdayDate(date)}`;
+  }
+  if(days === 1) {
+    return `Yesterday · ${weekdayDate(date)}`;
+  }
+  return weekdayDate(date);
+}
+
+/**
+ * @description A span of minutes: "3 h 28 m", "13 m", "2 d 3 h".
+ * @param {number} minutes Minutes (>= 1).
+ * @returns {string} text
+ */
+function span(minutes) {
+  if(minutes < 60) {
+    return `${minutes} m`;
+  }
+  if(minutes < 24 * 60) {
+    const h = Math.floor(minutes / 60);
+    return minutes % 60 ? `${h} h ${minutes % 60} m` : `${h} h`;
+  }
+  const d = Math.floor(minutes / (24 * 60));
+  const h = Math.floor((minutes % (24 * 60)) / 60);
+  return h ? `${d} d ${h} h` : `${d} d`;
+}
+
+/**
+ * @description How far away an instant is: "in 3 h 28 m", "in under a minute", "2 m ago"; null when unknown.
+ * @param {*} t Instant.
+ * @param {number} nowMs Now.
+ * @returns {string|null} text
+ */
+export function countdown(t, nowMs) {
+  const ms = msOf(t);
+  if(Number.isNaN(ms)) {
+    return null;
+  }
+  const minutes = Math.floor(Math.abs(ms - nowMs) / MINUTE);
+  if(ms >= nowMs) {
+    return minutes < 1 ? 'in under a minute' : `in ${span(minutes)}`;
+  }
+  return minutes < 1 ? 'just now' : `${span(minutes)} ago`;
+}
+
+/**
+ * @description Whether data is stale: the server says so, or it is over 3 minutes old (or has no time).
+ * @param {*} asOf When the server built it.
+ * @param {*} stale The response's stale flag.
+ * @param {number} nowMs Now.
+ * @returns {boolean} whether it is
+ */
+export function isStale(asOf, stale, nowMs) {
+  const ms = msOf(asOf);
+  return stale === true || Number.isNaN(ms) || nowMs - ms > STALE_AFTER_MS;
+}
+
+/**
+ * @description The instant of an ET wall-clock time on an ET date (DST-aware).
+ * @param {string} date YYYY-MM-DD.
+ * @param {string} hhmm "09:30".
+ * @returns {number} ms
+ */
+export function etWallToMs(date, hhmm) {
+  const [h, m] = hhmm.split(':').map(Number);
+  const [y, mo, d] = date.split('-').map(Number);
+  const wall = Date.UTC(y, mo - 1, d, h, m);
+  // Guess with the offset at the wall time read as UTC, then correct once with the offset at the guess.
+  let guess = wall;
+  for(let i = 0; i < 2; i++) {
+    const p = etParts(guess);
+    const asUtc = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute, p.second);
+    guess += wall - asUtc;
+  }
+  return guess;
+}
+
+/**
+ * @description A trading day's regular session: 9:30 ET to its close (16:00 ET when not given).
+ * @param { {date: string, close: string|null} } day Day.
+ * @returns { {open: number, close: number} } instants
+ */
+export function sessionWindow({date, close}) {
+  const closeMs = msOf(close);
+  return {open: etWallToMs(date, '09:30'), close: Number.isNaN(closeMs) ? etWallToMs(date, '16:00') : closeMs};
+}
+
+/**
+ * @description A trading day's label: "Fri Nov 27 · half day", "Tue Dec 1".
+ * @param { {date: string, halfDay: boolean|null} } day Day.
+ * @returns {string} text
+ */
+export const tradingDayLabel = ({date, halfDay}) => (halfDay ? `${weekdayDate(date)} · half day` : weekdayDate(date));
+
+/**
+ * @description When a day closes: "closes early at 13:00", "closes at 16:00", or null when unknown.
+ * @param { {halfDay: boolean|null, close: string|null} } day Day.
+ * @returns {string|null} text
+ */
+export function closeLabel({halfDay, close}) {
+  if(Number.isNaN(msOf(close))) {
+    return null;
+  }
+  return halfDay ? `closes early at ${clock(close)}` : `closes at ${clock(close)}`;
+}
+
+const SESSION_REASONS = Object.freeze({
+  monthly_cap: 'The monthly Claude cap is reached',
+  daily_cap: 'Today\'s Claude calls are used up',
+  pacing: 'Paced to stay under the monthly cap',
+  kill_switch: 'A kill switch is on',
+  no_key: 'No Anthropic key',
+  busy: 'Another run was busy',
+  not_trading_day: 'No trading that day',
+});
+
+/**
+ * @description Why a planning session was skipped or failed, in words. "no_time" names the close on a half day.
+ * @param {string|null} reason The day agent's reason.
+ * @param { {halfDay: boolean|null, close: string|null} } day Its day.
+ * @returns {string|null} text
+ */
+export function sessionReason(reason, day) {
+  if(!reason) {
+    return null;
+  }
+  if(reason === 'no_time') {
+    return day.halfDay && !Number.isNaN(msOf(day.close))
+      ? `No time before the ${clock(day.close)} close`
+      : 'Too little time left before the next session';
+  }
+  return SESSION_REASONS[reason] || String(reason).replace(/_/g, ' ');
+}

@@ -541,8 +541,11 @@ async function daySessions(ctx, deps) {
   // Another day's marks are gone: its calls are the journal's.
   body.calls = callsOfDay(isToday ? marks : {...marks, sessions: null}, records);
   body.rehearsals = isToday ? marks.rehearsals : null;
-  if(marks.sessions === null && date === etDate(now)) {
-    body.unknownReason = 'day-sessions.json is unreadable: what came of today\'s sessions is from the journal';
+  if(isToday && (marks.sessions === null || marks.rehearsals === null)) {
+    const files = [marks.sessions === null && 'day-sessions.json', marks.rehearsals === null && 'day-rehearsals.json'];
+    const unreadable = files.filter(Boolean).join(' and ');
+    body.unknownReason = `${unreadable} ${files.every(Boolean) ? 'are' : 'is'} unreadable: what came of today's sessions is `
+      + 'from the journal';
   }
   return {status: 200, body};
 }

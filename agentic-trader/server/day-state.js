@@ -576,6 +576,11 @@ function sessionOutcome({id, marks, records, asked}) {
   if(skipped !== null) {
     return `skipped: ${skipped}`;
   }
+  if(mark) {
+    // Marked exactly "skipped" and nothing journaled: the kill switch appeared during the call (day-session.js
+    // saveAnswer). The day report says "not held" here; the call was made and cost money (a known difference).
+    return 'skipped: kill_switch';
+  }
   return marks === null && asked.some(r => r.session === id) ? 'held (session marks unreadable)' : 'not held';
 }
 

@@ -264,3 +264,15 @@ test('alerts: the banner keeps the last alerts, marked, when /v1/status fails; n
   const holding = {filter: x => x.symbol === 'NVDA', total: null};
   assert.equal(a.bannerState({result: ok, last: null, ...holding}).more, 0, 'without a total, the filtered count');
 });
+
+test('time: the refresh loads when due, and otherwise waits for the rest of the minute (an early timer)', async () => {
+  const t = await load('time.js');
+  const start = NOON;
+  const step = (visible, after) => t.refreshStep({visible, now: start + after, lastLoadAt: start, interval: 60e3});
+  assert.deepEqual(step(true, 60e3), {load: true});
+  assert.deepEqual(step(true, 61e3), {load: true});
+  assert.deepEqual(step(true, 59996), {waitMs: 4}, 'a timer that fires 4 ms early waits again, the refresh goes on');
+  assert.deepEqual(step(true, 10e3), {waitMs: 50e3});
+  assert.deepEqual(step(false, 61e3), {}, 'a hidden page waits for becoming visible');
+  assert.deepEqual(step(false, 1e3), {});
+});

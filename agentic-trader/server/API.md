@@ -707,7 +707,9 @@ previousTradingDay, unknownReason}`:
   name: `{id, at, state, reason, accepted, rejected, acceptedBuys, rejectedBuys, actions[], costUsd}`. What became of each is
   the day report's outcome (`day-report.js sessionFacts`): a mark begun without an outcome, then `day_session_failed`
   (it wins over a mark's outcome), then the mark's outcome, then `day_session_skipped`. On a day the marks are not of, the
-  session's `day_session_end` stands in for the mark. `state` is one of:
+  session's `day_session_end` stands in for the mark. One known difference from the day report: a mark of exactly
+  `skipped` with no `day_session_skipped` (the kill switch appeared while Claude answered, so the call was made) is
+  `skipped` with `reason` `kill_switch` and that call's `costUsd`; the day report calls it "not held". `state` is one of:
   - `done`: the plan was saved (or, while the marks cannot be read, Claude was asked: `reason` says so).
   - `failed`: `reason` says why; one that began and whose process ended without an answer is failed too.
   - `skipped`: `reason` is the day agent's (`no_time`, `monthly_cap`, `pacing`, `kill_switch`, ...).
@@ -723,6 +725,8 @@ previousTradingDay, unknownReason}`:
 - `calls`: the calls of the day as the day report counts them: today its marks and rehearsals; another day, or while the
   marks cannot be read, the `llm_decision` records that name a session. `maxCalls`: its config's
   (at most 5). `rehearsals`: `{calls, costUsd}` of today's rehearsals, which are no sessions; `null` for other days.
+- `unknownReason`: today, when `day-sessions.json` or `day-rehearsals.json` cannot be read (either makes the marks
+  unreadable, as the day agent reads them), names the file(s) and says the outcomes are from the journal.
 
 ### `GET /v1/day/symbols/:symbol`
 
