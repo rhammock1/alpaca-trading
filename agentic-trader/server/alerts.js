@@ -27,7 +27,8 @@
  *   report_failed         report_error; over once a `report` record says its close was recorded, or a close of that day or
  *                         later is on record (sleeve-close.json).
  *   day_pnl_unknown       from state: the agent has started and no previous close is on record.
- * The status route adds kill_switch_holding and agent_stale (killSwitchAlert, staleAlert).
+ * The status route adds kill_switch_holding, agent_stale (in the window open now, or, outside one, the last that ended; see
+ * server/run-times.js staleness) and books_unreadable (readAgent's books problem) (killSwitchAlert, staleAlert, booksAlert).
  *
  * Not held: the agent's ledger has no shares of it (an unreadable ledger holds everything). Texts are redacted and clipped.
  */
@@ -39,6 +40,7 @@ const {coversDay, tradingDays} = require('../src/market-calendar');
 const {PENDING_FILE, readLines} = require('../src/pending-alerts');
 const {readCloses, sleeveDayPnl} = require('../src/sleeve-close');
 const {ET_TZ, etDate} = require('../src/time');
+const {shortDate} = require('./activity-text');
 const {isRunnerJob} = require('./day-state');
 const {addDays, journalDay, lastDays} = require('./state-read');
 
@@ -474,26 +476,63 @@ const killSwitchAlert = ({agent, held, since, file}) => (held.length ? {
 } : null);
 
 /**
- * @description The alert for runs that stopped coming while the agent's window is open.
- * @param {Object} p {agent, lastSeenMs, everyMinutes}.
+ * @description What is missing of an agent's runs, in words: "no run since 10:45 ET" (with the date when that was not
+ *   today), "no run since Dec 1 15:58 ET, none on Dec 2" when the judged window saw none, "no run in the last week".
+ * @param {Object} p {lastSeenMs (NaN or null: none on record), day (the judged window's ET date, or null), isOpen (it is
+ *   today's, still open), now}.
+ * @returns {string} text
+ */
+function noRunText({lastSeenMs, day, isOpen, now}) {
+  if(!Number.isFinite(lastSeenMs)) {
+    return 'no run in the last week';
+  }
+  const seenAt = new Date(lastSeenMs).toISOString();
+  const seenDay = etDate(new Date(lastSeenMs));
+  const since = seenDay === etDate(now) ? hhmm(seenAt) : `${shortDate(seenDay)} ${hhmm(seenAt)}`;
+  return day && !isOpen && seenDay < day ? `no run since ${since}, none on ${shortDate(day)}` : `no run since ${since}`;
+}
+
+/**
+ * @description The alert for runs that stopped coming: in the window open now, or in the last one that ended.
+ * @param {Object} p {agent, lastSeenMs, everyMinutes, day, isOpen, now} (see noRunText).
  * @returns {Object} alert
  */
-const staleAlert = ({agent, lastSeenMs, everyMinutes}) => ({
+const staleAlert = ({agent, lastSeenMs, everyMinutes, day, isOpen, now}) => {
+  const text = noRunText({lastSeenMs, day, isOpen, now});
+  return {
+    agent,
+    severity: 'urgent',
+    kind: 'agent_stale',
+    title: `${NAMES[agent]}: its runs have stopped`,
+    detail: `${text.charAt(0).toUpperCase()}${text.slice(1)}; one is due every ${everyMinutes} minutes while its window is `
+      + 'open. Exits are not sent without runs.',
+    since: Number.isFinite(lastSeenMs) ? new Date(lastSeenMs).toISOString() : null,
+    count: 1,
+  };
+};
+
+/**
+ * @description The alert for an agent's books that cannot be read or do not agree: its sleeve is unknown, so it buys nothing.
+ * @param {Object} p {agent, problem (readAgent's)}.
+ * @returns {Object} alert
+ */
+const booksAlert = ({agent, problem}) => ({
   agent,
   severity: 'urgent',
-  kind: 'agent_stale',
-  title: `${NAMES[agent]}: its runs have stopped`,
-  detail: `${Number.isFinite(lastSeenMs) ? `No run since ${hhmm(new Date(lastSeenMs).toISOString())}` : 'No run on record'}; `
-    + `one is due every ${everyMinutes} minutes while its window is open. Exits are not sent without runs.`,
-  since: Number.isFinite(lastSeenMs) ? new Date(lastSeenMs).toISOString() : null,
+  kind: 'books_unreadable',
+  title: `${NAMES[agent]}: its books can't be read`,
+  detail: `${say(problem, 'The books are unknown')}. No buys until they are fixed (ledger check).`,
+  since: null,
   count: 1,
 });
 
 module.exports = {
   agentAlerts,
+  booksAlert,
   killSwitchAlert,
   mostSevereFirst,
   newestFirst,
+  noRunText,
   openPending,
   previousTradingDay,
   recentDays,

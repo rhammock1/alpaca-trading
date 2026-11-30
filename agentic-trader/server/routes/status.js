@@ -1,19 +1,20 @@
 /*
- * GET /v1/status: both agents at a glance. Per agent its state (running, halted, kill_switch, not_started, stale), its last and
- * next run (an estimate, server/run-times.js), its halts; both sleeves together, total and today; what the owner must look at
- * now (server/alerts.js), urgent first and then newest first, at most MAX_ALERTS; and what comes up next. Each agent's figures come from its own
- * files and Alpaca's prices. Kill switch files are only looked for. Nothing is written. See server/API.md.
+ * GET /v1/status: both agents at a glance. Per agent its state (running, halted (a halt, or books that can't be read),
+ * kill_switch, not_started, stale (outside a window too: by the last one that ended)), its last and next run (an estimate,
+ * server/run-times.js), its halts; both sleeves together, total and today; what the owner must look at now
+ * (server/alerts.js), urgent first and then newest first, at most MAX_ALERTS; and what comes up next. Each agent's figures
+ * come from its own files and Alpaca's prices. Kill switch files are only looked for. Nothing is written. See server/API.md.
  */
 
 const {activeKillSwitch} = require('../../src/agents');
 const {redactClip} = require('../../src/journal');
 const {etInstant} = require('../../src/market-calendar');
 const {sleeveDayPnl} = require('../../src/sleeve-close');
-const {ET_TZ, etDate} = require('../../src/time');
+const {etDate} = require('../../src/time');
 const {shortDate} = require('../activity-text');
-const {agentAlerts, killSwitchAlert, mostSevereFirst, staleAlert} = require('../alerts');
+const {agentAlerts, booksAlert, killSwitchAlert, mostSevereFirst, noRunText, staleAlert} = require('../alerts');
 const {MIN_HOLDING_USD, NOT_STARTED, hasStarted, isDust, isRunnerJob, nextSession, readCalendar} = require('../day-state');
-const {isStale, nextRunOf, SCHEDULES} = require('../run-times');
+const {nextRunOf, SCHEDULES, staleness} = require('../run-times');
 const {addDays, cents, pct, journalDay, lastDays, numOrNull, readHalts, readPlan, readSleeveRecord} = require('../state-read');
 const {readAgent} = require('../swing-state');
 const {holdingRows, limitsOf} = require('./day');
@@ -23,7 +24,6 @@ const RUN_LOOKBACK_DAYS = 7;
 const REVIEW_TIME = '18:00';
 // The first scheduled tick after 18:00 comes within 30 minutes.
 const REVIEW_GRACE_MS = 30 * 60e3;
-const ET_TIME = new Intl.DateTimeFormat('en-US', {timeZone: ET_TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
 const SWING_NOT_STARTED = 'the swing trader has not started: it has no ledger or cost basis yet';
 // Journal events that mark a scheduled run's start and end, and others that show a run came (it found the lock taken).
 const RUN_EVENTS = Object.freeze({
@@ -74,18 +74,32 @@ function runFacts(journals, logDir, today, agent) {
 }
 
 /**
+ * @description Whether an agent's runs have stopped coming (run-times.js staleness). A started agent with no run on record in
+ *   the last week is never taken as running.
+ * @param {Object} p {agent, lastSeenMs, now, rows}.
+ * @returns {{stale: boolean, day: (string|null), isOpen: boolean}} as staleness
+ */
+function staleOf(p) {
+  const s = staleness(p);
+  return {...s, stale: s.stale || !Number.isFinite(p.lastSeenMs)};
+}
+
+/**
  * @description One agent's block.
- * @param {Object} p {agent, started, cache, journals, stateDir, logDir, killSwitchPath, now, today, rows, alertCount}.
+ * @param {Object} p {agent, started, cache, journals, stateDir, logDir, killSwitchPath, now, today, rows, alertCount,
+ *   booksProblem (readAgent's problem: its books cannot be read or do not agree, or null)}.
  * @returns {Object} block
  */
 function agentStatus(p) {
   const {agent, started, cache, journals, stateDir, logDir, killSwitchPath, now, today, rows, alertCount} = p;
+  const {booksProblem} = p;
   const isKilled = activeKillSwitch(killSwitchPath) !== null;
   const {halts} = readHalts(cache, stateDir, today, killSwitchPath);
   const facts = runFacts(journals, logDir, today, agent);
   const next = nextRunOf({agent, phaseMs: facts.phaseMs, now, rows});
   const minutes = SCHEDULES[agent].everyMs / 60e3;
   const haltReasons = halts.map(h => h.reason);
+  const stale = staleOf({agent, lastSeenMs: facts.lastSeenMs, now, rows});
   let state = 'running';
   let stateReason = null;
   if(!started) {
@@ -94,13 +108,17 @@ function agentStatus(p) {
   } else if(isKilled) {
     state = 'kill_switch';
     stateReason = halts.find(h => h.kind === 'kill_switch').reason;
-  } else if(halts.length) {
+  } else if(halts.length || booksProblem) {
     state = 'halted';
-    stateReason = `${haltReasons.join('; ')} (sells go on)`;
-  } else if(isStale({agent, lastSeenMs: facts.lastSeenMs, now, rows})) {
+    const reasons = halts.length ? [`${haltReasons.join('; ')} (sells go on)`] : [];
+    if(booksProblem) {
+      reasons.push(`its books can't be read: ${booksProblem}; no buys until they are fixed`);
+    }
+    stateReason = reasons.join('; ');
+  } else if(stale.stale) {
+    stateReason = `${noRunText({...stale, lastSeenMs: facts.lastSeenMs, now})}; one is due every ${minutes} minutes while its `
+      + 'window is open';
     state = 'stale';
-    const since = Number.isNaN(facts.lastSeenMs) ? 'in the last week' : `since ${ET_TIME.format(new Date(facts.lastSeenMs))} ET`;
-    stateReason = `no run ${since}; one is due every ${minutes} minutes while its window is open`;
   }
   return {
     started,
@@ -313,8 +331,13 @@ async function status(ctx, {swing, day, upstream}) {
     alerts.push(...agentAlerts({agent, ...d, now, today, rows, books, lastSyncAt, started: isStarted, killSwitch}));
     if(started[agent]) {
       const facts = runFacts(d.journals, d.logDir, today, agent);
-      if(isStale({agent, lastSeenMs: facts.lastSeenMs, now, rows})) {
-        alerts.push(staleAlert({agent, lastSeenMs: facts.lastSeenMs, everyMinutes: SCHEDULES[agent].everyMs / 60e3}));
+      const stale = staleOf({agent, lastSeenMs: facts.lastSeenMs, now, rows});
+      if(stale.stale) {
+        const everyMinutes = SCHEDULES[agent].everyMs / 60e3;
+        alerts.push(staleAlert({...stale, agent, lastSeenMs: facts.lastSeenMs, everyMinutes, now}));
+      }
+      if(s.read.problem) {
+        alerts.push(booksAlert({agent, problem: s.read.problem}));
       }
       const killAlert = killed && killSwitchAlert({
         agent,
@@ -336,6 +359,7 @@ async function status(ctx, {swing, day, upstream}) {
     today,
     rows,
     alertCount: alerts.filter(a => a.agent === agent).length,
+    booksProblem: started[agent] ? sleeves[agent].read.problem : null,
   })]));
   const dayLimits = limitsOf(day);
   const dayRecord = readSleeveRecord(day.cache, day.dirs.stateDir);

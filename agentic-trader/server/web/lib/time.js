@@ -161,6 +161,34 @@ export function when(t, nowMs) {
 }
 
 /**
+ * @description When something ran: its ET time today ("10:46"), else with its date ("Fri Nov 27 15:56").
+ * @param {*} t Instant.
+ * @param {number} nowMs Now.
+ * @returns {string} text
+ */
+export function ranAt(t, nowMs) {
+  const ms = msOf(t);
+  if(Number.isNaN(ms)) {
+    return DASH;
+  }
+  return etDate(ms) === etDate(nowMs) ? clock(ms) : `${weekdayDate(ms)} ${clock(ms)}`;
+}
+
+/**
+ * @description When something comes: its ET time today ("15:30"), else as when() says it ("tomorrow 9:30").
+ * @param {*} t Instant.
+ * @param {number} nowMs Now.
+ * @returns {string} text
+ */
+export function clockOrWhen(t, nowMs) {
+  const ms = msOf(t);
+  if(Number.isNaN(ms)) {
+    return DASH;
+  }
+  return etDate(ms) === etDate(nowMs) ? clock(ms) : when(ms, nowMs);
+}
+
+/**
  * @description The heading of a day in a feed: "Today · Mon Nov 30", "Yesterday · Sun Nov 29", "Fri Nov 27".
  * @param {string} date YYYY-MM-DD.
  * @param {number} nowMs Now.

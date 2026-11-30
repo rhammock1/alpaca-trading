@@ -5,7 +5,7 @@
 
 import {h} from '{{asset:dom.js}}';
 import {money, plural, isNum} from '{{asset:lib/format.js}}';
-import {clock, countdown, monthName, shortDate, weekdayDate} from '{{asset:lib/time.js}}';
+import {clock, clockOrWhen, countdown, monthName, ranAt, shortDate, weekdayDate} from '{{asset:lib/time.js}}';
 import {card, chevron, errorCard, heading, pill, row, signedMoney, signedPct, why} from '{{asset:ui.js}}';
 
 /**
@@ -58,7 +58,7 @@ function combinedCard(status) {
 
 /**
  * @description One agent's card.
- * @param {Object} o {name, href, agent (status), equity, today, since, spy, positions, last, next, nextLabel, reasons}
+ * @param {Object} o {name, href, agent (status), equity, today, since, spy, positions, last, next, nextLabel, reasons, now}
  * @returns {HTMLElement} card
  */
 function agentCard(o) {
@@ -73,7 +73,7 @@ function agentCard(o) {
     row('SPY', signedPct(o.spy)),
     row('Positions', o.positions),
     h('hr'),
-    row('Last run', clock(o.last)),
+    row('Last run', ranAt(o.last, o.now)),
     row(o.nextLabel, o.next),
     why(...o.reasons),
   );
@@ -83,9 +83,10 @@ function agentCard(o) {
  * @description Swing's card from status and its overview.
  * @param {Object} agent Status agent.
  * @param {Object|null} ov /v1/overview body (null when it failed).
+ * @param {number} now Now.
  * @returns {HTMLElement} card
  */
-function swingCard(agent, ov) {
+function swingCard(agent, ov, now) {
   const since = ov && ov.sinceStart;
   const sinceOk = since && since.state === 'ok';
   return agentCard({
@@ -100,7 +101,8 @@ function swingCard(agent, ov) {
     positions: ov && isNum(ov.invested.positions) ? `${ov.invested.positions} of ${ov.invested.maxPositions}` : '—',
     last: agent.lastRunAt,
     nextLabel: 'Next run',
-    next: agent.nextRunAt ? `~${clock(agent.nextRunAt)}` : '—',
+    next: agent.nextRunAt ? `~${clockOrWhen(agent.nextRunAt, now)}` : '—',
+    now,
     reasons: [
       ov ? null : 'its overview could not be loaded',
       ov && ov.sleeve.unknownReason,
@@ -115,9 +117,10 @@ function swingCard(agent, ov) {
  * @description The day trader's card from status and its overview.
  * @param {Object} agent Status agent.
  * @param {Object|null} ov /v1/day/overview body.
+ * @param {number} now Now.
  * @returns {HTMLElement} card
  */
-function dayCard(agent, ov) {
+function dayCard(agent, ov, now) {
   const started = ov && ov.started;
   const since = started ? ov.sinceStart : null;
   const sinceOk = since && since.state === 'ok';
@@ -134,7 +137,8 @@ function dayCard(agent, ov) {
     positions: started && isNum(ov.positions.count) ? `${ov.positions.count} of ${ov.positions.max}` : '—',
     last: agent.lastRunAt,
     nextLabel: 'Next session',
-    next: session && session.at ? clock(session.at) : '—',
+    next: session && session.at ? clockOrWhen(session.at, now) : '—',
+    now,
     reasons: [
       ov ? null : 'its overview could not be loaded',
       ov && !ov.started ? ov.unknownReason : null,
@@ -260,7 +264,7 @@ export default {
     const status = r.status.body;
     const out = [
       combinedCard(status),
-      h('div', {class: 'duo'}, swingCard(status.agents.swing, swing), dayCard(status.agents.day, day)),
+      h('div', {class: 'duo'}, swingCard(status.agents.swing, swing, ctx.now), dayCard(status.agents.day, day, ctx.now)),
       r.swing.ok ? null : errorCard('the swing overview', r.swing, ctx.retry),
       r.day.ok ? null : errorCard('the day overview', r.day, ctx.retry),
       ...comingUp(status, ctx.now),

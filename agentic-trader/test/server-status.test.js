@@ -13,7 +13,7 @@ const {fsWrites} = require('./server-fs-spy');
 const {NOW} = require('./server-state-fixture');
 const {makeLimits} = require('./helpers');
 const {registerSecret} = require('../src/journal');
-const {SCHEDULES, isStale, nextRunOf, windowOf} = require('../server/run-times');
+const {SCHEDULES, isStale, nextRunOf, staleness, windowOf} = require('../server/run-times');
 const {openPending, recentDays} = require('../server/alerts');
 
 const FIXTURES = path.join(__dirname, '..', 'server', 'fixtures');
@@ -161,8 +161,74 @@ test('status: kill switches, halts, not started and stale runs', async () => {
   assert.match(later.agents.day.stateReason, /no run since 10:45 ET; one is due every 5 minutes/);
   assert.equal(later.agents.swing.state, 'running');
   const evening = await statusOf(() => {}, {now: () => new Date('2026-12-02T23:00:00Z')});
-  assert.equal(evening.agents.day.state, 'running', 'not stale outside its window');
+  assert.equal(evening.agents.day.state, 'stale', 'its window ended without a run in its last 10 minutes');
   assert.equal(evening.agents.day.nextRunAt, '2026-12-03T14:30:00.000Z', 'the next morning, in the phase of its last run');
+});
+
+test('status: outside a window the last one that ended is judged; no run on record is never running', async () => {
+  const lateRuns = dirs => journal(dirs.day.logDir, [
+    {ts: '2026-12-02T20:55:06.000Z', cycleId: 'late', event: 'day_run_start', job: 'run', mode: 'paper'},
+    {ts: '2026-12-02T20:55:30.000Z', cycleId: 'late', event: 'day_run_end', job: 'run', mode: 'paper', errors: []},
+  ]);
+  const swingLate = dirs => journal(dirs.logDir, [
+    {ts: '2026-12-02T20:16:40.000Z', cycleId: 'm', event: 'monitor_start', mode: 'paper'},
+    {ts: '2026-12-02T20:16:50.000Z', cycleId: 'm', event: 'monitor_end', mode: 'paper'},
+  ]);
+  const evening = () => new Date('2026-12-02T23:00:00Z');
+  const alive = await statusOf((dirs) => {
+    lateRuns(dirs);
+    swingLate(dirs);
+  }, {now: evening});
+  assert.deepEqual([alive.agents.day.state, alive.agents.swing.state], ['running', 'running']);
+  assert.equal(alertsOf(alive, 'agent_stale').length, 0);
+
+  const dead = await statusOf(swingLate, {now: evening});
+  assert.equal(dead.agents.day.state, 'stale');
+  assert.match(dead.agents.day.stateReason, /^no run since 10:45 ET; one is due every 5 minutes/);
+  assert.deepEqual(alertsOf(dead, 'agent_stale').map(a => [a.agent, a.severity, a.since]), [['day', 'urgent', '2026-12-02T15:45:06.000Z']]);
+
+  // The next morning before the open: yesterday's window is judged, and the time says its date.
+  const morning = await statusOf(swingLate, {now: () => new Date('2026-12-03T13:00:00Z')});
+  assert.equal(morning.agents.day.state, 'stale');
+  assert.match(morning.agents.day.stateReason, /^no run since Dec 2 10:45 ET; one is due/);
+  assert.equal(morning.agents.swing.state, 'running');
+  // Two days on (Friday morning): none on Thursday at all.
+  const friday = await statusOf((dirs) => {
+    lateRuns(dirs);
+    swingLate(dirs);
+  }, {now: () => new Date('2026-12-04T13:00:00Z')});
+  assert.match(friday.agents.day.stateReason, /^no run since Dec 2 15:55 ET, none on Dec 3; one is due every 5 /);
+  assert.match(alertsOf(friday, 'agent_stale').find(a => a.agent === 'day').detail, /^No run since Dec 2 15:55 ET, none on Dec 3; /);
+  assert.equal(friday.agents.swing.state, 'stale');
+
+  // Started, but no run on record in the last week: never running, also early in an open window.
+  const noRuns = (dirs) => {
+    fs.rmSync(dirs.day.logDir, {recursive: true});
+    fs.mkdirSync(dirs.day.logDir);
+  };
+  const early = await statusOf(noRuns, {now: () => new Date('2026-12-02T14:35:00Z')});
+  assert.equal(early.agents.day.state, 'stale');
+  assert.match(early.agents.day.stateReason, /^no run in the last week; /);
+  assert.equal(alertsOf(early, 'agent_stale').find(a => a.agent === 'day').since, null);
+});
+
+test('status: books that cannot be read halt the agent with the reason and an urgent alert', async () => {
+  const torn = await statusOf((dirs) => {
+    const file = path.join(dirs.day.stateDir, 'ledger.jsonl');
+    fs.writeFileSync(file, `{"torn":\n${fs.readFileSync(file, 'utf8')}`);
+  });
+  assert.equal(torn.agents.day.state, 'halted');
+  assert.match(torn.agents.day.stateReason, /its books can't be read: ledger\.jsonl is unreadable/);
+  assert.deepEqual(torn.agents.day.haltReasons, []);
+  assert.equal(torn.agents.swing.state, 'running', 'the day trader\'s books are its own');
+  const alert = alertsOf(torn, 'books_unreadable');
+  assert.deepEqual(alert.map(a => [a.agent, a.severity, a.title]), [['day', 'urgent', 'Day trader: its books can\'t be read']]);
+  assert.match(alert[0].detail, /^Ledger\.jsonl is unreadable/);
+
+  const basis = await statusOf(dirs => fs.writeFileSync(path.join(dirs.stateDir, 'cost-basis.json'), '{"x":'));
+  assert.equal(basis.agents.swing.state, 'halted');
+  assert.match(basis.agents.swing.stateReason, /cost-basis\.json is unreadable/);
+  assert.equal(alertsOf(basis, 'books_unreadable')[0].agent, 'swing');
 });
 
 test('status: Alpaca unreachable leaves the sums unknown but still says what is wrong', async () => {
@@ -461,8 +527,18 @@ test('stale: two intervals without a run while the window is open', () => {
   assert.equal(stale('swing', '2026-12-02T15:45:00Z', '2026-12-02T16:46:00Z'), true);
   assert.equal(stale('day', '2026-12-01T20:00:00Z', '2026-12-02T14:35:00Z'), false, 'the window opened 7 minutes ago');
   assert.equal(stale('day', '2026-12-01T20:00:00Z', '2026-12-02T14:40:00Z'), true);
-  assert.equal(stale('day', '2026-11-25T20:00:00Z', '2026-11-26T16:00:00Z'), false, 'Thanksgiving');
-  assert.equal(stale('day', '2026-11-27T17:00:00Z', '2026-11-27T19:00:00Z'), false, 'after the half day');
+  assert.equal(stale('day', '2026-11-25T20:58:00Z', '2026-11-26T16:00:00Z'), false, 'Thanksgiving: the day before is judged');
+  assert.equal(stale('day', '2026-11-25T20:00:00Z', '2026-11-26T16:00:00Z'), true, 'none in its last 10 minutes');
+  assert.equal(stale('day', '2026-11-27T17:56:00Z', '2026-11-27T19:00:00Z'), false, 'after the half day');
+  assert.equal(stale('day', '2026-11-27T17:00:00Z', '2026-11-27T19:00:00Z'), true, 'none before the 13:00 close');
+  assert.equal(stale('swing', '2026-12-04T20:16:00Z', '2026-12-05T15:00:00Z'), false, 'Saturday: Friday is judged');
+  assert.equal(stale('swing', '2026-12-04T19:30:00Z', '2026-12-05T15:00:00Z'), true);
+  assert.equal(stale('day', '2026-12-02T20:58:00Z', '2026-12-03T14:20:00Z'), false, 'before the open: yesterday');
+  assert.equal(stale('day', '2026-12-01T20:58:00Z', '2026-12-03T14:20:00Z'), true, 'none yesterday');
+  assert.deepEqual(
+    staleness({agent: 'day', lastSeenMs: NaN, now: new Date('2026-12-03T14:20:00Z'), rows: CALENDAR}),
+    {stale: true, day: '2026-12-02', isOpen: false},
+  );
 });
 
 test('the windows and intervals are the gates\' and the plists\'', () => {

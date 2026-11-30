@@ -557,8 +557,14 @@ there.
 nextRunBasis, nextRunUnknownReason, everyMinutes, alerts}`.
 
 - `state`, the first that holds: `not_started` (no ledger or cost basis), `kill_switch` (one of its kill switch files is
-  present), `halted` (a halt file: today's daily-loss halt or the drawdown halt; `haltReasons` and `stateReason` say which;
-  sells go on), `stale` (its run window has been open for two intervals and no run was seen in the last two), `running`.
+  present), `halted` (a halt file: today's daily-loss halt or the drawdown halt, `haltReasons` and `stateReason` say which,
+  sells go on; or its books can't be read or don't agree, readAgent's problem, which `stateReason` names and
+  `haltReasons` does not, and no buys until they are fixed), `stale`, `running`.
+- `stale`: while its run window is open, it has been open for two intervals and no run was seen in the last two; outside a
+  window, the most recent one that ended (today's after it, else that of the last trading day before) saw no run in its
+  last two intervals (one seen since counts). A started agent with no run on record in the last 7 days is `stale`, never
+  `running`. `stateReason` says "no run since 10:45 ET" (with the date when that was not today), "no run since Dec 2
+  15:55 ET, none on Dec 3" when the judged window had none, or "no run in the last week".
 - `lastRunAt`: the end of its last scheduled run of the last 7 days (swing `monitor_end`, the day trader's runner
   `day_run_end` with `job: "run"`, as `src/day-runner.js` writes it; planning sessions, daily reports, rehearsals and dry
   runs left out). A run that found the lock taken (`skip_locked`, `day_run_skipped`) also counts for
@@ -601,7 +607,8 @@ anything. **Repeats** are one alert per agent, kind and symbol: `since` is the f
 | `report_failed` | both | `report_error` | `warning` | a later `report` record with `closeRecorded: true`, or a close of that day or later is on record (`sleeve-close.json`) |
 | `day_pnl_unknown` | both | state: the agent has started and no previous close is on record (`since` is today's `day_pnl_unknown`, else `null`) | `warning` | a previous close is on record |
 | `kill_switch_holding` | both | state: one of the agent's kill switch files is present while it holds shares (the day trader's dust left out: by price, or, without one, by its value at cost under $1.05); `since` is the file's mtime | `urgent` | the file is gone, or nothing is held |
-| `agent_stale` | both | state: its run window has been open two intervals and no run was seen in the last two (as `state: "stale"`, but whatever the halts) | `urgent` | a run is seen |
+| `agent_stale` | both | state: as `state: "stale"` (in the window open now, or outside one by the last that ended), whatever the halts; the detail says it in the same words | `urgent` | a run is seen |
+| `books_unreadable` | both | state: the agent has started and its ledger or `cost-basis.json` can't be read, or they disagree (readAgent's problem, which the detail names) | `urgent` | the books read and agree |
 
 A run of swing is its monitor (`monitor_start` / `monitor_end`); of the day trader, its runner (`day_run_start` /
 `day_run_end` with `job: "run"`, i.e. not `planning session`, `daily report` or `rehearsal`). "Not held": the agent's own

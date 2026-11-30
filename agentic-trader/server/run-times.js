@@ -94,19 +94,54 @@ function nextRunOf({agent, phaseMs, now, rows}) {
 }
 
 /**
- * @description Whether an agent's runs have stopped coming: its window has been open for two intervals and none was seen in the
- *   last two.
- * @param {Object} p {agent, lastSeenMs (the last sign of a run, or null), now, rows}.
- * @returns {boolean} whether they have
+ * @description The window to judge whether an agent's runs have stopped: today's while it is open; outside a window, the most
+ *   recent one that ended (today's after it, else that of the last day with one before today, within SEARCH_DAYS).
+ * @param {Object} schedule SCHEDULES entry.
+ * @param {Date} now Clock reading.
+ * @param {Object[]|null} rows Calendar rows.
+ * @returns {{day: string, openMs: number, endMs: number, isOpen: boolean}|null} window, or null when none is found
  */
-function isStale({agent, lastSeenMs, now, rows}) {
-  const schedule = SCHEDULES[agent];
-  const w = windowOf(schedule, etDate(now), rows);
+function judgedWindow(schedule, now, rows) {
   const nowMs = now.getTime();
-  if(w === null || nowMs > w.endMs || nowMs - w.openMs < 2 * schedule.everyMs) {
-    return false;
+  const today = etDate(now);
+  for(let i = 0; i < SEARCH_DAYS; i += 1) {
+    const day = addDays(today, -i);
+    const w = windowOf(schedule, day, rows);
+    if(w !== null && w.openMs <= nowMs) {
+      return {day, openMs: w.openMs, endMs: w.endMs, isOpen: nowMs <= w.endMs};
+    }
   }
-  return !Number.isFinite(lastSeenMs) || nowMs - lastSeenMs > 2 * schedule.everyMs;
+  return null;
 }
 
-module.exports = {SCHEDULES, isStale, nextRunOf, windowOf};
+/**
+ * @description Whether an agent's runs have stopped coming, and by which window. While a window is open: it has been open for
+ *   two intervals and no run was seen in the last two. Outside a window: the last one that ended saw no run in its last two
+ *   intervals (a run seen since then counts too).
+ * @param {Object} p {agent, lastSeenMs (the last sign of a run, or NaN/null), now, rows}.
+ * @returns {{stale: boolean, day: (string|null), isOpen: boolean}} day: the ET date of the judged window
+ */
+function staleness({agent, lastSeenMs, now, rows}) {
+  const schedule = SCHEDULES[agent];
+  const w = judgedWindow(schedule, now, rows);
+  const nowMs = now.getTime();
+  if(w === null) {
+    return {stale: false, day: null, isOpen: false};
+  }
+  const twoIntervals = 2 * schedule.everyMs;
+  const isSeen = Number.isFinite(lastSeenMs);
+  if(w.isOpen) {
+    const stale = nowMs - w.openMs >= twoIntervals && (!isSeen || nowMs - lastSeenMs > twoIntervals);
+    return {stale, day: w.day, isOpen: true};
+  }
+  return {stale: !isSeen || lastSeenMs < w.endMs - twoIntervals, day: w.day, isOpen: false};
+}
+
+/**
+ * @description Whether an agent's runs have stopped coming (see staleness).
+ * @param {Object} p {agent, lastSeenMs, now, rows}.
+ * @returns {boolean} whether they have
+ */
+const isStale = p => staleness(p).stale;
+
+module.exports = {SCHEDULES, isStale, nextRunOf, staleness, windowOf};

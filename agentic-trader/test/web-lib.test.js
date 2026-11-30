@@ -116,6 +116,12 @@ test('time: when, relative to today in ET', async () => {
   assert.equal(t.when('2026-11-27T15:20:00Z', NOON), 'Fri 10:20');
   assert.equal(t.when('2026-12-20T15:20:00Z', NOON), 'Dec 20 10:20');
   assert.equal(t.when(null, NOON), '—');
+  assert.equal(t.ranAt('2026-11-30T15:46:00Z', NOON), '10:46', 'a run today: its time');
+  assert.equal(t.ranAt('2026-11-27T20:56:00Z', NOON), 'Fri Nov 27 15:56', 'another day: its date');
+  assert.equal(t.ranAt(null, NOON), '—');
+  assert.equal(t.clockOrWhen('2026-11-30T20:30:00Z', NOON), '15:30', 'today: the time alone');
+  assert.equal(t.clockOrWhen('2026-12-01T14:30:00Z', NOON), 'tomorrow 9:30');
+  assert.equal(t.clockOrWhen(null, NOON), '—');
   assert.equal(t.dayHeading('2026-11-30', NOON), 'Today · Mon Nov 30');
   assert.equal(t.dayHeading('2026-11-29', NOON), 'Yesterday · Sun Nov 29');
   assert.equal(t.dayHeading('2026-11-27', NOON), 'Fri Nov 27');
