@@ -159,7 +159,7 @@ The drawdown halt triggers when equity falls `drawdownHaltPct` below the high-wa
 | `src/day-executor.js`, `src/holdings.js`, `src/market-calendar.js` | its plan and holdings to intents; exits and deadlines; trading days and closes |
 | `src/day-state.js`, `src/day-dirs.js`, `src/day-events.js`, `src/day-failures.js`, `src/day-overdue.js`, `src/group-alerts.js`, `src/loss-alerts.js` | what it keeps between runs, its directories, its alerts |
 | `src/day-report.js`, `src/day-report-text.js`, `src/day-trades.js` | its daily report; the trades in its ledger |
-| `server/` | read-only app server (swing's figures only, `swing-state.js`) for the Swing Trader iPhone app (`cli.js serve`); contract in `server/API.md` |
+| `server/` | read-only app server (`cli.js serve`): the phone web app (`server/web/`) and its JSON API, each agent's figures from its own files (`swing-state.js`, `day-state.js`); contract in `server/API.md` |
 | `history/` | the trade history in Postgres (`cli.js history`, see [Trade history](#trade-history)); nothing that trades loads it |
 | `history-state/` | when the history last told the phone something (gitignored) |
 | `launchd/*.plist` | `review`, `monitor` and `report` schedules, the `app-server` job, the day agent's `runner` and `report`, and `history-sync` (never auto-loaded) |
@@ -672,37 +672,86 @@ buys is sold only by runs.
 7. 16:20 or later: the report is there, `agents/day/state/sleeve-close.json` has today's date, the phone got one line.
 8. The next morning at 9:35: no `day P&L unknown` in `buyHaltReasons`.
 
-## App server
+## App
 
-`node agentic-trader/cli.js serve` is a read-only JSON API for the Swing Trader iPhone app (`ios/SwingTrader/`). It
-shows the swing trader's sleeve, holdings, plan and activity (never the day agent's or the owner's shares), plus bars and
-quotes from Alpaca market data. The contract is
-[`server/API.md`](server/API.md); the full phone and Apple-side setup is in
-[`ios/SwingTrader/README.md`](../ios/SwingTrader/README.md).
+`node agentic-trader/cli.js serve` is the app server: a read-only web app for the phone, and the JSON API under it, on
+the Mac's WireGuard address. Open it in the phone's browser (with WireGuard on), sign in once with the app token, and add
+it to the home screen. The API contract is [`server/API.md`](server/API.md).
 
-- **Read-only.** Its module graph never loads `src/broker.js`, and it never places orders, changes limits, edits the
-  plan or ledger, or takes `state/cycle.lock`. Its only write is the APNs devices file that `notify` reads
-  (`~/.config/notify/apns-devices.json`), when the phone registers for push.
+What it shows (paper only; every figure from the agent's own files and Alpaca's prices):
+
+- **Overview**: both sleeves (value, today, since start against SPY), each agent's state (running, halted, kill switch,
+  not started, stale), its last and next run, what is coming up (same-day sells from 15:30, the next planning session,
+  swing's weekly review) and Claude's spend this month. An alert banner on every screen lists what needs a look now
+  (exits failing or not sent, holdings past their deadline, sync failures, a stuck lock, alerts not delivered).
+- **Swing**: the swing sleeve, its holdings with the stop/target bar, waiting buys, this week's plan, rejected actions.
+- **Day**: the day sleeve, whether buys are allowed (and why not), today's loss against its $75 stop, holdings soonest
+  deadline first (sell-from countdown, below stop, sell refused or resting), today's closed trades and the planning
+  sessions of today and the previous trading day.
+- **Holding**: a chart with the cost, stop, target and sell-from lines, the facts, why Claude bought it, sources, and the
+  agent's own orders.
+- **Activity**: both journals in plain words, filterable by agent or alerts.
+
+Unknown figures show a dash and the reason, never 0. The raw account's equity, cash and buying power never appear. The day
+agent's figures never include swing's or the owner's shares, and swing's never the day agent's or the owner's.
+
+- **Read-only.** There are no controls: nothing in the app or the server can trade, cancel, change limits, plans, configs
+  or kill switches. Its module graph never loads `src/broker.js`, `src/agent-view.js`, the ledger commands, the day agent's
+  trading, planning or report code, `history/` or `pg`, and it never writes or locks anything under an agent's `state/`,
+  `logs/` or `reports/` (tests enforce all of this). Its only writes are its own journal (`logs/app-server/`) and the APNs
+  devices file that `notify` reads (`~/.config/notify/apns-devices.json`), when the old iOS app registers for push.
 - **Network.** It binds only to `server.bindAddress` (the Mac's WireGuard IP) and `server.port` (default 8787) from
   `config.json`, and refuses `0.0.0.0`, `::` and loopback. If the address isn't up yet, it logs and retries every
-  30 s. Plain HTTP; WireGuard encrypts the traffic.
-- **Auth.** Every request except `GET /v1/health` needs `Authorization: Bearer <token>`. The token (at least 32
-  characters) lives in the Keychain service `trader-app-token`; the server refuses to start without it:
-  ```sh
-  openssl rand -hex 32 | pbcopy
-  security add-generic-password -U -a "$USER" -s trader-app-token -w   # -w last: prompts; paste twice
-  ```
-- **Running it.** Set `server.bindAddress` in `config.json`, then load the plist (it isn't loaded for you):
-  ```sh
-  cp agentic-trader/launchd/com.alpaca-trading.agentic-trader.app-server.plist ~/Library/LaunchAgents/
-  launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.app-server.plist
-  ```
-  It starts at login and restarts if it exits. Check it with `curl http://<WireGuard IP>:8787/v1/health`. Startup
-  refusals go to `logs/launchd-app-server.err.log`; the server's own events go to `logs/app-server/`. To stop it:
-  `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.app-server`.
-- **Push.** The trader's alerts reach the phone through `notify`'s `apns` channel, first in
-  `NOTIFY_CHANNELS="apns imessage ntfy"` with `NOTIFY_MODE=fallback`, so iMessage fires only if push fails. The
-  APNs key lives in the Keychain service `apns-auth-key`. `npm run agent:test` covers the server.
+  30 s. Plain HTTP; WireGuard encrypts the traffic. A request whose `Host` is not exactly that address and port is
+  refused (421), so open it by its IP, never by a name.
+- **Sign-in.** The phone's browser posts the token once (`POST /v1/session`); the server answers with a cookie
+  (`HttpOnly; SameSite=Strict`, 30 days) holding an HMAC derived from the token. Nothing is stored on the server: a
+  restart keeps you signed in, and a new token signs every browser out. Wrong tokens are answered slowly and at most 10
+  times an hour. The token itself (at least 32 characters) lives in the Keychain service `trader-app-token`; the server
+  refuses to start without it. The API also takes `Authorization: Bearer <token>` (the iOS app, `curl`).
+- **Headers.** Every response carries a strict CSP (no inline scripts or styles, nothing from elsewhere), `nosniff`,
+  `no-referrer`, `X-Frame-Options: DENY` and `no-store` on API and HTML. Static files come only from a list made at
+  startup from `server/web/`.
+
+### Setting it up (owner)
+
+1. **The token.** Skip this if `security find-generic-password -s trader-app-token` already finds one. Otherwise:
+   ```sh
+   openssl rand -hex 32 | pbcopy
+   security add-generic-password -U -a "$USER" -s trader-app-token -w   # -w last: prompts; paste twice
+   ```
+2. **The address.** In `agentic-trader/config.json`, set `server.bindAddress` to the Mac's WireGuard address (e.g.
+   `10.0.0.100`) and `server.port` (e.g. `8787`):
+   ```json
+   "server": {"bindAddress": "10.0.0.100", "port": 8787}
+   ```
+3. **The service.** Copy and load the plist (it isn't loaded for you):
+   ```sh
+   cp agentic-trader/launchd/com.alpaca-trading.agentic-trader.app-server.plist ~/Library/LaunchAgents/
+   launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.alpaca-trading.agentic-trader.app-server.plist
+   ```
+   It starts at login and restarts if it exits. If it was already loaded (for the iOS app), restart it to serve the new
+   code: `launchctl kickstart -k gui/$(id -u)/com.alpaca-trading.agentic-trader.app-server`. Check it with
+   `curl http://10.0.0.100:8787/v1/health` (your address and port). Startup refusals go to
+   `logs/launchd-app-server.err.log`; the server's own events go to `logs/app-server/`. To stop it:
+   `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.app-server`.
+4. **The phone.** With WireGuard on, open `http://<address>:<port>/` (e.g. `http://10.0.0.100:8787/`) in Safari and paste
+   the token (get it on the Mac with `security find-generic-password -s trader-app-token -w`). Then Share → **Add to Home
+   Screen**.
+
+Notes:
+
+- **Cookies are not port-scoped.** A browser sends the session cookie to every port of the bind address. Don't run other
+  services you open in a browser on that address.
+- **Signing out doesn't revoke.** "Sign out of this browser" only deletes that browser's cookie; a copied cookie stays
+  valid until it expires. To cut off every browser (a lost phone), rotate the token: repeat step 1 (with `-U` it
+  replaces the old one) and restart the service.
+- **The iOS app is superseded.** The code stays in `ios/SwingTrader/` and the server still answers it (Bearer token,
+  swing only, push through `notify`'s `apns` channel, APNs key in the Keychain service `apns-auth-key`). Its base URL
+  must be the exact `http://<address>:<port>`, or the Host check refuses it. See
+  [`ios/SwingTrader/README.md`](../ios/SwingTrader/README.md).
+- `npm run agent:test` covers the server and the web app's helpers; `test/web-render.js` (not in the suite) drives the
+  pages in a headless browser over sample state.
 
 ## Trade history
 

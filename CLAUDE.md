@@ -79,8 +79,18 @@ See `agentic-trader/README.md`. Invariants to preserve when editing:
   books only through the reconcile or the `ledger` commands (the README has the one exception), and never from Claude's
   output. Those commands have no order methods, need a TTY and typed confirmation, and hold the account lock only while they
   read or write.
-- The app server shows swing only, from swing's own files, and writes nothing: it must not load the broker, the view or the
-  ledger commands (tests enforce this).
+- The app server shows each agent only from that agent's own files (and Alpaca's prices): swing's figures never include the
+  day agent's or the owner's shares, orders or P&L, and the day agent's never swing's or the owner's; an unknown figure is
+  `null` with its reason, never 0. It writes nothing of the agents' (no state, logs, reports or locks; its only writes are
+  its own journal and the APNs devices file), and it must not load the broker, the view, the ledger commands, the day
+  agent's trading, planning or report code, `history/` or `pg` (tests enforce this).
+- The web app (`agentic-trader/server/web/`) is read-only: no trading, cancel, limit, plan, config or kill-switch controls,
+  and no `POST` besides `/v1/devices`, `/v1/session` and `/v1/session/logout`. Every request but health, sign-in and the
+  static files needs the token (Bearer) or the session cookie (`HttpOnly; SameSite=Strict`, an HMAC derived from the token).
+  Keep the CSP and security headers on every response, no inline scripts or styles, static files only from the startup
+  allowlist (never a path joined from the URL), the `Host` allowlist (the bind address and port only), and the bind to
+  `server.bindAddress` (WireGuard) only. Account equity, cash and buying power never appear (except swing's existing
+  `paperAccountEquity`); every body goes through `redact()`.
 - The trader acts on a sleeve, not the account. Buys are capped by sleeve cash (`src/sleeve.js`, min with settled cash), and
   `sleeveStartingCapitalUsd` lives in `risk-limits.json`. Never send account equity or cash to Claude or to the gate's
   budget math; an unknown sleeve rejects every buy.

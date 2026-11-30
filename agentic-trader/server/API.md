@@ -1,10 +1,31 @@
-# Swing Trader app server: API contract
+# App server: API contract
 
-Read-only JSON API for the Swing Trader iOS app. Served by `node agentic-trader/cli.js serve` on the Mac's WireGuard
-address. This file covers the state endpoints (overview, holdings, symbol detail, plan, activity), the status of both agents
-(`/v1/status`), the day trader's endpoints (`/v1/day/*`), the market-data endpoints (bars, quotes) and device registration.
+Read-only JSON API for the web app (`server/web/`, served by the same server) and the older Swing Trader iOS app (superseded,
+still answered). Served by `node agentic-trader/cli.js serve` on the Mac's WireGuard address. This file covers the swing
+state endpoints (overview, holdings, symbol detail, plan, activity), the status of both agents (`/v1/status`), the day
+trader's endpoints (`/v1/day/*`), the market-data endpoints (bars, quotes), device registration, the browser sign-in and the
+static files.
 
-The recorded responses in [`fixtures/`](fixtures/) are the iOS decoding contract. They're generated from the real
+**Auth, in short.** The iOS app and `curl` send `Authorization: Bearer <token>`. A browser signs in once with
+`POST /v1/session {"token"}` and from then on sends the `trader_session` cookie (`HttpOnly; SameSite=Strict`, 30 days, an
+HMAC derived from the token: a new token signs every browser out); `POST /v1/session/logout` clears it in that browser only
+(it does not revoke a copied cookie: rotate the token for that). See [Conventions](#conventions) and
+[Browser sign-in](#browser-sign-in).
+
+| Endpoint | Auth | For |
+|---|---|---|
+| `GET /v1/health` | none | liveness |
+| `GET /`, `GET /index.html`, `GET /assets/<name>` | none | [the web app's files](#static-files) |
+| `POST /v1/session`, `POST /v1/session/logout` | the token in the body / none | [browser sign-in](#browser-sign-in) |
+| `GET /v1/overview`, `/v1/holdings`, `/v1/symbols/:symbol`, `/v1/plan` | Bearer or cookie | swing |
+| `GET /v1/activity?days=&kind=&agent=` | Bearer or cookie | swing (default), `day` or `all` |
+| `GET /v1/status` | Bearer or cookie | [both agents, alerts, coming up](#get-v1status) |
+| `GET /v1/day/overview`, `/v1/day/holdings`, `/v1/day/trades?date=`, `/v1/day/sessions?date=`, `/v1/day/symbols/:symbol` | Bearer or cookie | [the day trader](#the-day-trader) |
+| `GET /v1/bars/:symbol?range=`, `GET /v1/quotes?symbols=` | Bearer or cookie | market data |
+| `POST /v1/devices` | Bearer only | iOS push registration |
+
+The recorded responses in [`fixtures/`](fixtures/) are the iOS decoding contract (and the web app's: `test/web-fields.json`
+lists every field it reads, each checked against them). They're generated from the real
 handlers over invented sample state (`test/server-state-fixture.js`). Never edit them by hand. To re-record them, run:
 
 ```sh

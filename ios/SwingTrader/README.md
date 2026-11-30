@@ -1,5 +1,11 @@
 # Swing Trader (iOS)
 
+> **Superseded (2026-11-30).** The phone now uses the web app the app server serves itself (both agents, no App Store,
+> no APNs setup): see "App" in [`agentic-trader/README.md`](../../agentic-trader/README.md#app). This code is kept and
+> the server still answers it (Bearer token, swing's endpoints, push registration), but it is no longer developed. If
+> you build it anyway, its server base URL must be exactly `http://<server.bindAddress>:<server.port>` (the IP, not a
+> name): the server refuses any other `Host` (421).
+
 A read-only iPhone app for the paper swing trader in `agentic-trader/`. It shows the trader's $1,000 sleeve
 (Overview, Holdings, Plan, Activity) from the app server on the Mac, reached over WireGuard, and receives the
 trader's alerts as push notifications through `notify`. Nothing in the app or the server can place orders, change
