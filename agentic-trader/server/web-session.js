@@ -16,6 +16,8 @@ const ATTRIBUTES = 'Path=/; HttpOnly; SameSite=Strict';
 // A base64url HMAC-SHA256 is 43 characters; the expiry is a plain positive integer.
 const VALUE_RE = /^v1\.([1-9]\d{0,11})\.([A-Za-z0-9_-]{43})$/;
 const MAX_COOKIE_HEADER = 8192;
+// How many session cookies of one header are looked at (an old one of another path may be sent along).
+const MAX_SESSION_COOKIES = 4;
 // A cookie may not claim to last longer than it was issued for (plus clock slack).
 const EXPIRY_SLACK_S = 60;
 
@@ -72,21 +74,57 @@ function verifyCookie(value, key, nowMs) {
 }
 
 /**
+ * @description The session cookie's values in a Cookie header, in order, at most 4 (a browser may send an old one of
+ * another path along with the current one).
+ * @param {*} header Cookie header.
+ * @returns {string[]} values
+ */
+function sessionCookiesOf(header) {
+  if(typeof header !== 'string' || header.length > MAX_COOKIE_HEADER) {
+    return [];
+  }
+  const values = [];
+  for(const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if(eq > 0 && part.slice(0, eq).trim() === COOKIE_NAME) {
+      values.push(part.slice(eq + 1).trim());
+      if(values.length === MAX_SESSION_COOKIES) {
+        break;
+      }
+    }
+  }
+  return values;
+}
+
+/**
  * @description The session cookie's value in a Cookie header (the first of that name), or null.
  * @param {*} header Cookie header.
  * @returns {string|null} value
  */
 function sessionCookieOf(header) {
-  if(typeof header !== 'string' || header.length > MAX_COOKIE_HEADER) {
-    return null;
-  }
-  for(const part of header.split(';')) {
-    const eq = part.indexOf('=');
-    if(eq > 0 && part.slice(0, eq).trim() === COOKIE_NAME) {
-      return part.slice(eq + 1).trim();
-    }
-  }
-  return null;
+  const [first] = sessionCookiesOf(header);
+  return first === undefined ? null : first;
 }
 
-module.exports = {COOKIE_NAME, MAX_AGE_S, CLEAR_COOKIE, cookieKey, issueCookie, verifyCookie, sessionCookieOf};
+/**
+ * @description Whether any of the header's session cookies (up to 4) is valid.
+ * @param {*} header Cookie header.
+ * @param {Buffer} key Cookie key.
+ * @param {number} nowMs Clock reading.
+ * @returns {boolean} whether one is
+ */
+function hasValidSession(header, key, nowMs) {
+  return sessionCookiesOf(header).some(value => verifyCookie(value, key, nowMs));
+}
+
+module.exports = {
+  COOKIE_NAME,
+  MAX_AGE_S,
+  CLEAR_COOKIE,
+  cookieKey,
+  issueCookie,
+  verifyCookie,
+  sessionCookieOf,
+  sessionCookiesOf,
+  hasValidSession,
+};

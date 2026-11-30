@@ -15,7 +15,7 @@
  *      10 attempts an hour per IP -> 429, a wrong token -> 401 after a fixed delay, else 204 and the cookie
  *   5. methods: GET and HEAD for reads; POST only on /v1/devices, /v1/session and /v1/session/logout; else 405
  *   6. Authorization: Bearer <token> (scheme case-insensitive), constant-time compare, or a valid session cookie
- *      (not for POST /v1/devices, which takes the Bearer header only) -> 401 {error: "unauthorized"}
+ *      (any of up to 4; not for POST /v1/devices, which takes the Bearer header only) -> 401 {error: "unauthorized"}
  *   7. routes (unknown path -> 404 {error: "not_found"})
  *   8. every JSON body passes through redact(); every response carries the security headers (server/headers.js)
  *   9. a thrown error -> 500 {error: "internal"}; the detail (redacted) goes to the journal only. Errors tagged
@@ -34,7 +34,7 @@ const {registerSecret} = require('../src/journal');
 const {redactBody, sendJson} = require('./redact');
 const {SECURITY_HEADERS} = require('./headers');
 const {loadWebFiles} = require('./static-files');
-const {CLEAR_COOKIE, cookieKey, issueCookie, verifyCookie, sessionCookieOf} = require('./web-session');
+const {CLEAR_COOKIE, cookieKey, issueCookie, hasValidSession} = require('./web-session');
 
 const RATE_LIMIT_PER_MINUTE = 60;
 const RATE_WINDOW_MS = 60e3;
@@ -359,7 +359,7 @@ function createApp(deps = {}) {
     if(tokenMatches(req.headers.authorization, tokenDigest)) {
       return true;
     }
-    return !bearerOnly && verifyCookie(sessionCookieOf(req.headers.cookie), key, now().getTime());
+    return !bearerOnly && hasValidSession(req.headers.cookie, key, now().getTime());
   }
 
   /**

@@ -1,0 +1,11 @@
+/* Placeholder styles; Task 4 builds the real UI. */
+:root {
+  color-scheme: light dark;
+  font-family: -apple-system, system-ui, sans-serif;
+}
+
+main {
+  margin: 0 auto;
+  max-width: 40rem;
+  padding: 1rem;
+}

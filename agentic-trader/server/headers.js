@@ -21,6 +21,8 @@ const SECURITY_HEADERS = Object.freeze({
   'cross-origin-opener-policy': 'same-origin',
   'cross-origin-resource-policy': 'same-origin',
   'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+  // For browsers that ignore frame-ancestors.
+  'x-frame-options': 'DENY',
 });
 
 module.exports = {SECURITY_HEADERS, CSP};

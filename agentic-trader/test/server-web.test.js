@@ -11,7 +11,8 @@ const os = require('os');
 const path = require('path');
 const {createApp} = require('../server/app');
 const {redactBody} = require('../server/redact');
-const {COOKIE_NAME, MAX_AGE_S, cookieKey, issueCookie, verifyCookie, sessionCookieOf} = require('../server/web-session');
+const {COOKIE_NAME, MAX_AGE_S, cookieKey, issueCookie, verifyCookie} = require('../server/web-session');
+const {sessionCookieOf, sessionCookiesOf} = require('../server/web-session');
 const {loadWebFiles} = require('../server/static-files');
 const {allowedHostOf} = require('../server/app');
 const {startServer} = require('../server/index');
@@ -32,6 +33,7 @@ const SECURITY_HEADERS = {
   'cross-origin-opener-policy': 'same-origin',
   'cross-origin-resource-policy': 'same-origin',
   'permissions-policy': 'camera=(), microphone=(), geolocation=()',
+  'x-frame-options': 'DENY',
 };
 
 /**
@@ -202,6 +204,31 @@ test('the session cookie is found among others; any other name is ignored', () =
   assert.deepEqual(sessionCookieOf(`x${COOKIE_NAME}=v1.2.abc`), null);
   assert.equal(sessionCookieOf(undefined), null);
   assert.equal(sessionCookieOf(''), null);
+});
+
+test('every session cookie of the header is found, up to 4, in order', () => {
+  const pairs = n => Array.from({length: n}, (_, i) => `${COOKIE_NAME}=v${i}`).join('; ');
+  assert.deepEqual(sessionCookiesOf(`a=1; ${COOKIE_NAME}=x; b=2; ${COOKIE_NAME}=y`), ['x', 'y']);
+  assert.deepEqual(sessionCookiesOf(pairs(4)), ['v0', 'v1', 'v2', 'v3']);
+  assert.deepEqual(sessionCookiesOf(pairs(6)), ['v0', 'v1', 'v2', 'v3']);
+  assert.deepEqual(sessionCookiesOf(`x${COOKIE_NAME}=v1.2.abc`), []);
+  assert.deepEqual(sessionCookiesOf(undefined), []);
+  assert.deepEqual(sessionCookiesOf('x'.repeat(9000)), []);
+});
+
+test('auth: any of up to 4 session cookies may be the valid one (an old cookie of another path stays behind)', async () => {
+  const {port, server} = await listen();
+  try {
+    const good = cookieOf(await signIn(port, TOKEN));
+    const stale = `${COOKIE_NAME}=${issueCookie(cookieKey(OTHER_TOKEN), T0).value}`;
+    const read = cookie => raw(port, {path: '/v1/plan', headers: {cookie}}).then(r => r.status);
+    assert.equal(await read(`${stale}; ${good}`), 200, 'second');
+    assert.equal(await read(`${stale}; ${COOKIE_NAME}=junk; ${stale}; ${good}`), 200, 'fourth');
+    assert.equal(await read(`${stale}; ${stale}; ${stale}; ${stale}; ${good}`), 401, 'fifth is not looked at');
+    assert.equal(await read(`${stale}; ${COOKIE_NAME}=junk`), 401, 'none valid');
+  } finally {
+    server.close();
+  }
 });
 
 // ---------------------------------------------------------------- sign-in

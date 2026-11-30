@@ -53,8 +53,9 @@ disagree.
 - **Headers.** Every response (JSON, static files, errors, health) carries
   `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src
   'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Content-Type-Options: nosniff`,
-  `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`
-  and `Permissions-Policy: camera=(), microphone=(), geolocation=()`. JSON and HTML are `Cache-Control: no-store`.
+  `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`,
+  `Permissions-Policy: camera=(), microphone=(), geolocation=()` and `X-Frame-Options: DENY`. JSON and HTML are
+  `Cache-Control: no-store`.
 - **Errors.** These are always `{"error": "<code>"}`:
   - `400 bad_request`: a bad symbol, `days`, `kind`, `range` or `symbols`, or a bad device registration.
   - `401 unauthorized`.
@@ -818,7 +819,8 @@ For the web app. The server speaks plain HTTP over WireGuard, so the cookie is n
   JSON content type this is defence in depth against cross-site requests.
 - The cookie value is `v1.<expiry, epoch seconds>.<base64url HMAC-SHA256(key, "web-session|v1|" + expiry)>`, with
   key = HMAC-SHA256(token, `"trader-web-cookie-key"`). Nothing is stored: a restart keeps every cookie, a new token logs
-  every browser out. Cookies last 30 days; a tampered, expired, malformed or other-version cookie is 401. Neither the token
+  every browser out. Cookies last 30 days; a tampered, expired, malformed or other-version cookie is 401. When a request carries several
+  `trader_session` cookies (an old one of another path), it is let in if any of the first 4 is valid. Neither the token
   nor the cookie is ever journaled or sent back: bodies and journaled errors drop keys naming a cookie and anything shaped
   like the cookie value.
 
