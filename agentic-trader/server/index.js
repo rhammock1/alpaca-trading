@@ -27,6 +27,8 @@ const {createUpstream} = require('./upstream');
 const {devicesFileFromNotifyConfig} = require('./devices-file');
 
 const BIND_RETRY_MS = 30e3;
+// While the address is missing (WireGuard down, the Mac asleep), the wait is journaled first and then this often.
+const BIND_WAIT_LOG_EVERY_MS = 3600e3;
 const DEVICES_FILE = path.join(os.homedir(), '.config', 'notify', 'apns-devices.json');
 
 /**
@@ -115,13 +117,15 @@ function addressIsOwned(addr, listInterfaces) {
  * @param {import('http').RequestListener} [opts.app] Listener; otherwise createApp(deps) is called.
  * @param {Function} [opts.listInterfaces] Defaults to os.networkInterfaces.
  * @param {number} [opts.retryMs] Defaults to 30 s.
+ * @param {number} [opts.waitLogEveryMs] How often a wait is journaled after the first: every this many ms of retries
+ *   (by the retry count; default 1 h).
  * @param {Object} [opts.journal] {write(event, data)}.
  * @param {string|string[]} [opts.killSwitchPath] Kill switch path(s) for the state routes (tests only).
  * @returns {Promise<{ready: Promise<void>, address: Function, close: Function}>}
  */
 async function startServer({
   bindAddress, port, allowLoopback = false, app, journal, killSwitchPath,
-  listInterfaces = os.networkInterfaces, retryMs = BIND_RETRY_MS, ...deps
+  listInterfaces = os.networkInterfaces, retryMs = BIND_RETRY_MS, waitLogEveryMs = BIND_WAIT_LOG_EVERY_MS, ...deps
 }) {
   validateBindAddress(bindAddress, {allowLoopback});
   const log = journal || new Journal({cycleId: 'app-server', dir: path.join(deps.logDir || LOG_DIR, 'app-server'), echo: true});
@@ -135,6 +139,8 @@ async function startServer({
   server.keepAliveTimeout = 5e3;
   let timer = null;
   let closed = false;
+  let attempts = 0;
+  const logEvery = Math.max(1, Math.round(waitLogEveryMs / retryMs));
   let resolveReady;
   const ready = new Promise((resolve) => {
     resolveReady = resolve;
@@ -145,7 +151,10 @@ async function startServer({
    * @param {string} reason
    */
   function retry(reason) {
-    log.write('server_bind_waiting', {bindAddress, port, reason, retryInS: retryMs / 1000});
+    attempts += 1;
+    if(attempts === 1 || (attempts - 1) % logEvery === 0) {
+      log.write('server_bind_waiting', {bindAddress, port, reason, retryInS: retryMs / 1000, attempts});
+    }
     timer = setTimeout(attempt, retryMs); // eslint-disable-line no-use-before-define
   }
 

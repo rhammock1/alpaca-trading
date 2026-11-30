@@ -212,6 +212,9 @@ function sessionSummary(x) {
   return parts.length ? parts.join(', ') : 'No changes';
 }
 
+// What the screen calls a session that was not held: missed or skipped (the day report's "not held"); the line under it says why.
+const NOT_HELD = Object.freeze(['missed', 'skipped']);
+
 const SESSION_ICON = Object.freeze({
   done: ['done', '✓'],
   next: ['next', '›'],
@@ -221,6 +224,13 @@ const SESSION_ICON = Object.freeze({
   missed: ['skipped', '!'],
   failed: ['bad', '✕'],
 });
+
+/**
+ * @description A session's state in words: "not held" for a missed or skipped one.
+ * @param {string} state Its state.
+ * @returns {string} text
+ */
+const stateWord = state => (NOT_HELD.includes(state) ? 'not held' : state);
 
 /**
  * @description A session row (or a group of planned ones).
@@ -260,7 +270,7 @@ function sessionRow(group, day, now) {
     'li',
     {class: ['item', x.state === 'planned' ? 'later' : null]},
     h('span', {'class': ['ico', cls], 'aria-hidden': 'true'}, mark),
-    h('div', {class: 'grow'}, h('div', {class: 't'}, x.state === 'planned' ? ids : `${ids} · ${x.state}`), h('div', {class: 's'}, sub)),
+    h('div', {class: 'grow'}, h('div', {class: 't'}, x.state === 'planned' ? ids : `${ids} · ${stateWord(x.state)}`), h('div', {class: 's'}, sub)),
     right,
   );
 }
@@ -324,7 +334,8 @@ function previousSessions(day, now) {
     heading('Last trading day', tradingDayLabel(day)),
     card(
       'list sess',
-      day.sessions.length ? h('ul', {class: 'plain'}, sessionRows(day, now)) : h('p', {class: 'empty'}, 'No sessions that day.'),
+      day.sessions.length ? h('ul', {class: 'plain'}, sessionRows(day, now))
+        : h('p', {class: 'empty'}, day.noSessionsReason ? `No sessions: ${day.noSessionsReason}.` : 'No sessions that day.'),
       why(day.unknownReason),
     ),
   ];

@@ -337,6 +337,11 @@ test('day sessions: the five of today by the calendar, what came of each, its co
     assert.equal(unknown.tradingDay, null);
     assert.match(unknown.unknownReason, /calendar/);
     assert.equal((await get('/v1/day/sessions?date=x')).status, 400);
+    assert.equal(s.noSessionsReason, null);
+    const early = (await get('/v1/day/sessions?date=2026-11-24')).body;
+    assert.deepEqual([early.tradingDay, early.sessions, early.calls], [true, [], null], 'a trading day, but before the sleeve');
+    assert.equal(early.noSessionsReason, 'the day sleeve started on Nov 25; it had no sessions before');
+    assert.equal((await get('/v1/day/sessions?date=2026-11-25')).body.noSessionsReason, null, 'its first day');
   });
 });
 

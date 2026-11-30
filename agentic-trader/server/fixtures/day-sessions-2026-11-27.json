@@ -39,5 +39,6 @@
   "maxCalls": 5,
   "rehearsals": null,
   "previousTradingDay": "2026-11-25",
-  "unknownReason": null
+  "unknownReason": null,
+  "noSessionsReason": null
 }

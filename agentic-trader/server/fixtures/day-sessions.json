@@ -94,5 +94,6 @@
     "costUsd": 0.25
   },
   "previousTradingDay": "2026-12-01",
-  "unknownReason": null
+  "unknownReason": null,
+  "noSessionsReason": null
 }

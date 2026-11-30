@@ -1,0 +1,98 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "date": "2026-12-02",
+  "tradingDay": true,
+  "halfDay": false,
+  "close": "2026-12-02T21:00:00.000Z",
+  "sessions": [
+    {
+      "id": "09:45",
+      "at": "2026-12-02T14:45:00.000Z",
+      "state": "done",
+      "reason": null,
+      "accepted": 5,
+      "rejected": 1,
+      "acceptedBuys": 5,
+      "rejectedBuys": 1,
+      "actions": [
+        {
+          "symbol": "MSFT",
+          "action": "buy"
+        },
+        {
+          "symbol": "NVDA",
+          "action": "buy"
+        },
+        {
+          "symbol": "KO",
+          "action": "buy"
+        },
+        {
+          "symbol": "SPY",
+          "action": "buy"
+        },
+        {
+          "symbol": "XOM",
+          "action": "buy"
+        }
+      ],
+      "costUsd": 0.31
+    },
+    {
+      "id": "11:00",
+      "at": "2026-12-02T16:00:00.000Z",
+      "state": "next",
+      "reason": null,
+      "accepted": 0,
+      "rejected": 0,
+      "acceptedBuys": 0,
+      "rejectedBuys": 0,
+      "actions": [],
+      "costUsd": 0
+    },
+    {
+      "id": "12:15",
+      "at": "2026-12-02T17:15:00.000Z",
+      "state": "planned",
+      "reason": null,
+      "accepted": 0,
+      "rejected": 0,
+      "acceptedBuys": 0,
+      "rejectedBuys": 0,
+      "actions": [],
+      "costUsd": 0
+    },
+    {
+      "id": "13:30",
+      "at": "2026-12-02T18:30:00.000Z",
+      "state": "planned",
+      "reason": null,
+      "accepted": 0,
+      "rejected": 0,
+      "acceptedBuys": 0,
+      "rejectedBuys": 0,
+      "actions": [],
+      "costUsd": 0
+    },
+    {
+      "id": "14:45",
+      "at": "2026-12-02T19:45:00.000Z",
+      "state": "planned",
+      "reason": null,
+      "accepted": 0,
+      "rejected": 0,
+      "acceptedBuys": 0,
+      "rejectedBuys": 0,
+      "actions": [],
+      "costUsd": 0
+    }
+  ],
+  "calls": 2,
+  "maxCalls": 5,
+  "rehearsals": {
+    "calls": 1,
+    "costUsd": 0.25
+  },
+  "previousTradingDay": "2026-12-01",
+  "unknownReason": null
+}

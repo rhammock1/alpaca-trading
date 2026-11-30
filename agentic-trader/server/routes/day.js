@@ -12,7 +12,7 @@ const {num} = require('../../src/sleeve');
 const {sleeveDayPnl} = require('../../src/sleeve-close');
 const {etDate} = require('../../src/time');
 const {clientError} = require('../app');
-const {orderKind} = require('../activity-text');
+const {orderKind, shortDate} = require('../activity-text');
 const {
   NOT_STARTED, OVERDUE_MS, callsOf, callsOfDay, drawdownHalted, exitTrouble, factsOf, hasStarted, holdingsBySymbol,
   isDust,
@@ -517,6 +517,7 @@ async function daySessions(ctx, deps) {
     rehearsals: null,
     previousTradingDay: null,
     unknownReason: null,
+    noSessionsReason: null,
   };
   if(!hasStarted(dirs.stateDir)) {
     return {status: 200, body: {...body, unknownReason: NOT_STARTED}};
@@ -535,6 +536,12 @@ async function daySessions(ctx, deps) {
   const close = closeOf(date, rows);
   body.close = close && close.toISOString();
   body.halfDay = row.close < '16:00';
+  const record = readSleeveRecord(cache, dirs.stateDir);
+  const startDate = record && typeof record.startDate === 'string' ? record.startDate : null;
+  if(startDate && date < startDate) {
+    const noSessionsReason = `the day sleeve started on ${shortDate(startDate)}; it had no sessions before`;
+    return {status: 200, body: {...body, noSessionsReason}};
+  }
   const records = journalDay(journals, dirs.logDir, date);
   const marks = readMarks(cache, dirs.stateDir, date);
   const isToday = date === etDate(now);

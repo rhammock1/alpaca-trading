@@ -742,7 +742,10 @@ When the ledger cannot be read, `lots` is `[]` and the summary's figures are `nu
 ### `GET /v1/day/sessions?date=YYYY-MM-DD`
 
 `date` defaults to today. `{asOf, date, tradingDay, halfDay, close, sessions[], calls, maxCalls, rehearsals,
-previousTradingDay, unknownReason}`:
+previousTradingDay, unknownReason, noSessionsReason}`:
+
+- `noSessionsReason`: for a date before the day sleeve's start (`cost-basis.json` `startDate`), `sessions` is `[]` and this
+  says so ("the day sleeve started on Nov 25; it had no sessions before"); otherwise `null`.
 
 - `tradingDay`: `true`, `false` (the calendar on record has no session that day) or `null` (it does not cover the day, with
   `unknownReason`). `halfDay`: it closes before 16:00. `close`: the instant. `previousTradingDay`: the last one before `date`.
@@ -756,7 +759,8 @@ previousTradingDay, unknownReason}`:
   - `done`: the plan was saved (or, while the marks cannot be read, Claude was asked: `reason` says so).
   - `failed`: `reason` says why; one that began and whose process ended without an answer is failed too.
   - `skipped`: `reason` is the day agent's (`no_time`, `monthly_cap`, `pacing`, `kill_switch`, ...).
-  - `missed`: not begun within 20 minutes of its start.
+  - `missed`: not begun within 20 minutes of its start. (The web app calls `missed` and `skipped` "not held", as the day
+    report does, with the reason on the line below.)
   - `running`: begun, no answer yet (until the next session's start).
   - `next`: today's next to come (or due now); `planned`: later ones, and every session of a later day.
 

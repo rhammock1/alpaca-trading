@@ -356,13 +356,38 @@ test('unowned address retries instead of exiting', async () => {
       setTimeout(resolve, 70);
     });
     const waits = journal.events.filter(e => e.event === 'server_bind_waiting');
-    assert.ok(waits.length >= 2, `waits ${waits.length}`);
+    assert.equal(waits.length, 1, 'the first wait (then hourly)');
     assert.equal(waits[0].bindAddress, '127.0.0.1');
     owned = ['127.0.0.1'];
     await handle.ready;
     const res = await fetch(`http://127.0.0.1:${handle.address().port}/`);
     assert.equal(await res.text(), 'up');
     assert.ok(journal.events.some(e => e.event === 'server_listening'));
+  } finally {
+    await handle.close();
+  }
+});
+
+test('waiting for the address journals the first wait, then once an hour (not every retry)', async () => {
+  const journal = fakeJournal();
+  const handle = await startServer({
+    bindAddress: '127.0.0.1',
+    port: 0,
+    allowLoopback: true,
+    retryMs: 10,
+    waitLogEveryMs: 50,
+    app: noApp,
+    listInterfaces: lister([]),
+    journal,
+  });
+  try {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 125);
+    });
+    const waits = journal.events.filter(e => e.event === 'server_bind_waiting');
+    assert.ok(waits.length >= 2 && waits.length <= 3, `${waits.length} lines for about 12 retries`);
+    assert.equal(waits[0].attempts, 1);
+    assert.ok(waits[1].attempts >= 5, `the second after ${waits[1].attempts} attempts`);
   } finally {
     await handle.close();
   }

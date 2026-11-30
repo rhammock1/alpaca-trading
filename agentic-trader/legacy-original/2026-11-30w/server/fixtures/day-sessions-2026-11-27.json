@@ -1,0 +1,43 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "date": "2026-11-27",
+  "tradingDay": true,
+  "halfDay": true,
+  "close": "2026-11-27T18:00:00.000Z",
+  "sessions": [
+    {
+      "id": "10:30",
+      "at": "2026-11-27T15:30:00.000Z",
+      "state": "done",
+      "reason": null,
+      "accepted": 1,
+      "rejected": 0,
+      "acceptedBuys": 1,
+      "rejectedBuys": 0,
+      "actions": [
+        {
+          "symbol": "LLY",
+          "action": "buy"
+        }
+      ],
+      "costUsd": 0.29
+    },
+    {
+      "id": "11:45",
+      "at": "2026-11-27T16:45:00.000Z",
+      "state": "skipped",
+      "reason": "no_time",
+      "accepted": 0,
+      "rejected": 0,
+      "acceptedBuys": 0,
+      "rejectedBuys": 0,
+      "actions": [],
+      "costUsd": 0
+    }
+  ],
+  "calls": 1,
+  "maxCalls": 5,
+  "rehearsals": null,
+  "previousTradingDay": "2026-11-25",
+  "unknownReason": null
+}
