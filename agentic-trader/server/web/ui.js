@@ -7,7 +7,7 @@ import {h, s} from '{{asset:dom.js}}';
 import {DASH, money, pct, trend, withoutAgent} from '{{asset:lib/format.js}}';
 import {percentOf} from '{{asset:lib/bars.js}}';
 import {alertHref, bySeverity} from '{{asset:lib/alerts.js}}';
-import {clock} from '{{asset:lib/time.js}}';
+import {clock, failureReason} from '{{asset:lib/time.js}}';
 
 /**
  * @description A signed dollar figure, coloured by its sign: "+$2.52".
@@ -104,7 +104,7 @@ export function rangeTrack(bar) {
  * @returns {HTMLElement} card
  */
 export function errorCard(what, result, retry) {
-  const reason = result.network ? 'the server did not answer' : `the server answered ${result.error || result.status}`;
+  const reason = failureReason(result, Date.now());
   return card(
     'error-card',
     h('p', null, h('strong', null, `Couldn't load ${what}`), ` (${reason}).`),

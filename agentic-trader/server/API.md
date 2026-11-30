@@ -87,8 +87,10 @@ disagree.
   - `404 not_found`.
   - `405 method_not_allowed`.
   - `415 unsupported_media_type`: a sign-in or logout that is not `application/json`.
-  - `429 rate_limited`: over 60 API requests a minute from one address (health and static files excepted), over 600
-    static-file requests a minute, or over 10 sign-in attempts an hour. `Retry-After` says in how many seconds.
+  - `429 rate_limited`: from one address, over 300 API requests a minute with the token or a valid session cookie, over
+    60 a minute without either (sign-in and failed attempts included; health and static files excepted), over 600
+    static-file requests a minute, or over 10 sign-in attempts an hour. `Retry-After` says in how many seconds; the web app
+    says it in words with the time it can try again.
   - `413 too_large`: a request body over the limit (1 KB for `POST /v1/devices`).
   - `500 internal`.
   - `502 upstream`: Alpaca failed and nothing is cached yet (state endpoints).
@@ -846,7 +848,9 @@ For the web app. The server speaks plain HTTP over WireGuard, so the cookie is n
   body without a string `token` is 400). The right token: 204 and
   `Set-Cookie: trader_session=<value>; Max-Age=2592000; Path=/; HttpOnly; SameSite=Strict`. A wrong one: 401, always
   400 ms after the request came in, whatever its length (both sides are hashed and compared in constant time). At most 10
-  attempts an hour per address (429), on top of the 60 a minute.
+  attempts an hour per address (429), on top of the 60 a minute of requests without the token or a valid cookie.
+- A request that reads with a valid cookie that has less than 10 days left gets a new one with the response (the same
+  `Set-Cookie` as at sign-in), so a phone in use stays signed in.
 - `POST /v1/session/logout` with `Content-Type: application/json`: 204 and
   `Set-Cookie: trader_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict`. No auth needed.
 - Both refuse (403) an `Origin` header other than the server's own (`http://<bindAddress>:<port>`, as for Host) and a
@@ -880,7 +884,7 @@ its sign-in when `/v1/status` answers 401.
 - `ETag` is the sha256 of the file as served (placeholders filled in); `If-None-Match` with it gives 304. The version is
   its first 16 hex digits, so a file's version changes with every file it names.
   `?v=<the current version>` is cached `public, max-age=86400, immutable`; without it, or with another, `no-store`.
-- Static requests have their own limit, 600 a minute per address; they do not count toward the API's 60.
+- Static requests have their own limit, 600 a minute per address; they do not count toward the API's 300 (or 60).
 
 ## Sources
 

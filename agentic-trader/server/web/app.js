@@ -162,7 +162,8 @@ function unreachable(retry) {
   return card(
     'pad unreachable',
     h('h2', null, 'Can\'t reach the trader'),
-    h('p', null, 'The server did not answer. Is WireGuard on? This page works only over the VPN.'),
+    h('p', null, 'The server did not answer. This page works only over the VPN: is WireGuard on (on this phone)? '
+      + 'Is the Mac awake (asleep, it answers nothing)? Is the server running (its launchd job, app-server)?'),
     h('button', {type: 'button', class: 'btn primary', onclick: retry}, 'Try again'),
   );
 }

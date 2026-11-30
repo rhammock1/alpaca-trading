@@ -9,14 +9,16 @@
  *   2. static files (server/static-files.js), no auth, their own 600 requests/minute per IP (-> 429): GET or HEAD / and
  *      /index.html -> the shell, /assets/<name> -> a file of the startup allowlist, looked up by the raw path; anything
  *      else under /assets -> 404
- *   3. per-IP 60 requests/minute on every other request, before auth so failed attempts count -> 429
+ *   3. per-IP limits on every other request, before the routes so failed attempts count -> 429: 300 requests/minute for
+ *      requests with the token (Bearer) or a valid session cookie, a separate 60/minute for all others (sign-in included)
  *   4. POST /v1/session {token} and POST /v1/session/logout (browser sign-in, server/web-session.js): an Origin other
  *      than http://<the allowed host>, or a cross-site Sec-Fetch-Site -> 403; not application/json -> 415; sign-in only:
  *      10 attempts an hour per IP -> 429, a wrong token -> 401 after a fixed delay, else 204 and the cookie
  *   5. methods: GET and HEAD for reads; POST only on /v1/devices, /v1/session and /v1/session/logout; else 405
  *   6. Authorization: Bearer <token> (scheme case-insensitive), constant-time compare, or a valid session cookie
  *      (any of up to 4; not for POST /v1/devices, which takes the Bearer header only) -> 401 {error: "unauthorized"}
- *   7. routes (unknown path -> 404 {error: "not_found"})
+ *   7. routes (unknown path -> 404 {error: "not_found"}); a session cookie with less than 10 days left is renewed with
+ *      the route's response (Set-Cookie)
  *   8. every JSON body passes through redact(); every response carries the security headers (server/headers.js)
  *   9. a thrown error -> 500 {error: "internal"}; the detail (redacted) goes to the journal only. Errors tagged
  *      `clientError` (body reader, router validation) keep their 400/413; errors carrying `upstreamStatus`
@@ -34,9 +36,12 @@ const {registerSecret} = require('../src/journal');
 const {redactBody, sendJson} = require('./redact');
 const {SECURITY_HEADERS} = require('./headers');
 const {loadWebFiles} = require('./static-files');
-const {CLEAR_COOKIE, cookieKey, issueCookie, hasValidSession} = require('./web-session');
+const {CLEAR_COOKIE, cookieKey, issueCookie, hasValidSession, needsRenewal} = require('./web-session');
 
+// Requests without the token or a valid session cookie (sign-in included), per IP.
 const RATE_LIMIT_PER_MINUTE = 60;
+// Requests with the token or a valid session cookie, per IP: a screen loads up to 6 paths, a refresh every 60 s.
+const AUTHED_LIMIT_PER_MINUTE = 300;
 const RATE_WINDOW_MS = 60e3;
 const MAX_BODY_BYTES = 16 * 1024;
 const STATIC_LIMIT_PER_MINUTE = 600;
@@ -346,6 +351,7 @@ function createApp(deps = {}) {
   }
   const ctxBase = Object.freeze({stateDir, logDir, reportsDir, limits, config, alpaca, now, devicesFile, readJsonBody});
   const rateLimit = makeLimiter(RATE_LIMIT_PER_MINUTE, RATE_WINDOW_MS, now);
+  const authedLimit = makeLimiter(AUTHED_LIMIT_PER_MINUTE, RATE_WINDOW_MS, now);
   const staticLimit = makeLimiter(STATIC_LIMIT_PER_MINUTE, RATE_WINDOW_MS, now);
   const sessionLimit = makeLimiter(SESSION_LIMIT_PER_HOUR, SESSION_WINDOW_MS, now);
 
@@ -465,7 +471,11 @@ function createApp(deps = {}) {
     const ip = req.socket.remoteAddress || 'unknown';
     const isStatic = rawPath === '/' || rawPath === '/index.html' || rawPath === '/assets' || rawPath.startsWith(ASSETS_PREFIX)
       || pathname.startsWith(ASSETS_PREFIX);
-    const {limited, retryAfterS} = isStatic ? staticLimit(ip) : rateLimit(ip);
+    let limiter = staticLimit;
+    if(!isStatic) {
+      limiter = isAuthorized(req, false) ? authedLimit : rateLimit;
+    }
+    const {limited, retryAfterS} = limiter(ip);
     if(limited) {
       sendJson(res, 429, {error: 'rate_limited'}, {'retry-after': String(retryAfterS)});
       return;
@@ -498,7 +508,9 @@ function createApp(deps = {}) {
     }
     const result = await handlers[match.route.name]({...ctxBase, req, params: match.params, query: url.searchParams});
     const {status = 200, body = null} = result || {};
-    sendJson(res, status, body);
+    const nowMs = now().getTime();
+    const renew = !isDevices && needsRenewal(req.headers.cookie, key, nowMs);
+    sendJson(res, status, body, renew ? {'set-cookie': issueCookie(key, nowMs).header} : {});
   }
 
   return (req, res) => {
@@ -540,6 +552,7 @@ module.exports = {
   clientError,
   ROUTES,
   RATE_LIMIT_PER_MINUTE,
+  AUTHED_LIMIT_PER_MINUTE,
   MAX_BODY_BYTES,
   SESSION_LIMIT_PER_HOUR,
   STATIC_LIMIT_PER_MINUTE,

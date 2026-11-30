@@ -705,9 +705,10 @@ agent's figures never include swing's or the owner's shares, and swing's never t
   30 s. Plain HTTP; WireGuard encrypts the traffic. A request whose `Host` is not exactly that address and port is
   refused (421), so open it by its IP, never by a name.
 - **Sign-in.** The phone's browser posts the token once (`POST /v1/session`); the server answers with a cookie
-  (`HttpOnly; SameSite=Strict`, 30 days) holding an HMAC derived from the token. Nothing is stored on the server: a
-  restart keeps you signed in, and a new token signs every browser out. Wrong tokens are answered slowly and at most 10
-  times an hour. The token itself (at least 32 characters) lives in the Keychain service `trader-app-token`; the server
+  (`HttpOnly; SameSite=Strict`, 30 days, renewed while in use in its last 10 days) holding an HMAC derived from the
+  token. Nothing is stored on the server: a restart keeps you signed in, and a new token signs every browser out. Wrong
+  tokens are answered slowly and at most 10 times an hour. Requests are limited per address: 300 a minute signed in, 60
+  without the token or cookie. The token itself (at least 32 characters) lives in the Keychain service `trader-app-token`; the server
   refuses to start without it. The API also takes `Authorization: Bearer <token>` (the iOS app, `curl`).
 - **Headers.** Every response carries a strict CSP (no inline scripts or styles, nothing from elsewhere), `nosniff`,
   `no-referrer`, `X-Frame-Options: DENY` and `no-store` on API and HTML. Static files come only from a list made at
@@ -737,7 +738,8 @@ agent's figures never include swing's or the owner's shares, and swing's never t
    `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.app-server`.
 4. **The phone.** With WireGuard on, open `http://<address>:<port>/` (e.g. `http://10.0.0.100:8787/`) in Safari and paste
    the token (get it on the Mac with `security find-generic-password -s trader-app-token -w`). Then Share → **Add to Home
-   Screen**.
+   Screen**. The home-screen app keeps its own cookies apart from Safari's, so it may ask for the token again the first
+   time it opens (and after 30 days unused): paste it there too.
 
 Notes:
 

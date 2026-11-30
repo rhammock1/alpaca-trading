@@ -2,7 +2,8 @@
  * Browser sign-in cookie for the app server (POST /v1/session). The value is
  *   v1.<expiry, epoch seconds>.<base64url HMAC-SHA256(key, "web-session|v1|" + expiry)>
  * with key = HMAC-SHA256(token, "trader-web-cookie-key"): nothing is stored, a restart keeps every cookie and a new token
- * logs every browser out. Cookies last 30 days. The cookie is HttpOnly and SameSite=Strict, and not Secure: the server
+ * logs every browser out. Cookies last 30 days; one with less than 10 days left is renewed (a new Set-Cookie) on an
+ * authenticated request that carries it. The cookie is HttpOnly and SameSite=Strict, and not Secure: the server
  * speaks plain HTTP over WireGuard. Neither the cookie nor the token is ever journaled or sent back (server/redact.js).
  */
 
@@ -20,6 +21,8 @@ const MAX_COOKIE_HEADER = 8192;
 const MAX_SESSION_COOKIES = 4;
 // A cookie may not claim to last longer than it was issued for (plus clock slack).
 const EXPIRY_SLACK_S = 60;
+// A valid cookie with less than this left is renewed on an authenticated request.
+const RENEW_WITHIN_S = 10 * 86400;
 
 /**
  * @description The cookie key derived from the app token.
@@ -117,6 +120,20 @@ function hasValidSession(header, key, nowMs) {
   return sessionCookiesOf(header).some(value => verifyCookie(value, key, nowMs));
 }
 
+/**
+ * @description Whether the header's valid session cookie (the one that lasts longest, of up to 4) has less than 10 days
+ *   left, so a new one should be sent with the response. False when none is valid.
+ * @param {*} header Cookie header.
+ * @param {Buffer} key Cookie key.
+ * @param {number} nowMs Clock reading.
+ * @returns {boolean} whether to renew it
+ */
+function needsRenewal(header, key, nowMs) {
+  const expiries = sessionCookiesOf(header).filter(value => verifyCookie(value, key, nowMs))
+    .map(value => Number(VALUE_RE.exec(value)[1]));
+  return expiries.length > 0 && Math.max(...expiries) - (nowMs / 1000) < RENEW_WITHIN_S;
+}
+
 module.exports = {
   COOKIE_NAME,
   MAX_AGE_S,
@@ -127,4 +144,6 @@ module.exports = {
   sessionCookieOf,
   sessionCookiesOf,
   hasValidSession,
+  needsRenewal,
+  RENEW_WITHIN_S,
 };

@@ -21,15 +21,15 @@ function fetchWithTimeout(path, init = {}) {
 /**
  * @description GETs one API path.
  * @param {string} path e.g. /v1/status.
- * @returns {Promise<{ok: boolean, status: number, body: *, network: boolean, error: string|null}>} result; a network
- *   failure (server unreachable) has status 0 and network true
+ * @returns {Promise<{ok: boolean, status: number, body: *, network: boolean, error: string|null, retryAfterS: number|null}>}
+ *   result; a network failure (server unreachable) has status 0 and network true; retryAfterS: a 429's Retry-After
  */
 export async function get(path) {
   let res;
   try {
     res = await fetchWithTimeout(path, {headers: {accept: 'application/json'}});
   } catch(err) {
-    return {ok: false, status: 0, body: null, network: true, error: 'no answer'};
+    return {ok: false, status: 0, body: null, network: true, error: 'no answer', retryAfterS: null};
   }
   let body = null;
   try {
@@ -38,7 +38,9 @@ export async function get(path) {
     body = null;
   }
   const error = res.ok ? null : (body && typeof body.error === 'string' && body.error) || `HTTP ${res.status}`;
-  return {ok: res.ok && body !== null, status: res.status, body, network: false, error};
+  const retry = Number(res.headers.get('retry-after'));
+  const retryAfterS = Number.isFinite(retry) && retry > 0 ? retry : null;
+  return {ok: res.ok && body !== null, status: res.status, body, network: false, error, retryAfterS};
 }
 
 /**

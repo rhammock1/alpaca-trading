@@ -122,6 +122,14 @@ test('time: when, relative to today in ET', async () => {
   assert.equal(t.clockOrWhen('2026-11-30T20:30:00Z', NOON), '15:30', 'today: the time alone');
   assert.equal(t.clockOrWhen('2026-12-01T14:30:00Z', NOON), 'tomorrow 9:30');
   assert.equal(t.clockOrWhen(null, NOON), '—');
+  assert.equal(t.failureReason({network: true, status: 0, error: 'no answer'}, NOON), 'the server did not answer');
+  assert.equal(t.failureReason({network: false, status: 502, error: 'upstream'}, NOON), 'the server answered upstream');
+  assert.equal(
+    t.failureReason({network: false, status: 429, error: 'rate_limited', retryAfterS: 40}, NOON),
+    'too many requests this minute; it can try again at 12:03 ET',
+  );
+  const noRetry = {network: false, status: 429, error: 'rate_limited', retryAfterS: null};
+  assert.equal(t.failureReason(noRetry, NOON), 'too many requests this minute; it can try again in a minute');
   assert.equal(t.dayHeading('2026-11-30', NOON), 'Today · Mon Nov 30');
   assert.equal(t.dayHeading('2026-11-29', NOON), 'Yesterday · Sun Nov 29');
   assert.equal(t.dayHeading('2026-11-27', NOON), 'Fri Nov 27');

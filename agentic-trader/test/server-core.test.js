@@ -129,13 +129,17 @@ test('non-GET is 405 except POST /v1/devices', async () => {
   }
 });
 
-test('rate limit 429 after 60/min', async () => {
+test('rate limit: 429 after 300/min with the token (a phone browsing every screen), 60/min without', async () => {
   let t = Date.parse('2026-11-20T15:00:00Z');
   const {base, server} = await listen({now: () => new Date(t), routes: {plan: () => ({body: {}})}});
   try {
-    for(let i = 0; i < 60; i++) {
+    for(let i = 0; i < 300; i++) {
       assert.equal((await call(`${base}/v1/plan`, {token: TOKEN})).status, 200, `request ${i}`);
     }
+    for(let i = 0; i < 60; i++) {
+      assert.equal((await call(`${base}/v1/plan`)).status, 401, `unauthenticated ${i}: its own 60`);
+    }
+    assert.equal((await call(`${base}/v1/plan`)).status, 429);
     const limited = await call(`${base}/v1/plan`, {token: TOKEN});
     assert.equal(limited.status, 429);
     assert.deepEqual(limited.body, {error: 'rate_limited'});
@@ -276,7 +280,8 @@ test('failed auth counts toward the rate limit', async () => {
     }
     const r = await call(`${base}/v1/plan`, {token: 'wrong-token'});
     assert.equal(r.status, 429);
-    assert.equal((await call(`${base}/v1/plan`, {token: TOKEN})).status, 429);
+    assert.equal((await call(`${base}/v1/plan`)).status, 429, 'nor without a token');
+    assert.equal((await call(`${base}/v1/plan`, {token: TOKEN})).status, 200, 'the token has its own 300');
     assert.equal((await call(`${base}/v1/health`)).status, 200);
   } finally {
     server.close();

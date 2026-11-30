@@ -233,6 +233,28 @@ test('auth: any of up to 4 session cookies may be the valid one (an old cookie o
 
 // ---------------------------------------------------------------- sign-in
 
+test('a cookie in its last 10 days is renewed on an authenticated read; a younger one, a Bearer read or a 401 is not', async () => {
+  const {port, server, clock} = await listen();
+  try {
+    const key = cookieKey(TOKEN);
+    const cookieAt = t => `${COOKIE_NAME}=${issueCookie(key, t).value}`;
+    const old = await raw(port, {path: '/v1/plan', headers: {cookie: cookieAt(clock.t - (21 * 86400e3))}});
+    assert.equal(old.status, 200);
+    const [renewed] = old.headers['set-cookie'];
+    assert.match(renewed, new RegExp(`^${COOKIE_NAME}=v1\\.\\d+\\.[\\w-]{43}; Max-Age=${MAX_AGE_S}; Path=/; HttpOnly; SameSite=Strict$`));
+    assert.equal(verifyCookie(renewed.split(';')[0].split('=')[1], key, clock.t + (25 * 86400e3)), true, 'good for 30 days');
+    const young = await raw(port, {path: '/v1/plan', headers: {cookie: cookieAt(clock.t - (19 * 86400e3))}});
+    assert.equal(young.headers['set-cookie'], undefined, '11 days left');
+    const bearer = await raw(port, {path: '/v1/plan', headers: {authorization: `Bearer ${TOKEN}`}});
+    assert.equal(bearer.headers['set-cookie'], undefined);
+    const bad = await raw(port, {path: '/v1/plan', headers: {cookie: `${COOKIE_NAME}=${issueCookie(cookieKey(OTHER_TOKEN), clock.t - (25 * 86400e3)).value}`}});
+    assert.equal(bad.status, 401);
+    assert.equal(bad.headers['set-cookie'], undefined);
+  } finally {
+    server.close();
+  }
+});
+
 test('sign-in: the right token gives a cookie that reads the API; logout clears it', async () => {
   const {port, server} = await listen();
   try {
@@ -395,9 +417,9 @@ test('sign-in: 10 attempts an hour per address, on top of 60 requests a minute',
   const minute = await listen();
   try {
     for(let i = 0; i < 59; i++) {
-      assert.equal((await raw(minute.port, {path: '/v1/plan', headers: {authorization: `Bearer ${TOKEN}`}})).status, 200, `request ${i}`);
+      assert.equal((await raw(minute.port, {path: '/v1/plan'})).status, 401, `request ${i}`);
     }
-    assert.equal((await signIn(minute.port, TOKEN)).status, 204, 'the 60th request this minute');
+    assert.equal((await signIn(minute.port, TOKEN)).status, 204, 'the 60th request this minute without a token or cookie');
     assert.equal((await signIn(minute.port, TOKEN)).status, 429, 'sign-ins count toward the 60 a minute');
     assert.equal((await raw(minute.port, {path: '/v1/health'})).status, 200);
   } finally {
@@ -643,7 +665,7 @@ test('headers: the security headers are on every response, JSON, static, errors 
       }
     }
     clock.t += 1;
-    for(let i = 0; i < 60; i++) {
+    for(let i = 0; i < 300; i++) {
       await raw(port, {path: '/v1/plan', headers: auth});
     }
     const limited = await raw(port, {path: '/v1/plan', headers: auth});
@@ -693,7 +715,7 @@ test('read-only: loading the web files, signing in and serving them write, creat
 
 // ---------------------------------------------------------------- static limit, module versions, Host allowlist
 
-test('static requests have their own limit of 600 a minute and leave the 60 a minute to the API', async () => {
+test('static requests have their own limit of 600 a minute and leave the 300 a minute to the API', async () => {
   const {port, server, clock} = await listen();
   try {
     const auth = {authorization: `Bearer ${TOKEN}`};
@@ -705,7 +727,7 @@ test('static requests have their own limit of 600 a minute and leave the 60 a mi
     assert.equal(limited.status, 429);
     assert.deepEqual(limited.body, {error: 'rate_limited'});
     assertSecurityHeaders(limited, 'static 429');
-    for(let i = 0; i < 60; i++) {
+    for(let i = 0; i < 300; i++) {
       assert.equal((await raw(port, {path: '/v1/plan', headers: auth})).status, 200, `api ${i}: static requests do not count`);
     }
     assert.equal((await raw(port, {path: '/v1/plan', headers: auth})).status, 429);

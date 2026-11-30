@@ -189,6 +189,28 @@ export function clockOrWhen(t, nowMs) {
 }
 
 /**
+ * @description Why a request failed, in words: no answer, too many requests (with when it can try again, to the next whole
+ *   minute, from the response's Retry-After), or what the server answered.
+ * @param { {network: boolean, status: number, error: (string|null), retryAfterS?: (number|null)} } result api.get() result.
+ * @param {number} nowMs Now.
+ * @returns {string} text
+ */
+export function failureReason(result, nowMs) {
+  if(result.network) {
+    return 'the server did not answer';
+  }
+  if(result.error === 'rate_limited' || result.status === 429) {
+    const after = Number(result.retryAfterS);
+    if(!Number.isFinite(after) || after <= 0) {
+      return 'too many requests this minute; it can try again in a minute';
+    }
+    const at = Math.ceil((nowMs + (after * 1000)) / MINUTE) * MINUTE;
+    return `too many requests this minute; it can try again at ${clock(at)} ET`;
+  }
+  return `the server answered ${result.error || result.status}`;
+}
+
+/**
  * @description The heading of a day in a feed: "Today · Mon Nov 30", "Yesterday · Sun Nov 29", "Fri Nov 27".
  * @param {string} date YYYY-MM-DD.
  * @param {number} nowMs Now.
