@@ -19,6 +19,7 @@ disagree.
 | `overview.json` | `GET /v1/overview` | normal |
 | `overview-unknown.json` | `GET /v1/overview` | sleeve unknown (XLE has no cost basis) |
 | `overview-no-baseline.json` | `GET /v1/overview` | no `state/baseline.json` yet |
+| `overview-daily-loss.json` | `GET /v1/overview` | normal, plus today's daily-loss halt file |
 | `holdings.json` | `GET /v1/holdings` | normal |
 | `symbol-MSFT.json` | `GET /v1/symbols/MSFT` | normal |
 | `plan.json` | `GET /v1/plan` | normal |
@@ -33,9 +34,10 @@ disagree.
 | `day-sessions.json` | `GET /v1/day/sessions` | day sample (10:47 ET: one session done, the next at 11:00) |
 | `day-sessions-2026-11-27.json` | `GET /v1/day/sessions?date=2026-11-27` | day sample (a half day) |
 | `day-symbol-NVDA.json` | `GET /v1/day/symbols/NVDA` | day sample (NVDA's exit failing) |
+| `day-symbol-XOM.json` | `GET /v1/day/symbols/XOM` | day sample (XOM sold today at its stop: a lot closed today) |
 | `status.json` | `GET /v1/status` | day sample (both running; NVDA's exits failing) |
 | `status-not-started.json` | `GET /v1/status` | the day agent has no state yet |
-| `status-alerts.json` | `GET /v1/status` | day sample plus a day alert not sent yet, a day run whose sync failed and a failed swing report |
+| `status-alerts.json` | `GET /v1/status` | day sample plus a day alert not sent yet, a day run whose sync failed and a failed swing report (urgent first) |
 | `activity-day.json` | `GET /v1/activity?days=7&agent=day` | day sample |
 | `activity-all.json` | `GET /v1/activity?days=7&agent=all` | day sample (both agents merged) |
 | `activity-all-alerts.json` | `GET /v1/activity?days=7&agent=all&kind=alerts` | day sample |
@@ -526,7 +528,7 @@ there.
 {asOf, stale,
  agents: {swing: Agent, day: Agent},
  combined: {agents: ["swing","day"], startingCapitalUsd, equityUsd, todayUsd, todayPct, unknownReason},
- alerts: [Alert] (at most 10, newest first), alertsTotal,
+ alerts: [Alert] (at most 10, urgent first, then newest first), alertsTotal,
  comingUp: [Item] (soonest first), comingUpUnknownReason}
 ```
 
@@ -561,7 +563,8 @@ now, only from files. The journal read is the agent's of **every day from the pr
 day runner's calendar; the previous weekday when it does not say; weekends and holidays in between included), in order, and every rule below holds across both (`held_past_deadline`
 looks back 5 days). Records of a **dry run** (any record of its cycle has `mode: "dry-run"`) neither raise nor clear
 anything. **Repeats** are one alert per agent, kind and symbol: `since` is the first record since it was last over, `title` and
-`detail` are the newest record's, `count` is how many records (runs) raised it. Sorted newest `since` first; an alert without
+`detail` are the newest record's, `count` is how many records (runs) raised it. Sorted urgent before warning, then newest
+`since` first (so the cap of 10 never drops an urgent alert behind newer warnings); `alertsTotal` counts them all; an alert without
 `since` comes last.
 
 | `kind` | Agent | From | Severity | Over when |

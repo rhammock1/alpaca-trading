@@ -6,6 +6,8 @@
 import {h, s} from '{{asset:dom.js}}';
 import {DASH, money, pct, trend, withoutAgent} from '{{asset:lib/format.js}}';
 import {percentOf} from '{{asset:lib/bars.js}}';
+import {alertHref, bySeverity} from '{{asset:lib/alerts.js}}';
+import {clock} from '{{asset:lib/time.js}}';
 
 /**
  * @description A signed dollar figure, coloured by its sign: "+$2.52".
@@ -110,44 +112,26 @@ export function errorCard(what, result, retry) {
   );
 }
 
-const SEVERITY = Object.freeze({urgent: 0, warning: 1});
-
 /**
- * @description Alerts, most severe first, then newest first (an alert without a time last).
- * @param {Object[]} alerts /v1/status alerts.
- * @returns {Object[]} sorted copy
- */
-export function bySeverity(alerts) {
-  const t = a => (a.since ? Date.parse(a.since) : -Infinity);
-  return [...alerts].sort((a, b) => (SEVERITY[a.severity] ?? 2) - (SEVERITY[b.severity] ?? 2) || t(b) - t(a));
-}
-
-/**
- * @description Where an alert leads: its holding when it names a symbol, else its agent's screen.
- * @param {Object} alert Alert.
- * @returns {string} hash
- */
-export const alertHref = alert => (alert.symbol ? `#/holding/${alert.agent}/${alert.symbol}` : `#/${alert.agent}`);
-
-/**
- * @description The alert banner: the most severe alert as a link, and how many more there are.
- * @param {Object[]} alerts Alerts to show (already filtered to the screen).
- * @param { {stripAgent?: boolean} } [opts] stripAgent: drop "Day trader:" (on that agent's own screen).
+ * @description The alert banner: the most severe alert as a link, how many more there are, and, when /v1/status could
+ * not be loaded, the last alerts marked with their time and a way to try again.
+ * @param {Object} bs lib/alerts.js bannerState().
+ * @param { {stripAgent?: boolean, retry?: Function} } [opts] stripAgent: drop "Day trader:" (on that agent's own
+ *   screen); retry: loads again.
  * @returns {HTMLElement|null} banner
  */
-export function alertBanner(alerts, {stripAgent = false} = {}) {
-  if(!alerts || !alerts.length) {
+export function alertBanner(bs, {stripAgent = false, retry = null} = {}) {
+  if(!bs.alerts.length && !bs.failed) {
     return null;
   }
-  const [top, ...rest] = bySeverity(alerts);
-  const title = stripAgent ? withoutAgent(top.title) : top.title;
-  const words = top.severity === 'urgent' ? 'Urgent' : 'Warning';
-  return h(
-    'div',
-    {class: 'banner-wrap'},
-    h(
+  const [top] = bySeverity(bs.alerts);
+  let link = null;
+  if(top) {
+    const title = stripAgent ? withoutAgent(top.title) : top.title;
+    const words = top.severity === 'urgent' ? 'Urgent' : 'Warning';
+    link = h(
       'a',
-      {class: ['banner', top.severity === 'urgent' ? 'urgent' : 'warning'], href: alertHref(top)},
+      {class: ['banner', top.severity === 'urgent' ? 'urgent' : 'warning', bs.failed ? 'old' : null], href: alertHref(top)},
       h('span', {'class': 'b-ic', 'aria-hidden': 'true'}, '!'),
       h(
         'span',
@@ -155,12 +139,22 @@ export function alertBanner(alerts, {stripAgent = false} = {}) {
         h('span', {class: 'visually-hidden'}, `${words}: `),
         h('strong', null, title),
         top.detail ? h('span', {class: 'b-t'}, top.detail) : null,
+        bs.failed ? h('span', {class: 'b-old'}, `As of ${clock(bs.asOf)} ET; not refreshed`) : null,
       ),
       chevron(),
-    ),
-    rest.length
-      ? h('a', {class: 'more-alerts', href: '#/activity/alerts'}, rest.length === 1 ? '1 more alert' : `${rest.length} more alerts`)
-      : null,
+    );
+  }
+  return h(
+    'div',
+    {class: 'banner-wrap'},
+    link,
+    bs.more ? h('a', {class: 'more-alerts', href: '#/activity/alerts'}, bs.more === 1 ? '1 more alert' : `${bs.more} more alerts`) : null,
+    bs.failed ? h(
+      'div',
+      {class: 'alerts-failed', role: 'status'},
+      h('span', null, h('span', {'aria-hidden': 'true'}, '⚠ '), 'Couldn\'t load alerts'),
+      retry ? h('button', {type: 'button', class: 'btn small', onclick: retry}, 'Try again') : null,
+    ) : null,
   );
 }
 

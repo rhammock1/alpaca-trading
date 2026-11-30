@@ -186,6 +186,7 @@ export default {
   primary: 'overview',
   requests: () => ({status: '/v1/status', overview: '/v1/overview', holdings: '/v1/holdings', plan: '/v1/plan'}),
   banner: alert => alert.agent === 'swing',
+  alertTotal: st => st.agents.swing.alerts,
   stripAgent: true,
   /**
    * @description Renders the swing screen.

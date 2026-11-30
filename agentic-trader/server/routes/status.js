@@ -1,7 +1,7 @@
 /*
  * GET /v1/status: both agents at a glance. Per agent its state (running, halted, kill_switch, not_started, stale), its last and
  * next run (an estimate, server/run-times.js), its halts; both sleeves together, total and today; what the owner must look at
- * now (server/alerts.js), newest first, at most MAX_ALERTS; and what comes up next. Each agent's figures come from its own
+ * now (server/alerts.js), urgent first and then newest first, at most MAX_ALERTS; and what comes up next. Each agent's figures come from its own
  * files and Alpaca's prices. Kill switch files are only looked for. Nothing is written. See server/API.md.
  */
 
@@ -11,7 +11,7 @@ const {etInstant} = require('../../src/market-calendar');
 const {sleeveDayPnl} = require('../../src/sleeve-close');
 const {ET_TZ, etDate} = require('../../src/time');
 const {shortDate} = require('../activity-text');
-const {agentAlerts, killSwitchAlert, newestFirst, staleAlert} = require('../alerts');
+const {agentAlerts, killSwitchAlert, mostSevereFirst, staleAlert} = require('../alerts');
 const {MIN_HOLDING_USD, NOT_STARTED, hasStarted, isDust, isRunnerJob, nextSession, readCalendar} = require('../day-state');
 const {isStale, nextRunOf, SCHEDULES} = require('../run-times');
 const {addDays, cents, pct, journalDay, lastDays, numOrNull, readHalts, readPlan, readSleeveRecord} = require('../state-read');
@@ -327,7 +327,7 @@ async function status(ctx, {swing, day, upstream}) {
       }
     }
   }
-  alerts.sort(newestFirst);
+  alerts.sort(mostSevereFirst);
   const agents = Object.fromEntries(['swing', 'day'].map(agent => [agent, agentStatus({
     agent,
     started: started[agent],

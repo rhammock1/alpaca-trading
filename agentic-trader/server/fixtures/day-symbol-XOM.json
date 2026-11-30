@@ -1,0 +1,80 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "stale": false,
+  "symbol": "XOM",
+  "name": null,
+  "position": null,
+  "plan": {
+    "entryId": "dy20261202-0945-5",
+    "symbol": "XOM",
+    "action": "buy",
+    "status": "filled",
+    "origin": "review",
+    "createdAt": "2026-12-02T14:48:00.000Z",
+    "targetUsd": 100,
+    "confidence": 0.65,
+    "thesis": "Crude bounce.",
+    "entry": {
+      "limitPrice": 116,
+      "validUntil": "2026-12-02T16:15:00.000Z"
+    },
+    "exitPlan": {
+      "stop": 114.5,
+      "target": 121,
+      "reviewBy": "2026-12-04"
+    },
+    "sources": [
+      {
+        "id": "news:41234567",
+        "type": "news",
+        "label": "News",
+        "title": "Microsoft signs multi-year cloud deal",
+        "url": null
+      },
+      {
+        "id": "https://www.reuters.com/markets/us/nvda-gtc",
+        "type": "web",
+        "label": "reuters.com",
+        "title": null,
+        "url": "https://www.reuters.com/markets/us/nvda-gtc"
+      }
+    ],
+    "horizon": "same_day",
+    "session": "09:45"
+  },
+  "orders": [],
+  "lotsToday": [
+    {
+      "symbol": "XOM",
+      "qty": 0.8,
+      "buyPrice": 117,
+      "sellPrice": 114.24,
+      "boughtAt": "2026-12-02T15:02:00Z",
+      "soldAt": "2026-12-02T15:31:00Z",
+      "heldMinutes": 29,
+      "pnlUsd": -2.21,
+      "pnlPct": -2.36,
+      "exitReason": "stop",
+      "kind": "stop"
+    }
+  ],
+  "sources": [
+    {
+      "id": "news:41234567",
+      "type": "news",
+      "label": "News",
+      "title": "Microsoft signs multi-year cloud deal",
+      "url": null
+    },
+    {
+      "id": "https://www.reuters.com/markets/us/nvda-gtc",
+      "type": "web",
+      "label": "reuters.com",
+      "title": null,
+      "url": "https://www.reuters.com/markets/us/nvda-gtc"
+    }
+  ],
+  "nextRunAt": "2026-12-02T15:50:00.000Z",
+  "nextRunUnknownReason": null,
+  "unknownReason": null
+}

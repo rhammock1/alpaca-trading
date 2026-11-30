@@ -218,3 +218,49 @@ test('chart: linear scales, a padded domain that holds the levels, points and gr
   assert.deepEqual(groups.map(g => [g.count, Number(g.x.toFixed(1))]), [[3, 144], [1, 314]]);
   assert.deepEqual(c.within([0, 50, 100, 150], [0, 100]), [0, 50, 100]);
 });
+
+test('alerts: most severe first, then newest; links only to known agents and symbols', async () => {
+  const a = await load('alerts.js');
+  const list = [
+    {agent: 'day', severity: 'warning', since: '2026-12-02T15:46:00Z'},
+    {agent: 'day', severity: 'urgent', since: '2026-12-02T15:00:00Z', symbol: 'NVDA'},
+    {agent: 'swing', severity: 'urgent', since: '2026-12-02T15:30:00Z'},
+    {agent: 'swing', severity: 'warning', since: null},
+  ];
+  assert.deepEqual(a.bySeverity(list).map(x => [x.severity, x.since]), [
+    ['urgent', '2026-12-02T15:30:00Z'], ['urgent', '2026-12-02T15:00:00Z'],
+    ['warning', '2026-12-02T15:46:00Z'], ['warning', null],
+  ]);
+  assert.equal(a.alertHref(list[1]), '#/holding/day/NVDA');
+  assert.equal(a.alertHref(list[2]), '#/swing');
+  assert.equal(a.alertHref({agent: `${SCRIPT_URL}//`, symbol: 'NVDA'}), '#/overview');
+  assert.equal(a.alertHref({agent: 'day', symbol: '<img>'}), '#/day');
+});
+
+test('alerts: the banner keeps the last alerts, marked, when /v1/status fails; never drops them silently', async () => {
+  const a = await load('alerts.js');
+  const status = {
+    asOf: '2026-12-02T15:47:00Z',
+    alertsTotal: 4,
+    agents: {swing: {alerts: 1}, day: {alerts: 3}},
+    alerts: [
+      {agent: 'day', severity: 'urgent', since: '2026-12-02T15:45:00Z', symbol: 'NVDA'},
+      {agent: 'day', severity: 'warning', since: '2026-12-02T15:46:00Z'},
+      {agent: 'swing', severity: 'warning', since: '2026-12-02T15:46:30Z'},
+    ],
+  };
+  const ok = {ok: true, body: status};
+  const failed = {ok: false, status: 500};
+  const day = {filter: x => x.agent === 'day', total: s => s.agents.day.alerts};
+  const dayAlerts = status.alerts.slice(0, 2);
+  const none = {alerts: [], more: 0, failed: true, asOf: null};
+  const fresh = {alerts: dayAlerts, more: 2, failed: false, asOf: null};
+  assert.deepEqual(a.bannerState({result: ok, last: null, ...day}), fresh);
+  assert.deepEqual(a.bannerState({result: ok, last: null, filter: () => true, total: s => s.alertsTotal}).more, 3);
+  const kept = {alerts: dayAlerts, more: 2, failed: true, asOf: '2026-12-02T15:47:00Z'};
+  assert.deepEqual(a.bannerState({result: failed, last: status, ...day}), kept, 'the last alerts stay, marked');
+  assert.deepEqual(a.bannerState({result: failed, last: null, ...day}), none);
+  assert.deepEqual(a.bannerState({result: undefined, last: null, ...day}), none);
+  const holding = {filter: x => x.symbol === 'NVDA', total: null};
+  assert.equal(a.bannerState({result: ok, last: null, ...holding}).more, 0, 'without a total, the filtered count');
+});

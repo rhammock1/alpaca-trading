@@ -294,7 +294,7 @@ test('alerts: a failed report until a report; an unknown day P&L until a close i
  */
 const pendingText = lines => lines.map(l => `\n${JSON.stringify(l)}\n`).join('');
 
-test('alerts: durable alerts not sent yet, until sent or given up; newest first, at most 10', async () => {
+test('alerts: durable alerts not sent yet, until sent or given up; urgent first, then newest first, at most 10', async () => {
   const failures = Array.from({length: 12}, (_, i) => ({failed: 'many', at: new Date(Date.parse('2026-12-01T10:00:00Z') + (i * 31 * 60e3)).toISOString()}));
   const body = await statusOf((dirs) => {
     fs.writeFileSync(path.join(dirs.day.stateDir, 'pending-alerts.jsonl'), pendingText([
@@ -342,6 +342,23 @@ test('alerts: durable alerts not sent yet, until sent or given up; newest first,
   const times = many.alerts.map(a => a.since);
   assert.deepEqual(times, [...times].sort().reverse(), 'newest first');
   assert.equal(many.alerts[0].kind, 'exits_failing');
+
+  // An older urgent alert is never cut by the cap of 10 behind newer warnings.
+  const mixed = await statusOf((dirs) => {
+    fs.writeFileSync(path.join(dirs.day.stateDir, 'pending-alerts.jsonl'), pendingText([
+      {add: {id: 'urgent-old', at: '2026-12-02T14:00:00.000Z', message: 'Trader: old but urgent', opts: {priority: 'high'}}},
+      ...Array.from({length: 12}, (_, i) => (
+        {add: {id: `w${i}`, at: `2026-12-02T15:${String(10 + i).padStart(2, '0')}:00.000Z`, message: `Trader: ${i}`, opts: {}}})),
+    ]));
+  });
+  assert.equal(mixed.alertsTotal, 14);
+  assert.deepEqual(mixed.alerts.slice(0, 2).map(a => [a.severity, a.since]), [
+    ['urgent', '2026-12-02T15:45:04.000Z'],
+    ['urgent', '2026-12-02T14:00:00.000Z'],
+  ]);
+  assert.deepEqual(mixed.alerts.slice(2).map(a => a.severity), Array(8).fill('warning'));
+  const warnTimes = mixed.alerts.slice(2).map(a => a.since);
+  assert.deepEqual(warnTimes, [...warnTimes].sort().reverse(), 'then newest first');
 });
 
 test('the server\'s rule for pending alerts is pending-alerts.js\'s', () => {

@@ -12,7 +12,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const {startSample, withAlerts, TOKEN} = require('./record-server-fixtures');
+const {startSample, withAlerts, withDailyLossHalt, TOKEN} = require('./record-server-fixtures');
 const {fakeAlpaca, NOW} = require('./server-state-fixture');
 const {endpointOf} = require('./web-fields-paths');
 
@@ -103,6 +103,10 @@ async function phonePage(browser, problems) {
     }
   });
   page.on('pageerror', err => problems.push(`page error: ${err.message}`));
+  page.on('dialog', (d) => {
+    problems.push(`a dialog opened: ${d.message()}`);
+    d.dismiss();
+  });
   return {context, page};
 }
 
@@ -204,6 +208,8 @@ async function passAll(browser, {outDir, problems, shots, fields}) {
     await shot('13-activity-alerts');
     await go('#/holding/day/AAPL', '.detail-title');
     await shot('14-holding-not-held');
+    await go('#/holding/day/XOM', '.detail-title');
+    await shot('14b-holding-day-XOM-sold-today', {fullPage: true});
     await collectReads(page, fields, problems);
     // The server goes away (WireGuard off): the next load says so and offers a retry.
     await sample.close();
@@ -257,6 +263,161 @@ async function passUnknown(browser, {outDir, problems, shots, fields}) {
 }
 
 /**
+ * @description Pass 3: swing hit its daily loss limit (a halt), shown on the overview and swing screens.
+ * @param {Object} browser Browser.
+ * @param {Object} env {outDir, problems, shots, fields}.
+ * @returns {Promise<void>}
+ */
+async function passHalt(browser, {outDir, problems, shots, fields}) {
+  const sample = await startSample({prepare: withDailyLossHalt});
+  const {context, page} = await phonePage(browser, problems);
+  const {shot, go, signIn} = helpers(page, outDir, shots);
+  try {
+    await page.goto(`${sample.base}/`);
+    await page.waitForSelector('form.login-form');
+    await signIn(TOKEN);
+    await page.waitForSelector('.agent');
+    await shot('19-overview-daily-loss-halt');
+    await go('#/swing', '.hero');
+    await shot('20-swing-daily-loss-halt');
+    await collectReads(page, fields, problems);
+  } finally {
+    await context.close();
+    await sample.close().catch(() => {});
+    fs.rmSync(sample.dirs.root, {recursive: true, force: true});
+  }
+}
+
+/**
+ * @description Asserts, collecting a problem when it does not hold.
+ * @param {string[]} problems Collected problems.
+ * @param {boolean} ok Condition.
+ * @param {string} what What should hold.
+ */
+const expect = (problems, ok, what) => {
+  if(!ok) {
+    problems.push(`expected: ${what}`);
+  }
+};
+
+/**
+ * @description Pass 4 (the reviewer's probes): /v1/status failing (500, 429, dropped) keeps the alerts, marked, and says
+ * so; hostile strings in the data stay text; a slow server still refreshes once a minute.
+ * @param {Object} browser Browser.
+ * @param {Object} env {outDir, problems, shots}.
+ * @returns {Promise<void>}
+ */
+async function passProbes(browser, {outDir, problems, shots}) {
+  const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
+  const {context, page} = await phonePage(browser, problems);
+  const {shot, go, signIn} = helpers(page, outDir, shots);
+  const count = sel => page.locator(sel).count();
+  const first = problems.length;
+  try {
+    await page.goto(`${sample.base}/`);
+    await page.waitForSelector('form.login-form');
+    await signIn(TOKEN);
+    await page.waitForSelector('.agent');
+    await go('#/day', '.sess');
+    expect(problems, await count('#banner .banner') === 1, 'the day banner while /v1/status loads');
+
+    // 500: the last alerts stay, marked; "Couldn't load alerts"; the header says stale.
+    await page.route('**/v1/status', r => r.fulfill({status: 500, contentType: 'application/json', body: '{"error":"internal"}'}));
+    await go('#/swing', '.hold');
+    await go('#/day', '.sess');
+    expect(problems, await count('#banner .banner.old') === 1, 'status 500: the last banner stays, marked');
+    expect(problems, await count('#banner .alerts-failed') === 1, 'status 500: "Couldn\'t load alerts"');
+    expect(problems, /Stale/.test(await page.locator('#updated').textContent()), 'status 500: the header says stale');
+    await shot('21-day-status-500');
+
+    // 429 and a dropped connection, on the holding.
+    await page.unroute('**/v1/status');
+    await page.route('**/v1/status', r => r.fulfill({status: 429, headers: {'retry-after': '30'}, contentType: 'application/json', body: '{"error":"rate_limited"}'}));
+    await go('#/holding/day/NVDA', '.chart');
+    expect(problems, await count('.alerts-failed') === 1, 'status 429 on the holding: "Couldn\'t load alerts"');
+    expect(problems, await count('.banner.old') === 1, 'status 429 on the holding: its alert stays, marked');
+    await page.unroute('**/v1/status');
+    await page.route('**/v1/status', r => r.abort());
+    await go('#/activity', '.feed');
+    await go('#/holding/day/NVDA', '.chart');
+    expect(problems, await count('.alerts-failed') === 1, 'status dropped on the holding: "Couldn\'t load alerts"');
+    await shot('22-holding-status-dropped');
+    await page.unroute('**/v1/status');
+
+    // Hostile data: everything stays text; no script, image or javascript: link appears; no dialog opens.
+    const x = '<img src=x onerror=alert(1)>';
+    await page.route('**/v1/day/symbols/NVDA', async (route) => {
+      const res = await route.fetch();
+      const b = await res.json();
+      b.name = x;
+      b.plan.thesis = `${x}"><script>alert(2)</script>`;
+      b.plan.sources = [
+        {type: 'news', title: x, url: ['java', 'script:alert(3)'].join('')},
+        {type: 'web', title: 'ok', url: ' JAVASCRIPT:alert(4)'},
+        {type: 'web', title: 'd', url: 'data:text/html,<script>alert(5)</script>'},
+        {type: 'sec', title: 'h', url: 'https://evil.example/"onmouseover="alert(6)'},
+      ];
+      b.orders[0].error = x;
+      b.position.exitFailingReason = x;
+      b.position.horizon = x;
+      await route.fulfill({response: res, json: b});
+    });
+    await page.route('**/v1/status', async (route) => {
+      const res = await route.fetch();
+      const b = await res.json();
+      b.alerts[0].title = `<b>x</b>${x}`;
+      b.alerts[0].agent = `${['java', 'script'].join('')}:alert(8)//`;
+      await route.fulfill({response: res, json: b});
+    });
+    await go('#/activity', '.feed');
+    await go('#/holding/day/NVDA', '.facts');
+    await page.waitForTimeout(300);
+    expect(problems, await count('#view img, #view script, #banner img, #banner script') === 0, 'hostile data: no img or script');
+    const hrefs = await page.$$eval('a', as => as.map(a => a.getAttribute('href') || ''));
+    expect(problems, hrefs.every(hr => hr === '#view' || /^(#\/|https?:\/\/)/.test(hr)), `hostile data: only app or http(s) links (${hrefs.join(' ')})`);
+    expect(problems, (await page.locator('#view').textContent()).includes('<img src=x'), 'hostile data: shown as text');
+    await shot('23-holding-hostile-data', {fullPage: true});
+    await page.unroute('**/v1/day/symbols/NVDA');
+    await page.unroute('**/v1/status');
+
+    // A slow server (1.5 s a request) still refreshes once a minute: 3 loads in 180 s.
+    let n = 0;
+    await page.route('**/v1/status', async (route) => {
+      n += 1;
+      await new Promise((resolve) => {
+        setTimeout(resolve, 1500);
+      });
+      await route.continue();
+    });
+    await go('#/swing', '.hold');
+    await page.waitForTimeout(2000);
+    n = 0;
+    for(let i = 0; i < 6; i++) {
+      // eslint-disable-next-line no-await-in-loop
+      await page.clock.runFor(30e3);
+      // eslint-disable-next-line no-await-in-loop
+      await page.waitForTimeout(2000);
+    }
+    expect(problems, n === 3, `a refresh every 60 s with a slow server: 3 in 180 s, got ${n}`);
+    await page.unroute('**/v1/status');
+    // The browser logs the failed requests this pass makes on purpose.
+    for(let i = problems.length - 1; i >= first; i--) {
+      if(/Failed to load resource: (net::ERR_FAILED|the server responded with a status of (500|429))/
+        .test(problems[i])) {
+        problems.splice(i, 1);
+      }
+    }
+  } catch(err) {
+    await page.screenshot({path: path.join(outDir, 'failure.png')}).catch(() => {});
+    throw err;
+  } finally {
+    await context.close();
+    await sample.close().catch(() => {});
+    fs.rmSync(sample.dirs.root, {recursive: true, force: true});
+  }
+}
+
+/**
  * @description Runs the render check.
  * @param {string} outDir Screenshot folder.
  * @returns {Promise<void>}
@@ -274,6 +435,8 @@ async function main(outDir) {
   try {
     await passAll(browser, env);
     await passUnknown(browser, env);
+    await passHalt(browser, env);
+    await passProbes(browser, env);
   } catch(err) {
     console.error(`PROBLEMS SO FAR:\n${env.problems.join('\n')}`);
     throw err;

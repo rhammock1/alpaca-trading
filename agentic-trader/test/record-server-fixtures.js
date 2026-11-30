@@ -114,10 +114,22 @@ function withAlerts(dirs) {
   );
 }
 
+/**
+ * @description Swing hit its daily loss limit today (overview-daily-loss): today's halt file.
+ * @param {Object} dirs Sample dirs.
+ */
+function withDailyLossHalt(dirs) {
+  fs.writeFileSync(
+    path.join(dirs.stateDir, 'halt-2026-12-02.json'),
+    JSON.stringify({at: '2026-12-02T15:20:00.000Z', reason: 'daily loss limit reached: -$31.20 of -$30.00'}),
+  );
+}
+
 const RECORDINGS = Object.freeze([
   {name: 'overview', variant: 'ok', path: '/v1/overview'},
   {name: 'overview-unknown', variant: 'unknown', path: '/v1/overview'},
   {name: 'overview-no-baseline', variant: 'no-baseline', path: '/v1/overview'},
+  {name: 'overview-daily-loss', variant: 'ok', path: '/v1/overview', prepare: withDailyLossHalt},
   {name: 'holdings', variant: 'ok', path: '/v1/holdings'},
   {name: 'symbol-MSFT', variant: 'ok', path: '/v1/symbols/MSFT'},
   {name: 'plan', variant: 'ok', path: '/v1/plan'},
@@ -132,6 +144,7 @@ const RECORDINGS = Object.freeze([
   {name: 'day-sessions', variant: 'ok', day: true, path: '/v1/day/sessions'},
   {name: 'day-sessions-2026-11-27', variant: 'ok', day: true, path: '/v1/day/sessions?date=2026-11-27'},
   {name: 'day-symbol-NVDA', variant: 'ok', day: true, path: '/v1/day/symbols/NVDA'},
+  {name: 'day-symbol-XOM', variant: 'ok', day: true, path: '/v1/day/symbols/XOM'},
   {name: 'status', variant: 'ok', day: true, path: '/v1/status'},
   {name: 'status-not-started', variant: 'ok', path: '/v1/status'},
   {name: 'status-alerts', variant: 'ok', day: true, path: '/v1/status', prepare: withAlerts},
@@ -185,4 +198,13 @@ if(require.main === module) {
   });
 }
 
-module.exports = {recordFixtures, startSample, withAlerts, fixtureText, FIXTURE_DIR, RECORDINGS, TOKEN};
+module.exports = {
+  recordFixtures,
+  startSample,
+  withAlerts,
+  withDailyLossHalt,
+  fixtureText,
+  FIXTURE_DIR,
+  RECORDINGS,
+  TOKEN,
+};

@@ -17,6 +17,7 @@ const W = 358;
 const H = 186;
 const PAD = Object.freeze({l: 8, r: 10, t: 16, b: 22});
 const HALF_HOUR = 30 * 60e3;
+const LEVEL_KEY = Object.freeze({target: 'target', cost: 'average cost', stop: 'stop'});
 
 /**
  * @description The level lines (target, cost, stop) with labels that do not overlap.
@@ -86,13 +87,14 @@ function priceChart(o) {
   const sells = o.sells.filter(m => inX(m.t) && isNum(m.price));
   const refused = groupMarkers(o.refused.filter(m => inX(m.t)), chart.x, 14);
   const last = o.bars[o.bars.length - 1];
+  const showSellFrom = Boolean(o.sellFrom && inX(o.sellFrom));
   const summary = [`${o.symbol} ${o.caption}`, last ? `last ${money(last.c)}` : null,
     ...o.levels.map(l => `${l.label.toLowerCase()} ${money(l.price)}`),
     buys.length ? `${buys.length} bought` : null, refused.length ? `${o.refused.length} sells refused` : null].filter(Boolean).join(', ');
   const svg = s(
     'svg',
     {'class': 'chart', 'viewBox': `0 0 ${W} ${H}`, 'role': 'img', 'aria-label': summary},
-    o.sellFrom && inX(o.sellFrom) ? [
+    showSellFrom ? [
       s('line', {class: 'sellfrom', x1: chart.x(o.sellFrom).toFixed(1), x2: chart.x(o.sellFrom).toFixed(1), y1: PAD.t, y2: H - PAD.b}),
       s(
         'text',
@@ -102,6 +104,7 @@ function priceChart(o) {
     ] : null,
     levelLines(o.levels, chart),
     s('polyline', {class: 'price', points: polyline(o.bars, chart)}),
+    last ? s('circle', {class: 'price-now', cx: chart.x(last.t).toFixed(1), cy: chart.y(last.c).toFixed(1), r: '3.5'}) : null,
     buys.map(m => s('path', {class: 'mark-buy', d: `M${chart.x(m.t).toFixed(1)},${(chart.y(m.price) + 3).toFixed(1)} l-5,9 h10 z`})),
     sells.map(m => s('path', {class: 'mark-sell', d: `M${chart.x(m.t).toFixed(1)},${(chart.y(m.price) - 3).toFixed(1)} l-5,-9 h10 z`})),
     refused.map((g) => {
@@ -130,8 +133,8 @@ function priceChart(o) {
     buys.length ? h('li', null, '▲ bought') : null,
     sells.length ? h('li', null, '▼ sold') : null,
     refused.length ? h('li', {class: 'down'}, '✕ sell refused') : null,
-    h('li', null, h('span', {'class': 'key-dash stop', 'aria-hidden': 'true'}), 'stop'),
-    h('li', null, h('span', {'class': 'key-dash target', 'aria-hidden': 'true'}), 'target'),
+    o.levels.map(l => h('li', null, h('span', {'class': ['key-dash', l.cls], 'aria-hidden': 'true'}), LEVEL_KEY[l.cls])),
+    showSellFrom ? h('li', null, h('span', {'class': 'key-dot', 'aria-hidden': 'true'}), 'sell from (deadline)') : null,
   ));
 }
 
@@ -161,19 +164,22 @@ function chartPart(r, o, retry) {
   let xDomain;
   let ticks;
   let sellFrom = null;
+  let closeAssumed = false;
   const feed = `${b.feed === 'sip' ? 'SIP' : 'IEX'}${b.stale ? ', stale' : ''}`;
   let caption;
   if(b.range === '1D') {
     const date = etDate(bars[bars.length - 1].t);
     const sf = o.position && msOf(o.position.sellFrom);
-    const close = sf && etDate(sf) === date ? new Date(sf + HALF_HOUR).toISOString() : null;
-    const win = sessionWindow({date, close});
+    // The session's close as the API gives it (a half day closes early); 16:00 only when it cannot say.
+    const day = r.session && r.session.ok && r.session.body.date === date ? r.session.body : null;
+    closeAssumed = !day || !day.close;
+    const win = sessionWindow({date, close: day ? day.close : null});
     xDomain = [win.open, win.close];
     bars = bars.filter(x => x.t >= win.open && x.t <= win.close);
     ticks = [win.open, ...within([etWallToMs(date, '12:00'), etWallToMs(date, '14:00')], [win.open + HALF_HOUR, win.close - HALF_HOUR]), win.close]
       .map(t => ({t, label: clock(t)}));
     sellFrom = sf && etDate(sf) === date ? sf : null;
-    caption = `${date === etDate(o.now) ? 'today' : shortDate(date)}, 5-min, ${feed}`;
+    caption = `${date === etDate(o.now) ? 'today' : shortDate(date)}, 5-min, ${feed}${closeAssumed ? ', close assumed 16:00' : ''}`;
   } else {
     xDomain = [bars[0].t, bars[bars.length - 1].t];
     const mid = bars[Math.floor(bars.length / 2)].t;
@@ -237,9 +243,10 @@ function planPart(plan, agent) {
   const from = agent === 'day' && plan.session ? `${plan.session.replace(/^0/, '')} session`
     : `${plan.origin === 'checkin' ? 'check-in' : 'review'} ${shortDate(etDate(plan.createdAt))}`;
   const aside = [from, conf(plan.confidence)].filter(Boolean).join(' · ');
+  // A day holding's deadline is its sell-from, not the plan's review date.
+  const reviewBy = agent === 'swing' && plan.exitPlan && plan.exitPlan.reviewBy ? `review by ${shortDate(plan.exitPlan.reviewBy)}` : null;
   const exit = plan.exitPlan
-    ? [`Stop ${money(plan.exitPlan.stop)}`, `target ${money(plan.exitPlan.target)}`, plan.exitPlan.reviewBy ? `review by ${shortDate(plan.exitPlan.reviewBy)}` : null]
-      .filter(Boolean).join(' · ')
+    ? [`Stop ${money(plan.exitPlan.stop)}`, `target ${money(plan.exitPlan.target)}`, reviewBy].filter(Boolean).join(' · ')
     : null;
   const sources = plan.sources.map((src) => {
     const url = safeUrl(src.url);
@@ -353,6 +360,20 @@ export default {
     detail: params.agent === 'day' ? `/v1/day/symbols/${params.symbol}` : `/v1/symbols/${params.symbol}`,
     bars: `/v1/bars/${params.symbol}?range=${params.agent === 'day' ? '1D' : '1M'}`,
   }),
+  /**
+   * @description For a day holding, the trading day of its bars, for the session's close.
+   * @param {Object} r Results.
+   * @param {Object} params Params.
+   * @returns {Object} more requests
+   */
+  follow(r, params) {
+    const bars = r.bars.ok && Array.isArray(r.bars.body.bars) ? r.bars.body.bars : [];
+    if(params.agent !== 'day' || !bars.length) {
+      return {};
+    }
+    const date = etDate(bars[bars.length - 1].t);
+    return /^\d{4}-\d{2}-\d{2}$/.test(date) ? {session: `/v1/day/sessions?date=${date}`} : {};
+  },
   banner: (alert, params) => alert.agent === params.agent && alert.symbol === params.symbol,
   stripAgent: true,
   bannerAfterHead: true,
@@ -385,7 +406,9 @@ export default {
           'div',
           {class: 'right'},
           h('div', {class: 'price num'}, money(p.price)),
-          h('div', {class: 'small nowrap'}, signedMoney(p.dayChangeUsd), ' (', signedPct(p.dayChangePct), ') today'),
+          // Two different figures: the holding's gain today (from its buy price when bought today) and the stock's move.
+          h('div', {class: 'small nowrap'}, 'Position today ', signedMoney(p.dayChangeUsd)),
+          h('div', {class: 'small nowrap'}, `${symbol} `, signedPct(p.dayChangePct), ' today'),
         ) : null,
       ),
       agent === 'day' && p && !statusAlerts.length ? exitWarning(p, d, ctx.now) : null,

@@ -97,6 +97,18 @@ const messageText = message => say(String(message || '').replace(/^((Day|Swing) 
 const newestFirst = (a, b) => (a.since === null) - (b.since === null) || String(b.since).localeCompare(String(a.since))
   || a.agent.localeCompare(b.agent);
 
+const SEVERITY_RANK = Object.freeze({urgent: 0, warning: 1});
+
+/**
+ * @description Sort order of the alerts /v1/status shows: urgent before warning, then newest first (as newestFirst), so
+ *   the cap never cuts an urgent alert behind newer warnings.
+ * @param {Object} a Alert.
+ * @param {Object} b Alert.
+ * @returns {number} order
+ */
+const rankOf = a => SEVERITY_RANK[a.severity] ?? 2;
+const mostSevereFirst = (a, b) => rankOf(a) - rankOf(b) || newestFirst(a, b);
+
 /**
  * @description The pending alerts of a file at an instant (pending-alerts.js readOpen and overReason).
  * @param {Object[]} lines The file's lines, in order.
@@ -477,4 +489,13 @@ const staleAlert = ({agent, lastSeenMs, everyMinutes}) => ({
   count: 1,
 });
 
-module.exports = {agentAlerts, killSwitchAlert, newestFirst, openPending, previousTradingDay, recentDays, staleAlert};
+module.exports = {
+  agentAlerts,
+  killSwitchAlert,
+  mostSevereFirst,
+  newestFirst,
+  openPending,
+  previousTradingDay,
+  recentDays,
+  staleAlert,
+};

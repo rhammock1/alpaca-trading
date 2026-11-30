@@ -44,24 +44,6 @@
   },
   "alerts": [
     {
-      "agent": "swing",
-      "severity": "warning",
-      "kind": "report_failed",
-      "title": "Swing trader: the daily report failed",
-      "detail": "Reports/ is not writable. It is made again on its schedule.",
-      "since": "2026-12-02T15:46:50.000Z",
-      "count": 1
-    },
-    {
-      "agent": "day",
-      "severity": "warning",
-      "kind": "sync_failed",
-      "title": "Day trader: fills could not be synced",
-      "detail": "Alpaca answered 503. No buys; sells continue until a sync works.",
-      "since": "2026-12-02T15:46:10.000Z",
-      "count": 1
-    },
-    {
       "agent": "day",
       "severity": "urgent",
       "kind": "exits_failing",
@@ -78,6 +60,24 @@
       "title": "Day trader: an alert has not reached your phone",
       "detail": "No exits could be sent for NVDA: the sync of fills failed. The next run tries again.",
       "since": "2026-12-02T15:30:00.000Z",
+      "count": 1
+    },
+    {
+      "agent": "swing",
+      "severity": "warning",
+      "kind": "report_failed",
+      "title": "Swing trader: the daily report failed",
+      "detail": "Reports/ is not writable. It is made again on its schedule.",
+      "since": "2026-12-02T15:46:50.000Z",
+      "count": 1
+    },
+    {
+      "agent": "day",
+      "severity": "warning",
+      "kind": "sync_failed",
+      "title": "Day trader: fills could not be synced",
+      "detail": "Alpaca answered 503. No buys; sells continue until a sync works.",
+      "since": "2026-12-02T15:46:10.000Z",
       "count": 1
     }
   ],

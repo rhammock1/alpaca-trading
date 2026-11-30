@@ -8,6 +8,7 @@
 import {h, replace} from '{{asset:dom.js}}';
 import {get, signOut} from '{{asset:api.js}}';
 import {isStale, updatedLabel} from '{{asset:lib/time.js}}';
+import {bannerState} from '{{asset:lib/alerts.js}}';
 import {alertBanner, card} from '{{asset:ui.js}}';
 import overview from '{{asset:views/overview.js}}';
 import swing from '{{asset:views/swing.js}}';
@@ -32,7 +33,11 @@ const els = {
 
 const state = {
   seq: 0,
+  // When the last load started; the next refresh is due a minute after it.
   lastLoadAt: 0,
+  refreshTimer: null,
+  // The last /v1/status that loaded: its alerts stay on screen (marked) when a later fetch fails.
+  lastStatus: null,
   route: null,
   asOf: null,
   stale: false,
@@ -96,17 +101,29 @@ function updateTabs(tab, alerts) {
  * stale.
  */
 function updateLabel() {
-  if(!state.asOf) {
-    replace(els.updated, state.route && state.route.view ? 'Not updated' : '');
+  let key = '';
+  let stale = false;
+  if(state.asOf) {
+    stale = isStale(state.asOf, state.stale, Date.now());
+    key = `${stale ? 'Stale · ' : ''}${updatedLabel(state.asOf)}`;
+  } else if(state.route && state.route.view) {
+    key = state.offline ? 'Offline' : 'Not updated';
+  }
+  // Only a change is written, so screen readers (aria-live) hear it once.
+  if(els.updated.dataset.text === key) {
     return;
   }
-  const stale = isStale(state.asOf, state.stale, Date.now());
-  replace(
-    els.updated,
-    stale ? h('span', {class: 'stale'}, h('span', {'aria-hidden': 'true'}, '⚠ '), 'Stale · ') : null,
-    updatedLabel(state.asOf),
-  );
-  els.updated.classList.toggle('is-stale', stale);
+  els.updated.dataset.text = key;
+  if(state.asOf) {
+    replace(
+      els.updated,
+      stale ? h('span', {class: 'stale'}, h('span', {'aria-hidden': 'true'}, '⚠ '), 'Stale · ') : null,
+      updatedLabel(state.asOf),
+    );
+  } else {
+    replace(els.updated, key && key !== 'Not updated' ? h('span', {class: 'stale'}, key) : key);
+  }
+  els.updated.classList.toggle('is-stale', stale || key === 'Offline');
 }
 
 /**
@@ -156,6 +173,7 @@ function unreachable(retry) {
  */
 function showLogin(reload) {
   state.asOf = null;
+  state.lastStatus = null;
   document.body.classList.add('is-login');
   replace(els.banner);
   replace(els.view, renderLogin({
@@ -205,10 +223,13 @@ async function load({quiet}) {
   state.route = route;
   const seq = ++state.seq;
   const reload = () => load({quiet: false});
+  clearTimeout(state.refreshTimer);
+  state.refreshTimer = null;
   if(!route.view) {
     showLogin(reload);
     return;
   }
+  state.lastLoadAt = Date.now();
   document.body.classList.remove('is-login');
   const {view, params} = route;
   if(view.valid && !view.valid(params)) {
@@ -234,30 +255,53 @@ async function load({quiet}) {
   if(seq !== state.seq) {
     return;
   }
-  state.lastLoadAt = Date.now();
+  // eslint-disable-next-line no-use-before-define
+  scheduleRefresh();
   const all = Object.values(results);
   if(all.some(r => r.status === 401)) {
     toLogin();
     return;
   }
-  if(all.every(r => r.network)) {
+  state.offline = all.every(r => r.network);
+  if(state.offline) {
     state.asOf = null;
     replace(els.banner);
     replace(els.view, unreachable(reload));
-    replace(els.updated, h('span', {class: 'stale'}, 'Offline'));
+    updateLabel();
     return;
   }
   const primary = results[view.primary];
+  const statusResult = results.status;
+  if(statusResult && statusResult.ok) {
+    state.lastStatus = statusResult.body;
+  }
   state.asOf = primary && primary.ok ? primary.body.asOf : null;
-  state.stale = all.some(r => r.ok && Object.prototype.hasOwnProperty.call(r.body, 'stale') && r.body.stale === true);
-  const status = results.status && results.status.ok ? results.status.body : null;
-  updateTabs(valueOf(view.tab, params), status ? status.alertsTotal : null);
-  const alerts = status && view.banner ? status.alerts.filter(a => view.banner(a, params)) : [];
-  const banner = alertBanner(alerts, {stripAgent: view.stripAgent === true});
+  const serverStale = r => r.ok && Object.prototype.hasOwnProperty.call(r.body, 'stale') && r.body.stale === true;
+  state.stale = (statusResult !== undefined && !statusResult.ok) || all.some(serverStale);
+  const shown = statusResult && statusResult.ok ? statusResult.body : state.lastStatus;
+  updateTabs(valueOf(view.tab, params), shown ? shown.alertsTotal : null);
+  const bs = view.banner
+    ? bannerState({
+      result: statusResult,
+      last: state.lastStatus,
+      filter: a => view.banner(a, params),
+      total: view.alertTotal || null,
+    })
+    : null;
+  const banner = bs ? alertBanner(bs, {stripAgent: view.stripAgent === true, retry: reload}) : null;
   const {scrollY} = window;
   const ctx = {now: Date.now(), params, retry: reload, signOut: doSignOut};
-  const nodes = view.render(results, ctx);
-  if(view.bannerAfterHead) {
+  let nodes;
+  try {
+    nodes = view.render(results, ctx);
+  } catch(err) {
+    nodes = [card(
+      'pad error-card', 
+      h('p', null, h('strong', null, 'This screen could not be shown'), ` (${err.message}).`),
+      h('button', {type: 'button', class: 'btn small', onclick: reload}, 'Try again'),
+    )];
+  }
+  if(view.bannerAfterHead && nodes.length > 1) {
     // Under the holding's own heading, as on the agents' screens it is under theirs.
     replace(els.banner);
     nodes.splice(1, 0, banner);
@@ -278,16 +322,24 @@ async function load({quiet}) {
 }
 
 /**
- * @description Refreshes when the page is visible and the last load is a minute old.
+ * @description Refreshes when the page is visible and a minute has passed since the last load started.
  */
 function maybeRefresh() {
-  if(document.visibilityState === 'visible' && state.route && state.route.view && Date.now() - state.lastLoadAt >= REFRESH_MS - 1e3) {
+  if(document.visibilityState === 'visible' && state.route && state.route.view && Date.now() - state.lastLoadAt >= REFRESH_MS) {
     load({quiet: true});
   }
 }
 
+/**
+ * @description Schedules the next refresh a minute after the last load started (not after it ended, so a slow server
+ * does not stretch the cadence). A hidden page refreshes when it becomes visible again.
+ */
+function scheduleRefresh() {
+  clearTimeout(state.refreshTimer);
+  state.refreshTimer = setTimeout(maybeRefresh, Math.max(0, state.lastLoadAt + REFRESH_MS - Date.now()));
+}
+
 window.addEventListener('hashchange', () => load({quiet: false}));
 document.addEventListener('visibilitychange', maybeRefresh);
-setInterval(maybeRefresh, REFRESH_MS);
 setInterval(updateLabel, LABEL_TICK_MS);
 load({quiet: false});

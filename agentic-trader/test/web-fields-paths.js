@@ -5,7 +5,7 @@
 
 const ENDPOINTS = Object.freeze([
   {key: '/v1/status', re: /^\/v1\/status$/, fixtures: ['status', 'status-alerts', 'status-not-started']},
-  {key: '/v1/overview', re: /^\/v1\/overview$/, fixtures: ['overview', 'overview-unknown', 'overview-no-baseline']},
+  {key: '/v1/overview', re: /^\/v1\/overview$/, fixtures: ['overview', 'overview-unknown', 'overview-no-baseline', 'overview-daily-loss']},
   {key: '/v1/holdings', re: /^\/v1\/holdings$/, fixtures: ['holdings']},
   {key: '/v1/plan', re: /^\/v1\/plan$/, fixtures: ['plan']},
   {key: '/v1/symbols/:symbol', re: /^\/v1\/symbols\/[^/?]+$/, fixtures: ['symbol-MSFT']},
@@ -15,7 +15,7 @@ const ENDPOINTS = Object.freeze([
   {key: '/v1/day/holdings', re: /^\/v1\/day\/holdings$/, fixtures: ['day-holdings']},
   {key: '/v1/day/trades', re: /^\/v1\/day\/trades(\?.*)?$/, fixtures: ['day-trades']},
   {key: '/v1/day/sessions', re: /^\/v1\/day\/sessions(\?.*)?$/, fixtures: ['day-sessions', 'day-sessions-2026-11-27']},
-  {key: '/v1/day/symbols/:symbol', re: /^\/v1\/day\/symbols\/[^/?]+$/, fixtures: ['day-symbol-NVDA']},
+  {key: '/v1/day/symbols/:symbol', re: /^\/v1\/day\/symbols\/[^/?]+$/, fixtures: ['day-symbol-NVDA', 'day-symbol-XOM']},
 ]);
 
 /**

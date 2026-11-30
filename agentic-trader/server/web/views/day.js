@@ -351,6 +351,7 @@ export default {
     return prev && /^\d{4}-\d{2}-\d{2}$/.test(prev) ? {previous: `/v1/day/sessions?date=${prev}`} : {};
   },
   banner: alert => alert.agent === 'day',
+  alertTotal: st => st.agents.day.alerts,
   stripAgent: true,
   /**
    * @description Renders the day screen.

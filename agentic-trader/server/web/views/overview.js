@@ -64,7 +64,7 @@ function combinedCard(status) {
 function agentCard(o) {
   return h(
     'a',
-    {'class': 'card agent', 'href': o.href, 'aria-label': `${o.name}: open the ${o.name.toLowerCase()} screen`},
+    {class: 'card agent', href: o.href},
     h('div', {class: 'name'}, h('h2', null, o.name), chevron()),
     h('div', {class: 'state'}, statePill(o.agent)),
     h('div', {class: 'val num'}, money(o.equity)),
@@ -244,6 +244,7 @@ export default {
   primary: 'status',
   requests: () => ({status: '/v1/status', swing: '/v1/overview', day: '/v1/day/overview'}),
   banner: () => true,
+  alertTotal: st => st.alertsTotal,
   /**
    * @description Renders the overview.
    * @param {Object} r Results by key.
