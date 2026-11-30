@@ -1,7 +1,8 @@
 /*
  * The read-only state endpoints (overview, holdings, symbol detail, plan, activity of either agent or both, status of both, and
- * the day trader's overview, holdings, trades, sessions and symbol detail) bound to mtime-keyed state caches and Alpaca read caches (createStateRoutes), and the market-data and device-registration endpoints
- * (createMarketRoutes). Pass both as createApp({routes}).
+ * the day trader's overview, holdings, trades, sessions and symbol detail) bound to mtime-keyed state caches
+ * (createStateRoutes), and the market-data and device-registration endpoints (createMarketRoutes), all on one Alpaca read
+ * cache when given the same `upstream` (createUpstream). Pass both as createApp({routes}).
  */
 
 const {getAgent} = require('../../src/agents');
@@ -29,7 +30,8 @@ const loadDayLimits = () => loadLimits({agent: getAgent('day')}).limits;
 
 /**
  * @description Builds the state route handlers.
- * @param {Object} [opts] For tests: killSwitchPath and dayKillSwitchPath (a path or a list; default: each agent's, the shared
+ * @param {Object} [opts] upstream: the Alpaca cache, shared with createMarketRoutes (startServer passes one to both; default:
+ *   a new one). For tests: killSwitchPath and dayKillSwitchPath (a path or a list; default: each agent's, the shared
  *   one included); the day agent's dayStateDir (for swing's overview only its record of cancelled buys is read), dayLogDir,
  *   dayReportsDir and dayConfigPath (default: its profile's); dayLimits (its limits, or a function that loads them).
  * @returns {Object<string, Function>} handlers keyed by route name
@@ -42,11 +44,12 @@ function createStateRoutes({
   dayReportsDir = getAgent('day').reportDir,
   dayConfigPath = getAgent('day').configPath,
   dayLimits = loadDayLimits,
+  upstream = createUpstream(),
 } = {}) {
   const deps = Object.freeze({
     cache: new StateCache(),
     journals: new StateCache({maxEntries: JOURNAL_CACHE_DAYS}),
-    upstream: createUpstream(),
+    upstream,
     killSwitchPath,
     dayKillSwitchPath,
     dayStateDir,
@@ -54,7 +57,7 @@ function createStateRoutes({
   const dayDeps = Object.freeze({
     cache: new StateCache(),
     journals: new StateCache({maxEntries: JOURNAL_CACHE_DAYS}),
-    upstream: createUpstream(),
+    upstream,
     killSwitchPath: dayKillSwitchPath,
     dirs: Object.freeze({
       stateDir: dayStateDir,
@@ -64,7 +67,7 @@ function createStateRoutes({
     }),
     limits: dayLimits,
   });
-  const statusDeps = Object.freeze({swing: deps, day: dayDeps, upstream: createUpstream()});
+  const statusDeps = Object.freeze({swing: deps, day: dayDeps, upstream});
   return {
     overview: ctx => overview(ctx, deps),
     holdings: ctx => holdings(ctx, deps),
@@ -81,12 +84,13 @@ function createStateRoutes({
 }
 
 /**
- * @description Builds the bars, quotes and devices handlers with their own Alpaca market-data cache.
- * @param {{lockfPath?: string, lockWaitS?: number}} [opts] Devices-lock overrides for tests.
+ * @description Builds the bars, quotes and devices handlers.
+ * @param {{upstream?: Object, lockfPath?: string, lockWaitS?: number}} [opts] upstream: the Alpaca cache, shared with
+ *   createStateRoutes (default: a new one); devices-lock overrides for tests.
  * @returns {Object<string, Function>} handlers keyed by route name
  */
-function createMarketRoutes({lockfPath, lockWaitS} = {}) {
-  const deps = Object.freeze({upstream: createUpstream(), lockfPath, lockWaitS});
+function createMarketRoutes({upstream = createUpstream(), lockfPath, lockWaitS} = {}) {
+  const deps = Object.freeze({upstream, lockfPath, lockWaitS});
   return {
     bars: ctx => bars(ctx, deps),
     quotes: ctx => quotes(ctx, deps),

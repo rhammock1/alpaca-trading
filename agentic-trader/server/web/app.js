@@ -7,7 +7,7 @@
 
 import {h, replace} from '{{asset:dom.js}}';
 import {get, signOut} from '{{asset:api.js}}';
-import {isStale, refreshStep, updatedLabel} from '{{asset:lib/time.js}}';
+import {clock, isStale, refreshStep, updatedLabel} from '{{asset:lib/time.js}}';
 import {bannerState} from '{{asset:lib/alerts.js}}';
 import {alertBanner, card} from '{{asset:ui.js}}';
 import overview from '{{asset:views/overview.js}}';
@@ -41,6 +41,8 @@ const state = {
   route: null,
   asOf: null,
   stale: false,
+  // When the oldest cached Alpaca value a stale response fell back to was fetched (its staleAsOf), or null.
+  pricesAsOf: null,
   afterLogin: '#/overview',
 };
 
@@ -98,14 +100,15 @@ function updateTabs(tab, alerts) {
 
 /**
  * @description Writes "Updated 12:02 ET", with a stale marker when the data is over 3 minutes old or the server says
- * stale.
+ * stale, and when it fell back to cached prices, how old they are ("Stale · prices as of 11:58 ET").
  */
 function updateLabel() {
   let key = '';
   let stale = false;
   if(state.asOf) {
     stale = isStale(state.asOf, state.stale, Date.now());
-    key = `${stale ? 'Stale · ' : ''}${updatedLabel(state.asOf)}`;
+    const prices = stale && state.pricesAsOf ? `prices as of ${clock(state.pricesAsOf)} ET` : null;
+    key = `${stale ? 'Stale · ' : ''}${prices || updatedLabel(state.asOf)}`;
   } else if(state.route && state.route.view) {
     key = state.offline ? 'Offline' : 'Not updated';
   }
@@ -118,7 +121,7 @@ function updateLabel() {
     replace(
       els.updated,
       stale ? h('span', {class: 'stale'}, h('span', {'aria-hidden': 'true'}, '⚠ '), 'Stale · ') : null,
-      updatedLabel(state.asOf),
+      key.replace(/^Stale · /, ''),
     );
   } else {
     replace(els.updated, key && key !== 'Not updated' ? h('span', {class: 'stale'}, key) : key);
@@ -279,6 +282,8 @@ async function load({quiet}) {
   state.asOf = primary && primary.ok ? primary.body.asOf : null;
   const serverStale = r => r.ok && Object.prototype.hasOwnProperty.call(r.body, 'stale') && r.body.stale === true;
   state.stale = (statusResult !== undefined && !statusResult.ok) || all.some(serverStale);
+  const pricesAsOf = all.filter(serverStale).map(r => r.body.staleAsOf).filter(t => typeof t === 'string').sort();
+  state.pricesAsOf = pricesAsOf.length ? pricesAsOf[0] : null;
   const shown = statusResult && statusResult.ok ? statusResult.body : state.lastStatus;
   updateTabs(valueOf(view.tab, params), shown ? shown.alertsTotal : null);
   const bs = view.banner

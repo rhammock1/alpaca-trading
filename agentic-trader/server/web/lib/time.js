@@ -207,6 +207,9 @@ export function failureReason(result, nowMs) {
     const at = Math.ceil((nowMs + (after * 1000)) / MINUTE) * MINUTE;
     return `too many requests this minute; it can try again at ${clock(at)} ET`;
   }
+  if(result.error === 'busy') {
+    return 'the server is sparing Alpaca for the traders this minute; it tries again on the next refresh';
+  }
   return `the server answered ${result.error || result.status}`;
 }
 

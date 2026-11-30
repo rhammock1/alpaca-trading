@@ -91,7 +91,8 @@ async function quotes(ctx, {upstream}) {
   }
   const {feed, feedFallback, value} = got;
   const snaps = value || {};
-  return {status: 200, body: {feed, feedFallback, stale: up.stale, quotes: symbols.map(s => quoteFor(s, snaps[s]))}};
+  const rows = symbols.map(s => quoteFor(s, snaps[s]));
+  return {status: 200, body: {feed, feedFallback, stale: up.stale, ...up.staleFields(), quotes: rows}};
 }
 
 module.exports = {quotes, quoteFor, parseSymbols, MAX_SYMBOLS};

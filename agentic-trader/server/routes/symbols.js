@@ -12,6 +12,7 @@ const {orderKind} = require('../activity-text');
 const {numOrNull, addDays, journalDay, journalDaysSince, readPlan, entryFor} = require('../state-read');
 const {readCikMap, headlinesFor, entryView, positionView, namesFor, readSleeveRecord} = require('../state-read');
 const {readSwing} = require('../swing-state');
+const {LIVE_TTL_MS} = require('../upstream');
 
 const FILL_LOOKBACK_DAYS = 366;
 
@@ -68,7 +69,7 @@ async function symbolDetail(ctx, {cache, journals, upstream}) {
   const now = ctx.now();
   const up = upstream.session(ctx.now);
   const today = etDate(now);
-  const alpacaPositions = await up.get('positions', 0, () => alpaca.getPositions());
+  const alpacaPositions = await up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions());
   const swing = readSwing({cache, journals, stateDir, logDir, today, alpacaPositions});
   const pos = swing.positions.find(p => p.symbol === symbol) || null;
   const {plan} = readPlan(cache, stateDir);
@@ -82,6 +83,7 @@ async function symbolDetail(ctx, {cache, journals, upstream}) {
     body: {
       asOf: now.toISOString(),
       stale: up.stale,
+      ...up.staleFields(),
       symbol,
       name: names[symbol],
       position: pos ? positionView(pos, names[symbol]) : null,

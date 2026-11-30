@@ -115,7 +115,9 @@ async function bars(ctx, {upstream}) {
     return unavailable(err);
   }
   const {feed, feedFallback, value} = got;
-  return {status: 200, body: {symbol, range, timeframe: w.timeframe, feed, feedFallback, stale: up.stale, bars: value}};
+  const {timeframe} = w;
+  const body = {symbol, range, timeframe, feed, feedFallback, stale: up.stale, ...up.staleFields(), bars: value};
+  return {status: 200, body};
 }
 
 module.exports = {bars, barsWindow, barsView, RANGES};

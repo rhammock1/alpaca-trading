@@ -95,14 +95,17 @@ disagree.
   - `500 internal`.
   - `502 upstream`: Alpaca failed and nothing is cached yet (state endpoints).
   - `503 {"error": "market data unavailable"}`: bars or quotes, when Alpaca failed and nothing is cached yet.
-  - `503 {"error": "busy"}`: `POST /v1/devices` could not get the devices-file lock within 2 s. Retry later.
+  - `503 {"error": "busy"}`: `POST /v1/devices` could not get the devices-file lock within 2 s, or a read needed an
+    Alpaca call over the server's budget of the minute with nothing cached (`Retry-After: 30`). Retry later.
 - **Money** fields end in `Usd` (or are prices). They're plain numbers in dollars, rounded to cents.
 - **Percent** fields end in `Pct`. They're in percent units, rounded to 2 decimals: `0.64` means +0.64%.
 - **Dates** are ET calendar dates, `YYYY-MM-DD`. **Times** are ISO-8601 UTC strings.
 - **Nullable fields.** Any number can be `null` when it's unknown. The app shows a dash or the state message. It never
   shows 0.
 - **`asOf`** is the server's clock when it built the response.
-- **`stale: true`** means Alpaca failed and the response uses the last good Alpaca data the server cached.
+- **`stale: true`** means Alpaca failed (or the server's Alpaca budget of the minute was spent) and the response uses the
+  last good Alpaca data the server cached. Only then the response also has **`staleAsOf`**: when the oldest cached value
+  it used was fetched (the web app says "prices as of 11:58 ET").
 - **Swing only** (every endpoint but `/v1/day/*`, which is the day trader's only: see [The day trader](#the-day-trader);
   `/v1/status` and `/v1/activity?agent=day|all`, which show each agent's from its own files, side by side).
   The paper account is shared: the day agent and the owner trade it too. Every figure here is the swing
@@ -123,15 +126,17 @@ disagree.
 - **Read-only.** No endpoint writes, creates or locks anything under `state/`, `logs/` or `reports/`. The server's
   only write is the APNs devices file (`POST /v1/devices`).
   - State-file reads are cached by mtime. Journal days are kept in a 64-day least-recently-used cache.
-  - Alpaca reads are cached as follows:
+  - Alpaca reads go through one cache for every endpoint, and are cached as follows:
     - SPY daily bars: 1 h
     - latest trades: 30 s
     - asset names: 1 h
     - news headlines: 1 h
-    - quotes: 30 s; intraday bars (1D, 1W): 2 min; daily bars (1M, 3M, 1Y): 1 h. These live in a separate cache
-      with the same stale rules.
-  - Account, positions and open orders are fetched on every request. Their cached copies are used only as the stale
-    fallback.
+    - quotes: 30 s; intraday bars (1D, 1W): 2 min; daily bars (1M, 3M, 1Y): 1 h
+    - account, positions and open orders: 15 s (one read serves every screen's requests)
+  - Concurrent reads of one thing share one call. The server makes at most 20 Alpaca calls in any minute (both agents
+    share 200), asset names and headlines at most 15 of them. Over that, a read serves its cached copy as stale; with
+    none, asset names and headlines are left out, and any other read makes the endpoint answer 503 `{error: "busy"}`
+    with `Retry-After: 30` (the web app says the server is sparing Alpaca for the traders).
   - Cached Alpaca entries older than 1 h (the largest TTL) are pruned whenever a new entry is stored, so the stale
     fallback reaches back at most an hour.
 

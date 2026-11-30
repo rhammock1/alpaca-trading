@@ -128,6 +128,7 @@ test('time: when, relative to today in ET', async () => {
     t.failureReason({network: false, status: 429, error: 'rate_limited', retryAfterS: 40}, NOON),
     'too many requests this minute; it can try again at 12:03 ET',
   );
+  assert.match(t.failureReason({network: false, status: 503, error: 'busy', retryAfterS: 30}, NOON), /sparing Alpaca/);
   const noRetry = {network: false, status: 429, error: 'rate_limited', retryAfterS: null};
   assert.equal(t.failureReason(noRetry, NOON), 'too many requests this minute; it can try again in a minute');
   assert.equal(t.dayHeading('2026-11-30', NOON), 'Today · Mon Nov 30');

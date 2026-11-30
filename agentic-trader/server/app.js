@@ -22,7 +22,8 @@
  *   8. every JSON body passes through redact(); every response carries the security headers (server/headers.js)
  *   9. a thrown error -> 500 {error: "internal"}; the detail (redacted) goes to the journal only. Errors tagged
  *      `clientError` (body reader, router validation) keep their 400/413; errors carrying `upstreamStatus`
- *      (alpaca-read) become 502 {error: "upstream"}.
+ *      (alpaca-read) become 502 {error: "upstream"}; a read the server's Alpaca budget of the minute did not allow, with
+ *      nothing cached (`budgetSpent`, server/upstream.js), 503 {error: "busy"} with Retry-After.
  * Neither the token nor a cookie is ever journaled or sent back.
  */
 
@@ -44,6 +45,8 @@ const RATE_LIMIT_PER_MINUTE = 60;
 const AUTHED_LIMIT_PER_MINUTE = 300;
 const RATE_WINDOW_MS = 60e3;
 const MAX_BODY_BYTES = 16 * 1024;
+// A read the Alpaca budget of the minute did not allow (server/upstream.js), with nothing cached: try again after this.
+const BUSY_RETRY_S = 30;
 const STATIC_LIMIT_PER_MINUTE = 600;
 const SESSION_LIMIT_PER_HOUR = 10;
 const SESSION_WINDOW_MS = 3600e3;
@@ -536,6 +539,8 @@ function createApp(deps = {}) {
       const client = err && err.clientError === true ? CLIENT_ERRORS[err.status] : undefined;
       if(client) {
         sendJson(res, err.status, {error: client});
+      } else if(err && err.budgetSpent === true) {
+        sendJson(res, 503, {error: 'busy'}, {'retry-after': String(BUSY_RETRY_S)});
       } else if(err && err.upstreamStatus !== undefined) {
         sendJson(res, 502, {error: 'upstream'});
       } else {

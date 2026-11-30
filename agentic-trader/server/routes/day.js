@@ -22,6 +22,7 @@ const {
 const {cents, pct, numOrNull, addDays, journalDay, journalDaysSince, readHalts, readPlan} = require('../state-read');
 const {entryFor, entryView, headlinesFor, namesFor, positionView, readCikMap, readSleeveRecord} = require('../state-read');
 const {readAgent} = require('../swing-state');
+const {LIVE_TTL_MS} = require('../upstream');
 const {rangeOf} = require('./holdings');
 const {recordedEquity, spySeries, traderSeries} = require('./overview');
 
@@ -314,8 +315,8 @@ async function dayOverview(ctx, deps) {
   const {alpaca} = ctx;
   const up = upstream.session(ctx.now);
   const [alpacaPositions, openOrders] = await Promise.all([
-    up.get('positions', 0, () => alpaca.getPositions()),
-    up.get('open-orders', 0, () => alpaca.getOpenOrders()),
+    up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions()),
+    up.get('open-orders', LIVE_TTL_MS, () => alpaca.getOpenOrders()),
   ]);
   const day = readDay({deps, today, alpacaPositions, openOrders});
   const {books, positions, problem, sleeve, unknownReason} = day;
@@ -385,6 +386,7 @@ async function dayOverview(ctx, deps) {
     },
   };
   body.stale = up.stale;
+  Object.assign(body, up.staleFields());
   return {status: 200, body};
 }
 
@@ -405,8 +407,8 @@ async function dayHoldings(ctx, deps) {
   const {alpaca} = ctx;
   const up = deps.upstream.session(ctx.now);
   const [alpacaPositions, openOrders] = await Promise.all([
-    up.get('positions', 0, () => alpaca.getPositions()),
-    up.get('open-orders', 0, () => alpaca.getOpenOrders()),
+    up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions()),
+    up.get('open-orders', LIVE_TTL_MS, () => alpaca.getOpenOrders()),
   ]);
   const day = readDay({deps, today, alpacaPositions, openOrders});
   const names = await namesFor(up, alpaca, day.positions.map(p => p.symbol));
@@ -418,6 +420,7 @@ async function dayHoldings(ctx, deps) {
     body: {
       ...base,
       stale: up.stale,
+      ...up.staleFields(),
       positions: rows,
       unknownReason: gapOf(day),
       factsUnknownReason,
@@ -572,8 +575,8 @@ async function daySymbol(ctx, deps) {
   const {alpaca} = ctx;
   const up = deps.upstream.session(ctx.now);
   const [alpacaPositions, openOrders] = await Promise.all([
-    up.get('positions', 0, () => alpaca.getPositions()),
-    up.get('open-orders', 0, () => alpaca.getOpenOrders()),
+    up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions()),
+    up.get('open-orders', LIVE_TTL_MS, () => alpaca.getOpenOrders()),
   ]);
   const day = readDay({deps, today, alpacaPositions, openOrders});
   const {plan} = readPlan(cache, dirs.stateDir);
@@ -607,6 +610,7 @@ async function daySymbol(ctx, deps) {
     body: {
       ...base,
       stale: up.stale,
+      ...up.staleFields(),
       name: names[symbol],
       position: rows[0] || null,
       plan: view,

@@ -221,16 +221,98 @@ test('overview falls back to cached upstream data marked stale', async () => {
     }
     return fn(...args);
   }]));
-  await withSample({alpaca: flaky}, async ({get}) => {
+  let t = NOW.getTime();
+  await withSample({alpaca: flaky, now: () => new Date(t)}, async ({get}) => {
     const good = await get('/v1/overview');
+    assert.equal(good.body.staleAsOf, undefined, 'only a stale response says how old its data is');
     fail = true;
+    t += 10e3;
+    const cached = await get('/v1/overview');
+    assert.equal(cached.body.stale, false, 'within 15 s the cached account and positions are fresh');
+    t += 10e3;
     const stale = await get('/v1/overview');
     assert.equal(stale.status, 200);
     assert.equal(stale.body.stale, true);
+    assert.equal(stale.body.staleAsOf, NOW.toISOString(), 'when the values it fell back to were fetched');
     assert.equal(stale.body.sleeve.equityUsd, good.body.sleeve.equityUsd);
-    const holdings = await get('/v1/holdings');
-    assert.equal(holdings.status, 502, 'no cached holdings yet -> upstream error');
+    const symbol = await get('/v1/symbols/MSFT');
+    assert.equal(symbol.status, 200, 'the overview\'s positions serve the symbol too (one cache)');
+    assert.equal(symbol.body.stale, true);
+    assert.equal(symbol.body.staleAsOf, NOW.toISOString());
+    const bars = await get('/v1/bars/MSFT?range=1M');
+    assert.deepEqual([bars.status, bars.body], [503, {error: 'market data unavailable'}], 'nothing cached of these');
   });
+});
+
+test('the Alpaca budget: 20 calls a minute, decorations stop at 15, one call for concurrent reads of a key', async () => {
+  const {createUpstream} = require('../server/upstream'); // eslint-disable-line global-require
+  let t = NOW.getTime();
+  const up = createUpstream().session(() => new Date(t));
+  let n = 0;
+  const call = async () => {
+    n += 1;
+    return n;
+  };
+  const shared = await Promise.all([up.get('positions', 15e3, call), up.get('positions', 15e3, call)]);
+  assert.deepEqual([shared, n], [[1, 1], 1], 'one call for both');
+  for(let i = 1; i < 15; i += 1) {
+    await up.get(`k${i}`, 0, call); // eslint-disable-line no-await-in-loop
+  }
+  assert.equal(await up.optional('name:X', 3600e3, call, 'fallback'), 'fallback', 'the 16th call would be a decoration');
+  for(let i = 15; i < 20; i += 1) {
+    await up.get(`k${i}`, 0, call); // eslint-disable-line no-await-in-loop
+  }
+  assert.equal(n, 20);
+  await assert.rejects(up.get('bars:X', 0, call), err => err.budgetSpent === true && err.upstreamStatus === 0);
+  t += 1e3;
+  assert.equal(await up.get('k1', 0, call), 2, 'over the budget a cached value is served');
+  assert.equal(up.stale, true);
+  assert.equal(up.staleAsOf, NOW.toISOString());
+  assert.equal(n, 20);
+  t += 60e3;
+  assert.equal(await up.get('bars:X', 0, call), 21, 'a minute later');
+});
+
+test('one Alpaca cache for every route: browsing every screen again and again stays within 20 calls a minute', async () => {
+  let t = NOW.getTime();
+  const fake = fakeAlpaca({day: true});
+  const calls = [];
+  const counting = Object.fromEntries(Object.entries(fake.client).map(([name, fn]) => [name, (...args) => {
+    calls.push({name, t});
+    return fn(...args);
+  }]));
+  const swingHolding = s => ['/v1/status', `/v1/symbols/${s}`, `/v1/bars/${s}?range=1M`];
+  const dayHolding = s => ['/v1/status', `/v1/day/symbols/${s}`, `/v1/bars/${s}?range=1D`, '/v1/day/sessions?date=2026-12-02'];
+  // What each screen of the web app loads (server/web/views/*.js requests and follow).
+  const screens = [
+    ['/v1/status', '/v1/overview', '/v1/day/overview'],
+    ['/v1/status', '/v1/overview', '/v1/holdings', '/v1/plan'],
+    ['/v1/status', '/v1/day/overview', '/v1/day/holdings', '/v1/day/trades', '/v1/day/sessions', '/v1/day/sessions?date=2026-12-01'],
+    ['/v1/status', '/v1/activity?days=7&agent=all'],
+    ['/v1/status', '/v1/activity?days=7&agent=all&kind=alerts'],
+    ...['SPY', 'NVDA', 'COST', 'MSFT', 'XLE'].map(swingHolding),
+    ...['KO', 'NVDA', 'SPY', 'XLV'].map(dayHolding),
+  ];
+  const MINUTES = 10;
+  await withSample({day: true, alpaca: counting, now: () => new Date(t)}, async ({get}) => {
+    for(let i = 0; t < NOW.getTime() + (MINUTES * 60e3); i += 1) {
+      // eslint-disable-next-line no-await-in-loop
+      const results = await Promise.all(screens[i % screens.length].map(get));
+      // The first minute fills the cache for every symbol; a read the budget did not allow says busy.
+      results.forEach(r => assert.ok(r.status === 200 || (r.status === 503 && r.body.error === 'busy'), r.text));
+      if(t >= NOW.getTime() + 60e3) {
+        results.forEach(r => assert.equal(r.status, 200, `after the first minute every screen loads: ${r.text}`));
+      }
+      t += 2e3;
+    }
+  });
+  const perMinute = Array.from({length: MINUTES}, (_, m) => calls.filter(c => Math.floor((c.t - NOW.getTime()) / 60e3) === m));
+  const counts = perMinute.map(list => list.length);
+  assert.ok(Math.max(...counts) <= 20, `Alpaca calls per minute: ${counts.join(', ')}; the busiest: ${
+    [...new Set(perMinute[counts.indexOf(Math.max(...counts))].map(c => c.name))].join(', ')}`);
+  for(const name of ['getAccount', 'getPositions', 'getOpenOrders']) {
+    assert.ok(perMinute.every(list => list.filter(c => c.name === name).length <= 4), `${name} at most once in 15 s`);
+  }
 });
 
 // ---------------------------------------------------------------- holdings

@@ -93,12 +93,12 @@ async function withFeed(feed, fn) {
 }
 
 /**
- * @description Response for an upstream failure with nothing cached, or rethrows a non-upstream error.
+ * @description Response for an upstream failure with nothing cached, or rethrows a non-upstream error (or a spent budget, which the app answers busy).
  * @param {Error} err
  * @returns {{status: number, body: Object}}
  */
 function unavailable(err) {
-  if(err && err.upstreamStatus !== undefined) {
+  if(err && err.upstreamStatus !== undefined && err.budgetSpent !== true) {
     return {status: 503, body: {error: 'market data unavailable'}};
   }
   throw err;

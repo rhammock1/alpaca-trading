@@ -17,6 +17,7 @@ const {MIN_HOLDING_USD, NOT_STARTED, hasStarted, isDust, isRunnerJob, nextSessio
 const {nextRunOf, SCHEDULES, staleness} = require('../run-times');
 const {addDays, cents, pct, journalDay, lastDays, numOrNull, readHalts, readPlan, readSleeveRecord} = require('../state-read');
 const {readAgent} = require('../swing-state');
+const {LIVE_TTL_MS} = require('../upstream');
 const {holdingRows, limitsOf} = require('./day');
 
 const MAX_ALERTS = 10;
@@ -299,8 +300,8 @@ async function status(ctx, {swing, day, upstream}) {
   let orders = null;
   try {
     [positions, orders] = await Promise.all([
-      up.get('positions', 0, () => alpaca.getPositions()),
-      up.get('open-orders', 0, () => alpaca.getOpenOrders()),
+      up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions()),
+      up.get('open-orders', LIVE_TTL_MS, () => alpaca.getOpenOrders()),
     ]);
   } catch(err) {
     positions = null;
@@ -384,6 +385,7 @@ async function status(ctx, {swing, day, upstream}) {
     body: {
       asOf: now.toISOString(),
       stale: up.stale,
+      ...up.staleFields(),
       agents,
       combined: combinedOf(parts),
       alerts: alerts.slice(0, MAX_ALERTS),

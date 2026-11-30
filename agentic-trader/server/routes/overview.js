@@ -13,6 +13,7 @@ const {etDate} = require('../../src/time');
 const {cents, pct, numOrNull, weekStartDate} = require('../state-read');
 const {readBaseline, readSleeveRecord, readHalts, lastMonitorRun, readSpend} = require('../state-read');
 const {readSwing, buysThisWeek} = require('../swing-state');
+const {LIVE_TTL_MS} = require('../upstream');
 
 const REPORT_FILE_RE = /^(\d{4}-\d{2}-\d{2})\.json$/;
 const DAILY_BARS_TTL_MS = 3600e3;
@@ -179,9 +180,9 @@ async function overview(ctx, {cache, journals, upstream, killSwitchPath, dayKill
   const today = etDate(now);
   const up = upstream.session(ctx.now);
   const [account, alpacaPositions, openOrders] = await Promise.all([
-    up.get('account', 0, () => alpaca.getAccount()),
-    up.get('positions', 0, () => alpaca.getPositions()),
-    up.get('open-orders', 0, () => alpaca.getOpenOrders()),
+    up.get('account', LIVE_TTL_MS, () => alpaca.getAccount()),
+    up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions()),
+    up.get('open-orders', LIVE_TTL_MS, () => alpaca.getOpenOrders()),
   ]);
   const swing = readSwing({cache, journals, stateDir, logDir, today, alpacaPositions, openOrders});
   const {books, positions, problem, sleeve, unknownReason} = swing;
@@ -253,6 +254,7 @@ async function overview(ctx, {cache, journals, upstream, killSwitchPath, dayKill
     },
   };
   body.stale = up.stale;
+  Object.assign(body, up.staleFields());
   return {status: 200, body};
 }
 

@@ -7,6 +7,7 @@ const {etDate} = require('../../src/time');
 const {numOrNull, readPlan, entryFor, readCikMap} = require('../state-read');
 const {sourceView, headlinesFor, positionView, namesFor} = require('../state-read');
 const {readSwing} = require('../swing-state');
+const {LIVE_TTL_MS} = require('../upstream');
 
 const QUOTE_TTL_MS = 30e3;
 
@@ -61,7 +62,7 @@ async function holdings(ctx, {cache, journals, upstream}) {
   const now = ctx.now();
   const today = etDate(now);
   const up = upstream.session(ctx.now);
-  const alpacaPositions = await up.get('positions', 0, () => alpaca.getPositions());
+  const alpacaPositions = await up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions());
   const {positions: posList, problem} = readSwing({cache, journals, stateDir, logDir, today, alpacaPositions});
   const {plan} = readPlan(cache, stateDir);
   const held = new Set(posList.map(p => p.symbol));
@@ -119,6 +120,7 @@ async function holdings(ctx, {cache, journals, upstream}) {
     body: {
       asOf: now.toISOString(),
       stale: up.stale,
+      ...up.staleFields(),
       sortedBy: 'unrealizedPct',
       positions: rows,
       pending,

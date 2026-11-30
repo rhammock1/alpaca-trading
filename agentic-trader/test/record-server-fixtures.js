@@ -11,6 +11,7 @@ const http = require('http');
 const path = require('path');
 const {createApp} = require('../server/app');
 const {createStateRoutes, createMarketRoutes} = require('../server/routes');
+const {createUpstream} = require('../server/upstream');
 const {makeDayLimits, makeLimits} = require('./helpers');
 const {NOW, fakeAlpaca, writeDayState, writeSampleState, sampleConfig} = require('./server-state-fixture');
 
@@ -34,6 +35,7 @@ async function startSample({variant = 'ok', planted = '', alpaca, limits, day = 
   };
   prepare(dirs);
   const fake = fakeAlpaca({planted, day});
+  const upstream = createUpstream();
   const app = createApp({
     stateDir: dirs.stateDir,
     logDir: dirs.logDir,
@@ -56,8 +58,9 @@ async function startSample({variant = 'ok', planted = '', alpaca, limits, day = 
         dayReportsDir: dirs.day.reportsDir,
         dayConfigPath: dirs.day.configPath,
         dayLimits: dayLimits || makeDayLimits(),
+        upstream,
       }),
-      ...createMarketRoutes(),
+      ...createMarketRoutes({upstream}),
     },
   });
   const server = http.createServer(app);

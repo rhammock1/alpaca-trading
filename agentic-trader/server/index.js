@@ -23,6 +23,7 @@ const {loadServerConfig, loadServerToken, TOKEN_KEYCHAIN_SERVICE, MIN_TOKEN_LENG
 const {createApp} = require('./app');
 const {createAlpacaRead} = require('./alpaca-read');
 const {createStateRoutes, createMarketRoutes} = require('./routes');
+const {createUpstream} = require('./upstream');
 const {devicesFileFromNotifyConfig} = require('./devices-file');
 
 const BIND_RETRY_MS = 30e3;
@@ -124,8 +125,10 @@ async function startServer({
 }) {
   validateBindAddress(bindAddress, {allowLoopback});
   const log = journal || new Journal({cycleId: 'app-server', dir: path.join(deps.logDir || LOG_DIR, 'app-server'), echo: true});
-  const stateRoutes = createStateRoutes(killSwitchPath ? {killSwitchPath} : {});
-  const routes = {...stateRoutes, ...createMarketRoutes(), ...deps.routes};
+  // One Alpaca read cache for every route group.
+  const upstream = createUpstream();
+  const stateRoutes = createStateRoutes(killSwitchPath ? {killSwitchPath, upstream} : {upstream});
+  const routes = {...stateRoutes, ...createMarketRoutes({upstream}), ...deps.routes};
   const server = http.createServer(app || createApp({...deps, bindAddress, port, routes, journal: log}));
   server.requestTimeout = 15e3;
   server.headersTimeout = 10e3;
