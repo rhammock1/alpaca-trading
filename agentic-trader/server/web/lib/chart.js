@@ -1,0 +1,105 @@
+/*
+ * Price chart geometry (numbers only; the view draws the SVG). Pure, no imports (unit-tested in Node by
+ * test/web-lib.test.js).
+ */
+
+const isNum = n => typeof n === 'number' && Number.isFinite(n);
+
+/**
+ * @description A linear scale from a domain to a range. A flat domain maps to the middle of the range.
+ * @param {number[]} domain [d0, d1].
+ * @param {number[]} range [r0, r1].
+ * @returns {function(number): number} scale
+ */
+export function linear([d0, d1], [r0, r1]) {
+  if(d1 === d0) {
+    return () => (r0 + r1) / 2;
+  }
+  return v => r0 + ((v - d0) / (d1 - d0)) * (r1 - r0);
+}
+
+/**
+ * @description The span of the known values, padded by a fraction of it on both sides; a flat span is widened by 1%.
+ * @param {Array<*>} values Values (null and non-numbers ignored).
+ * @param {number} padFrac Padding as a fraction of the span.
+ * @returns {number[]|null} [min, max], or null without a value
+ */
+export function paddedDomain(values, padFrac) {
+  const nums = values.filter(isNum);
+  if(!nums.length) {
+    return null;
+  }
+  let lo = Math.min(...nums);
+  let hi = Math.max(...nums);
+  if(lo === hi) {
+    return [lo - Math.abs(lo) * 0.01 || -1, hi + Math.abs(hi) * 0.01 || 1];
+  }
+  const pad = (hi - lo) * padFrac;
+  lo -= pad;
+  hi += pad;
+  return [Number(lo.toFixed(10)), Number(hi.toFixed(10))];
+}
+
+/**
+ * @description The chart's scales: x over the time domain, y over the values (prices and level lines), inside the
+ * padding; higher prices are higher up.
+ * @param {Object} o {width, height, pad: {l, r, t, b}, xDomain: [t0, t1], values: number[], padFrac}
+ * @returns {{x: Function, y: Function, yDomain: number[], width: number, height: number, pad: Object}} layout
+ */
+export function layout({width, height, pad, xDomain, values, padFrac = 0.08}) {
+  const yDomain = paddedDomain(values, padFrac) || [0, 1];
+  return {
+    x: linear(xDomain, [pad.l, width - pad.r]),
+    y: linear(yDomain, [height - pad.b, pad.t]),
+    yDomain,
+    width,
+    height,
+    pad,
+  };
+}
+
+/**
+ * @description SVG polyline points of the closes ("x,y x,y"), oldest first; bars without a close are skipped.
+ * @param {Array<{t: number, c: *}>} bars Bars with t in ms.
+ * @param {{x: Function, y: Function}} chart Layout.
+ * @returns {string} points
+ */
+export function polyline(bars, chart) {
+  return bars
+    .filter(b => isNum(b.t) && isNum(b.c))
+    .sort((a, b) => a.t - b.t)
+    .map(b => `${chart.x(b.t).toFixed(1)},${chart.y(b.c).toFixed(1)}`)
+    .join(' ');
+}
+
+/**
+ * @description Groups markers closer than minGap pixels into one, with a count (e.g. four refused sells, 5 minutes
+ * apart: one cross "4x"). A group sits at its first marker.
+ * @param {Array<{t: number}>} items Markers with t in ms.
+ * @param {Function} x Time scale.
+ * @param {number} minGap Pixels.
+ * @returns {Array<{t: number, x: number, count: number, items: Object[]}>} groups, by time
+ */
+export function groupMarkers(items, x, minGap) {
+  const groups = [];
+  for(const item of [...items].filter(i => isNum(i.t)).sort((a, b) => a.t - b.t)) {
+    const last = groups[groups.length - 1];
+    const px = x(item.t);
+    if(last && px - last.lastX < minGap) {
+      last.count += 1;
+      last.items.push(item);
+      last.lastX = px;
+    } else {
+      groups.push({t: item.t, x: px, count: 1, items: [item], lastX: px});
+    }
+  }
+  return groups.map(g => ({t: g.t, x: g.x, count: g.count, items: g.items}));
+}
+
+/**
+ * @description The values inside [lo, hi].
+ * @param {number[]} values Values.
+ * @param {number[]} range [lo, hi].
+ * @returns {number[]} values
+ */
+export const within = (values, [lo, hi]) => values.filter(v => v >= lo && v <= hi);

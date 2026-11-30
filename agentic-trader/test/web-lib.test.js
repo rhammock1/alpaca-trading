@@ -1,0 +1,220 @@
+/*
+ * The web app's pure helpers (server/web/lib/*): money and percent with their sign, ET times and countdowns, half-day
+ * aware labels, stop/target bar positions and chart scaling. They are ES modules without imports, so Node loads them from
+ * their text as they are served.
+ */
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const path = require('path');
+
+const LIB = path.join(__dirname, '..', 'server', 'web', 'lib');
+
+/**
+ * @description Imports one lib module, as served (from its text, so Node needs no package type for it).
+ * @param {string} name File name.
+ * @returns {Promise<Object>} module
+ */
+const load = name => import(`data:text/javascript;base64,${fs.readFileSync(path.join(LIB, name)).toString('base64')}`);
+
+// 2026-11-30 is a Monday; EST (UTC-5).
+const SCRIPT_URL = ['java', 'script:alert(1)'].join('');
+const NOON = Date.parse('2026-11-30T17:02:00Z'); // 12:02 ET
+
+test('format: money with a real minus, cents and thousands; a sign only when asked', async () => {
+  const f = await load('format.js');
+  assert.equal(f.money(2005.57), '$2,005.57');
+  assert.equal(f.money(-0.05), '−$0.05');
+  assert.equal(f.money(2.52, {sign: true}), '+$2.52');
+  assert.equal(f.money(-0.05, {sign: true}), '−$0.05');
+  assert.equal(f.money(0, {sign: true}), '$0.00');
+  assert.equal(f.money(-0.004, {sign: true}), '$0.00', 'no sign on what rounds to zero');
+  assert.equal(f.money(2000, {whole: true}), '$2,000');
+  assert.equal(f.money(418342.55), '$418,342.55');
+  assert.equal(f.money(null), '—');
+  assert.equal(f.money(undefined, {sign: true}), '—');
+  assert.equal(f.money(Number.NaN), '—');
+});
+
+test('format: percent with a sign by default; shares; trend; held time; counts', async () => {
+  const f = await load('format.js');
+  assert.equal(f.pct(0.12), '+0.12%');
+  assert.equal(f.pct(-2.36), '−2.36%');
+  assert.equal(f.pct(0), '0.00%');
+  assert.equal(f.pct(66.67, {sign: false}), '66.67%');
+  assert.equal(f.pct(null), '—');
+  assert.equal(f.qty(0.9458), '0.9458');
+  assert.equal(f.qty(0.55), '0.55');
+  assert.equal(f.qty(0.9), '0.90');
+  assert.equal(f.qty(0.004), '0.004');
+  assert.equal(f.qty(12), '12');
+  assert.equal(f.qty(null), '—');
+  assert.equal(f.trend(2), 'up');
+  assert.equal(f.trend(-0.01), 'down');
+  assert.equal(f.trend(0), 'flat');
+  assert.equal(f.trend(0.001), 'flat', 'rounds to zero cents');
+  assert.equal(f.trend(null), 'none');
+  assert.equal(f.heldFor(29), '29 m');
+  assert.equal(f.heldFor(89), '1 h 29 m');
+  assert.equal(f.heldFor(120), '2 h');
+  assert.equal(f.heldFor(7183), '4 d 23 h');
+  assert.equal(f.heldFor(null), '—');
+  assert.equal(f.plural(1, 'alert'), '1 alert');
+  assert.equal(f.plural(3, 'buy'), '3 buys');
+  assert.equal(f.plural(2, 'loss', 'losses'), '2 losses');
+  assert.equal(f.conf(0.6), 'conf 0.6');
+  assert.equal(f.conf(0.65), 'conf 0.65');
+  assert.equal(f.conf(null), null);
+});
+
+test('format: a value or a dash with the reason it is unknown', async () => {
+  const f = await load('format.js');
+  assert.deepEqual(f.known(1.5, f.money, 'r'), {text: '$1.50', reason: null});
+  assert.deepEqual(f.known(null, f.money, 'the ledger is unreadable'), {text: '—', reason: 'the ledger is unreadable'});
+  assert.deepEqual(f.known(null, f.money, null), {text: '—', reason: 'unknown'});
+});
+
+test('format: agent prefixes, hosts and sources', async () => {
+  const f = await load('format.js');
+  assert.equal(f.withoutAgent('Day trader: exits failing for NVDA'), 'Exits failing for NVDA');
+  assert.equal(f.withoutAgent('Swing trader: the daily report failed'), 'The daily report failed');
+  assert.equal(f.withoutAgent('Something else'), 'Something else');
+  assert.equal(f.hostOf('https://www.reuters.com/x'), 'reuters.com');
+  assert.equal(f.hostOf(SCRIPT_URL), null);
+  assert.equal(f.hostOf(null), null);
+  assert.equal(f.safeUrl('https://sec.gov/a'), 'https://sec.gov/a');
+  assert.equal(f.safeUrl('http://fred.stlouisfed.org/x'), 'http://fred.stlouisfed.org/x');
+  assert.equal(f.safeUrl(SCRIPT_URL), null);
+  assert.equal(f.safeUrl('data:text/html,x'), null);
+  assert.equal(f.safeUrl(undefined), null);
+  assert.equal(f.sourceChip('sec'), 'SEC');
+  assert.equal(f.sourceChip('news'), 'News');
+  assert.equal(f.sourceChip('fred'), 'FRED');
+  assert.equal(f.sourceChip('web'), 'Web');
+  assert.equal(f.sourceChip('zzz'), 'Source');
+});
+
+test('time: ET clock, dates, weekday labels and the date of an instant', async () => {
+  const t = await load('time.js');
+  assert.equal(t.clock('2026-11-30T17:02:00Z'), '12:02');
+  assert.equal(t.clock('2026-12-02T14:52:00Z'), '9:52');
+  assert.equal(t.clock('2026-07-01T13:30:00Z'), '9:30', 'EDT');
+  assert.equal(t.clock(null), '—');
+  assert.equal(t.etDate(Date.parse('2026-12-01T03:00:00Z')), '2026-11-30', '22:00 ET is still the 30th');
+  assert.equal(t.shortDate('2026-11-22'), 'Nov 22');
+  assert.equal(t.weekdayDate('2026-11-27'), 'Fri Nov 27');
+  assert.equal(t.weekdayDate('2026-12-06T23:00:00Z'), 'Sun Dec 6');
+  assert.equal(t.monthName('2026-11'), 'Nov');
+  assert.equal(t.updatedLabel('2026-11-30T17:02:40Z'), 'Updated 12:02 ET');
+});
+
+test('time: when, relative to today in ET', async () => {
+  const t = await load('time.js');
+  assert.equal(t.when('2026-11-30T20:30:00Z', NOON), 'today 15:30');
+  assert.equal(t.when('2026-12-01T20:30:00Z', NOON), 'tomorrow 15:30');
+  assert.equal(t.when('2026-12-02T20:30:00Z', NOON), 'Wed 15:30');
+  assert.equal(t.when('2026-11-27T15:20:00Z', NOON), 'Fri 10:20');
+  assert.equal(t.when('2026-12-20T15:20:00Z', NOON), 'Dec 20 10:20');
+  assert.equal(t.when(null, NOON), '—');
+  assert.equal(t.dayHeading('2026-11-30', NOON), 'Today · Mon Nov 30');
+  assert.equal(t.dayHeading('2026-11-29', NOON), 'Yesterday · Sun Nov 29');
+  assert.equal(t.dayHeading('2026-11-27', NOON), 'Fri Nov 27');
+});
+
+test('time: countdowns and age', async () => {
+  const t = await load('time.js');
+  assert.equal(t.countdown('2026-11-30T20:30:00Z', NOON), 'in 3 h 28 m');
+  assert.equal(t.countdown('2026-11-30T17:15:00Z', NOON), 'in 13 m');
+  assert.equal(t.countdown('2026-11-30T17:02:30Z', NOON), 'in under a minute');
+  assert.equal(t.countdown('2026-11-30T17:00:00Z', NOON), '2 m ago');
+  assert.equal(t.countdown('2026-11-30T15:00:00Z', NOON), '2 h 2 m ago');
+  assert.equal(t.countdown('2026-12-02T20:30:00Z', NOON), 'in 2 d 3 h');
+  assert.equal(t.countdown(null, NOON), null);
+  assert.equal(t.isStale('2026-11-30T17:00:00Z', false, NOON), false, '2 minutes old');
+  assert.equal(t.isStale('2026-11-30T16:58:59Z', false, NOON), true, 'over 3 minutes old');
+  assert.equal(t.isStale('2026-11-30T17:02:00Z', true, NOON), true, 'stale: true');
+  assert.equal(t.isStale(null, false, NOON), true, 'no time');
+});
+
+test('time: ET wall clock to an instant, across DST', async () => {
+  const t = await load('time.js');
+  assert.equal(new Date(t.etWallToMs('2026-11-30', '09:30')).toISOString(), '2026-11-30T14:30:00.000Z');
+  assert.equal(new Date(t.etWallToMs('2026-07-01', '16:00')).toISOString(), '2026-07-01T20:00:00.000Z');
+  assert.equal(new Date(t.etWallToMs('2026-03-09', '09:30')).toISOString(), '2026-03-09T13:30:00.000Z', 'day after DST');
+});
+
+test('time: half-day aware labels and session reasons', async () => {
+  const t = await load('time.js');
+  const halfDay = {date: '2026-11-27', halfDay: true, close: '2026-11-27T18:00:00.000Z'};
+  assert.equal(t.tradingDayLabel(halfDay), 'Fri Nov 27 · half day');
+  assert.equal(t.tradingDayLabel({date: '2026-12-01', halfDay: false, close: '2026-12-01T21:00:00.000Z'}), 'Tue Dec 1');
+  assert.equal(t.closeLabel({halfDay: true, close: '2026-11-27T18:00:00.000Z'}), 'closes early at 13:00');
+  assert.equal(t.closeLabel({halfDay: false, close: '2026-12-01T21:00:00.000Z'}), 'closes at 16:00');
+  assert.equal(t.closeLabel({halfDay: null, close: null}), null);
+  const half = {halfDay: true, close: '2026-11-27T18:00:00.000Z'};
+  assert.equal(t.sessionReason('no_time', half), 'No time before the 13:00 close');
+  assert.equal(t.sessionReason('no_time', {halfDay: false, close: null}), 'Too little time left before the next session');
+  assert.equal(t.sessionReason('monthly_cap', half), 'The monthly Claude cap is reached');
+  assert.equal(t.sessionReason('kill_switch', half), 'A kill switch is on');
+  assert.equal(t.sessionReason('some_new_reason', half), 'some new reason');
+  assert.equal(t.sessionReason(null, half), null);
+  const day = {date: '2026-11-27', close: '2026-11-27T18:00:00.000Z'};
+  const w = t.sessionWindow(day);
+  assert.equal(new Date(w.open).toISOString(), '2026-11-27T14:30:00.000Z');
+  assert.equal(new Date(w.close).toISOString(), '2026-11-27T18:00:00.000Z');
+  assert.equal(new Date(t.sessionWindow({date: '2026-12-02', close: null}).close).toISOString(), '2026-12-02T21:00:00.000Z');
+});
+
+test('bars: where the price and the cost sit between the stop and the target, and what to say', async () => {
+  const b = await load('bars.js');
+  const xlp = b.rangeBar({stop: 89.4, target: 97.5, price: 91.2, avgCost: 91.56});
+  assert.equal(xlp.pricePos.toFixed(3), '0.222');
+  assert.equal(xlp.costPos.toFixed(3), '0.267');
+  assert.equal(xlp.note, '2.0% above stop');
+  assert.equal(xlp.belowStop, false);
+  const spy = b.rangeBar({stop: 703, target: 755, price: 733.28, avgCost: 720.48});
+  assert.equal(spy.note, '3.0% to target');
+  const nvda = b.rangeBar({stop: 195, target: 201, price: 194.8, avgCost: 196.4});
+  assert.equal(nvda.pricePos, 0, 'clamped');
+  assert.equal(nvda.belowStop, true);
+  assert.equal(nvda.note, '0.1% below stop');
+  assert.equal(b.rangeBar({stop: 10, target: 20, price: 10, avgCost: 30}).note, 'at stop');
+  assert.equal(b.rangeBar({stop: 10, target: 20, price: 10, avgCost: 30}).costPos, 1);
+  assert.equal(b.rangeBar({stop: 10, target: 20, price: 21, avgCost: null}).note, 'past target');
+  assert.equal(b.rangeBar({stop: 10, target: 20, price: 21, avgCost: null}).costPos, null);
+  assert.equal(b.rangeBar({stop: 10, target: 20, price: 20, avgCost: 12}).note, 'at target');
+  assert.equal(b.rangeBar({stop: 142.5, target: null, price: 150, avgCost: 150}), null);
+  assert.equal(b.rangeBar({stop: 20, target: 10, price: 15}), null, 'target under the stop');
+  assert.equal(b.rangeBar({stop: 10, target: 20, price: null}), null);
+  assert.equal(b.percentOf(0.2222), '22.22%');
+  assert.equal(b.percentOf(2), '100%');
+  assert.equal(b.percentOf(-1), '0%');
+});
+
+test('chart: linear scales, a padded domain that holds the levels, points and grouped markers', async () => {
+  const c = await load('chart.js');
+  const s = c.linear([0, 10], [100, 200]);
+  assert.equal(s(5), 150);
+  assert.equal(c.linear([3, 3], [0, 10])(3), 5, 'a flat domain maps to the middle');
+  assert.deepEqual(c.paddedDomain([10, 12, null, 11], 0), [10, 12]);
+  assert.deepEqual(c.paddedDomain([10, 20], 0.1), [9, 21]);
+  assert.deepEqual(c.paddedDomain([5, 5], 0), [4.95, 5.05]);
+  assert.equal(c.paddedDomain([null], 0), null);
+  const chart = c.layout({
+    width: 358,
+    height: 176,
+    pad: {l: 8, r: 10, t: 10, b: 20},
+    xDomain: [0, 100],
+    values: [195, 201, 196.4, 194.8, 197],
+    padFrac: 0,
+  });
+  assert.equal(chart.x(0), 8);
+  assert.equal(chart.x(100), 348);
+  assert.equal(chart.y(201), 10);
+  assert.equal(chart.y(194.8), 156);
+  const pts = c.polyline([{t: 0, c: 201}, {t: 100, c: 194.8}, {t: 50, c: null}], chart);
+  assert.equal(pts, '8.0,10.0 348.0,156.0');
+  const groups = c.groupMarkers([{t: 40}, {t: 41}, {t: 42}, {t: 90}], chart.x, 12);
+  assert.deepEqual(groups.map(g => [g.count, Number(g.x.toFixed(1))]), [[3, 144], [1, 314]]);
+  assert.deepEqual(c.within([0, 50, 100, 150], [0, 100]), [0, 50, 100]);
+});
