@@ -1,0 +1,15 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "stale": false,
+  "started": false,
+  "unknownReason": "the day trader has not started: it has no ledger or cost basis yet",
+  "sleeve": null,
+  "today": null,
+  "sinceStart": null,
+  "series": [],
+  "positions": null,
+  "buys": null,
+  "lastRun": null,
+  "nextSession": null,
+  "claude": null
+}

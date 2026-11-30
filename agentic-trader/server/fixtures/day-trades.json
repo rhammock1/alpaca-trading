@@ -1,0 +1,55 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "date": "2026-12-02",
+  "lots": [
+    {
+      "symbol": "LLY",
+      "qty": 0.09,
+      "buyPrice": 870,
+      "sellPrice": 876.9,
+      "boughtAt": "2026-11-27T15:20:00Z",
+      "soldAt": "2026-12-02T15:02:30Z",
+      "heldMinutes": 7183,
+      "pnlUsd": 0.62,
+      "pnlPct": 0.79,
+      "exitReason": "plan_exit",
+      "kind": "exit"
+    },
+    {
+      "symbol": "XOM",
+      "qty": 0.8,
+      "buyPrice": 117,
+      "sellPrice": 114.24,
+      "boughtAt": "2026-12-02T15:02:00Z",
+      "soldAt": "2026-12-02T15:31:00Z",
+      "heldMinutes": 29,
+      "pnlUsd": -2.21,
+      "pnlPct": -2.36,
+      "exitReason": "stop",
+      "kind": "stop"
+    },
+    {
+      "symbol": "MSFT",
+      "qty": 0.18,
+      "buyPrice": 430,
+      "sellPrice": 443.8,
+      "boughtAt": "2026-12-02T14:51:00Z",
+      "soldAt": "2026-12-02T15:37:00Z",
+      "heldMinutes": 46,
+      "pnlUsd": 2.48,
+      "pnlPct": 3.21,
+      "exitReason": "target",
+      "kind": "target"
+    }
+  ],
+  "summary": {
+    "lots": 3,
+    "finished": 3,
+    "wins": 2,
+    "losses": 1,
+    "even": 0,
+    "winRatePct": 66.67,
+    "realizedUsd": 0.9
+  },
+  "unknownReason": null
+}

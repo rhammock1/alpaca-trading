@@ -11,21 +11,29 @@ const http = require('http');
 const path = require('path');
 const {createApp} = require('../server/app');
 const {createStateRoutes, createMarketRoutes} = require('../server/routes');
-const {makeLimits} = require('./helpers');
-const {NOW, fakeAlpaca, writeSampleState, sampleConfig} = require('./server-state-fixture');
+const {makeDayLimits, makeLimits} = require('./helpers');
+const {NOW, fakeAlpaca, writeDayState, writeSampleState, sampleConfig} = require('./server-state-fixture');
 
 const FIXTURE_DIR = path.join(__dirname, '..', 'server', 'fixtures');
 const TOKEN = 'fixture-token-0123456789abcdef0123456789abcdef';
 
 /**
  * @description Starts the app over a sample-state variant on an ephemeral 127.0.0.1 port.
- * @param {Object} [opts] {variant, planted, alpaca, limits, prepare (called with the dirs, before the server starts)}
+ * @param {Object} [opts] {variant, planted, alpaca, limits, day (true: the day agent's sample is written too, and Alpaca has
+ *   its shares and orders), dayLimits, now, prepare (called with the dirs, before the server starts; dirs.day are the day
+ *   agent's, written or not)}
  * @returns {Promise<{get: Function, post: Function, close: Function, dirs: Object, calls: Object[]}>}
  */
-async function startSample({variant = 'ok', planted = '', alpaca, limits, prepare = () => {}} = {}) {
+async function startSample({variant = 'ok', planted = '', alpaca, limits, day = false, dayLimits, now = () => NOW, prepare = () => {}} = {}) {
   const dirs = writeSampleState({variant, planted});
+  dirs.day = day ? writeDayState(dirs.root) : {
+    stateDir: path.join(dirs.root, 'day-state'),
+    logDir: path.join(dirs.root, 'day-logs'),
+    reportsDir: path.join(dirs.root, 'day-reports'),
+    configPath: path.join(dirs.root, 'day-config.json'),
+  };
   prepare(dirs);
-  const fake = fakeAlpaca({planted});
+  const fake = fakeAlpaca({planted, day});
   const app = createApp({
     stateDir: dirs.stateDir,
     logDir: dirs.logDir,
@@ -34,14 +42,18 @@ async function startSample({variant = 'ok', planted = '', alpaca, limits, prepar
     config: sampleConfig(planted),
     alpaca: alpaca || fake.client,
     token: TOKEN,
-    now: () => NOW,
+    now,
     devicesFile: path.join(dirs.root, 'devices.json'),
     journal: {write: () => {}},
     routes: {
       ...createStateRoutes({
         killSwitchPath: dirs.killSwitchPath,
         dayKillSwitchPath: path.join(dirs.root, 'KILL_SWITCH_day'),
-        dayStateDir: path.join(dirs.root, 'day-state'),
+        dayStateDir: dirs.day.stateDir,
+        dayLogDir: dirs.day.logDir,
+        dayReportsDir: dirs.day.reportsDir,
+        dayConfigPath: dirs.day.configPath,
+        dayLimits: dayLimits || makeDayLimits(),
       }),
       ...createMarketRoutes(),
     },
@@ -83,6 +95,13 @@ const RECORDINGS = Object.freeze([
   {name: 'bars-MSFT-1M', variant: 'ok', path: '/v1/bars/MSFT?range=1M'},
   {name: 'bars-MSFT-1D', variant: 'ok', path: '/v1/bars/MSFT?range=1D'},
   {name: 'quotes', variant: 'ok', path: '/v1/quotes?symbols=MSFT,NVDA,SPY,ZZZZ'},
+  {name: 'day-overview', variant: 'ok', day: true, path: '/v1/day/overview'},
+  {name: 'day-overview-not-started', variant: 'ok', path: '/v1/day/overview'},
+  {name: 'day-holdings', variant: 'ok', day: true, path: '/v1/day/holdings'},
+  {name: 'day-trades', variant: 'ok', day: true, path: '/v1/day/trades'},
+  {name: 'day-sessions', variant: 'ok', day: true, path: '/v1/day/sessions'},
+  {name: 'day-sessions-2026-11-27', variant: 'ok', day: true, path: '/v1/day/sessions?date=2026-11-27'},
+  {name: 'day-symbol-NVDA', variant: 'ok', day: true, path: '/v1/day/symbols/NVDA'},
 ]);
 
 /**
@@ -93,7 +112,7 @@ async function recordFixtures() {
   const out = {};
   for(const r of RECORDINGS) {
     // eslint-disable-next-line no-await-in-loop
-    const s = await startSample({variant: r.variant});
+    const s = await startSample({variant: r.variant, day: r.day === true});
     try {
       // eslint-disable-next-line no-await-in-loop
       const res = await s.get(r.path);

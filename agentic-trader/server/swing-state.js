@@ -5,6 +5,8 @@
  * prefix. Nothing here writes, syncs a view or asks Alpaca about fills: between runs the figures are those of the last run.
  *
  * A figure that cannot be relied on is null, with the reason: never zero, and never the account's.
+ *
+ * readAgent reads the day agent's part the same way, from its own files and its own orders (server/day-state.js).
  */
 
 const fs = require('fs');
@@ -22,15 +24,24 @@ const {journalDay, journalDaysSince, lastDays, readPlan} = require('./state-read
 
 const RUN_LOOKBACK_DAYS = 7;
 const FINAL_STATUSES = new Set(['filled', 'canceled', 'expired', 'rejected', 'replaced']);
-const RUN_STARTS = new Set(['monitor_start', 'review_start']);
+// Run starts of either agent: a dry run's account may be a fixture.
+const RUN_STARTS = new Set(['monitor_start', 'review_start', 'day_run_start']);
 const QUIET = Object.freeze({write() {}});
+
+/**
+ * @description True for an order of an agent's.
+ * @param {*} o Order, untrusted.
+ * @param {string} agentId 'swing' or 'day'.
+ * @returns {boolean} whether its client order id has the agent's prefix
+ */
+const isAgentOrder = (o, agentId) => !!o && agentOfClientOrderId(o.client_order_id) === agentId;
 
 /**
  * @description True for an order of swing's.
  * @param {*} o Order, untrusted.
  * @returns {boolean} whether its client order id has swing's prefix
  */
-const isSwingOrder = o => !!o && agentOfClientOrderId(o.client_order_id) === 'swing';
+const isSwingOrder = o => isAgentOrder(o, 'swing');
 
 /**
  * @description Units of a quantity, or null when it is unreadable.
@@ -59,17 +70,18 @@ function priceOrNull(v) {
 }
 
 /**
- * @description Swing's ledger and what it adds up to, read again only when the file changed.
+ * @description An agent's ledger and what it adds up to, read again only when the file changed.
  * @param {Object} cache State cache.
  * @param {string} stateDir State directory.
+ * @param {string} [agentId] Whose ledger it must be.
  * @returns {{lines: Object[], summary: Object|null, lots: Object[], problem: (string|null)}} lots: the open ones
  */
-function readLedgerState(cache, stateDir) {
+function readLedgerState(cache, stateDir, agentId = 'swing') {
   const bad = problem => ({lines: [], summary: null, lots: [], problem});
   try {
     const loaded = cache.read(path.join(stateDir, LEDGER_FILE), () => {
       const {lines} = loadLedger(stateDir);
-      if(lines.some(l => l.agent !== 'swing')) {
+      if(lines.some(l => l.agent !== agentId)) {
         throw new Error('it belongs to another agent');
       }
       return {lines, summary: summarize(lines), lots: matchLots(lines).open};
@@ -81,14 +93,15 @@ function readLedgerState(cache, stateDir) {
 }
 
 /**
- * @description Swing's books: the ledger, cost-basis.json, and whether they agree.
+ * @description An agent's books: the ledger, cost-basis.json, and whether they agree.
  * @param {Object} cache State cache.
  * @param {string} stateDir State directory.
+ * @param {string} [agentId] Whose books they must be.
  * @returns {Object} {lines, summary, lots, record (the sleeve's, or null), book, problem (null: the two agree), isPartial
  *   (one of the two could not be read)}
  */
-function readBooks(cache, stateDir) {
-  const ledger = readLedgerState(cache, stateDir);
+function readBooks(cache, stateDir, agentId = 'swing') {
+  const ledger = readLedgerState(cache, stateDir, agentId);
   let basis = null;
   try {
     basis = loadSleeve(stateDir);
@@ -192,27 +205,28 @@ function readSyncState(cache, stateDir) {
 }
 
 /**
- * @description Swing's order_submitted records from an ET date on.
+ * @description An agent's order_submitted records from an ET date on.
  * @param {Object} journals Journal-day cache.
  * @param {string} logDir Journal directory.
  * @param {string} from First day.
  * @param {string} today Last day.
+ * @param {string} [agentId] Whose orders.
  * @returns {Object[]} records
  */
-const submittedSince = (journals, logDir, from, today) => journalDaysSince(logDir, from).filter(d => d <= today)
-  .flatMap(day => journalDay(journals, logDir, day))
-  .filter(r => r.event === 'order_submitted' && agentOfClientOrderId(r.clientOrderId) === 'swing');
+const submittedSince = (journals, logDir, from, today, agentId = 'swing') => journalDaysSince(logDir, from)
+  .filter(d => d <= today).flatMap(day => journalDay(journals, logDir, day))
+  .filter(r => r.event === 'order_submitted' && agentOfClientOrderId(r.clientOrderId) === agentId);
 
 /**
  * @description Symbols whose orders may have filled shares that are not in the ledger yet: until the next run books them,
  *   their cost and proceeds are in no figure. An order that was open at the last sync, or was sent after it, and is no
  *   longer listed as open counts, unless the ledger has all of it. One in doubt (a possible double count), or settled as an
  *   adjustment's shares, does not.
- * @param {Object} p {lines, doubles (the owner's decisions), open (swing's open orders), sync (order-agent.json, or null), submitted (order_submitted
- *   records), today}.
+ * @param {Object} p {lines, doubles (the owner's decisions), open (the agent's open orders), sync (order-agent.json, or null),
+ *   submitted (order_submitted records), today, agentId}.
  * @returns {string[]} symbols
  */
-function unbookedSymbols({lines, doubles, open, sync, submitted, today}) {
+function unbookedSymbols({lines, doubles, open, sync, submitted, today, agentId = 'swing'}) {
   const isOther = (id, l) => doubles.some(d => d.type === 'different' && d.orderId === id && d.adjustmentId === l.id);
   const excused = new Set(lines.flatMap(l => (l.notFor || []).filter(id => !isOther(id, l))));
   const units = new Map();
@@ -224,7 +238,8 @@ function unbookedSymbols({lines, doubles, open, sync, submitted, today}) {
   };
   const listed = new Set(open.map(o => o.id));
   const fromOpen = open.filter(o => isShort(o.id, o.filled_qty));
-  const known = sync && Array.isArray(sync.laggingOrders) ? sync.laggingOrders.filter(isSwingOrder) : [];
+  const lagging = sync && Array.isArray(sync.laggingOrders) ? sync.laggingOrders : [];
+  const known = lagging.filter(o => isAgentOrder(o, agentId));
   const gone = known.filter(o => !listed.has(o.id)).filter((o) => {
     if(!FINAL_STATUSES.has(o.status)) {
       return isShort(o.id, o.qty);
@@ -265,8 +280,8 @@ function lastDisputes(journals, logDir, today) {
 }
 
 /**
- * @description Symbols swing has anything to do with: in its ledger, cost basis or plan. Another symbol in its journal is
- *   the day agent's or the owner's.
+ * @description Symbols an agent has anything to do with: in its ledger, cost basis or plan. Another symbol in its journal is
+ *   the other agent's or the owner's.
  * @param {Object} books From readBooks.
  * @param {Object|null} plan Plan.
  * @returns {Set<string>} symbols
@@ -287,7 +302,7 @@ function ourSymbols(cache, stateDir) {
 }
 
 /**
- * @description Swing's sleeve, unknown (with the reasons) while the books have a problem or fills are not booked yet.
+ * @description An agent's sleeve, unknown (with the reasons) while the books have a problem or fills are not booked yet.
  * @param {Object} p {books, positions (by the ledger), open, disputed, unbooked}.
  * @returns {Object} computeSleeve result
  */
@@ -316,28 +331,29 @@ function readDoubles(stateDir) {
 }
 
 /**
- * @description Swing's part of the account.
+ * @description An agent's part of the account.
  * @param {Object} p
+ * @param {string} [p.agentId] 'swing' (default) or 'day'.
  * @param {Object} p.cache State cache.
  * @param {Object} p.journals Journal-day cache.
- * @param {string} p.stateDir Swing's state directory.
- * @param {string} p.logDir Swing's journal directory.
+ * @param {string} p.stateDir The agent's state directory.
+ * @param {string} p.logDir The agent's journal directory.
  * @param {string} p.today ET date.
  * @param {*} p.alpacaPositions Alpaca's positions, for their prices.
  * @param {*} [p.openOrders] Alpaca's open orders. Without them only the positions are usable.
  * @returns {Object} {books, positions, problem (why the figures of the positions are unknown, or null), sleeve,
- *   unknownReason (why the sleeve is unknown, or null), disputed (symbol -> status of swing's symbols, or null), heldBack
- *   (count, or null)}
+ *   unknownReason (why the sleeve is unknown, or null), disputed (symbol -> status of the agent's symbols, or null), heldBack
+ *   (count, or null), open (the agent's open orders)}
  */
-function readSwing({cache, journals, stateDir, logDir, today, alpacaPositions, openOrders = []}) {
-  const books = readBooks(cache, stateDir);
+function readAgent({agentId = 'swing', cache, journals, stateDir, logDir, today, alpacaPositions, openOrders = []}) {
+  const books = readBooks(cache, stateDir, agentId);
   const {ledger, shown} = ownPositions(books, alpacaPositions, today);
-  const open = (Array.isArray(openOrders) ? openOrders : []).filter(isSwingOrder);
+  const open = (Array.isArray(openOrders) ? openOrders : []).filter(o => isAgentOrder(o, agentId));
   const sync = readSyncState(cache, stateDir);
-  const submitted = submittedSince(journals, logDir, lastDays(today, RUN_LOOKBACK_DAYS).pop(), today);
+  const submitted = submittedSince(journals, logDir, lastDays(today, RUN_LOOKBACK_DAYS).pop(), today, agentId);
   const doubles = readDoubles(stateDir);
   const unbooked = books.problem ? []
-    : unbookedSymbols({lines: books.lines, doubles, open, sync, submitted, today});
+    : unbookedSymbols({lines: books.lines, doubles, open, sync, submitted, today, agentId});
   const all = lastDisputes(journals, logDir, today);
   const ours = swingSymbols(books, readPlan(cache, stateDir).plan);
   const disputed = all && Object.fromEntries(Object.entries(all).filter(([symbol]) => ours.has(symbol)));
@@ -350,8 +366,16 @@ function readSwing({cache, journals, stateDir, logDir, today, alpacaPositions, o
     unknownReason: sleeve.known ? null : books.problem || sleeve.reasons.join('; '),
     disputed,
     heldBack: sync && Array.isArray(sync.heldBack) ? sync.heldBack.length : null,
+    open,
   };
 }
+
+/**
+ * @description Swing's part of the account. See readAgent.
+ * @param {Object} p See readAgent (without agentId).
+ * @returns {Object} readAgent's result
+ */
+const readSwing = p => readAgent({...p, agentId: 'swing'});
 
 /**
  * @description Distinct symbols swing set out to buy since Monday 00:00 ET, as the gate counts them: its orders (from its
@@ -376,4 +400,4 @@ function buysThisWeek({books, journals, stateDir, dayStateDir, logDir, weekStart
   return {count: symbols.length, symbols, unknownReason: null};
 }
 
-module.exports = {readSwing, buysThisWeek, ourSymbols, isSwingOrder};
+module.exports = {readAgent, readSwing, buysThisWeek, ourSymbols, isAgentOrder, isSwingOrder};

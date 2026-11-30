@@ -1,0 +1,140 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "stale": false,
+  "symbol": "NVDA",
+  "name": "NVIDIA Corporation Common Stock",
+  "position": {
+    "symbol": "NVDA",
+    "name": "NVIDIA Corporation Common Stock",
+    "qty": 0.55,
+    "avgCost": 196.4,
+    "price": 194.8,
+    "valueUsd": 107.14,
+    "costUsd": 108.02,
+    "unrealizedUsd": -0.88,
+    "unrealizedPct": -0.81,
+    "dayChangeUsd": -0.88,
+    "dayChangePct": 1.88,
+    "horizon": "same_day",
+    "factsRecorded": true,
+    "boughtAt": "2026-12-02T14:52:00Z",
+    "sellFrom": "2026-12-02T20:30:00.000Z",
+    "sellFromAssumed": false,
+    "stop": 195,
+    "target": 201,
+    "entryId": "dy20261202-0945-2",
+    "range": {
+      "stop": 195,
+      "target": 201,
+      "price": 194.8,
+      "position": 0
+    },
+    "flags": {
+      "belowStop": true,
+      "exitResting": false,
+      "exitFailing": true,
+      "exitBlocked": false,
+      "dust": false,
+      "due": false,
+      "overdue": false
+    },
+    "exitFailingReason": "trading halted for NVDA",
+    "exitBlockedReason": null
+  },
+  "plan": {
+    "entryId": "dy20261202-0945-2",
+    "symbol": "NVDA",
+    "action": "buy",
+    "status": "filled",
+    "origin": "review",
+    "createdAt": "2026-12-02T14:48:00.000Z",
+    "targetUsd": 100,
+    "confidence": 0.65,
+    "thesis": "Gap-down bounce: held above $196 on 1.6x normal volume. Small same-day position.",
+    "entry": {
+      "limitPrice": 196,
+      "validUntil": "2026-12-02T16:15:00.000Z"
+    },
+    "exitPlan": {
+      "stop": 195,
+      "target": 201,
+      "reviewBy": "2026-12-04"
+    },
+    "sources": [
+      {
+        "id": "news:41234567",
+        "type": "news",
+        "label": "News",
+        "title": "Microsoft signs multi-year cloud deal",
+        "url": null
+      },
+      {
+        "id": "https://www.reuters.com/markets/us/nvda-gtc",
+        "type": "web",
+        "label": "reuters.com",
+        "title": null,
+        "url": "https://www.reuters.com/markets/us/nvda-gtc"
+      }
+    ],
+    "horizon": "same_day",
+    "session": "09:45"
+  },
+  "orders": [
+    {
+      "orderId": "od-nvda-b",
+      "kind": "entry",
+      "side": "buy",
+      "qty": 0.55,
+      "limitPrice": 196.5,
+      "submittedAt": "2026-12-02T14:51:00.000Z",
+      "status": "filled",
+      "filledQty": 0.55,
+      "filledAvgPrice": 196.4,
+      "filledAt": "2026-12-02T14:52:00Z",
+      "error": null
+    },
+    {
+      "orderId": null,
+      "kind": "stop",
+      "side": "sell",
+      "qty": null,
+      "limitPrice": null,
+      "submittedAt": "2026-12-02T15:40:04.000Z",
+      "status": "refused",
+      "filledQty": null,
+      "filledAvgPrice": null,
+      "filledAt": null,
+      "error": "trading halted for NVDA"
+    },
+    {
+      "orderId": null,
+      "kind": "stop",
+      "side": "sell",
+      "qty": null,
+      "limitPrice": null,
+      "submittedAt": "2026-12-02T15:45:03.000Z",
+      "status": "refused",
+      "filledQty": null,
+      "filledAvgPrice": null,
+      "filledAt": null,
+      "error": "trading halted for NVDA"
+    }
+  ],
+  "sources": [
+    {
+      "id": "news:41234567",
+      "type": "news",
+      "label": "News",
+      "title": "Microsoft signs multi-year cloud deal",
+      "url": null
+    },
+    {
+      "id": "https://www.reuters.com/markets/us/nvda-gtc",
+      "type": "web",
+      "label": "reuters.com",
+      "title": null,
+      "url": "https://www.reuters.com/markets/us/nvda-gtc"
+    }
+  ],
+  "unknownReason": null
+}

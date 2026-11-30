@@ -39,6 +39,11 @@ const ROUTES = Object.freeze([
   {method: 'GET', pattern: '/v1/quotes', name: 'quotes'},
   {method: 'GET', pattern: '/v1/activity', name: 'activity'},
   {method: 'GET', pattern: '/v1/plan', name: 'plan'},
+  {method: 'GET', pattern: '/v1/day/overview', name: 'dayOverview'},
+  {method: 'GET', pattern: '/v1/day/holdings', name: 'dayHoldings'},
+  {method: 'GET', pattern: '/v1/day/trades', name: 'dayTrades'},
+  {method: 'GET', pattern: '/v1/day/sessions', name: 'daySessions'},
+  {method: 'GET', pattern: '/v1/day/symbols/:symbol', name: 'daySymbol'},
   {method: 'POST', pattern: '/v1/devices', name: 'devices'},
 ]);
 

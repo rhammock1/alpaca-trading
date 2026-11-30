@@ -1,10 +1,11 @@
 /*
- * The read-only state endpoints (overview, holdings, symbol detail, plan, activity) bound to one shared mtime-keyed
- * state cache and one Alpaca read cache (createStateRoutes), and the market-data and device-registration endpoints
+ * The read-only state endpoints (overview, holdings, symbol detail, plan, activity, and the day trader's overview, holdings,
+ * trades, sessions and symbol detail) bound to mtime-keyed state caches and Alpaca read caches (createStateRoutes), and the market-data and device-registration endpoints
  * (createMarketRoutes). Pass both as createApp({routes}).
  */
 
 const {getAgent} = require('../../src/agents');
+const {loadLimits} = require('../../src/limits');
 const {StateCache} = require('../state-cache');
 const {createUpstream} = require('../upstream');
 const {overview} = require('./overview');
@@ -12,6 +13,7 @@ const {holdings} = require('./holdings');
 const {symbolDetail} = require('./symbols');
 const {planView} = require('./plan');
 const {activity} = require('./activity');
+const {dayOverview, dayHoldings, dayTrades, daySessions, daySymbol} = require('./day');
 const {bars} = require('./bars');
 const {quotes} = require('./quotes');
 const {registerDevice} = require('./devices');
@@ -19,15 +21,26 @@ const {registerDevice} = require('./devices');
 const JOURNAL_CACHE_DAYS = 64;
 
 /**
+ * @description The day agent's limits, read again on every call (they are small and chmod 444).
+ * @returns {Object} validated limits; throws when they cannot be loaded
+ */
+const loadDayLimits = () => loadLimits({agent: getAgent('day')}).limits;
+
+/**
  * @description Builds the state route handlers.
  * @param {Object} [opts] For tests: killSwitchPath and dayKillSwitchPath (a path or a list; default: each agent's, the shared
- *   one included), and dayStateDir (the day agent's, or null; of it only its record of cancelled buys is read, for swing's).
+ *   one included); the day agent's dayStateDir (for swing's overview only its record of cancelled buys is read), dayLogDir,
+ *   dayReportsDir and dayConfigPath (default: its profile's); dayLimits (its limits, or a function that loads them).
  * @returns {Object<string, Function>} handlers keyed by route name
  */
 function createStateRoutes({
   killSwitchPath = getAgent('swing').killSwitchPaths,
   dayKillSwitchPath = getAgent('day').killSwitchPaths,
   dayStateDir = getAgent('day').stateDir,
+  dayLogDir = getAgent('day').logDir,
+  dayReportsDir = getAgent('day').reportDir,
+  dayConfigPath = getAgent('day').configPath,
+  dayLimits = loadDayLimits,
 } = {}) {
   const deps = Object.freeze({
     cache: new StateCache(),
@@ -37,12 +50,30 @@ function createStateRoutes({
     dayKillSwitchPath,
     dayStateDir,
   });
+  const dayDeps = Object.freeze({
+    cache: new StateCache(),
+    journals: new StateCache({maxEntries: JOURNAL_CACHE_DAYS}),
+    upstream: createUpstream(),
+    killSwitchPath: dayKillSwitchPath,
+    dirs: Object.freeze({
+      stateDir: dayStateDir,
+      logDir: dayLogDir,
+      reportsDir: dayReportsDir,
+      configPath: dayConfigPath,
+    }),
+    limits: dayLimits,
+  });
   return {
     overview: ctx => overview(ctx, deps),
     holdings: ctx => holdings(ctx, deps),
     symbol: ctx => symbolDetail(ctx, deps),
     plan: ctx => planView(ctx, deps),
     activity: ctx => activity(ctx, deps),
+    dayOverview: ctx => dayOverview(ctx, dayDeps),
+    dayHoldings: ctx => dayHoldings(ctx, dayDeps),
+    dayTrades: ctx => dayTrades(ctx, dayDeps),
+    daySessions: ctx => daySessions(ctx, dayDeps),
+    daySymbol: ctx => daySymbol(ctx, dayDeps),
   };
 }
 

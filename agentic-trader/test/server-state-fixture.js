@@ -7,7 +7,7 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const {createLedger} = require('../src/lots');
+const {createLedger, formatQty, summarize} = require('../src/lots');
 
 const NOW = new Date('2026-12-02T15:47:00.000Z'); // Wednesday 10:47 ET
 const REVIEW_ID = 'rv20261129230400a1b2';
@@ -24,6 +24,39 @@ const POSITIONS = [
 ];
 
 const cents = v => Math.round(v * 100) / 100;
+
+// The day agent's sample (see writeDayState): what it holds now, at the same Alpaca prices as swing's shares.
+const DAY_POSITIONS = [
+  {symbol: 'KO', qty: 0.9, avg: 71.85, price: 72.3, lastday: 71.6, name: 'Coca-Cola Company (The) Common Stock'},
+  {symbol: 'NVDA', qty: 0.55, avg: 196.4, price: 194.8, lastday: 191.2, name: 'NVIDIA Corporation Common Stock'},
+  {symbol: 'SPY', qty: 0.1, avg: 600, price: 606.7, lastday: 604.1, name: 'SPDR S&P 500 ETF Trust'},
+  {symbol: 'XLV', qty: 0.004, avg: 150, price: 150.2, lastday: 149.5, name: 'Health Care Select Sector SPDR Fund'},
+];
+// The day agent's own open orders: a resting exit of KO and a buy of AMD.
+const DAY_OPEN_ORDERS = [
+  {
+    id: 'od-ko-exit',
+    client_order_id: 'day-dr20261202154000-target-1',
+    symbol: 'KO',
+    side: 'sell',
+    qty: '0.9',
+    filled_qty: '0',
+    limit_price: '73.4',
+    status: 'new',
+    submitted_at: '2026-12-02T15:40:05Z',
+  },
+  {
+    id: 'od-amd-entry',
+    client_order_id: 'day-dr20261202154000-entry-1',
+    symbol: 'AMD',
+    side: 'buy',
+    qty: '0.5',
+    filled_qty: '0',
+    limit_price: '160',
+    status: 'new',
+    submitted_at: '2026-12-02T15:40:06Z',
+  },
+];
 
 const ACCOUNT_EQUITY = 418342.55;
 const SLEEVE_CASH = 1000 - 9.84 - POSITIONS.reduce((a, p) => a + (p.qty * p.avg), 0);
@@ -131,14 +164,34 @@ function msftBars({timeframe, start, end}) {
 }
 
 /**
+ * @description Alpaca's positions: swing's sample, and with `day` the day agent's shares too, which Alpaca adds to the same
+ *   rows (one price, one quantity for everybody).
+ * @param {boolean} day Whether the day agent holds its sample.
+ * @returns {Object[]} positions
+ */
+function samplePositions(day) {
+  if(!day) {
+    return POSITIONS.map(alpacaPosition);
+  }
+  const rows = POSITIONS.map((p) => {
+    const d = DAY_POSITIONS.find(x => x.symbol === p.symbol);
+    const qty = p.qty + (d ? d.qty : 0);
+    return d ? {...p, qty: Math.round(qty * 1e6) / 1e6, avg: ((p.qty * p.avg) + (d.qty * d.avg)) / qty} : p;
+  });
+  const own = DAY_POSITIONS.filter(d => !POSITIONS.some(p => p.symbol === d.symbol));
+  return [...rows, ...own].map(alpacaPosition);
+}
+
+/**
  * @description A fake read-only Alpaca client with the same method names as server/alpaca-read.js.
  * @param {Object} [opts]
  * @param {Object} [opts.planted] Extra text planted into upstream strings (redaction tests).
+ * @param {boolean} [opts.day] The day agent holds and orders its sample too (writeDayState).
  * @returns {{client: Object, calls: Object[]}}
  */
-function fakeAlpaca({planted = ''} = {}) {
+function fakeAlpaca({planted = '', day = false} = {}) {
   const calls = [];
-  const positions = POSITIONS.map(alpacaPosition);
+  const positions = samplePositions(day);
   const days = tradingDays('2026-10-26', '2026-12-02');
   // The account's own history: it has nothing to do with the sleeve's.
   const equity = days.map((d, i) => cents(ACCOUNT_EQUITY - ((days.length - 1 - i) * 350) - (Math.cos(i) * 900)));
@@ -151,7 +204,7 @@ function fakeAlpaca({planted = ''} = {}) {
     c: cents(580 + ((606.7 - 580) * (i / (spyDays.length - 1))) + (i === spyDays.length - 1 ? 0 : Math.sin(i) * 2)),
     v: 1000,
   }));
-  const names = Object.fromEntries(POSITIONS.map(p => [p.symbol, p.name]));
+  const names = Object.fromEntries([...POSITIONS, ...day ? DAY_POSITIONS : []].map(p => [p.symbol, p.name]));
   names.JPM = 'JP Morgan Chase & Co. Common Stock';
   const record = (method, args) => calls.push({method, args});
   const client = Object.freeze({
@@ -165,7 +218,7 @@ function fakeAlpaca({planted = ''} = {}) {
     },
     getOpenOrders: async () => {
       record('getOpenOrders');
-      return [];
+      return day ? DAY_OPEN_ORDERS.map(o => ({...o})) : [];
     },
     getPortfolioHistory: async (params) => {
       record('getPortfolioHistory', params);
@@ -194,7 +247,8 @@ function fakeAlpaca({planted = ''} = {}) {
     },
     getLatestTrades: async (symbols) => {
       record('getLatestTrades', symbols);
-      const px = {SPY: 606.7, JPM: 247.1, ...Object.fromEntries(POSITIONS.map(p => [p.symbol, p.price]))};
+      const held = [...POSITIONS, ...day ? DAY_POSITIONS : []];
+      const px = {SPY: 606.7, JPM: 247.1, ...Object.fromEntries(held.map(p => [p.symbol, p.price]))};
       const trades = {};
       for(const s of symbols) {
         if(px[s]) {
@@ -689,6 +743,367 @@ function sampleConfig(planted = '') {
   };
 }
 
+// ---------------------------------------------------------------- the day agent's sample
+
+const DAY_START = '2026-11-25';
+const DAY_RUN = 'dr20261202154500';
+const DAY_PLANNING = 'dp20261202144500';
+
+/**
+ * @description One of the day agent's ledger lines.
+ * @param {Object} f {id, symbol, side, qty, price, time, cid (client order id), entry (plan entry id), exitReason}.
+ * @returns {Object} ledger line
+ */
+const dayFill = ({id, symbol, side, qty, price, time, cid, entry: planEntryId = null, exitReason}) => ({
+  v: 1,
+  type: 'fill',
+  fillId: `df-${id}`,
+  orderId: `od-${id}`,
+  clientOrderId: cid,
+  agent: 'day',
+  symbol,
+  side,
+  qty,
+  price,
+  time,
+  planEntryId,
+  kind: /-([a-z_]+)-\d+$/.exec(cid)[1],
+  ...exitReason ? {exitReason} : {},
+});
+
+/**
+ * @description The day agent's ledger: earlier trades, today's, an adjustment of the owner's (in no figure), and what it holds.
+ * @returns {Object[]} ledger lines
+ */
+function dayLedger() {
+  const adjustment = (id, side, price, time) => ({v: 1, type: 'adjustment', id, agent: 'day', symbol: 'DIS', side, qty: '0.01', price, time, reason: 'owner correction'});
+  return [
+    dayFill({
+      id: 'aapl-b',
+      symbol: 'AAPL',
+      side: 'buy',
+      qty: '0.5',
+      price: '230',
+      time: '2026-11-25T15:00:00Z',
+      cid: 'day-dr20261125150000-entry-1',
+      entry: 'dy20261125-0945-1',
+    }),
+    dayFill({
+      id: 'aapl-s',
+      symbol: 'AAPL',
+      side: 'sell',
+      qty: '0.5',
+      price: '232',
+      time: '2026-11-25T20:30:00Z',
+      cid: 'day-dr20261125203000-exit-1',
+      exitReason: 'deadline',
+    }),
+    dayFill({
+      id: 'lly-b',
+      symbol: 'LLY',
+      side: 'buy',
+      qty: '0.09',
+      price: '870',
+      time: '2026-11-27T15:20:00Z',
+      cid: 'day-dr20261127152000-entry-1',
+      entry: 'dy20261127-1030-1',
+    }),
+    dayFill({
+      id: 'xlv-b',
+      symbol: 'XLV',
+      side: 'buy',
+      qty: '0.004',
+      price: '150',
+      time: '2026-11-30T15:00:00Z',
+      cid: 'day-dr20261130150000-entry-1',
+    }),
+    adjustment('adj-dis-1', 'buy', '100', '2026-12-01T15:00:00Z'),
+    dayFill({
+      id: 'msft-b',
+      symbol: 'MSFT',
+      side: 'buy',
+      qty: '0.18',
+      price: '430',
+      time: '2026-12-02T14:51:00Z',
+      cid: 'day-dr20261202145100-entry-1',
+      entry: 'dy20261202-0945-1',
+    }),
+    dayFill({
+      id: 'nvda-b',
+      symbol: 'NVDA',
+      side: 'buy',
+      qty: '0.55',
+      price: '196.4',
+      time: '2026-12-02T14:52:00Z',
+      cid: 'day-dr20261202145100-entry-2',
+      entry: 'dy20261202-0945-2',
+    }),
+    dayFill({
+      id: 'ko-b',
+      symbol: 'KO',
+      side: 'buy',
+      qty: '0.9',
+      price: '71.85',
+      time: '2026-12-02T14:53:00Z',
+      cid: 'day-dr20261202145100-entry-3',
+      entry: 'dy20261202-0945-3',
+    }),
+    dayFill({
+      id: 'spy-b',
+      symbol: 'SPY',
+      side: 'buy',
+      qty: '0.1',
+      price: '600',
+      time: '2026-12-02T14:55:00Z',
+      cid: 'day-dr20261202145100-entry-4',
+      entry: 'dy20261202-0945-4',
+    }),
+    dayFill({
+      id: 'xom-b',
+      symbol: 'XOM',
+      side: 'buy',
+      qty: '0.8',
+      price: '117',
+      time: '2026-12-02T15:02:00Z',
+      cid: 'day-dr20261202150000-entry-1',
+      entry: 'dy20261202-0945-5',
+    }),
+    dayFill({
+      id: 'lly-s',
+      symbol: 'LLY',
+      side: 'sell',
+      qty: '0.09',
+      price: '876.9',
+      time: '2026-12-02T15:02:30Z',
+      cid: 'day-dr20261202150000-exit-2',
+      exitReason: 'plan_exit',
+    }),
+    adjustment('adj-dis-2', 'sell', '101', '2026-12-02T15:10:00Z'),
+    dayFill({
+      id: 'xom-s',
+      symbol: 'XOM',
+      side: 'sell',
+      qty: '0.8',
+      price: '114.24',
+      time: '2026-12-02T15:31:00Z',
+      cid: 'day-dr20261202153000-stop-1',
+      exitReason: 'stop',
+    }),
+    dayFill({
+      id: 'msft-s',
+      symbol: 'MSFT',
+      side: 'sell',
+      qty: '0.18',
+      price: '443.8',
+      time: '2026-12-02T15:37:00Z',
+      cid: 'day-dr20261202153000-target-1',
+      exitReason: 'target',
+    }),
+  ];
+}
+
+/**
+ * @description order-plan.json of the day agent: each buy's horizon, stop and target, each sell's reason. XLV has no record.
+ * @returns {Object} records by client order id
+ */
+function dayOrderPlan() {
+  const buy = (planEntryId, at, horizon, stop, target) => ({planEntryId, kind: 'entry', at, horizon, stop, target});
+  return {
+    'day-dr20261125150000-entry-1': buy('dy20261125-0945-1', '2026-11-25T14:59:58Z', 'same_day', 218.5, 240),
+    'day-dr20261127152000-entry-1': buy('dy20261127-1030-1', '2026-11-27T15:19:58Z', 'two_day', 850, 900),
+    'day-dr20261202145100-entry-1': buy('dy20261202-0945-1', '2026-12-02T14:50:58Z', 'same_day', 425, 443.5),
+    'day-dr20261202145100-entry-2': buy('dy20261202-0945-2', '2026-12-02T14:50:58Z', 'same_day', 195, 201),
+    'day-dr20261202145100-entry-3': buy('dy20261202-0945-3', '2026-12-02T14:50:58Z', 'same_day', 70.9, 73.4),
+    'day-dr20261202145100-entry-4': buy('dy20261202-0945-4', '2026-12-02T14:50:58Z', 'two_day', 590, 615),
+    'day-dr20261202150000-entry-1': buy('dy20261202-0945-5', '2026-12-02T15:01:58Z', 'same_day', 114.5, 121),
+    'day-dr20261202150000-exit-2': {planEntryId: 'dy20261127-1030-1', kind: 'exit', at: '2026-12-02T15:02:20Z', exitReason: 'plan_exit'},
+  };
+}
+
+/**
+ * @description The day agent's plan (state/plan.json): the 9:45 session's entries.
+ * @returns {Object} plan
+ */
+function dayPlan() {
+  const e = (n, symbol, thesis, horizon, stopPrice, targetPrice, status = 'filled') => ({
+    id: `dy20261202-0945-${n}`,
+    symbol,
+    action: 'buy',
+    status,
+    origin: 'review',
+    createdAt: '2026-12-02T14:48:00.000Z',
+    targetUsd: 100,
+    confidence: 0.65,
+    thesis,
+    horizon,
+    entry: {limitPriceMax: targetPrice - 5, validUntil: '2026-12-02T16:15:00.000Z'},
+    exitPlan: {stopPrice, targetPrice, reviewBy: '2026-12-04'},
+    sources: [{type: 'id', value: 'news:41234567'}, {type: 'url', value: 'https://www.reuters.com/markets/us/nvda-gtc'}],
+  });
+  return {
+    version: 1,
+    reviewId: 'dy20261202-0945',
+    createdAt: '2026-12-02T14:48:00.000Z',
+    marketView: 'Gap-down open; large caps bid.',
+    notes: '',
+    researchNext: [],
+    entries: [
+      e(1, 'MSFT', 'Cloud deal headline; momentum into the open.', 'same_day', 425, 443.5),
+      e(2, 'NVDA', 'Gap-down bounce: held above $196 on 1.6x normal volume. Small same-day position.', 'same_day', 195, 201),
+      e(3, 'KO', 'Defensive rotation on a soft open.', 'same_day', 70.9, 73.4),
+      e(4, 'SPY', 'Broad bounce over two days.', 'two_day', 590, 615),
+      e(5, 'XOM', 'Crude bounce.', 'same_day', 114.5, 121),
+    ],
+  };
+}
+
+/**
+ * @description The day agent's journal by ET date: its planning sessions, runs, orders and what failed.
+ * @returns {Object<string, string>} day -> JSONL text
+ */
+function dayJournal() {
+  const at = (cycleId, ts, event, data) => line(ts, cycleId, event, data);
+  const accepted = (n, symbol) => at(DAY_PLANNING, '2026-12-02T14:48:00.000Z', 'plan_accepted', {entry: {id: `dy20261202-0945-${n}`, symbol, action: 'buy'}});
+  return {
+    '2026-11-27': [
+      at('dp20261127153000', '2026-11-27T15:30:00.000Z', 'day_run_start', {job: 'planning session', mode: 'paper', offline: false}),
+      at('dp20261127153000', '2026-11-27T15:31:00.000Z', 'llm_decision', {kind: 'day', session: '10:30', meta: {costUsd: 0.29}}),
+      at('dp20261127153000', '2026-11-27T15:31:01.000Z', 'plan_accepted', {entry: {id: 'dy20261127-1030-1', symbol: 'LLY', action: 'buy'}}),
+      at('dp20261127153000', '2026-11-27T15:31:02.000Z', 'day_session_end', {status: 'saved', session: '10:30', accepted: 1, rejected: 0}),
+      at('dp20261127164500', '2026-11-27T16:45:00.000Z', 'day_session_skipped', {session: '11:45', reason: 'no_time'}),
+      at('dp20261127164500', '2026-11-27T16:45:01.000Z', 'day_session_end', {status: 'skipped', session: '11:45', reason: 'no_time'}),
+    ].join(''),
+    '2026-12-02': [
+      at(DAY_PLANNING, '2026-12-02T14:45:00.000Z', 'day_run_start', {job: 'planning session', mode: 'paper', offline: false}),
+      at(DAY_PLANNING, '2026-12-02T14:47:50.000Z', 'llm_decision', {kind: 'day', session: '09:45', meta: {costUsd: 0.31}}),
+      accepted(1, 'MSFT'),
+      accepted(2, 'NVDA'),
+      accepted(3, 'KO'),
+      accepted(4, 'SPY'),
+      accepted(5, 'XOM'),
+      at(DAY_PLANNING, '2026-12-02T14:48:00.000Z', 'plan_rejected', {action: {symbol: 'AMZN', action: 'buy'}, reasons: ['confidence 0.5 below minimum 0.6']}),
+      at(DAY_PLANNING, '2026-12-02T14:48:01.000Z', 'day_session_end', {status: 'saved', session: '09:45', accepted: 5, rejected: 1}),
+      at(DAY_PLANNING, '2026-12-02T14:48:02.000Z', 'day_run_end', {job: 'planning session', runId: DAY_PLANNING, mode: 'paper', submitted: 0, errors: []}),
+      at('dr20261202145100', '2026-12-02T14:51:00.000Z', 'order_submitted', {
+        orderId: 'od-nvda-b',
+        clientOrderId: 'day-dr20261202145100-entry-2',
+        symbol: 'NVDA',
+        side: 'buy',
+        qty: '0.55',
+        limitPrice: '196.5',
+        type: 'limit',
+        status: 'accepted',
+      }),
+      at('dr20261202145100', '2026-12-02T14:52:01.000Z', 'fill', {
+        orderId: 'od-nvda-b',
+        clientOrderId: 'day-dr20261202145100-entry-2',
+        symbol: 'NVDA',
+        side: 'buy',
+        filledQty: '0.55',
+        filledAvgPrice: '196.4',
+        status: 'filled',
+        filledAt: '2026-12-02T14:52:00Z',
+      }),
+      at('dr20261202154000', '2026-12-02T15:40:04.000Z', 'order_error', {clientOrderId: 'day-dr20261202154000-stop-2', symbol: 'NVDA', side: 'sell', kind: 'stop', error: 'trading halted for NVDA'}),
+      at('dr20261202154000', '2026-12-02T15:40:05.000Z', 'order_submitted', {
+        orderId: 'od-ko-exit',
+        clientOrderId: 'day-dr20261202154000-target-1',
+        symbol: 'KO',
+        side: 'sell',
+        qty: '0.9',
+        limitPrice: '73.4',
+        type: 'limit',
+        status: 'accepted',
+      }),
+      at('dr20261202154000', '2026-12-02T15:40:06.000Z', 'order_submitted', {
+        orderId: 'od-amd-entry',
+        clientOrderId: 'day-dr20261202154000-entry-1',
+        symbol: 'AMD',
+        side: 'buy',
+        qty: '0.5',
+        limitPrice: '160',
+        type: 'limit',
+        status: 'accepted',
+      }),
+      at(DAY_RUN, '2026-12-02T15:45:00.000Z', 'day_run_start', {job: 'runner', mode: 'paper', offline: false}),
+      at(DAY_RUN, '2026-12-02T15:45:03.000Z', 'order_error', {clientOrderId: 'day-dr20261202154500-stop-1', symbol: 'NVDA', side: 'sell', kind: 'stop', error: 'trading halted for NVDA'}),
+      at(DAY_RUN, '2026-12-02T15:45:04.000Z', 'exits_failed', {exits: {NVDA: 'trading halted for NVDA'}}),
+      at(DAY_RUN, '2026-12-02T15:45:05.000Z', 'attribution', {agents: {}, heldBack: 0, lagging: 0, disputed: {}}),
+      at(DAY_RUN, '2026-12-02T15:45:06.000Z', 'day_run_end', {job: 'runner', runId: DAY_RUN, mode: 'paper', submitted: 0, errors: ['trading halted for NVDA']}),
+    ].join(''),
+  };
+}
+
+/**
+ * @description The day agent's daily reports' JSON (day-report-text.js reportJson, the fields read here).
+ * @returns {Object<string, number>} sleeve equity by ET date
+ */
+const DAY_REPORTS = Object.freeze({'2026-11-25': 1001.2, '2026-11-27': 1000.4, '2026-11-30': 1001.9, '2026-12-01': 1001.6});
+
+/**
+ * @description Alpaca's trading calendar as the day runner keeps it (state/day-calendar.json): weekdays from late October to
+ *   mid December, no session on Thanksgiving and a 13:00 close the day after.
+ * @returns {Object} {fetchedOn, rows}
+ */
+function dayCalendar() {
+  const rows = tradingDays('2026-10-23', '2026-12-09')
+    .map(date => ({date, open: '09:30', close: date === '2026-11-27' ? '13:00' : '16:00'}));
+  return {fetchedOn: '2026-12-02', rows};
+}
+
+/**
+ * @description Writes the day agent's sample into root/day-state, root/day-logs and root/day-reports (the layout of
+ *   agents/day/), and its config.json to root/day-config.json.
+ * @param {string} root Directory.
+ * @returns {{stateDir: string, logDir: string, reportsDir: string, configPath: string}} day dirs
+ */
+function writeDayState(root) {
+  const dirs = {
+    stateDir: path.join(root, 'day-state'),
+    logDir: path.join(root, 'day-logs'),
+    reportsDir: path.join(root, 'day-reports'),
+    configPath: path.join(root, 'day-config.json'),
+  };
+  [dirs.stateDir, dirs.logDir, dirs.reportsDir].forEach(d => fs.mkdirSync(d, {recursive: true}));
+  const write = (name, value) => fs.writeFileSync(path.join(dirs.stateDir, name), `${JSON.stringify(value, null, 2)}\n`);
+  const lines = dayLedger();
+  createLedger(dirs.stateDir, lines);
+  const summary = summarize(lines);
+  const entryOf = ([s, u]) => [s, {qty: Number(formatQty(u)), avgCost: summary.avgCost.get(s)}];
+  const book = Object.fromEntries([...summary.units].map(entryOf));
+  write('cost-basis.json', {
+    book,
+    applied: {},
+    invalid: {},
+    pendingCooldowns: {},
+    sleeve: {
+      startDate: DAY_START,
+      startingCapitalUsd: 1000,
+      realizedPnlUsd: summary.realizedPnlUsd,
+      realizedUnknown: false,
+    },
+  });
+  write('order-plan.json', dayOrderPlan());
+  write('order-agent.json', {lastSyncAt: '2026-12-02T15:45:02.000Z', heldBack: [], laggingOrders: [], dropped: [], oldCursor: {fills: null, orders: null}});
+  write('sleeve-close.json', {date: '2026-12-01', equityUsd: DAY_REPORTS['2026-12-01'], previous: {date: '2026-11-30', equityUsd: DAY_REPORTS['2026-11-30']}});
+  write('plan.json', dayPlan());
+  write('day-calendar.json', dayCalendar());
+  write('day-sessions.json', {date: '2026-12-02', sessions: {'09:45': {startedAt: '2026-12-02T14:45:05.000Z', outcome: 'saved'}}});
+  write('day-rehearsals.json', {date: '2026-12-02', calls: 1, costUsd: 0.25});
+  write('anthropic-usage-2026-12.json', {month: '2026-12', totalUsd: 0.81, calls: 3, inputTokens: 1, outputTokens: 1});
+  for(const [day, text] of Object.entries(dayJournal())) {
+    fs.writeFileSync(path.join(dirs.logDir, `${day}.jsonl`), text);
+  }
+  for(const [day, sleeveEquityUsd] of Object.entries(DAY_REPORTS)) {
+    fs.writeFileSync(path.join(dirs.reportsDir, `${day}.json`), JSON.stringify({day, agent: 'day', sleeveEquityUsd}));
+  }
+  fs.writeFileSync(dirs.configPath, JSON.stringify({
+    llm: {model: 'claude-opus-5-5', monthlySpendCapUsd: 30, maxCallsPerDay: 5},
+    notify: {paths: ['/Users/someone/notify-day']},
+  }));
+  return dirs;
+}
+
 module.exports = {
   NOW,
   REVIEW_ID,
@@ -702,4 +1117,10 @@ module.exports = {
   writeSampleState,
   sampleConfig,
   samplePlan,
+  DAY_POSITIONS,
+  DAY_OPEN_ORDERS,
+  DAY_START,
+  DAY_RUN,
+  dayLedger,
+  writeDayState,
 };

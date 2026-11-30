@@ -393,10 +393,13 @@ test('bind addresses are canonical; ownership compares normalised forms', () => 
 
 test('no server source requires a trading module (static, catches lazy requires)', () => {
   const dir = path.join(__dirname, '..', 'server');
-  const banned = /(^|\/)(cycle|monitor|review|report|executor|broker)(\.js)?$/;
+  const trading = 'cycle|monitor|review|report|executor|broker|agent-view|ledger-cli';
+  const day = 'day-session|day-executor|day-report|day-pass|day-run|day-runner|day-planning|day-cancels';
+  const banned = new RegExp(`(^|/)(${trading}|${day})(\\.js)?$`);
   const files = fs.readdirSync(dir, {recursive: true}).filter(f => f.endsWith('.js'));
   assert.ok(files.length >= 12);
   assert.ok(files.includes(path.join('routes', 'overview.js')), 'subdirectories are scanned');
+  assert.ok(files.includes('day-state.js') && files.includes(path.join('routes', 'day.js')), 'the day trader\'s modules are scanned');
   for(const f of files) {
     const src = fs.readFileSync(path.join(dir, f), 'utf8');
     const specs = [...src.matchAll(/\b(?:require|import)\s*\(\s*([^)]*?)\s*\)/g)].map(m => m[1]);

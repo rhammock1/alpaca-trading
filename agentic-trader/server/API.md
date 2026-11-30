@@ -1,8 +1,8 @@
 # Swing Trader app server: API contract
 
 Read-only JSON API for the Swing Trader iOS app. Served by `node agentic-trader/cli.js serve` on the Mac's WireGuard
-address. This file covers the state endpoints (overview, holdings, symbol detail, plan, activity), the market-data
-endpoints (bars, quotes) and device registration.
+address. This file covers the state endpoints (overview, holdings, symbol detail, plan, activity), the day trader's
+endpoints (`/v1/day/*`), the market-data endpoints (bars, quotes) and device registration.
 
 The recorded responses in [`fixtures/`](fixtures/) are the iOS decoding contract. They're generated from the real
 handlers over invented sample state (`test/server-state-fixture.js`). Never edit them by hand. To re-record them, run:
@@ -26,6 +26,13 @@ disagree.
 | `bars-MSFT-1M.json` | `GET /v1/bars/MSFT?range=1M` | normal (Wednesday 10:47 ET, so IEX) |
 | `bars-MSFT-1D.json` | `GET /v1/bars/MSFT?range=1D` | normal |
 | `quotes.json` | `GET /v1/quotes?symbols=MSFT,NVDA,SPY,ZZZZ` | normal; `ZZZZ` has no snapshot, so its numbers are `null` |
+| `day-overview.json` | `GET /v1/day/overview` | normal, with the day agent's sample (`writeDayState`) |
+| `day-overview-not-started.json` | `GET /v1/day/overview` | the day agent has no state yet |
+| `day-holdings.json` | `GET /v1/day/holdings` | day sample |
+| `day-trades.json` | `GET /v1/day/trades` | day sample |
+| `day-sessions.json` | `GET /v1/day/sessions` | day sample (10:47 ET: one session done, the next at 11:00) |
+| `day-sessions-2026-11-27.json` | `GET /v1/day/sessions?date=2026-11-27` | day sample (a half day) |
+| `day-symbol-NVDA.json` | `GET /v1/day/symbols/NVDA` | day sample (NVDA's exit failing) |
 
 ## Conventions
 
@@ -48,7 +55,8 @@ disagree.
   shows 0.
 - **`asOf`** is the server's clock when it built the response.
 - **`stale: true`** means Alpaca failed and the response uses the last good Alpaca data the server cached.
-- **Swing only.** The paper account is shared: the day agent and the owner trade it too. Every figure here is the swing
+- **Swing only** (every endpoint but `/v1/day/*`, which is the day trader's only: see [The day trader](#the-day-trader)).
+  The paper account is shared: the day agent and the owner trade it too. Every figure here is the swing
   trader's, from the files its runs write (`state/ledger.jsonl`, `cost-basis.json`, `sleeve-close.json`,
   `order-agent.json`, `conflict-cancels.json`, the journal, the daily reports' JSON) and its own open orders (client order
   ids starting with `swg-`). Alpaca's positions supply prices only. Nobody else's shares, orders or symbols appear. Between
@@ -429,6 +437,118 @@ event name and its body is `Journal event <name>`. A test greps every producer (
 
 The server's own events (`server_listening`, `server_bind_waiting` and `server_error`) go to `logs/app-server/`. The
 Activity endpoint never reads that folder.
+
+## The day trader
+
+`GET /v1/day/overview`, `/v1/day/holdings`, `/v1/day/trades`, `/v1/day/sessions` and `/v1/day/symbols/:symbol` show the day
+trader (the sandbox agent) only. Their figures come from its own files under `agents/day/`: `state/ledger.jsonl`,
+`cost-basis.json`, `sleeve-close.json`, `order-agent.json`, `order-plan.json`, `plan.json`, `day-calendar.json`,
+`day-sessions.json`, `day-rehearsals.json`, `anthropic-usage-<month>.json`, the halt files, its journal (`logs/`), its daily
+reports' JSON (`reports/`) and its `config.json` (only `llm.monthlySpendCapUsd` and `llm.maxCallsPerDay`). Alpaca supplies
+prices, and the open orders whose client order id starts with `day-`. Nothing of swing's or the owner's appears, and swing's
+endpoints show nothing of the day trader's. The conventions above hold (money `Usd`, `Pct`, ET dates, ISO times, `asOf`,
+`stale`, `null` + `unknownReason`, redaction, read-only); the raw account's equity never appears here.
+
+The server does not load the day agent's trading, planning or reporting code (`day-session.js`, `day-executor.js`,
+`day-report.js`, ...): the few rules these endpoints need are restated in `server/day-state.js`. It makes no Alpaca call
+besides positions, open orders, SPY's daily bars and latest trade, asset names and news headlines.
+
+**Not started.** While the day agent has neither `ledger.jsonl` nor `cost-basis.json`, every endpoint answers 200 with
+`unknownReason: "the day trader has not started: it has no ledger or cost basis yet"`, and asks Alpaca nothing. The
+overview then has `started: false` and every block `null` (`series: []`); lists are `[]`.
+
+**Unknown.** As for swing: an unreadable ledger or cost basis, or a disagreement between them, or fills of its orders that
+the ledger does not have yet (until its next run), make the sleeve unknown; its figures are `null` with the reason.
+
+### `GET /v1/day/overview`
+
+| Field | Meaning |
+|---|---|
+| `started` | `false` until the day agent has state (see above). |
+| `sleeve` | `{state, reasons, message, startDate, startingCapitalUsd, equityUsd, cashUsd, investedUsd, openBuyUsd, unknownReason}`, as swing's overview `sleeve`, plus `startDate` (from its `cost-basis.json`). `openBuyUsd` counts its own open buys. |
+| `today.changeUsd`, `today.changePct` | The sleeve's equity now − its last close before today (`state/sleeve-close.json`, the day report records it; at most 5 days old; on its first day, its starting capital). |
+| `today.realizedUsd` | P&L of the FIFO lots it sold today. Adjustments are in no figure. `null` when the ledger cannot be read. |
+| `sinceStart` | `{state: ok\|unknown\|pending, message, startDate, traderPct, spyPct, spyPriceApprox}`. Measured from the sleeve's start date and starting capital; SPY from its daily close (IEX) on that date to its latest trade. `spyPriceApprox` is `true` on the start date itself (its bar is not final). `pending` (all `null`) before the sleeve has a start. |
+| `series[]` | `{date, traderPct, spyPct}` from the start date (0/0), as swing's: the day reports' `sleeveEquityUsd` and the recorded closes, and today's point once SPY has traded. |
+| `positions` | `{count, dust, max, unknownReason}`. `count` is every holding (dust included), `dust` those worth less than Alpaca's smallest order ($1.05), `max` its `maxOpenPositions` (25). |
+| `buys.allowed`, `buys.reasons[]` | Whether something stops all of its buys now, and what: a kill switch (`KILL_SWITCH` or `KILL_SWITCH_day`), today's daily-loss halt, the drawdown halt, a calendar that does not cover today, an unknown sleeve, unreadable limits. |
+| `buys.killSwitch`, `buys.halts[]` | As swing's `status.killSwitch` and `status.halts[]`, of the day agent's files. |
+| `buys.dailyLoss` | `{usedUsd, limitUsd, halted, unknownReason}`: today's loss so far (max(0, −`today.changeUsd`)) of `dailyLossLimitUsd` ($75), and whether today's halt file exists. |
+| `buys.calendar` | `{known, fetchedOn}`: whether `state/day-calendar.json` (Alpaca's calendar as the day runner saved it) covers today. |
+| `buys.disputedSymbols` | Its symbols that the last real run's account check found in dispute, sorted. `null`: no run of the last 7 days says. |
+| `lastRun` | The latest `day_run_end` of the last 7 days: `{at, job (runner, planning session, ...), mode, ok, halted, error (the first of its errors), submitted}`, or `null`. |
+| `nextSession` | `{id, at, unknownReason}`: the next planning session (its New York time, e.g. `"11:00"`, and the instant), by the calendar on record and the session rule (75 to 375 minutes before the close, none before 9:45). `id` and `at` are `null`, with the reason, when the calendar is not on record. |
+| `claude` | `{month, todayUsd, monthUsd, capUsd, unreadable, callsToday, maxCallsPerDay}`. `todayUsd`: its journal's `llm_decision` costs today plus today's rehearsals. `monthUsd`: its usage file (`null` and `unreadable: true` when that is corrupt: it treats that as the cap reached). `capUsd` and `maxCallsPerDay`: its config's, at most $30 and 5. `callsToday`: the calls its marks and rehearsals count (`null` when they cannot be read). |
+
+### `GET /v1/day/holdings`
+
+`{asOf, stale, sortedBy: "sellFrom", positions[], unknownReason, factsUnknownReason}`, soonest deadline first. Each row has
+the fields of a swing holdings row without `plan` (`symbol`, `name`, `qty`, `avgCost`, `price`, `valueUsd`, `costUsd`,
+`unrealizedUsd`, `unrealizedPct`, `dayChangeUsd`, `dayChangePct`), and:
+
+- `horizon` (`same_day` or `two_day`), `stop`, `target`: the facts recorded at its buys (`order-plan.json`, only ever
+  tightened). `factsRecorded: false` when a buy has no readable record: then, as the day agent does, it is `same_day` (two
+  days for an older one while the records cannot be read) with a stop 5% under its cost and the recorded target, if any.
+- `boughtAt`: its first fill. `sellFrom`: when it is to be sold from, 30 minutes before the close of its last day (a
+  shortened horizon counts from when it was shortened). `sellFromAssumed: true` when the calendar does not say, so it is the
+  earliest it could be.
+- `entryId`: the plan entry of its first fill, or `null`.
+- `range`: `{stop, target, price, position}` as swing's, or `null` without a target.
+- `flags`: `belowStop` (price at or under the stop), `exitResting` (one of its own sell orders is open), `exitFailing` (the last
+  real run could not send its exit: `exitFailingReason`), `exitBlocked` (an exit was refused today: `exitBlockedReason`),
+  `dust`, `due` (past `sellFrom`), `overdue` (30 minutes past it).
+
+While the books have a problem every symbol of its ledger or cost basis is listed with `null` figures. `factsUnknownReason`
+says when `order-plan.json` cannot be read.
+
+### `GET /v1/day/trades?date=YYYY-MM-DD`
+
+`date` defaults to today (ET); anything but a real date is 400. `{asOf, date, lots[], summary, unknownReason}`:
+
+- `lots[]`: the FIFO lots it closed that day, by the time of the sale: `{symbol, qty, buyPrice, sellPrice, boughtAt, soldAt,
+  heldMinutes, pnlUsd, pnlPct, exitReason (overdue, deadline, stop, target, plan_exit, horizon_shortened, or null), kind}`.
+  What an adjustment bought or sold is no lot here and in no figure.
+- `summary`: `{lots, finished, wins, losses, even, winRatePct, realizedUsd}`. `finished` counts the holdings sold out that day
+  (as the day report does); `wins`, `losses`, `even` and `winRatePct` are of those (`winRatePct` `null` when none). `realizedUsd`
+  is the lots' P&L.
+
+When the ledger cannot be read, `lots` is `[]` and the summary's figures are `null`.
+
+### `GET /v1/day/sessions?date=YYYY-MM-DD`
+
+`date` defaults to today. `{asOf, date, tradingDay, halfDay, close, sessions[], calls, maxCalls, rehearsals,
+previousTradingDay, unknownReason}`:
+
+- `tradingDay`: `true`, `false` (the calendar on record has no session that day) or `null` (it does not cover the day, with
+  `unknownReason`). `halfDay`: it closes before 16:00. `close`: the instant. `previousTradingDay`: the last one before `date`.
+- `sessions[]`: the day's five planning sessions by the calendar (fewer on a half day), and any other its marks or journal
+  name: `{id, at, state, reason, accepted, rejected, actions[], costUsd}`. `state` is one of:
+  - `done`: the plan was saved.
+  - `failed`: `reason` says why; one that began and whose process ended without an answer is failed too.
+  - `skipped`: `reason` is the day agent's (`no_time`, `monthly_cap`, `pacing`, `kill_switch`, ...).
+  - `missed`: not begun within 20 minutes of its start.
+  - `running`: begun, no answer yet (until the next session's start).
+  - `next`: the next to come (or due now); `planned`: later ones.
+
+  Today's outcome comes from `state/day-sessions.json`, other days' from the journal (`day_session_end`,
+  `day_session_failed`, `day_session_skipped`). `accepted`, `rejected` and `actions[]` (`{symbol, action}`) are the plan
+  entries its call gave, by the call's `llm_decision`; `costUsd` is that call's cost. A session in which Claude was not asked
+  has 0; one that may have asked without a record (`running`, `failed`) has `null`.
+- `calls`: the calls of the day (today: its marks and rehearsals, as the day agent counts them). `maxCalls`: its config's
+  (at most 5). `rehearsals`: `{calls, costUsd}` of today's rehearsals, which are no sessions; `null` for other days.
+
+### `GET /v1/day/symbols/:symbol`
+
+The symbol must match `SYMBOL_RE`, else 400. `{asOf, stale, symbol, name, position, plan, orders[], sources[],
+unknownReason}`; for a symbol it neither holds, plans nor traded, `position` and `plan` are `null` and the lists `[]`.
+
+- `position`: its holdings row (above), or `null`.
+- `plan`: the symbol's entry in its plan, in the shape of swing's `symbols.plan`, plus `horizon` and `session` (the planning
+  session that gave it, e.g. `"09:45"`, from the entry id). `thesis`, `confidence` and `sources[]` say why Claude bought it.
+- `orders[]`: its own orders of the symbol from its journal (the last 31 days, never before its sleeve's start), oldest
+  first: `{orderId, kind, side, qty, limitPrice, submittedAt, status, filledQty, filledAvgPrice, filledAt, error}`. `status`:
+  `submitted`, `open` (Alpaca lists it open now), `filled`, `partially_filled`, `cancelled`, `refused` (Alpaca refused it:
+  `error`; `orderId` `null`) or `unknown` (its answer was lost).
 
 ## `GET /v1/bars/:symbol?range=1D|1W|1M|3M|1Y`
 

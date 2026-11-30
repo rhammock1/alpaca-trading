@@ -672,8 +672,10 @@ test('the server never loads what trades, syncs or repairs: broker, view, sessio
   assert.equal(r.status, 0, r.stderr);
   const loaded = JSON.parse(r.stdout);
   assert.ok(loaded.includes('lots.js'));
+  assert.ok(loaded.includes('day-trades.js'), 'the day endpoints are in the graph');
   for(const name of ['broker.js', 'agent-view.js', 'account-session.js', 'account-lock.js', 'conflicts.js', 'ledger-cli.js',
-    'risk-gate.js', 'cycle.js', 'monitor.js', 'review.js', 'report.js', 'executor.js', 'limits-cli.js']) {
+    'risk-gate.js', 'cycle.js', 'monitor.js', 'review.js', 'report.js', 'executor.js', 'limits-cli.js', 'day-session.js',
+    'day-executor.js', 'day-report.js', 'day-pass.js', 'day-run.js', 'day-runner.js', 'day-planning.js', 'day-cancels.js']) {
     assert.ok(!loaded.includes(name), name);
   }
 });

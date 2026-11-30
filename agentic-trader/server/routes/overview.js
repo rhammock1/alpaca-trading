@@ -256,4 +256,4 @@ async function overview(ctx, {cache, journals, upstream, killSwitchPath, dayKill
   return {status: 200, body};
 }
 
-module.exports = {overview, traderSeries, spySeries, NO_BASELINE_MESSAGE};
+module.exports = {overview, recordedEquity, traderSeries, spySeries, NO_BASELINE_MESSAGE};
