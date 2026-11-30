@@ -31,10 +31,14 @@
         "exitBlocked": false,
         "dust": true,
         "due": true,
-        "overdue": true
+        "overdue": true,
+        "lagging": false
       },
       "exitFailingReason": null,
-      "exitBlockedReason": null
+      "exitFailingSince": null,
+      "exitFailingCount": 0,
+      "exitBlockedReason": null,
+      "exitBlockedAt": null
     },
     {
       "symbol": "KO",
@@ -69,10 +73,14 @@
         "exitBlocked": false,
         "dust": false,
         "due": false,
-        "overdue": false
+        "overdue": false,
+        "lagging": false
       },
       "exitFailingReason": null,
-      "exitBlockedReason": null
+      "exitFailingSince": null,
+      "exitFailingCount": 0,
+      "exitBlockedReason": null,
+      "exitBlockedAt": null
     },
     {
       "symbol": "NVDA",
@@ -107,10 +115,14 @@
         "exitBlocked": false,
         "dust": false,
         "due": false,
-        "overdue": false
+        "overdue": false,
+        "lagging": false
       },
       "exitFailingReason": "trading halted for NVDA",
-      "exitBlockedReason": null
+      "exitFailingSince": "2026-12-02T15:45:04.000Z",
+      "exitFailingCount": 1,
+      "exitBlockedReason": null,
+      "exitBlockedAt": null
     },
     {
       "symbol": "SPY",
@@ -145,12 +157,18 @@
         "exitBlocked": false,
         "dust": false,
         "due": false,
-        "overdue": false
+        "overdue": false,
+        "lagging": false
       },
       "exitFailingReason": null,
-      "exitBlockedReason": null
+      "exitFailingSince": null,
+      "exitFailingCount": 0,
+      "exitBlockedReason": null,
+      "exitBlockedAt": null
     }
   ],
   "unknownReason": null,
-  "factsUnknownReason": null
+  "factsUnknownReason": null,
+  "nextRunAt": "2026-12-02T15:50:00.000Z",
+  "nextRunUnknownReason": null
 }

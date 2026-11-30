@@ -343,7 +343,8 @@ function readDoubles(stateDir) {
  * @param {*} [p.openOrders] Alpaca's open orders. Without them only the positions are usable.
  * @returns {Object} {books, positions, problem (why the figures of the positions are unknown, or null), sleeve,
  *   unknownReason (why the sleeve is unknown, or null), disputed (symbol -> status of the agent's symbols, or null), heldBack
- *   (count, or null), open (the agent's open orders)}
+ *   (count, or null), open (the agent's open orders), unbooked (symbols whose fills the ledger does not have yet), lastSyncAt (of
+ *   order-agent.json, or null)}
  */
 function readAgent({agentId = 'swing', cache, journals, stateDir, logDir, today, alpacaPositions, openOrders = []}) {
   const books = readBooks(cache, stateDir, agentId);
@@ -367,6 +368,8 @@ function readAgent({agentId = 'swing', cache, journals, stateDir, logDir, today,
     disputed,
     heldBack: sync && Array.isArray(sync.heldBack) ? sync.heldBack.length : null,
     open,
+    unbooked,
+    lastSyncAt: sync && typeof sync.lastSyncAt === 'string' ? sync.lastSyncAt : null,
   };
 }
 

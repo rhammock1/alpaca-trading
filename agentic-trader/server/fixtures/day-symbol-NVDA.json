@@ -36,10 +36,14 @@
       "exitBlocked": false,
       "dust": false,
       "due": false,
-      "overdue": false
+      "overdue": false,
+      "lagging": false
     },
     "exitFailingReason": "trading halted for NVDA",
-    "exitBlockedReason": null
+    "exitFailingSince": "2026-12-02T15:45:04.000Z",
+    "exitFailingCount": 1,
+    "exitBlockedReason": null,
+    "exitBlockedAt": null
   },
   "plan": {
     "entryId": "dy20261202-0945-2",
@@ -120,6 +124,7 @@
       "error": "trading halted for NVDA"
     }
   ],
+  "lotsToday": [],
   "sources": [
     {
       "id": "news:41234567",
@@ -136,5 +141,7 @@
       "url": "https://www.reuters.com/markets/us/nvda-gtc"
     }
   ],
+  "nextRunAt": "2026-12-02T15:50:00.000Z",
+  "nextRunUnknownReason": null,
   "unknownReason": null
 }

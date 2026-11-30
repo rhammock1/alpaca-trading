@@ -12,6 +12,8 @@
       "reason": null,
       "accepted": 1,
       "rejected": 0,
+      "acceptedBuys": 1,
+      "rejectedBuys": 0,
       "actions": [
         {
           "symbol": "LLY",
@@ -27,6 +29,8 @@
       "reason": "no_time",
       "accepted": 0,
       "rejected": 0,
+      "acceptedBuys": 0,
+      "rejectedBuys": 0,
       "actions": [],
       "costUsd": 0
     }

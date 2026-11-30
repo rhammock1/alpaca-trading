@@ -12,6 +12,8 @@
       "reason": null,
       "accepted": 5,
       "rejected": 1,
+      "acceptedBuys": 5,
+      "rejectedBuys": 1,
       "actions": [
         {
           "symbol": "MSFT",
@@ -43,6 +45,8 @@
       "reason": null,
       "accepted": 0,
       "rejected": 0,
+      "acceptedBuys": 0,
+      "rejectedBuys": 0,
       "actions": [],
       "costUsd": 0
     },
@@ -53,6 +57,8 @@
       "reason": null,
       "accepted": 0,
       "rejected": 0,
+      "acceptedBuys": 0,
+      "rejectedBuys": 0,
       "actions": [],
       "costUsd": 0
     },
@@ -63,6 +69,8 @@
       "reason": null,
       "accepted": 0,
       "rejected": 0,
+      "acceptedBuys": 0,
+      "rejectedBuys": 0,
       "actions": [],
       "costUsd": 0
     },
@@ -73,6 +81,8 @@
       "reason": null,
       "accepted": 0,
       "rejected": 0,
+      "acceptedBuys": 0,
+      "rejectedBuys": 0,
       "actions": [],
       "costUsd": 0
     }

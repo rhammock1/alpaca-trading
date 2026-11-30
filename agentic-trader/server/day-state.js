@@ -13,9 +13,9 @@
 const fs = require('fs');
 const path = require('path');
 const {redactClip} = require('../src/journal');
-const {holdingsOf, isPrice} = require('../src/holdings');
+const {holdingsOf, isPrice, tightenFacts} = require('../src/holdings');
 const {LEDGER_FILE} = require('../src/lots');
-const {closeOf, coversDay, deadlineOf, isHorizon, sessionStarts, tradingDays} = require('../src/market-calendar');
+const {EXIT_MINUTES, closeOf, coversDay, deadlineOf, etInstant, isHorizon, sessionStarts, tradingDays} = require('../src/market-calendar');
 const {loadOrderPlans} = require('../src/order-plan');
 const {num} = require('../src/sleeve');
 const {ET_TZ, etDate, etMonth} = require('../src/time');
@@ -39,6 +39,13 @@ const MIN_PRICE_OF_COST = 0.6;
 // A session not begun this long after its start is missed (day-session.js).
 const LATE_MS = 20 * 60e3;
 const RUN_LOOKBACK_DAYS = 7;
+// The day runner (launchd StartInterval) and its window (schedule-window.js DAY_RUN_START, DAY_RUN_END, AFTER_CLOSE_MS).
+const RUN_EVERY_MS = 5 * 60e3;
+const RUN_WINDOW_START = '09:28';
+const RUN_WINDOW_END = '16:02';
+const AFTER_CLOSE_MS = 2 * 60e3;
+// A holding is overdue this long after it is to be sold from.
+const OVERDUE_MS = EXIT_MINUTES * 60e3;
 const ET_TIME = new Intl.DateTimeFormat('en-GB', {timeZone: ET_TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
 const SESSION_ID_RE = /^\d{2}:\d{2}$/;
 
@@ -123,8 +130,22 @@ function nextSession(rows, now) {
 }
 
 /**
- * @description The day agent's caps from its config.json, as day-session.js dayConfig reads them: at most $30 a month and 5
- *   calls a day; a cap that is not a number allows none.
+ * @description The caps of a day config (day-session.js dayConfig): at most $30 a month and 5 calls a day; one that is not a
+ *   number allows none; one that is not given is the most.
+ * @param {*} raw config.json's contents.
+ * @returns {{capUsd: number, maxCalls: number}} caps
+ */
+function configCaps(raw) {
+  const given = isObj(raw) && isObj(raw.llm) ? raw.llm : {};
+  const {monthlySpendCapUsd: cap = MAX_MONTHLY_USD, maxCallsPerDay: calls = MAX_CALLS_PER_DAY} = given;
+  return {
+    capUsd: Number.isFinite(cap) && cap >= 0 ? Math.min(cap, MAX_MONTHLY_USD) : 0,
+    maxCalls: Number.isInteger(calls) && calls >= 0 ? Math.min(calls, MAX_CALLS_PER_DAY) : 0,
+  };
+}
+
+/**
+ * @description The day agent's caps from its config.json (configCaps).
  * @param {Object} cache State cache.
  * @param {string} configPath Its config.json.
  * @returns {{capUsd: (number|null), maxCalls: (number|null), unknownReason: (string|null)}} caps
@@ -134,13 +155,7 @@ function readDayConfig(cache, configPath) {
   if(!isMissing && !isObj(value)) {
     return {capUsd: null, maxCalls: null, unknownReason: 'the day trader\'s config.json is unreadable'};
   }
-  const llm = isObj(value) && isObj(value.llm) ? value.llm : {};
-  const {monthlySpendCapUsd: cap = MAX_MONTHLY_USD, maxCallsPerDay: calls = MAX_CALLS_PER_DAY} = llm;
-  return {
-    capUsd: Number.isFinite(cap) && cap >= 0 ? Math.min(cap, MAX_MONTHLY_USD) : 0,
-    maxCalls: Number.isInteger(calls) && calls >= 0 ? Math.min(calls, MAX_CALLS_PER_DAY) : 0,
-    unknownReason: null,
-  };
+  return {...configCaps(value), unknownReason: null};
 }
 
 /**
@@ -249,37 +264,124 @@ function sellFromOf({firstFillTime, horizon, shortenedAt}, rows, maxTradingDays)
 }
 
 /**
- * @description The facts that hold for a holding: those recorded at its buys, or, without a record, the rule for that (day-executor.js
- *   defaultFacts): sold the day it was bought (two days when the records cannot be read and it is older), with a stop 5% under its
- *   cost.
- * @param {Object} p {h (holdingsOf's, or undefined), avg (average cost, or null), today, isUnread, rows, maxTradingDays}.
+ * @description The facts of a holding without a readable record (day-executor.js defaultFacts): same_day, a stop 5% under
+ *   average cost (or a higher one on record), the target on record; two_day for one bought before today while the records
+ *   cannot be read.
+ * @param {Object} h Holding {stop, target, isUnread, firstFillTime}.
+ * @param {*} avg Average cost.
+ * @param {string} today ET date.
+ * @returns {{horizon: string, stop: (number|null), target: (number|null)}} facts
+ */
+function defaultFacts({stop, target, isUnread, firstFillTime}, avg, today) {
+  const stops = [num(avg) * (1 - DEFAULT_STOP_PCT), stop].filter(isPrice);
+  const boughtMs = Date.parse(firstFillTime);
+  const isOlder = (Number.isNaN(boughtMs) ? '' : etDate(new Date(boughtMs))) < today;
+  return {
+    horizon: isUnread && isOlder ? 'two_day' : 'same_day',
+    stop: stops.length ? Math.max(...stops) : null,
+    target: isPrice(target) ? target : null,
+  };
+}
+
+/**
+ * @description The facts that hold for a holding now, as the executor has them (day-executor.js factsNow): those on record (or
+ *   the defaults), tightened by what the last run kept (day-run.json) and by the plan's holds and trims made after it was bought.
+ * @param {Object} p {h (holding, with isUnread), avg, today, entries (the plan's), kept (day-run.json's item for it, or
+ *   undefined)}.
+ * @returns {{horizon: string, stop: (number|null), target: (number|null), shortenedAt: (string|null|undefined)}} facts
+ */
+function factsNow({h, avg, today, entries, kept}) {
+  const {horizon, stop, target} = h;
+  const recorded = isHorizon(horizon) ? {horizon, stop, target} : defaultFacts(h, avg, today);
+  let facts = recorded;
+  let shortenedAt = h.shortenedAt || null;
+  const tighten = (next, at) => {
+    const res = tightenFacts(facts, next);
+    ({facts} = res);
+    if(res.changes.some(x => x.field === 'horizon')) {
+      shortenedAt = at;
+    }
+  };
+  if(kept) {
+    tighten(kept, kept.shortenedAt);
+  }
+  const boughtMs = Date.parse(h.firstFillTime);
+  const isLater = e => e.symbol === h.symbol && (e.status === 'active' || e.status === 'filled')
+    && (e.action === 'hold' || e.action === 'trim') && Date.parse(e.createdAt) > boughtMs;
+  for(const e of (entries || []).filter(isLater)) {
+    const {stopPrice, targetPrice} = e.exitPlan || {};
+    tighten({horizon: e.horizon, stop: stopPrice, target: targetPrice}, e.createdAt);
+  }
+  return {...facts, shortenedAt};
+}
+
+/**
+ * @description What the last day run kept of each holding's tightened facts (state/day-run.json `tightened`), by symbol.
+ * @param {Object} cache State cache.
+ * @param {string} stateDir State directory.
+ * @returns {Map<string, Object>} symbol -> item {symbol, firstFillTime, horizon?, stop?, target?, shortenedAt?}
+ */
+function readKept(cache, stateDir) {
+  const {value} = readJson(cache, path.join(stateDir, 'day-run.json'));
+  const list = isObj(value) && value.v === 1 && Array.isArray(value.tightened) ? value.tightened : [];
+  return new Map(list.filter(x => isObj(x) && typeof x.symbol === 'string' && typeof x.firstFillTime === 'string')
+    .map(x => [x.symbol, x]));
+}
+
+/**
+ * @description The facts that hold for a holding (factsNow), and when it is to be sold from.
+ * @param {Object} p {h (holdingsOf's, or undefined), avg (average cost, or null), today, isUnread, rows, maxTradingDays, entries
+ *   (the plan's), kept (readKept's)}.
  * @returns {Object} {horizon, factsRecorded, stop, target, boughtAt, sellFrom, sellFromAssumed, entryId}
  */
-function factsOf({h, avg, today, isUnread, rows, maxTradingDays}) {
+function factsOf({h, avg, today, isUnread, rows, maxTradingDays, entries = [], kept = new Map()}) {
   if(!h) {
     const none = {horizon: null, factsRecorded: false, stop: null, target: null, boughtAt: null};
     return {...none, sellFrom: null, sellFromAssumed: null, entryId: null};
   }
-  const isRecorded = isHorizon(h.horizon);
-  let facts = {horizon: h.horizon, stop: h.stop, target: h.target};
-  if(!isRecorded) {
-    const stops = [avg === null ? NaN : avg * (1 - DEFAULT_STOP_PCT), h.stop].filter(isPrice);
-    const isOlder = etDate(new Date(h.firstFillTime)) < today;
-    facts = {
-      horizon: isUnread && isOlder ? 'two_day' : 'same_day',
-      stop: stops.length ? Math.round(Math.max(...stops) * 1e6) / 1e6 : null,
-      target: isPrice(h.target) ? h.target : null,
-    };
-  }
-  const sellFrom = sellFromOf({...h, horizon: facts.horizon}, rows, maxTradingDays);
+  const item = kept.get(h.symbol);
+  const own = item && item.firstFillTime === h.firstFillTime ? item : undefined;
+  const {shortenedAt, ...facts} = factsNow({h: {...h, isUnread}, avg, today, entries, kept: own});
+  const sellFrom = sellFromOf({...h, horizon: facts.horizon, shortenedAt}, rows, maxTradingDays);
   return {
     ...facts,
-    factsRecorded: isRecorded,
+    factsRecorded: isHorizon(h.horizon),
     boughtAt: h.firstFillTime,
     sellFrom: sellFrom.at,
     sellFromAssumed: sellFrom.isAssumed,
     entryId: h.planEntryId,
   };
+}
+
+/**
+ * @description Whether buys are stopped by the drawdown state (cycle.js readDrawdownState): the halt file, or a high-water
+ *   mark that cannot be read, or equity unknown against one, or equity at or under it by drawdownHaltPct.
+ * @param {Object} cache State cache.
+ * @param {string} stateDir State directory.
+ * @param {*} equity Sleeve equity (null: unknown).
+ * @param {Object} limits Limits {drawdownHaltPct}.
+ * @returns {boolean} whether they are
+ */
+function drawdownHalted(cache, stateDir, equity, limits) {
+  if(fs.existsSync(path.join(stateDir, 'drawdown-halt.json'))) {
+    return true;
+  }
+  const {value, isMissing, isUnread} = readJson(cache, path.join(stateDir, 'equity-hwm.json'));
+  if(isMissing) {
+    return false;
+  }
+  if(isUnread || value === null || value === undefined) {
+    return true;
+  }
+  const {hwm} = value;
+  let eq = NaN;
+  if(typeof equity === 'number' || (typeof equity === 'string' && equity.trim() !== '')) {
+    eq = Number(equity);
+  }
+  if(!Number.isFinite(hwm) || hwm <= 0 || !Number.isFinite(eq)) {
+    return true;
+  }
+  return eq <= hwm * (1 - limits.drawdownHaltPct);
 }
 
 /**
@@ -293,11 +395,10 @@ const holdingsBySymbol = (lines, records) => new Map(holdingsOf(lines, records).
 /**
  * @description Whether a holding is worth less than Alpaca's smallest order, at a price that is no suspected split.
  * @param {number|null} qty Quantity.
- * @param {number|null} price Price now.
- * @param {number|null} avg Average cost.
- * @returns {boolean} whether it is dust
+ * @param {{price: (number|null), avg: (number|null)}} o Price now, and average cost.
+ * @returns {boolean} whether it is dust (day-report.js isDust)
  */
-const isDust = (qty, price, avg) => qty !== null && price !== null && avg !== null && price > avg * MIN_PRICE_OF_COST
+const isDust = (qty, {price, avg}) => qty !== null && price !== null && avg !== null && price > avg * MIN_PRICE_OF_COST
   && qty * price < MIN_HOLDING_USD - 1e-9;
 
 /**
@@ -333,23 +434,75 @@ function lastRun(journals, logDir, today) {
 }
 
 /**
- * @description What today's journal says went wrong with exits: the exits the last real run could not send, and the exits
- *   that were refused today (day_event exit_blocked, journaled once a day).
- * @param {Object[]} records Today's journal.
- * @returns {{failing: Map<string, string>, blocked: Map<string, {reason: string, at: string}>}} by symbol
+ * @description What today's journal says went wrong with exits, by symbol.
+ *   - failing: in the last real run's exits_failed; since the first of the unbroken run of real runs that failed it, and how many.
+ *   - blocked: the last exit_blocked day_event (journaled once a day); current only while no own sell of the symbol was sent or
+ *     filled after it (the caller also checks that none rests).
+ * @param {Object[]} records Today's journal, in file order.
+ * @param {Function} isOurs Client order id => whether it is the day agent's.
+ * @returns {{failing: Map<string, Object>, blocked: Map<string, Object>}} failing {reason, since, count}; blocked {reason, at,
+ *   isCurrent}
  */
-function exitTrouble(records) {
-  const ends = records.filter(r => r.event === 'day_run_end' && r.mode === 'paper');
-  const last = ends[ends.length - 1];
+function exitTrouble(records, isOurs) {
+  const runs = records.filter(r => r.event === 'day_run_end' && r.mode === 'paper').map(r => r.cycleId);
+  const failedIn = new Map(runs.map(id => [id, new Map()]));
+  records.filter(r => r.event === 'exits_failed' && failedIn.has(r.cycleId) && isObj(r.exits)).forEach((r) => {
+    Object.entries(r.exits).forEach(([s, why]) => failedIn.get(r.cycleId).set(s, {why: String(why), at: String(r.ts)}));
+  });
   const failing = new Map();
-  records.filter(r => last && r.event === 'exits_failed' && r.cycleId === last.cycleId && isObj(r.exits))
-    .forEach(r => Object.entries(r.exits).forEach(([s, why]) => failing.set(s, redactClip(String(why), 150))));
+  const last = runs.length ? failedIn.get(runs[runs.length - 1]) : new Map();
+  for(const [symbol, {why}] of last) {
+    let count = 0;
+    let since = null;
+    for(let i = runs.length - 1; i >= 0 && failedIn.get(runs[i]).has(symbol); i -= 1) {
+      count += 1;
+      since = failedIn.get(runs[i]).get(symbol).at;
+    }
+    failing.set(symbol, {reason: redactClip(why, 150), since, count});
+  }
   const blocked = new Map();
-  records.filter(r => r.event === 'day_event' && r.type === 'exit_blocked' && typeof r.symbol === 'string').forEach((r) => {
-    const why = isObj(r.detail) && typeof r.detail.reason === 'string' ? r.detail.reason : 'refused';
-    blocked.set(r.symbol, {reason: redactClip(why, 150), at: String(r.ts)});
+  records.forEach((r) => {
+    if(r.event === 'day_event' && r.type === 'exit_blocked' && typeof r.symbol === 'string') {
+      const why = isObj(r.detail) && typeof r.detail.reason === 'string' ? r.detail.reason : 'refused';
+      blocked.set(r.symbol, {reason: redactClip(why, 150), at: String(r.ts), isCurrent: true});
+    } else if((r.event === 'order_submitted' || r.event === 'fill') && r.side === 'sell' && blocked.has(r.symbol)
+      && isOurs(r.clientOrderId)) {
+      blocked.get(r.symbol).isCurrent = false;
+    }
   });
   return {failing, blocked};
+}
+
+/**
+ * @description When the day runner runs next. launchd starts it every 5 minutes (runner plist StartInterval 300) from when it
+ *   was loaded, and a run does something only on a weekday from 09:28 to 16:02 ET and not 2 minutes past the close
+ *   (schedule-window.js dayRunDue). Its ticks keep the phase of its last start.
+ * @param {Object[]} records Today's journal.
+ * @param {Object[]|null} rows Calendar rows.
+ * @param {Date} now Clock reading.
+ * @returns {{at: (string|null), unknownReason: (string|null)}} next run
+ */
+function nextRun(records, rows, now) {
+  const starts = records.filter(r => r.event === 'day_run_start' && r.job === 'runner' && !Number.isNaN(Date.parse(r.ts)));
+  if(!starts.length) {
+    return {at: null, unknownReason: 'the day runner has not run today'};
+  }
+  const base = Date.parse(starts[starts.length - 1].ts);
+  const tick = from => base + (Math.max(Math.ceil((from - base) / RUN_EVERY_MS), 0) * RUN_EVERY_MS);
+  const today = etDate(now);
+  const days = tradingDays(rows);
+  if(!days || !coversDay(today, rows)) {
+    return {at: null, unknownReason: 'the trading calendar for today is not on record'};
+  }
+  for(const day of days.filter(d => d >= today)) {
+    const open = etInstant(day, RUN_WINDOW_START).getTime();
+    const end = Math.min(etInstant(day, RUN_WINDOW_END).getTime(), closeOf(day, rows).getTime() + AFTER_CLOSE_MS);
+    const at = tick(Math.max(open, now.getTime() + 1));
+    if(at < end + 60e3) {
+      return {at: new Date(at).toISOString(), unknownReason: null};
+    }
+  }
+  return {at: null, unknownReason: 'the calendar on record does not reach the next run'};
 }
 
 /**
@@ -371,95 +524,130 @@ function sessionOfEntry(id) {
 }
 
 /**
- * @description What became of one planning session.
- * @param {Object} p {id, at (Date or null), next (the following session's start, or the close), mark (or undefined), records
- *   (the day's journal), now}.
+ * @description What became of a planning session, in the day report's words (day-report.js sessionFacts outcomeOf).
+ * @param {Object} p {id, marks (the day's sessions, or null when they cannot be read), records (the day's journal), asked (its
+ *   llm_decision records with a session)}.
+ * @returns {string} outcome
+ */
+function sessionOutcome({id, marks, records, asked}) {
+  const said = (event) => {
+    const last = records.filter(r => r.event === event && r.session === id).pop();
+    return last ? String(last.reason) : null;
+  };
+  const mark = marks && Object.prototype.hasOwnProperty.call(marks, id) ? marks[id] : null;
+  const failed = said('day_session_failed');
+  const skipped = said('day_session_skipped');
+  if(mark && mark.outcome === undefined) {
+    return 'begun, no answer (its process ended)';
+  }
+  if(failed !== null) {
+    return `failed: ${failed}`;
+  }
+  if(mark && mark.outcome !== 'skipped') {
+    const outcome = String(mark.outcome);
+    return outcome.startsWith('skipped') ? `skipped: ${skipped || outcome}` : outcome;
+  }
+  if(skipped !== null) {
+    return `skipped: ${skipped}`;
+  }
+  return marks === null && asked.some(r => r.session === id) ? 'held (session marks unreadable)' : 'not held';
+}
+
+/**
+ * @description The state of a planning session from its outcome (sessionOutcome), its time and, on a day whose marks are gone,
+ *   its day_session_end record.
+ * @param {Object} p {outcome, at (Date or null), next (the following session's start, or the close), end (its last
+ *   day_session_end, or undefined), now}.
  * @returns {{state: string, reason: (string|null)}} state: done, failed, skipped, missed, running, next or planned
  */
-function sessionState({id, at, next, mark, records, now}) {
-  const last = event => records.filter(r => r.event === event && r.session === id).pop();
-  const said = event => (last(event) ? redactClip(String(last(event).reason), 150) : null);
-  const outcome = (status, reason) => {
-    if(status === 'saved') {
+function sessionState({outcome, at, next, end, now}) {
+  const clip = v => (v === null || v === undefined ? null : redactClip(String(v), 150));
+  const skippedFor = why => ({state: why === 'missed' ? 'missed' : 'skipped', reason: clip(why)});
+  if(outcome === 'begun, no answer (its process ended)') {
+    return next !== null && now < next ? {state: 'running', reason: null} : {state: 'failed', reason: outcome};
+  }
+  if(outcome.startsWith('failed: ')) {
+    return {state: 'failed', reason: clip(outcome.slice(8))};
+  }
+  if(outcome.startsWith('skipped: ')) {
+    const why = outcome.slice(9);
+    return skippedFor(why.startsWith('skipped_') ? why.slice(8) : why);
+  }
+  if(outcome === 'held (session marks unreadable)') {
+    return {state: 'done', reason: 'session marks unreadable'};
+  }
+  if(outcome !== 'not held') {
+    if(outcome === 'saved') {
       return {state: 'done', reason: null};
     }
-    if(status === 'failed') {
-      return {state: 'failed', reason: said('day_session_failed') || reason};
-    }
-    const why = said('day_session_skipped') || reason;
-    return {state: why === 'missed' ? 'missed' : 'skipped', reason: why};
-  };
-  if(mark) {
-    if(mark.outcome === undefined) {
-      const isAlive = next !== null && now < next;
-      return isAlive ? {state: 'running', reason: null} : {state: 'failed', reason: 'begun, no answer (its process ended)'};
-    }
-    const text = String(mark.outcome);
-    return outcome(text.startsWith('skipped') ? 'skipped' : text, text.startsWith('skipped_') ? text.slice(8) : null);
+    return outcome === 'failed' ? {state: 'failed', reason: null} : {state: 'skipped', reason: clip(outcome)};
   }
-  const end = records.filter(r => r.event === 'day_session_end' && r.session === id && r.status !== 'none'
-    && r.status !== 'dry_run').pop();
-  if(end) {
-    return outcome(String(end.status), end.reason === undefined ? null : redactClip(String(end.reason), 150));
+  if(end && end.status === 'saved') {
+    return {state: 'done', reason: null};
   }
-  if(last('day_session_failed')) {
-    return outcome('failed', null);
+  if(end && end.status === 'failed') {
+    return {state: 'failed', reason: clip(end.reason)};
   }
-  if(last('day_session_skipped')) {
-    return outcome('skipped', null);
+  if(end && end.status === 'skipped') {
+    return skippedFor(end.reason === undefined ? null : String(end.reason));
   }
-  if(at === null) {
-    return {state: 'missed', reason: null};
+  if(at === null || at <= now) {
+    return at === null || now - at > LATE_MS ? {state: 'missed', reason: null} : {state: 'next', reason: null};
   }
-  if(at > now) {
-    return {state: 'planned', reason: null};
-  }
-  return now - at > LATE_MS ? {state: 'missed', reason: null} : {state: 'next', reason: null};
+  return {state: 'planned', reason: null};
 }
 
 /**
  * @description A day's planning sessions: by the calendar, and any other the marks or the journal name.
- * @param {Object} p {date, rows (calendar), records (the day's journal), sessions (its marks, or null), now}.
- * @returns {Object[]} {id, at, state, reason, accepted, rejected, actions, costUsd}, in order
+ * @param {Object} p {date, rows (calendar), records (the day's journal), sessions (its marks: {} on a day they are not of, null
+ *   when they cannot be read), now, isToday}.
+ * @returns {Object[]} {id, at, state, reason, accepted, rejected, acceptedBuys, rejectedBuys, actions, costUsd}, in order
  */
-function sessionRows({date, rows, records, sessions, now}) {
+function sessionRows({date, rows, records, sessions, now, isToday}) {
   const starts = sessionStarts(date, rows);
   const close = closeOf(date, rows);
   const asked = records.filter(r => r.event === 'llm_decision' && typeof r.session === 'string');
+  // As the day report counts them: each call's session, by its run.
+  const sessionOf = new Map(asked.map(r => [r.cycleId, r.session]));
+  const isBuy = a => isObj(a) && a.action === 'buy';
   const named = [...Object.keys(sessions || {}), ...records.map(r => r.session)].filter(s => SESSION_ID_RE.test(s));
   const ids = [...new Set([...starts.map(sessionIdOf), ...named])].sort();
   const out = ids.map((id) => {
     const i = starts.findIndex(d => sessionIdOf(d) === id);
     const at = i === -1 ? null : starts[i];
     const next = i === -1 ? null : starts[i + 1] || close;
-    const mark = sessions && Object.prototype.hasOwnProperty.call(sessions, id) ? sessions[id] : undefined;
-    const {state, reason} = sessionState({id, at, next, mark, records, now});
-    const cycles = new Set(asked.filter(r => r.session === id).map(r => r.cycleId));
-    const of = event => records.filter(r => r.event === event && cycles.has(r.cycleId));
+    const outcome = sessionOutcome({id, marks: sessions, records, asked});
+    const end = records.filter(r => r.event === 'day_session_end' && r.session === id).pop();
+    const {state, reason} = sessionState({outcome, at, next, end, now});
+    const of = event => records.filter(r => r.event === event && sessionOf.get(r.cycleId) === id);
+    const calls = asked.filter(r => r.session === id);
     const isUncalled = ['skipped', 'missed', 'planned', 'next'].includes(state);
-    const hasCalls = cycles.size > 0;
+    const hasCalls = calls.length > 0;
     const actions = of('plan_accepted').map(r => (isObj(r.entry) ? r.entry : {}))
       .map(e => ({symbol: typeof e.symbol === 'string' ? e.symbol : null, action: typeof e.action === 'string' ? e.action : null}));
     let costUsd = null;
     if(hasCalls) {
-      costUsd = Math.round(journalCostUsd(asked.filter(r => r.session === id)) * 100) / 100;
+      costUsd = Math.round(journalCostUsd(calls) * 100) / 100;
     } else if(isUncalled) {
       costUsd = 0;
     }
+    const isCounted = hasCalls || isUncalled;
     return {
       id,
       at: at && at.toISOString(),
       state,
       reason,
-      accepted: hasCalls || isUncalled ? actions.length : null,
-      rejected: hasCalls || isUncalled ? of('plan_rejected').length : null,
+      accepted: isCounted ? actions.length : null,
+      rejected: isCounted ? of('plan_rejected').length : null,
+      acceptedBuys: of('plan_accepted').filter(r => isBuy(r.entry)).length,
+      rejectedBuys: of('plan_rejected').filter(r => isBuy(r.action)).length,
       actions,
       costUsd,
     };
   });
-  // Of the sessions still to come, the first is next.
+  // Of today's sessions still to come, the first is next.
   const first = out.find(s => s.state === 'planned');
-  if(first && !out.some(s => s.state === 'next')) {
+  if(isToday && first && !out.some(s => s.state === 'next')) {
     first.state = 'next';
   }
   return out;
@@ -517,23 +705,34 @@ function ordersOf(records, symbol, {isOurs, kindOf, openIds}) {
 }
 
 module.exports = {
+  MIN_HOLDING_USD,
   NOT_STARTED,
+  OVERDUE_MS,
   callsOf,
+  configCaps,
+  defaultFacts,
+  drawdownHalted,
   exitTrouble,
+  factsNow,
   factsOf,
   hasStarted,
   holdingsBySymbol,
   isDust,
   journalCostUsd,
   lastRun,
+  nextRun,
   nextSession,
   ordersOf,
   readCalendar,
   readDayConfig,
+  readKept,
   readMarks,
   readOrderPlans,
   readSpend,
   sellFromOf,
+  sessionIdOf,
   sessionOfEntry,
+  sessionOutcome,
   sessionRows,
+  sessionState,
 };
