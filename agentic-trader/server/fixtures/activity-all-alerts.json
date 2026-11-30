@@ -26,15 +26,11 @@
       "kind": "alert",
       "title": "Order failed · sell NVDA",
       "body": "stop: Trading halted for NVDA",
-      "agent": "day"
-    },
-    {
-      "id": "day-2026-12-02-00012",
-      "time": "2026-12-02T15:40:04.000Z",
-      "kind": "alert",
-      "title": "Order failed · sell NVDA",
-      "body": "stop: Trading halted for NVDA",
+      "count": 2,
+      "firstTime": "2026-12-02T15:40:04.000Z",
       "agent": "day"
     }
-  ]
+  ],
+  "truncated": false,
+  "nextBefore": null
 }

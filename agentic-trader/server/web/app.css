@@ -1394,3 +1394,25 @@ ul.plain {
     scroll-behavior: auto !important;
   }
 }
+
+/* Long words and URLs (feed lines, banner details, theses, sources) wrap instead of widening the page. */
+.feed .t,
+.feed .s,
+.b-text,
+.b-t,
+.thesis,
+.src .grow,
+.src .dom {
+  overflow-wrap: anywhere;
+  min-width: 0;
+}
+
+.feed .rep {
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.feed-box .older {
+  display: block;
+  margin: 10px auto 0;
+}

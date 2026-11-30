@@ -622,9 +622,9 @@ test('activity: the day trader\'s events in plain words; all of both, newest fir
     assert.equal(alerts.kind, 'alert');
     assert.ok(alerts.items.length >= 2 && alerts.items.every(i => i.kind === 'alert'));
     assert.deepEqual(
-      alerts.items.filter(i => i.agent === 'day').map(i => i.title),
-      ['Can\'t sell NVDA yet', 'Order failed · sell NVDA', 'Order failed · sell NVDA'],
-      'both runs\' refused stops',
+      alerts.items.filter(i => i.agent === 'day').map(i => [i.title, i.count]),
+      [['Can\'t sell NVDA yet', undefined], ['Order failed · sell NVDA', 2]],
+      'both runs\' refused stops, as one line',
     );
   });
 });
@@ -639,6 +639,49 @@ test('activity: a day trader not started has no items; repeated failing exits sh
     const items = (await get('/v1/activity?agent=day')).body.items.filter(i => i.title === 'Can\'t sell NVDA yet');
     assert.equal(items.length, 1);
     assert.equal(items[0].body, 'Still halted. The next run tries again in 5 minutes');
+  });
+});
+
+test('activity with agent: repeats of a day collapse with a count; the newest 200 items, then older ones by `before`', async () => {
+  const LETTERS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ';
+  // 260 orders of distinct symbols, and one order repeated by 30 passes, between 09:30 and 15:00 ET.
+  const records = [];
+  for(let i = 0; i < 260; i += 1) {
+    const symbol = `Q${LETTERS[Math.floor(i / 26)]}${LETTERS[i % 26]}`;
+    const ts = new Date(Date.parse('2026-12-01T14:30:00Z') + (i * 60e3)).toISOString();
+    records.push({ts, cycleId: `c${i}`, event: 'order_submitted', side: 'buy', symbol, qty: '1', limitPrice: '10.00', clientOrderId: `day-c${i}-1`});
+  }
+  for(let i = 0; i < 30; i += 1) {
+    const ts = new Date(Date.parse('2026-12-01T19:00:00Z') + (i * 300e3)).toISOString();
+    records.push({ts, cycleId: `p${i}`, event: 'order_submitted', side: 'sell', symbol: 'KO', qty: '0.9', limitPrice: String(73 + (i / 100)), clientOrderId: `day-p${i}-1`});
+  }
+  await withSample({day: true, prepare: dirs => journal(dirs.day.logDir, records, '2026-12-01')}, async ({get}) => {
+    const plain = await get('/v1/activity?days=7');
+    assert.equal(plain.text, JSON.stringify(fixture('activity')), 'without agent: unchanged, byte for byte');
+    const first = (await get('/v1/activity?days=7&agent=day')).body;
+    assert.equal(first.items.length, 200);
+    assert.equal(first.truncated, true);
+    const ko = first.items.find(i => i.title === 'Order placed · sell KO' && i.time.startsWith('2026-12-01'));
+    assert.equal(ko.count, 30, 'the passes\' repeats as one line');
+    assert.equal(ko.firstTime, '2026-12-01T19:00:00.000Z');
+    assert.equal(ko.time, '2026-12-01T21:25:00.000Z', 'the newest one');
+    assert.equal(ko.body, '0.9 sh, limit $73.29', 'the newest one\'s words');
+    const {199: last} = first.items;
+    assert.equal(first.nextBefore, `${last.time}~${last.id}`);
+    const second = (await get(`/v1/activity?days=7&agent=day&before=${encodeURIComponent(first.nextBefore)}`)).body;
+    assert.equal(second.truncated, false);
+    assert.equal(second.nextBefore, null);
+    const ids = [...first.items, ...second.items].map(i => i.id);
+    assert.equal(new Set(ids).size, ids.length, 'no item twice');
+    const whole = [...first.items, ...second.items].map(i => i.time);
+    assert.deepEqual(whole, [...whole].sort().reverse(), 'newest first across the pages');
+    assert.ok(second.items.some(i => i.title === 'Order placed · buy QAA'), 'the oldest is on the second page');
+    assert.ok(second.items.length > 60);
+    const alerts = (await get(`/v1/activity?agent=all&kind=alerts&before=${encodeURIComponent(first.nextBefore)}`)).body;
+    assert.ok(alerts.items.every(i => i.kind === 'alert'));
+    for(const bad of ['x', '2026-12-01T00:00:00.000Z', `${last.time}~nope`, `${'9'.repeat(300)}`]) {
+      assert.equal((await get(`/v1/activity?agent=day&before=${encodeURIComponent(bad)}`)).status, 400, bad); // eslint-disable-line no-await-in-loop
+    }
   });
 });
 

@@ -1,0 +1,40 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "agent": "all",
+  "days": 7,
+  "kind": "alert",
+  "items": [
+    {
+      "id": "swing-2026-12-02-00008",
+      "time": "2026-12-02T15:46:00.000Z",
+      "kind": "alert",
+      "title": "Sold XLE · stop · −$9.84",
+      "body": "1.4 sh at $86.10 · avg cost $93.13 · −7.0% · no buying back until Jan 2",
+      "agent": "swing"
+    },
+    {
+      "id": "day-2026-12-02-00017",
+      "time": "2026-12-02T15:45:04.000Z",
+      "kind": "alert",
+      "title": "Can't sell NVDA yet",
+      "body": "Trading halted for NVDA. The next run tries again in 5 minutes",
+      "agent": "day"
+    },
+    {
+      "id": "day-2026-12-02-00016",
+      "time": "2026-12-02T15:45:03.000Z",
+      "kind": "alert",
+      "title": "Order failed · sell NVDA",
+      "body": "stop: Trading halted for NVDA",
+      "agent": "day"
+    },
+    {
+      "id": "day-2026-12-02-00012",
+      "time": "2026-12-02T15:40:04.000Z",
+      "kind": "alert",
+      "title": "Order failed · sell NVDA",
+      "body": "stop: Trading halted for NVDA",
+      "agent": "day"
+    }
+  ]
+}

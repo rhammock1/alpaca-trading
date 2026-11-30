@@ -261,7 +261,7 @@ function planPart(plan, agent) {
   });
   return [
     heading(buying ? 'Why Claude bought' : `Claude's plan · ${plan.action}`, aside),
-    card('pad mv', plan.thesis || 'No reason recorded.', exit ? h('p', {class: 'exit-plan num'}, exit) : null),
+    card('pad mv thesis', plan.thesis || 'No reason recorded.', exit ? h('p', {class: 'exit-plan num'}, exit) : null),
     sources.length ? card('list sources', h('ul', {class: 'plain'}, sources)) : null,
   ];
 }

@@ -4,6 +4,10 @@
  * (the iOS contract). With agent=swing|day|all it is that agent's, or both merged, each item tagged with its agent (and its id
  * prefixed with it), and kind may also be `alerts` (= alert). See server/activity-text.js and server/API.md.
  *
+ * With `agent`, repeats of a day (an agent's items of one kind and title, trades excepted: what every pass journals again)
+ * are one item, the newest, with `count` and `firstTime`; at most the newest 200 items come, with `truncated` and
+ * `nextBefore`, the cursor (`before=<time>~<id>`) that gives the items after them. Without `agent` none of this applies.
+ *
  * Each agent's runs also journal what concerned them of the other agent's and the owner's orders and shares. Those records are
  * left out, or shown without them (isOthers, and isOurs in activity-text.js).
  */
@@ -19,6 +23,11 @@ const AGENTS = Object.freeze({swing: ['swing'], day: ['day'], all: ['swing', 'da
 
 const DEFAULT_DAYS = 7;
 const MAX_DAYS = 30;
+const MAX_ITEMS = 200;
+// before=<item time>~<item id>, as nextBefore gives it.
+const CURSOR_RE = /^(\d{4}-\d{2}-\d{2}T[0-9:.]{5,18}(?:Z|[+-]\d{2}:\d{2}))~((?:swing|day)-\d{4}-\d{2}-\d{2}-\d{5})$/;
+// Events that are one item per trade: never collapsed with others.
+const TRADE_EVENTS = new Set(['fill', 'realized_pnl', 'realized_loss']);
 
 /**
  * @description Parses and checks the query.
@@ -42,9 +51,11 @@ function parseQuery(query) {
 }
 
 /**
- * @description Parses the query of a request that names an agent (agent=swing|day|all), where kind may also be `alerts`.
+ * @description Parses the query of a request that names an agent (agent=swing|day|all), where kind may also be `alerts`, and
+ *   `before` a cursor (nextBefore of a previous page).
  * @param {URLSearchParams} query
- * @returns {{days: number, kind: (string|null), agent: string}} agent 'swing', 'day' or 'all'
+ * @returns {{days: number, kind: (string|null), agent: string, before: ({time: string, id: string}|null)}} agent 'swing',
+ *   'day' or 'all'
  */
 function parseAgentQuery(query) {
   const agent = query.get('agent');
@@ -55,7 +66,39 @@ function parseAgentQuery(query) {
   if(rest.get('kind') === 'alerts') {
     rest.set('kind', 'alert');
   }
-  return {...parseQuery(rest), agent};
+  const rawBefore = query.get('before');
+  let before = null;
+  if(rawBefore !== null) {
+    const m = CURSOR_RE.exec(rawBefore);
+    if(!m || Number.isNaN(Date.parse(m[1]))) {
+      throw clientError(400, 'before must be a nextBefore');
+    }
+    before = {time: m[1], id: m[2]};
+  }
+  return {...parseQuery(rest), agent, before};
+}
+
+/**
+ * @description One item per repeat of a day: of the items of one kind and title (trades excepted), the newest stays, with
+ *   how many there were (`count`) and the time of the first (`firstTime`).
+ * @param {Object[]} items One agent's items of one day, in journal order, each with its record's event (`event`).
+ * @returns {Object[]} items, in journal order, without `event`
+ */
+function collapseRepeats(items) {
+  const groups = new Map();
+  for(const item of items) {
+    const key = TRADE_EVENTS.has(item.event) ? item.id : `${item.kind}|${item.title}`;
+    const list = groups.get(key) || [];
+    list.push(item);
+    groups.set(key, list);
+  }
+  return items.filter((item) => {
+    const list = groups.get(TRADE_EVENTS.has(item.event) ? item.id : `${item.kind}|${item.title}`);
+    return list[list.length - 1] === item;
+  }).map(({event, ...item}) => {
+    const list = groups.get(TRADE_EVENTS.has(event) ? item.id : `${item.kind}|${item.title}`);
+    return list.length > 1 ? {...item, count: list.length, firstTime: list[0].time} : item;
+  });
 }
 
 /**
@@ -74,9 +117,10 @@ const isOthers = (r, agent = 'swing') => (typeof r.clientOrderId === 'string' ||
  * @param {Object} cooldowns
  * @param {Function} [isOurs] Whether a symbol is the agent's (see activity-text.js).
  * @param {string} [agent] Whose journal it is: swing (the default) or day.
+ * @param {boolean} [isCollapsed] Repeats as one item (collapseRepeats; the feeds that name an agent).
  * @returns {Object[]}
  */
-function itemsForDay(day, all, cooldowns, isOurs, agent = 'swing') {
+function itemsForDay(day, all, cooldowns, isOurs, agent = 'swing', isCollapsed = false) {
   // Kept in place: an item's id is its line number.
   const records = all.map(r => (isOthers(r, agent) ? {} : r));
   const lastByKey = new Map();
@@ -102,22 +146,23 @@ function itemsForDay(day, all, cooldowns, isOurs, agent = 'swing') {
       : describeRecord(r, agent === 'swing' ? ctx : {...ctx, agent});
     if(item) {
       const time = typeof r.ts === 'string' && !Number.isNaN(Date.parse(r.ts)) ? r.ts : `${day}T00:00:00.000Z`;
-      items.push({id: `${day}-${String(i).padStart(5, '0')}`, time, kind: item.kind, title: item.title, body: item.body});
+      const row = {id: `${day}-${String(i).padStart(5, '0')}`, time, kind: item.kind, title: item.title, body: item.body};
+      items.push(isCollapsed ? {...row, event: r.event} : row);
     }
   });
-  return items;
+  return isCollapsed ? collapseRepeats(items) : items;
 }
 
 /**
  * @description One agent's items of the last days.
- * @param {Object} p {agent, cache, journals, stateDir, logDir, today, days}.
+ * @param {Object} p {agent, cache, journals, stateDir, logDir, today, days, isCollapsed}.
  * @returns {Object[]} items
  */
-function agentItems({agent, cache, journals, stateDir, logDir, today, days}) {
+function agentItems({agent, cache, journals, stateDir, logDir, today, days, isCollapsed = false}) {
   const cooldowns = readCooldowns(cache, stateDir);
   const isOurs = ourSymbols(cache, stateDir, agent);
   return lastDays(today, days)
-    .flatMap(day => itemsForDay(day, journalDay(journals, logDir, day), cooldowns, isOurs, agent));
+    .flatMap(day => itemsForDay(day, journalDay(journals, logDir, day), cooldowns, isOurs, agent, isCollapsed));
 }
 
 /**
@@ -138,7 +183,7 @@ async function activity(ctx, {cache, journals}, dayDeps) {
       .sort(newestFirst);
     return {status: 200, body: {asOf: now.toISOString(), days, kind, items}};
   }
-  const {days, kind, agent} = parseAgentQuery(ctx.query);
+  const {days, kind, agent, before} = parseAgentQuery(ctx.query);
   const sources = {
     swing: {cache, journals, stateDir: ctx.stateDir, logDir: ctx.logDir},
     day: dayDeps && {
@@ -148,12 +193,17 @@ async function activity(ctx, {cache, journals}, dayDeps) {
       logDir: dayDeps.dirs.logDir,
     },
   };
-  const items = AGENTS[agent].filter(a => sources[a])
-    .flatMap(a => agentItems({agent: a, ...sources[a], today: etDate(now), days})
+  const all = AGENTS[agent].filter(a => sources[a])
+    .flatMap(a => agentItems({agent: a, ...sources[a], today: etDate(now), days, isCollapsed: true})
       .map(i => ({...i, id: `${a}-${i.id}`, agent: a})))
     .filter(i => !kind || i.kind === kind)
+    .filter(i => !before || newestFirst(i, before) > 0)
     .sort(newestFirst);
-  return {status: 200, body: {asOf: now.toISOString(), agent, days, kind, items}};
+  const items = all.slice(0, MAX_ITEMS);
+  const truncated = all.length > MAX_ITEMS;
+  const last = items[items.length - 1];
+  const nextBefore = truncated ? `${last.time}~${last.id}` : null;
+  return {status: 200, body: {asOf: now.toISOString(), agent, days, kind, items, truncated, nextBefore}};
 }
 
-module.exports = {activity, parseQuery, parseAgentQuery, itemsForDay};
+module.exports = {activity, collapseRepeats, parseQuery, parseAgentQuery, itemsForDay, MAX_ITEMS};

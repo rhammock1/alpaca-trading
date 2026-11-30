@@ -496,10 +496,18 @@ Activity endpoint never reads that folder.
 
 ### Both agents (`agent=`)
 
-`agent=swing|day|all` returns `{asOf, agent, days, kind, items[]}`: swing's items (as above), the day trader's (from its own
-journal, `agents/day/logs/`), or both merged newest first. Each item gains `agent` (`swing` or `day`) and its `id` becomes
-`<agent>-<ET date>-<line index>`. With `agent`, `kind=alerts` is accepted too and means `alert` (the response says `kind:
-"alert"`); without `agent`, `alerts` is still a 400, as it always was. A day trader that has not started has no items.
+`agent=swing|day|all` returns `{asOf, agent, days, kind, items[], truncated, nextBefore}`: swing's items (as above), the
+day trader's (from its own journal, `agents/day/logs/`), or both merged newest first. Each item gains `agent` (`swing` or
+`day`) and its `id` becomes `<agent>-<ET date>-<line index>`. With `agent`, `kind=alerts` is accepted too and means `alert`
+(the response says `kind: "alert"`); without `agent`, `alerts` is still a 400, as it always was. A day trader that has not
+started has no items.
+
+- **Repeats.** An agent's items of one day with the same `kind` and `title` (what every pass journals again: an order
+  placed again, a refused stop) are one item, the newest, with `count` (how many) and `firstTime` (the first one's time).
+  Fills and realized P&L are never merged. Items that are no repeat have neither field.
+- **At most 200 items**, the newest. `truncated: true` says there are more; `nextBefore` (`<time>~<id>` of the last item,
+  else `null`) passed as `before=` gives the items after it, 200 at a time, with the same filters. A malformed `before` is 400.
+- Without `agent` none of this applies (the iOS contract: `activity.json` is byte for byte as before).
 
 In the day trader's feed, records about an order that is not the day trader's (prefix `day-`) are left out, and disputes,
 unknown costs and unusable fills of symbols not in its ledger, cost basis or plan (`agents/day/state/plan.json`) are too. Its failing exits

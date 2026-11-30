@@ -1,0 +1,80 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "agent": "day",
+  "days": 7,
+  "kind": null,
+  "items": [
+    {
+      "id": "day-2026-12-02-00017",
+      "time": "2026-12-02T15:45:04.000Z",
+      "kind": "alert",
+      "title": "Can't sell NVDA yet",
+      "body": "Trading halted for NVDA. The next run tries again in 5 minutes",
+      "agent": "day"
+    },
+    {
+      "id": "day-2026-12-02-00016",
+      "time": "2026-12-02T15:45:03.000Z",
+      "kind": "alert",
+      "title": "Order failed · sell NVDA",
+      "body": "stop: Trading halted for NVDA",
+      "agent": "day"
+    },
+    {
+      "id": "day-2026-12-02-00014",
+      "time": "2026-12-02T15:40:06.000Z",
+      "kind": "order",
+      "title": "Order placed · buy AMD",
+      "body": "0.5 sh, limit $160.00 · entry",
+      "agent": "day"
+    },
+    {
+      "id": "day-2026-12-02-00013",
+      "time": "2026-12-02T15:40:05.000Z",
+      "kind": "order",
+      "title": "Order placed · sell KO",
+      "body": "0.9 sh, limit $73.40 · target",
+      "agent": "day"
+    },
+    {
+      "id": "day-2026-12-02-00012",
+      "time": "2026-12-02T15:40:04.000Z",
+      "kind": "alert",
+      "title": "Order failed · sell NVDA",
+      "body": "stop: Trading halted for NVDA",
+      "agent": "day"
+    },
+    {
+      "id": "day-2026-12-02-00011",
+      "time": "2026-12-02T14:52:01.000Z",
+      "kind": "order",
+      "title": "Bought NVDA · entry",
+      "body": "0.55 sh at $196.40 (limit $196.50) · $108.02",
+      "agent": "day"
+    },
+    {
+      "id": "day-2026-12-02-00001",
+      "time": "2026-12-02T14:47:50.000Z",
+      "kind": "checkin",
+      "title": "Planning session 09:45 · $0.31",
+      "body": "5 accepted, 1 rejected: AMZN (confidence 0.5 below minimum 0.6)",
+      "agent": "day"
+    },
+    {
+      "id": "day-2026-11-27-00004",
+      "time": "2026-11-27T16:45:00.000Z",
+      "kind": "info",
+      "title": "Planning session 11:45 skipped",
+      "body": "Too little time left before the next session",
+      "agent": "day"
+    },
+    {
+      "id": "day-2026-11-27-00001",
+      "time": "2026-11-27T15:31:00.000Z",
+      "kind": "checkin",
+      "title": "Planning session 10:30 · $0.29",
+      "body": "1 accepted",
+      "agent": "day"
+    }
+  ]
+}
