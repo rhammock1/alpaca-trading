@@ -713,6 +713,7 @@ async function submitApproved({
 
 module.exports = {
   buildSnapshot,
+  etWeekStart,
   dollarVolumes,
   readDrawdownState,
   snapshotSleeve,

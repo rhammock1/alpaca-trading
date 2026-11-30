@@ -12,6 +12,7 @@ const {runWeeklyReview} = require('../src/review');
 const {openAccountSession, otherStateDirFor} = require('../src/account-session');
 const {resolveConflicts} = require('../src/conflicts');
 const {recordCancel} = require('../src/conflict-log');
+const {etWeekStart} = require('../src/cycle');
 const {sleeveDayPnl, writeSleeveClose} = require('../src/sleeve-close');
 const {evaluate} = require('../src/risk-gate');
 const {getAgent} = require('../src/agents');
@@ -37,7 +38,7 @@ const costBasis = dir => JSON.parse(fs.readFileSync(path.join(dir, 'cost-basis.j
  */
 function bothHoldSpy({day = 2, price = 600, prices = {}} = {}) {
   const ex = new Exchange({prices: {SPY: price, MSFT: 400, NVDA: 180, ...prices}});
-  ex.trade({tag: 'swg-c1-entry-0', symbol: 'SPY', side: 'buy', qty: 0.5, price: 600, at: daysAgo(4)});
+  ex.trade({tag: 'swg-c1-entry-0', symbol: 'SPY', side: 'buy', qty: 0.5, price: 600, at: daysAgo(8)});
   if(day) {
     ex.trade({tag: 'day-c1-entry-0', symbol: 'SPY', side: 'buy', qty: day, price: 590, at: daysAgo(1)});
   }
@@ -730,7 +731,7 @@ test('a kill switch that appears before a conflicted sell: nothing is cancelled 
 
 test('buys cancelled for a sell, unfilled, count toward no limit; partly filled, expired and unreadable ones do', async () => {
   const limits = makeLimits({maxOrdersPerDay: 1, maxNewBuysPerWeek: 1});
-  const run = async (change) => {
+  const run = async (change, ordersToday) => {
     const ex = bothHoldSpy({day: 0});
     const s = monitorOn(ex, {limits: {limits, sha256: 'x'}, entries: [hold('SPY', 500, 700), buy('NVDA', 185, 60)]});
     const o = ex.place({tag: 'swg-c7-entry-0', symbol: 'MSFT', side: 'buy', qty: 0.1, limit: 100});
@@ -740,12 +741,12 @@ test('buys cancelled for a sell, unfilled, count toward no limit; partly filled,
     recordCancel(s.dirs.stateDir, record, {now: new Date(), journal: {write: () => {}}});
     change(o, ex);
     await runMonitor(s);
-    assert.equal(events(s, 'account_snapshot')[0].ordersSubmittedToday, ex.sent.length ? 0 : 1);
+    assert.equal(events(s, 'account_snapshot')[0].ordersSubmittedToday, ordersToday);
     return [ex.sent.map(x => x[0]), rejection(s, 'NVDA').join()];
   };
   assert.deepEqual(await run((o) => {
     o.status = 'canceled';
-  }), [['NVDA'], '']);
+  }, 0), [['NVDA'], '']);
   const counted = {
     open: () => {},
     expired: (o) => {
@@ -762,12 +763,23 @@ test('buys cancelled for a sell, unfilled, count toward no limit; partly filled,
   };
   for(const [name, change] of Object.entries(counted)) {
     // eslint-disable-next-line no-await-in-loop
-    const [sent, why] = await run(change);
+    const [sent, why] = await run(change, 1);
     assert.deepEqual(sent, [], name);
     if(name !== 'unreadable') {
       assert.match(why, /maxOrdersPerDay \(1\) reached.*maxNewBuysPerWeek \(1\) reached/, name);
     }
   }
+});
+
+test('the buy week starts Monday 00:00 ET, whatever weekday it is now', () => {
+  const at = iso => new Date(iso);
+  const friday = etWeekStart(at('2026-11-27T19:00:00Z')); // Fri 14:00 ET
+  assert.equal(friday.toISOString(), '2026-11-23T05:00:00.000Z');
+  assert.ok(at('2026-11-23T15:00:00Z') >= friday, 'Monday 11-23 buy counts this week');
+  assert.ok(at('2026-11-20T15:00:00Z') < friday, 'Friday 11-20 buy is last week');
+  const monday = etWeekStart(at('2026-11-30T05:30:00Z')); // Mon 00:30 ET
+  assert.equal(monday.toISOString(), '2026-11-30T05:00:00.000Z');
+  assert.ok(at('2026-11-27T20:00:00Z') < monday, 'last Friday\'s buy is last week');
 });
 
 test('settled cash is the whole account\'s: day\'s open buys and unsettled sales count against swing\'s buys', async () => {
