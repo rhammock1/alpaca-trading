@@ -6,6 +6,7 @@ const fs = require('fs');
 const path = require('path');
 const {registerSecret} = require('../src/journal');
 const {EVENT_TEXT, FILTERED_EVENTS, PLAN_EVENT_TEXT, describeRecord, KINDS} = require('../server/activity-text');
+const {DAY_EVENT_TEXT, DAY_EVENT_TYPE_TEXT, DAY_FILTERED_EVENTS} = require('../server/activity-text');
 const {startServer} = require('../server/index');
 const {itemsForDay} = require('../server/routes/activity');
 const {makeLimits} = require('./helpers');
@@ -552,6 +553,89 @@ test('activity maps each journal event type', () => {
   // Unknown events are never silently dropped.
   const unknown = describeRecord({ts: '2026-12-02T15:00:00.000Z', event: 'never_seen_before'}, {});
   assert.deepEqual({kind: unknown.kind, title: unknown.title}, {kind: 'info', title: 'never_seen_before'});
+});
+
+/**
+ * @description The journal event names the day agent's own modules write (its day-*.js files and loss-alerts.js), with those
+ *   its denylist check journals through noteDaily.
+ * @returns {string[]} names
+ */
+function dayEventNames() {
+  const dir = path.join(AGENT_DIR, 'src');
+  const files = fs.readdirSync(dir).filter(f => /^day-.*\.js$/.test(f) || f === 'loss-alerts.js');
+  const names = new Set();
+  for(const f of files) {
+    const src = fs.readFileSync(path.join(dir, f), 'utf8');
+    for(const m of src.matchAll(/(?:\.write|noteDaily)\(\s*(?:run,\s*)?'([a-z0-9_]+)'/g)) {
+      names.add(m[1]);
+    }
+    for(const m of src.matchAll(/\.write\(\w+ \? '([a-z0-9_]+)' : '([a-z0-9_]+)'/g)) {
+      names.add(m[1]).add(m[2]);
+    }
+  }
+  return [...names].sort();
+}
+
+/**
+ * @description The day executor's day_event types: its event('...') calls, and the names it builds (holding classes, hits).
+ * @returns {string[]} types
+ */
+function dayEventTypes() {
+  const src = fs.readFileSync(path.join(AGENT_DIR, 'src', 'day-executor.js'), 'utf8');
+  const built = ['holding_overdue', 'deadline_reached', 'horizon_shortened'];
+  built.forEach(t => assert.ok(src.includes(`'${t}'`), `day-executor.js still names ${t}`));
+  assert.ok(src.includes(['`$', '{kind}_hit`'].join('')), 'day-executor.js still builds stop_hit and target_hit');
+  return [...new Set([...[...src.matchAll(/\bevent\('([a-z_]+)'/g)].map(m => m[1]), ...built, 'stop_hit', 'target_hit'])].sort();
+}
+
+test('activity maps each of the day trader\'s journal events, in its own words where they differ', () => {
+  const has = (table, key) => Object.prototype.hasOwnProperty.call(table, key);
+  const api = fs.readFileSync(path.join(AGENT_DIR, 'server', 'API.md'), 'utf8');
+  const own = dayEventNames();
+  assert.ok(own.length > 30, `found ${own.length} day event names`);
+  for(const name of ['exits_failed', 'day_event', 'day_run_end', 'day_session_skipped', 'denylists_differ']) {
+    assert.ok(own.includes(name), name);
+  }
+  const swingOnly = Object.keys(FILTERED_EVENTS).filter(n => /day agent/.test(FILTERED_EVENTS[n]));
+  for(const name of new Set([...own, ...swingOnly, ...producedEventNames()])) {
+    const isDayMapped = has(DAY_EVENT_TEXT, name);
+    const isDayFiltered = has(DAY_FILTERED_EVENTS, name);
+    assert.ok(!(isDayMapped && isDayFiltered), `${name} is both mapped and filtered for the day trader`);
+    if(isDayFiltered) {
+      assert.ok(DAY_FILTERED_EVENTS[name].length > 5, `${name} needs a filter reason`);
+      assert.ok(api.includes(`\`${name}\``), `API.md lists ${name}`);
+      continue; // eslint-disable-line no-continue
+    }
+    if(!isDayMapped && has(FILTERED_EVENTS, name)) {
+      assert.ok(!/day agent/.test(FILTERED_EVENTS[name]), `${name} is the day agent's: it needs words or a day filter`);
+      continue; // eslint-disable-line no-continue
+    }
+    assert.ok(isDayMapped || has(EVENT_TEXT, name), `${name} must be mapped or filtered`);
+    for(const data of [{}, {symbol: 'ABC', side: 'buy', reason: 'r', error: 'e', reasons: ['x'], kind: 'day', symbols: ['ABC']}]) {
+      const item = describeRecord({ts: '2026-12-02T15:00:00.000Z', cycleId: 'c', event: name, ...data}, {agent: 'day'});
+      if(item === null) {
+        continue; // eslint-disable-line no-continue
+      }
+      assert.ok(KINDS.includes(item.kind), `${name}: kind ${item.kind}`);
+      assert.ok(item.title.length > 0 && typeof item.body === 'string', name);
+      assertClean(JSON.stringify(item));
+      assert.ok(item.title !== name && !/[a-z]_[a-z]/.test(item.title), `${name} has a written title, not the raw name`);
+    }
+  }
+  for(const name of [...Object.keys(DAY_EVENT_TEXT), ...Object.keys(DAY_FILTERED_EVENTS)]) {
+    assert.ok(producedEventNames().includes(name) || own.includes(name), `${name} is mapped but no producer emits it`);
+  }
+  assert.ok(own.includes('reprice_skipped'), 'a name chosen by a condition is found');
+  for(const type of dayEventTypes()) {
+    assert.ok(has(DAY_EVENT_TYPE_TEXT, type), `day_event ${type} mapped`);
+    const item = describeRecord({ts: '2026-12-02T15:00:00.000Z', event: 'day_event', type, symbol: 'ABC', detail: {}}, {agent: 'day'});
+    assert.ok(item && KINDS.includes(item.kind) && !/[a-z]_[a-z]/.test(item.title), type);
+    assertClean(JSON.stringify(item));
+  }
+  assert.deepEqual(Object.keys(DAY_EVENT_TYPE_TEXT).sort(), dayEventTypes(), 'no day_event type is mapped that is not made');
+  // Swing's feed is untouched by the day tables.
+  const swingItem = describeRecord({ts: '2026-12-02T15:00:00.000Z', event: 'exits_failed', exits: {NVDA: 'x'}}, {});
+  assert.equal(swingItem, null);
 });
 
 // ---------------------------------------------------------------- redaction and read-only

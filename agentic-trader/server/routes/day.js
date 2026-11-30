@@ -617,4 +617,4 @@ async function daySymbol(ctx, deps) {
   };
 }
 
-module.exports = {dayOverview, dayHoldings, dayTrades, daySessions, daySymbol};
+module.exports = {dayOverview, dayHoldings, dayTrades, daySessions, daySymbol, holdingRows, limitsOf};

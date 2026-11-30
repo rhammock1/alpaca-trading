@@ -1,6 +1,6 @@
 /*
- * The read-only state endpoints (overview, holdings, symbol detail, plan, activity, and the day trader's overview, holdings,
- * trades, sessions and symbol detail) bound to mtime-keyed state caches and Alpaca read caches (createStateRoutes), and the market-data and device-registration endpoints
+ * The read-only state endpoints (overview, holdings, symbol detail, plan, activity of either agent or both, status of both, and
+ * the day trader's overview, holdings, trades, sessions and symbol detail) bound to mtime-keyed state caches and Alpaca read caches (createStateRoutes), and the market-data and device-registration endpoints
  * (createMarketRoutes). Pass both as createApp({routes}).
  */
 
@@ -13,6 +13,7 @@ const {holdings} = require('./holdings');
 const {symbolDetail} = require('./symbols');
 const {planView} = require('./plan');
 const {activity} = require('./activity');
+const {status} = require('./status');
 const {dayOverview, dayHoldings, dayTrades, daySessions, daySymbol} = require('./day');
 const {bars} = require('./bars');
 const {quotes} = require('./quotes');
@@ -63,12 +64,14 @@ function createStateRoutes({
     }),
     limits: dayLimits,
   });
+  const statusDeps = Object.freeze({swing: deps, day: dayDeps, upstream: createUpstream()});
   return {
     overview: ctx => overview(ctx, deps),
     holdings: ctx => holdings(ctx, deps),
     symbol: ctx => symbolDetail(ctx, deps),
     plan: ctx => planView(ctx, deps),
-    activity: ctx => activity(ctx, deps),
+    activity: ctx => activity(ctx, deps, dayDeps),
+    status: ctx => status(ctx, statusDeps),
     dayOverview: ctx => dayOverview(ctx, dayDeps),
     dayHoldings: ctx => dayHoldings(ctx, dayDeps),
     dayTrades: ctx => dayTrades(ctx, dayDeps),

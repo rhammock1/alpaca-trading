@@ -395,11 +395,14 @@ test('no server source requires a trading module (static, catches lazy requires)
   const dir = path.join(__dirname, '..', 'server');
   const trading = 'cycle|monitor|review|report|executor|broker|agent-view|ledger-cli';
   const day = 'day-session|day-executor|day-report|day-pass|day-run|day-runner|day-planning|day-cancels';
-  const banned = new RegExp(`(^|/)(${trading}|${day})(\\.js)?$`);
+  // What sends, marks or gives up alerts, and what takes the account lock.
+  const alerting = 'alert-queue|group-alerts|loss-alerts|day-failures|day-overdue|day-events|account-session|account-phase|lock|run-lock';
+  const banned = new RegExp(`(^|/)(${trading}|${day}|${alerting})(\\.js)?$`);
   const files = fs.readdirSync(dir, {recursive: true}).filter(f => f.endsWith('.js'));
   assert.ok(files.length >= 12);
   assert.ok(files.includes(path.join('routes', 'overview.js')), 'subdirectories are scanned');
   assert.ok(files.includes('day-state.js') && files.includes(path.join('routes', 'day.js')), 'the day trader\'s modules are scanned');
+  assert.ok(['alerts.js', 'run-times.js', path.join('routes', 'status.js')].every(f => files.includes(f)), 'status modules are scanned');
   for(const f of files) {
     const src = fs.readFileSync(path.join(dir, f), 'utf8');
     const specs = [...src.matchAll(/\b(?:require|import)\s*\(\s*([^)]*?)\s*\)/g)].map(m => m[1]);

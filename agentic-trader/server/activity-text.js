@@ -5,6 +5,10 @@
  * another item already covers) or in FILTERED_EVENTS (never shown, with the reason; also listed in server/API.md).
  * Anything else is shown as an `info` item titled with the raw event name, so a new event is never dropped silently.
  * test/server-state.test.js greps the producers and fails when a new event name is in neither table.
+ *
+ * A record of the day trader's journal (ctx.agent 'day') is looked up in DAY_FILTERED_EVENTS and DAY_EVENT_TEXT first (its own
+ * events, and those whose words differ for it), then as swing's. The same test fails when a day agent's event would end up
+ * filtered for being "the day agent's own", or when a day_event type has no words.
  */
 
 const {num} = require('../src/sleeve');
@@ -896,23 +900,267 @@ const FILTERED_EVENTS = Object.freeze({
 });
 
 /**
+ * @description "NVDA, KO" from a list of symbols (other strings are left out), or a fallback.
+ * @param {*} list Symbols.
+ * @param {string} fallback Fallback.
+ * @returns {string} text
+ */
+function symbolsText(list, fallback) {
+  const names = (Array.isArray(list) ? list : []).filter(x => typeof x === 'string' && /^[A-Z][A-Z0-9.]{0,9}$/.test(x));
+  return names.length ? names.join(', ') : fallback;
+}
+
+// Why a planning session of the day trader was skipped (day-session.js skip reasons).
+const SKIP_REASONS = Object.freeze({
+  no_time: 'Too little time left before the next session',
+  nothing_to_decide: 'Nothing to decide: no candidates and nothing held',
+  monthly_cap: 'The monthly Claude budget is used up',
+  pacing: 'Ahead of the month\'s pace for Claude spend',
+  kill_switch: 'A kill switch is on',
+  busy: 'Another planning call was running',
+  missed: 'Its time passed without a run',
+  call_limit: 'The day\'s calls are used up',
+  no_calendar: 'The trading calendar is not known',
+  no_key: 'No Anthropic key in Keychain',
+});
+
+/**
+ * @description The day trader's planning-session item, from its llm_decision and the plan records of its run.
+ * @param {Object} r llm_decision record (kind day).
+ * @param {Object} ctx {cycleRecords}.
+ * @returns {Object} item fields
+ */
+function planningItem(r, ctx) {
+  const cost = Number.isFinite(num(r.meta && r.meta.costUsd)) ? ` · ${usd(r.meta.costUsd)}` : '';
+  if(r.session === 'rehearsal') {
+    return {kind: 'info', title: `Rehearsal planning call${cost}`, body: 'A practice call; nothing was planned or traded'};
+  }
+  const cycle = Array.isArray(ctx.cycleRecords) ? ctx.cycleRecords : [];
+  const after = cycle.filter(x => String(x.ts) >= String(r.ts));
+  const accepted = after.filter(x => x.event === 'plan_accepted').length;
+  const rejected = after.filter(x => x.event === 'plan_rejected');
+  const session = text(r.session);
+  const title = `Planning session${session ? ` ${session}` : ''}${cost}`;
+  if(r.error && !accepted) {
+    return {kind: 'alert', title, body: `No usable output (${text(r.error, 'unknown error')})`};
+  }
+  const why = rejected.slice(0, 3).map((x) => {
+    const a = x.action && typeof x.action === 'object' ? x.action : {};
+    const reasons = Array.isArray(x.reasons) ? x.reasons.map(y => text(y)).filter(Boolean) : [];
+    return `${sym(a)}${reasons.length ? ` (${reasons[0]})` : ''}`;
+  });
+  return {
+    kind: 'checkin',
+    title,
+    body: `${accepted} accepted${rejected.length ? `, ${rejected.length} rejected: ${why.join('; ')}` : ''}`,
+  };
+}
+
+/*
+ * The day trader's executor events (day_event types, day-executor.js) -> item. Each takes (symbol, detail).
+ */
+const DAY_EVENT_TYPE_TEXT = Object.freeze({
+  add_ignored: s => ({kind: 'info', title: `${s}: add ignored`, body: 'The day trader does not add to a holding'}),
+  below_min_order: (s, d) => ({
+    kind: 'info',
+    title: `${s} order too small`,
+    body: `${usd(d.want)} is below the ${usd(d.min)} minimum order`,
+  }),
+  calendar_unreadable: () => ({
+    kind: 'alert',
+    title: 'Trading calendar unreadable',
+    body: 'No buys; holdings are sold by the earliest time they could be due',
+  }),
+  dust: (s, d) => ({
+    kind: 'info',
+    title: `${s}: too little left to sell`,
+    body: `${shares(d.qty)} sh are worth less than Alpaca's smallest order. It stays`,
+  }),
+  entry_blocked: (s, d) => ({kind: 'rejected', title: `${s} buy blocked`, body: sentence(text(d.reason, 'No reason recorded'))}),
+  entry_expired: s => ({kind: 'info', title: `${s} entry expired`, body: 'Its time passed without a buy'}),
+  entry_invalid: s => ({kind: 'info', title: `${s}: unusable plan entry`, body: 'Left out'}),
+  entry_not_reached: (s, d) => ({
+    kind: 'info',
+    title: `${s} entry not reached`,
+    body: `Price ${usd(d.ref)} is above the ${usd(d.limitPriceMax)} limit, so it's not chasing`,
+  }),
+  entry_order_expired: s => ({kind: 'info', title: `${s} buy order expired`, body: 'Its time passed unfilled; it is cancelled'}),
+  entry_past_exit: (s, d) => ({
+    kind: 'info',
+    title: `${s} buy skipped`,
+    body: `Price ${usd(d.ref)} is already past its stop ${usd(d.stop)} or target ${usd(d.target)}`,
+  }),
+  exit_blocked: (s, d) => ({kind: 'alert', title: `Can't sell ${s} yet`, body: sentence(text(d.reason, 'Refused'))}),
+  exit_records_unread: () => ({
+    kind: 'alert',
+    title: 'Exit records unreadable',
+    body: 'Until they can be read, what was bought today is sold today, and the rest keeps a stop 5% under its cost',
+  }),
+  exit_repriced: (s, d) => ({kind: 'order', title: `${s} sell repriced`, body: `Limit ${usd(d.from)} → ${usd(d.to)}`}),
+  exit_resting: s => ({kind: 'info', title: `${s} sell still open`, body: 'Its sell order has not filled yet'}),
+  exit_stale: s => ({kind: 'info', title: `${s}: old exit ignored`, body: 'It was planned before this holding was bought'}),
+  exit_waiting: s => ({kind: 'info', title: `${s} sell waits`, body: 'No shares are free to sell yet'}),
+  holding_tightened: (s, d) => ({
+    kind: 'info',
+    title: `${s} exit tightened`,
+    body: Array.isArray(d.changes) && d.changes.length
+      ? d.changes.map(c => `${text(c && c.field, 'exit')} → ${text(c && c.to, '?')}`).join('; ') : 'By a later plan',
+  }),
+  looser_ignored: s => ({kind: 'info', title: `${s}: looser exit ignored`, body: 'Exits are only ever tightened'}),
+  market_closed: () => ({kind: 'info', title: 'Market closed', body: 'Nothing was bought or sold'}),
+  no_exit_record: s => ({
+    kind: 'alert',
+    title: `${s} has no exit record`,
+    body: 'It is sold the day it was bought, with a stop 5% under its cost',
+  }),
+  no_quote: s => ({kind: 'info', title: `${s}: no price`, body: 'No recent quote, so nothing was done for it'}),
+  suspected_split_or_bad_tick: (s, d) => ({
+    kind: 'alert',
+    title: `${s}: price looks wrong`,
+    body: `Price ${usd(d.ref)} is far below the previous close ${usd(d.prevClose)}. Its stop and target are suspended`,
+  }),
+  trim_ignored: s => ({kind: 'info', title: `${s}: trim ignored`, body: 'The day trader sells a holding whole'}),
+  holding_overdue: s => ({kind: 'alert', title: `${s} past its deadline`, body: 'Being sold now'}),
+  deadline_reached: s => ({kind: 'info', title: `${s} reached its deadline`, body: 'Being sold now'}),
+  horizon_shortened: s => ({kind: 'info', title: `${s} to be sold sooner`, body: 'A later plan shortened its horizon'}),
+  stop_hit: (s, d) => ({kind: 'info', title: `${s} fell to its stop (${usd(d.stopPrice)})`, body: `Price ${usd(d.ref)}; selling it`}),
+  target_hit: (s, d) => ({kind: 'info', title: `${s} reached its target (${usd(d.targetPrice)})`, body: `Price ${usd(d.ref)}; selling it`}),
+});
+
+/*
+ * The day trader's events, shown: name -> (record, ctx) => {kind, title, body} | null. They come before swing's table for a
+ * record of the day agent's journal; anything not here is shown or filtered as swing's (EVENT_TEXT, FILTERED_EVENTS).
+ */
+const DAY_EVENT_TEXT = Object.freeze({
+  llm_decision: (r, ctx) => (r.kind === 'check_in' ? checkInItem(r, ctx || {}) : planningItem(r, ctx || {})),
+  day_event: (r) => {
+    const fn = DAY_EVENT_TYPE_TEXT[r.type];
+    const d = r.detail && typeof r.detail === 'object' ? r.detail : {};
+    const s = text(r.symbol, 'The day trader');
+    return fn ? fn(s, d) : {kind: 'info', title: `Day trader · ${s}`, body: text(r.type, 'unknown').replace(/_/g, ' ')};
+  },
+  exits_failed: (r) => {
+    const exits = r.exits && typeof r.exits === 'object' ? r.exits : {};
+    const symbols = Object.keys(exits).sort();
+    const whys = [...new Set(symbols.map(s => text(exits[s])).filter(Boolean))];
+    return {
+      kind: 'alert',
+      title: `Can't sell ${symbolsText(symbols, 'a holding')} yet`,
+      body: `${sentence(whys.join('; ') || 'Its exit failed')}. The next run tries again in 5 minutes`,
+    };
+  },
+  exits_at_risk: r => ({
+    kind: 'alert',
+    title: `No exits could be sent · ${symbolsText(r.symbols, 'what is held')}`,
+    body: `${sentence(text(r.reason, 'The run could not trade'))}. The next run tries again`,
+  }),
+  at_risk_unknown: r => ({kind: 'alert', title: 'What is due could not be read', body: detail(r, 'The books could not be read')}),
+  held_past_deadline: r => ({
+    kind: 'alert',
+    title: `Held past the deadline · ${symbolsText(r.symbols, 'a holding')}`,
+    body: `${r.isSynced === false ? 'As of the last sync. ' : ''}Sold from the next open`,
+  }),
+  sells_left_for_next_run: r => ({
+    kind: 'alert',
+    title: `Sells left for the next run · ${symbolsText(r.symbols, 'some')}`,
+    body: 'This run ran out of time',
+  }),
+  buys_left_for_next_run: r => ({
+    kind: 'info',
+    title: `Buys left for the next run · ${symbolsText(r.symbols, 'some')}`,
+    body: 'This run ran out of time',
+  }),
+  cancel_refused: r => ({kind: 'alert', title: `Cancel refused · ${sym(r)}`, body: detail(r, reasonsText(r.reasons))}),
+  reprice_skipped: r => ({kind: 'info', title: `Sell not repriced · ${sym(r)}`, body: detail(r, 'Not now')}),
+  day_cancel_dry_run: r => ({kind: 'info', title: `Dry run · would cancel an order of ${sym(r)}`, body: detail(r, 'Dry run')}),
+  exit_needs_no_replacement: r => ({kind: 'info', title: `Sell kept · ${sym(r)}`, body: detail(r, 'No new one is needed')}),
+  exit_not_replaced: r => ({kind: 'alert', title: `Sell not replaced · ${sym(r)}`, body: detail(r, 'Unknown reason')}),
+  resell_failed: r => ({kind: 'alert', title: 'Sell could not be sent again', body: detail(r, 'Unknown error')}),
+  tighten_failed: r => ({kind: 'alert', title: `Exit not tightened · ${sym(r)}`, body: detail(r, 'Unknown error')}),
+  loss_alert_failed: r => ({kind: 'alert', title: 'Loss alert not sent', body: detail(r, 'Unknown error')}),
+  denylists_differ: r => ({
+    kind: 'alert',
+    title: 'The denylists differ',
+    body: `${sentence(text(r.detail, 'They differ'))}. Nothing either excludes is bought`,
+  }),
+  denylists_unread: r => ({
+    kind: 'alert',
+    title: 'Swing\'s denylists unreadable',
+    body: `${sentence(text(r.detail, 'Unreadable'))}. No buys`,
+  }),
+  day_calendar_unread: r => ({kind: 'alert', title: 'Trading calendar not read', body: detail(r, 'Unknown error')}),
+  day_assets_not_kept: r => ({kind: 'info', title: 'Asset notes not saved', body: detail(r, 'Unknown error')}),
+  day_config_unreadable: r => ({kind: 'alert', title: 'Day config unusable', body: `${detail(r, 'Unreadable')}. No planning sessions`}),
+  day_run_error: r => ({kind: 'alert', title: 'Run failed', body: detail(r, 'Unknown error')}),
+  day_run_expired: () => ({kind: 'alert', title: 'Run stopped at its time limit', body: 'The next run goes on'}),
+  day_run_skipped: () => ({kind: 'info', title: 'Run skipped', body: 'Another run held the lock'}),
+  day_run_unreadable: r => ({kind: 'alert', title: 'Run record unreadable', body: detail(r, 'Unreadable')}),
+  day_run_write_failed: r => ({kind: 'alert', title: 'Run record not saved', body: detail(r, 'Unknown error')}),
+  day_session_skipped: r => ({
+    kind: 'info',
+    title: `Planning session${r.session && r.session !== 'day' ? ` ${text(r.session)}` : 's'} skipped`,
+    body: SKIP_REASONS[r.reason] || sentence(text(r.reason, 'No reason recorded').replace(/_/g, ' ')),
+  }),
+  day_session_failed: r => ({
+    kind: 'alert',
+    title: `Planning session${r.session ? ` ${text(r.session)}` : ''} failed`,
+    body: `${detail(r, 'Unknown error')}. The plan is unchanged; exits go on`,
+  }),
+  day_session_spawn_failed: r => ({kind: 'alert', title: 'Planning session not started', body: detail(r, 'Unknown error')}),
+  day_marks_unreadable: r => ({kind: 'alert', title: 'Session marks unreadable', body: detail(r, 'Unreadable')}),
+  account_disputed: (r, ctx) => (isForeign(r, ctx) ? null : {
+    kind: 'alert',
+    title: `Disputed shares · ${sym(r)}`,
+    body: `${DISPUTES[r.status] || 'The account check could not be made'}; the day trader has ${text(r.day, '?')}. `
+      + `${r.status === 'short' ? 'Neither bought nor sold' : 'Not bought'} until it adds up`,
+  }),
+  report: r => ({
+    kind: 'info',
+    title: `Daily report${r.day ? ` · ${shortDate(r.day)}` : ''}`,
+    body: r.closeRecorded ? 'The sleeve\'s close is on record' : 'Written; the sleeve\'s close is not on record',
+  }),
+});
+
+/*
+ * The day trader's events never shown, with the reason (mirrored in server/API.md).
+ */
+const DAY_FILTERED_EVENTS = Object.freeze({
+  day_run_start: 'run bookkeeping; the status endpoint shows the last and next run',
+  day_run_end: 'run bookkeeping; what went wrong in a run has its own item',
+  day_session_started: 'the planning-session item covers it',
+  day_session_end: 'the planning-session item, or its skip or failure, covers it',
+  plan_rejected: 'listed in the planning-session item',
+  loss_alert_sent: 'push delivery record for losses already in the feed',
+});
+
+/**
  * @description Maps one journal record to an item's {kind, title, body}, or null when it is filtered or covered by
  *   another item.
  * @param {Object} record Journal record ({ts, cycleId, event, ...}).
- * @param {{cycleRecords?: Object[], cooldowns?: Object, trades?: Object, isOurs?: Function}} ctx (trades:
- *   tradeContext(dayRecords); isOurs: whether a symbol is one of swing's)
+ * @param {{cycleRecords?: Object[], cooldowns?: Object, trades?: Object, isOurs?: Function, agent?: string}} ctx (trades:
+ *   tradeContext(dayRecords); isOurs: whether a symbol is the agent's; agent: 'day' for a record of the day trader's journal,
+ *   whose own events come first from DAY_EVENT_TEXT and DAY_FILTERED_EVENTS)
  * @returns {({kind: string, title: string, body: string}|null)}
  */
 function describeRecord(record, ctx = {}) {
   const r = record && typeof record === 'object' ? record : {};
   const name = text(r.event, 'unknown_event');
-  if(Object.prototype.hasOwnProperty.call(FILTERED_EVENTS, name)) {
+  const has = (table, key) => Object.prototype.hasOwnProperty.call(table, key);
+  const isDay = !!ctx && ctx.agent === 'day';
+  if(isDay && has(DAY_FILTERED_EVENTS, name)) {
     return null;
   }
-  if(!Object.prototype.hasOwnProperty.call(EVENT_TEXT, name)) {
+  let mapper;
+  if(isDay && has(DAY_EVENT_TEXT, name)) {
+    mapper = DAY_EVENT_TEXT[name];
+  } else if(has(FILTERED_EVENTS, name)) {
+    return null;
+  } else if(has(EVENT_TEXT, name)) {
+    mapper = EVENT_TEXT[name];
+  } else {
     return {kind: 'info', title: name, body: `Journal event ${name}`};
   }
-  const out = EVENT_TEXT[name](r, ctx);
+  const out = mapper(r, ctx);
   if(!out) {
     return null;
   }
@@ -921,11 +1169,15 @@ function describeRecord(record, ctx = {}) {
 
 /**
  * @description Key under which repeated records collapse to the latest one per ET day (plan events repeat every
- *   monitor run; a fill is re-journaled as it grows), or null.
+ *   monitor run; a fill is re-journaled as it grows; the day trader's failing exits are journaled by every run), or null.
  * @param {Object} r Journal record.
+ * @param {string} [agent] Whose journal: swing (the default) or day.
  * @returns {(string|null)}
  */
-function collapseKey(r) {
+function collapseKey(r, agent = 'swing') {
+  if(agent === 'day' && r && r.event === 'exits_failed' && r.exits && typeof r.exits === 'object') {
+    return `exits_failed|${Object.keys(r.exits).sort().join(',')}`;
+  }
   if(r && r.event === 'fill' && text(r.orderId)) {
     return `fill|${text(r.orderId)}`; // a partial fill is journaled again as it grows
   }
@@ -933,6 +1185,9 @@ function collapseKey(r) {
 }
 
 module.exports = {
+  DAY_EVENT_TEXT,
+  DAY_EVENT_TYPE_TEXT,
+  DAY_FILTERED_EVENTS,
   EVENT_TEXT,
   FILTERED_EVENTS,
   PLAN_EVENT_TEXT,

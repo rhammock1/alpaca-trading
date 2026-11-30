@@ -9,6 +9,7 @@ const os = require('os');
 const path = require('path');
 const {spawnSync} = require('child_process');
 const {startSample} = require('./record-server-fixtures');
+const {fsWrites} = require('./server-fs-spy');
 const {DAY_OPEN_ORDERS, DAY_POSITIONS, DAY_START, NOW, POSITIONS, alpacaPosition, fakeAlpaca} = require('./server-state-fixture');
 
 const DAY_ROUTES = ['/v1/day/overview', '/v1/day/holdings', '/v1/day/trades', '/v1/day/trades?date=2026-11-25',
@@ -532,59 +533,6 @@ test('property: nothing swing or the owner does changes any day figure', async (
 });
 
 // ---------------------------------------------------------------- read-only
-
-const WRITERS = ['writeFileSync', 'appendFileSync', 'mkdirSync', 'mkdtempSync', 'renameSync', 'rmSync', 'rmdirSync', 'unlinkSync',
-  'copyFileSync', 'cpSync', 'linkSync', 'symlinkSync', 'chmodSync', 'chownSync', 'utimesSync', 'truncateSync', 'ftruncateSync',
-  'writeSync', 'writevSync', 'fsyncSync', 'createWriteStream', 'writeFile', 'appendFile', 'mkdir', 'rename', 'rm', 'unlink',
-  'copyFile', 'chmod', 'utimes', 'truncate'];
-
-/**
- * @description Counts every call of fs's writing functions, and every open for writing, while fn runs.
- * @param {Function} fn async () => *
- * @returns {Promise<string[]>} the calls
- */
-async function fsWrites(fn) {
-  const seen = [];
-  const saved = new Map();
-  for(const name of WRITERS) {
-    if(typeof fs[name] === 'function') {
-      saved.set(name, fs[name]);
-      fs[name] = function spy(...args) {
-        seen.push(`${name} ${String(args[0])}`);
-        return saved.get(name).apply(this, args);
-      };
-    }
-  }
-  const {openSync} = fs;
-  fs.openSync = function spy(file, flags, ...rest) {
-    if(/\+|w|a/.test(String(flags || 'r'))) {
-      seen.push(`openSync ${file} ${flags}`);
-    }
-    return openSync.call(this, file, flags, ...rest);
-  };
-  const promises = new Map();
-  for(const name of ['writeFile', 'appendFile', 'mkdir', 'rename', 'rm', 'unlink', 'open', 'copyFile']) {
-    promises.set(name, fs.promises[name]);
-    fs.promises[name] = function spy(...args) {
-      if(name !== 'open' || /\+|w|a/.test(String(args[1] || 'r'))) {
-        seen.push(`promises.${name} ${String(args[0])}`);
-      }
-      return promises.get(name).apply(this, args);
-    };
-  }
-  try {
-    await fn();
-  } finally {
-    saved.forEach((f, name) => {
-      fs[name] = f;
-    });
-    fs.openSync = openSync;
-    promises.forEach((f, name) => {
-      fs.promises[name] = f;
-    });
-  }
-  return seen;
-}
 
 test('read-only: no day endpoint writes, creates or locks anything, whatever state it finds (fs spy)', async () => {
   const states = [

@@ -84,6 +84,30 @@ async function startSample({variant = 'ok', planted = '', alpaca, limits, day = 
   return {get, post, close, dirs, calls: fake.calls};
 }
 
+/**
+ * @description More for the owner to look at (status-alerts): an alert of the day trader's not sent yet, a sync of its that
+ *   failed, and a failed report of swing's.
+ * @param {Object} dirs Sample dirs.
+ */
+function withAlerts(dirs) {
+  const add = {
+    id: 'at_risk',
+    at: '2026-12-02T15:30:00.000Z',
+    message: 'Trader: no exits could be sent for NVDA: the sync of fills failed. The next run tries again.',
+    opts: {priority: 'high'},
+  };
+  fs.writeFileSync(path.join(dirs.day.stateDir, 'pending-alerts.jsonl'), `\n${JSON.stringify({add})}\n`);
+  const line = r => `${JSON.stringify({cycleId: 'fixture', ...r})}\n`;
+  fs.appendFileSync(
+    path.join(dirs.day.logDir, '2026-12-02.jsonl'),
+    line({ts: '2026-12-02T15:46:10.000Z', event: 'attribution_sync_failed', error: 'Alpaca answered 503', sells: 'from proven positions'}),
+  );
+  fs.appendFileSync(
+    path.join(dirs.logDir, '2026-12-02.jsonl'),
+    line({ts: '2026-12-02T15:46:50.000Z', event: 'report_error', error: 'reports/ is not writable'}),
+  );
+}
+
 const RECORDINGS = Object.freeze([
   {name: 'overview', variant: 'ok', path: '/v1/overview'},
   {name: 'overview-unknown', variant: 'unknown', path: '/v1/overview'},
@@ -102,6 +126,12 @@ const RECORDINGS = Object.freeze([
   {name: 'day-sessions', variant: 'ok', day: true, path: '/v1/day/sessions'},
   {name: 'day-sessions-2026-11-27', variant: 'ok', day: true, path: '/v1/day/sessions?date=2026-11-27'},
   {name: 'day-symbol-NVDA', variant: 'ok', day: true, path: '/v1/day/symbols/NVDA'},
+  {name: 'status', variant: 'ok', day: true, path: '/v1/status'},
+  {name: 'status-not-started', variant: 'ok', path: '/v1/status'},
+  {name: 'status-alerts', variant: 'ok', day: true, path: '/v1/status', prepare: withAlerts},
+  {name: 'activity-day', variant: 'ok', day: true, path: '/v1/activity?days=7&agent=day'},
+  {name: 'activity-all', variant: 'ok', day: true, path: '/v1/activity?days=7&agent=all'},
+  {name: 'activity-all-alerts', variant: 'ok', day: true, path: '/v1/activity?days=7&agent=all&kind=alerts'},
 ]);
 
 /**
@@ -112,7 +142,7 @@ async function recordFixtures() {
   const out = {};
   for(const r of RECORDINGS) {
     // eslint-disable-next-line no-await-in-loop
-    const s = await startSample({variant: r.variant, day: r.day === true});
+    const s = await startSample({variant: r.variant, day: r.day === true, prepare: r.prepare});
     try {
       // eslint-disable-next-line no-await-in-loop
       const res = await s.get(r.path);

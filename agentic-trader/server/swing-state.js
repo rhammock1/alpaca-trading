@@ -291,13 +291,14 @@ const swingSymbols = (books, plan) => new Set([
 ]);
 
 /**
- * @description Whether a symbol is swing's, for the activity feed.
+ * @description Whether a symbol is the agent's (swing's by default), for the activity feed: in its books or its plan.
  * @param {Object} cache State cache.
  * @param {string} stateDir State directory.
+ * @param {string} [agentId] Whose books they are.
  * @returns {Function} symbol => boolean
  */
-function ourSymbols(cache, stateDir) {
-  const symbols = swingSymbols(readBooks(cache, stateDir), readPlan(cache, stateDir).plan);
+function ourSymbols(cache, stateDir, agentId = 'swing') {
+  const symbols = swingSymbols(readBooks(cache, stateDir, agentId), readPlan(cache, stateDir).plan);
   return symbol => symbols.has(symbol);
 }
 

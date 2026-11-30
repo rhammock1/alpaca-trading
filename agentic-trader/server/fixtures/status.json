@@ -1,0 +1,86 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "stale": false,
+  "agents": {
+    "swing": {
+      "started": true,
+      "state": "running",
+      "stateReason": null,
+      "killSwitch": false,
+      "haltReasons": [],
+      "lastRunAt": "2026-12-02T15:46:40.000Z",
+      "nextRunAt": "2026-12-02T16:16:40.000Z",
+      "nextRunIsEstimate": true,
+      "nextRunBasis": "last_run",
+      "nextRunUnknownReason": null,
+      "everyMinutes": 30,
+      "alerts": 0
+    },
+    "day": {
+      "started": true,
+      "state": "running",
+      "stateReason": null,
+      "killSwitch": false,
+      "haltReasons": [],
+      "lastRunAt": "2026-12-02T15:45:06.000Z",
+      "nextRunAt": "2026-12-02T15:50:00.000Z",
+      "nextRunIsEstimate": true,
+      "nextRunBasis": "last_run",
+      "nextRunUnknownReason": null,
+      "everyMinutes": 5,
+      "alerts": 1
+    }
+  },
+  "combined": {
+    "agents": [
+      "swing",
+      "day"
+    ],
+    "startingCapitalUsd": 2000,
+    "equityUsd": 2010.25,
+    "todayUsd": 6.9,
+    "todayPct": 0.34,
+    "unknownReason": null
+  },
+  "alerts": [
+    {
+      "agent": "day",
+      "severity": "urgent",
+      "kind": "exits_failing",
+      "title": "Day trader: exits failing for NVDA",
+      "detail": "Trading halted for NVDA. Failed in 1 run since 10:45 ET; the next run tries again in 5 minutes.",
+      "since": "2026-12-02T15:45:04.000Z",
+      "symbol": "NVDA"
+    }
+  ],
+  "alertsTotal": 1,
+  "comingUp": [
+    {
+      "agent": "day",
+      "kind": "day_session",
+      "title": "Day planning session",
+      "detail": "the 11:00 session",
+      "at": "2026-12-02T16:00:00.000Z"
+    },
+    {
+      "agent": "day",
+      "kind": "same_day_sells",
+      "title": "2 same-day holdings sell",
+      "detail": "KO, NVDA",
+      "at": "2026-12-02T20:30:00.000Z",
+      "count": 2,
+      "symbols": [
+        "KO",
+        "NVDA"
+      ]
+    },
+    {
+      "agent": "swing",
+      "kind": "swing_review",
+      "title": "Swing weekly review",
+      "detail": "plan for the week of Dec 7",
+      "at": "2026-12-06T23:00:00.000Z"
+    }
+  ],
+  "comingUpUnknownReason": null
+}
