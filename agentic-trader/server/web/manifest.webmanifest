@@ -1,9 +1,11 @@
 {
   "name": "Trader (paper)",
   "short_name": "Trader",
-  "start_url": "/",
+  "description": "Read-only view of the swing and day paper-trading agents.",
+  "start_url": "/#/overview",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#ffffff",
-  "theme_color": "#1f6f4a",
-  "icons": [{"src": "{{asset:icon.svg}}", "sizes": "any", "type": "image/svg+xml"}]
+  "background_color": "#f4f4f1",
+  "theme_color": "#f4f4f1",
+  "icons": [{"src": "{{asset:icon.svg}}", "sizes": "any", "type": "image/svg+xml", "purpose": "any"}]
 }

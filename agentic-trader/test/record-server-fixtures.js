@@ -22,7 +22,7 @@ const TOKEN = 'fixture-token-0123456789abcdef0123456789abcdef';
  * @param {Object} [opts] {variant, planted, alpaca, limits, day (true: the day agent's sample is written too, and Alpaca has
  *   its shares and orders), dayLimits, now, prepare (called with the dirs, before the server starts; dirs.day are the day
  *   agent's, written or not)}
- * @returns {Promise<{get: Function, post: Function, close: Function, dirs: Object, calls: Object[]}>}
+ * @returns {Promise<{get: Function, post: Function, close: Function, dirs: Object, calls: Object[], base: string}>}
  */
 async function startSample({variant = 'ok', planted = '', alpaca, limits, day = false, dayLimits, now = () => NOW, prepare = () => {}} = {}) {
   const dirs = writeSampleState({variant, planted});
@@ -83,7 +83,7 @@ async function startSample({variant = 'ok', planted = '', alpaca, limits, day = 
     server.close(() => resolve());
     server.closeAllConnections();
   });
-  return {get, post, close, dirs, calls: fake.calls};
+  return {get, post, close, dirs, calls: fake.calls, base};
 }
 
 /**
@@ -185,4 +185,4 @@ if(require.main === module) {
   });
 }
 
-module.exports = {recordFixtures, startSample, fixtureText, FIXTURE_DIR, RECORDINGS, TOKEN};
+module.exports = {recordFixtures, startSample, withAlerts, fixtureText, FIXTURE_DIR, RECORDINGS, TOKEN};

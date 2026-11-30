@@ -44,7 +44,7 @@ export function paddedDomain(values, padFrac) {
  * @description The chart's scales: x over the time domain, y over the values (prices and level lines), inside the
  * padding; higher prices are higher up.
  * @param {Object} o {width, height, pad: {l, r, t, b}, xDomain: [t0, t1], values: number[], padFrac}
- * @returns {{x: Function, y: Function, yDomain: number[], width: number, height: number, pad: Object}} layout
+ * @returns { {x: Function, y: Function, yDomain: number[], width: number, height: number, pad: Object} } layout
  */
 export function layout({width, height, pad, xDomain, values, padFrac = 0.08}) {
   const yDomain = paddedDomain(values, padFrac) || [0, 1];
@@ -61,7 +61,7 @@ export function layout({width, height, pad, xDomain, values, padFrac = 0.08}) {
 /**
  * @description SVG polyline points of the closes ("x,y x,y"), oldest first; bars without a close are skipped.
  * @param {Array<{t: number, c: *}>} bars Bars with t in ms.
- * @param {{x: Function, y: Function}} chart Layout.
+ * @param { {x: Function, y: Function} } chart Layout.
  * @returns {string} points
  */
 export function polyline(bars, chart) {

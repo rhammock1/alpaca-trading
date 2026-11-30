@@ -1,0 +1,429 @@
+/*
+ * One holding of one agent: price, chart (with its cost, stop and target, fills and refused sells), the figures, why
+ * Claude bought it, its sources and its orders. Day: /v1/day/symbols/:symbol and today's 5-minute bars; swing:
+ * /v1/symbols/:symbol and a month of daily bars.
+ */
+
+import {h, s} from '{{asset:dom.js}}';
+import {conf, hostOf, isNum, money, qty, safeUrl, sourceChip} from '{{asset:lib/format.js}}';
+import {clock, countdown, etDate, etWallToMs, msOf, sessionWindow, shortDate, when} from '{{asset:lib/time.js}}';
+import {groupMarkers, layout, polyline, within} from '{{asset:lib/chart.js}}';
+import {card, chevron, chip, errorCard, heading, pill, signedMoney, signedPct, why} from '{{asset:ui.js}}';
+
+export const SYMBOL_RE = /^[A-Z]{1,5}(\.[A-Z])?$/;
+const AGENT_NAME = Object.freeze({day: 'Day trader', swing: 'Swing trader'});
+const HORIZON = Object.freeze({same_day: 'Same day', two_day: 'Two day'});
+const W = 358;
+const H = 186;
+const PAD = Object.freeze({l: 8, r: 10, t: 16, b: 22});
+const HALF_HOUR = 30 * 60e3;
+
+/**
+ * @description The level lines (target, cost, stop) with labels that do not overlap.
+ * @param {Object[]} levels {price, label, cls}.
+ * @param {Object} chart Layout.
+ * @returns {SVGElement[]} lines and labels
+ */
+function levelLines(levels, chart) {
+  const placed = [];
+  const out = [];
+  for(const lv of [...levels].sort((a, b) => b.price - a.price)) {
+    const y = chart.y(lv.price);
+    let ty = y - 4;
+    if(placed.some(p => Math.abs(p - ty) < 12)) {
+      ty = y + 12;
+    }
+    placed.push(ty);
+    out.push(s('line', {class: ['level', lv.cls], x1: PAD.l, x2: W - PAD.r, y1: y.toFixed(1), y2: y.toFixed(1)}));
+    out.push(s('text', {'class': ['level-label', lv.cls], 'x': W - PAD.r, 'y': ty.toFixed(1), 'text-anchor': 'end'}, `${lv.label} ${money(lv.price)}`));
+  }
+  return out;
+}
+
+/**
+ * @description A height for a small label away from the level lines: the middle of the widest gap between them.
+ * @param {Object[]} levels Levels.
+ * @param {Object} chart Layout.
+ * @returns {string} y
+ */
+function quietY(levels, chart) {
+  const ys = [PAD.t, ...levels.map(l => chart.y(l.price)), H - PAD.b].sort((a, b) => a - b);
+  let best = [ys[0], ys[1]];
+  for(let i = 1; i < ys.length - 1; i++) {
+    if(ys[i + 1] - ys[i] > best[1] - best[0]) {
+      best = [ys[i], ys[i + 1]];
+    }
+  }
+  return ((best[0] + best[1]) / 2 + 4).toFixed(1);
+}
+
+/**
+ * @description The close of the bar nearest a time.
+ * @param {Object[]} bars Bars with t in ms.
+ * @param {number} t Time.
+ * @returns {number|null} close
+ */
+function closeNear(bars, t) {
+  let best = null;
+  for(const b of bars) {
+    if(best === null || Math.abs(b.t - t) < Math.abs(best.t - t)) {
+      best = b;
+    }
+  }
+  return best ? best.c : null;
+}
+
+/**
+ * @description The price chart.
+ * @param {Object} o {symbol, bars (t in ms), xDomain, ticks [{t, label}], levels, buys, sells, refused, sellFrom, caption}
+ * @returns {HTMLElement} card
+ */
+function priceChart(o) {
+  const values = [...o.bars.flatMap(b => [b.c]), ...o.levels.map(l => l.price)];
+  const chart = layout({width: W, height: H, pad: PAD, xDomain: o.xDomain, values});
+  const inX = t => t >= o.xDomain[0] && t <= o.xDomain[1];
+  const buys = o.buys.filter(m => inX(m.t) && isNum(m.price));
+  const sells = o.sells.filter(m => inX(m.t) && isNum(m.price));
+  const refused = groupMarkers(o.refused.filter(m => inX(m.t)), chart.x, 14);
+  const last = o.bars[o.bars.length - 1];
+  const summary = [`${o.symbol} ${o.caption}`, last ? `last ${money(last.c)}` : null,
+    ...o.levels.map(l => `${l.label.toLowerCase()} ${money(l.price)}`),
+    buys.length ? `${buys.length} bought` : null, refused.length ? `${o.refused.length} sells refused` : null].filter(Boolean).join(', ');
+  const svg = s(
+    'svg',
+    {'class': 'chart', 'viewBox': `0 0 ${W} ${H}`, 'role': 'img', 'aria-label': summary},
+    o.sellFrom && inX(o.sellFrom) ? [
+      s('line', {class: 'sellfrom', x1: chart.x(o.sellFrom).toFixed(1), x2: chart.x(o.sellFrom).toFixed(1), y1: PAD.t, y2: H - PAD.b}),
+      s(
+        'text',
+        {'class': 'axis', 'x': (chart.x(o.sellFrom) - 4).toFixed(1), 'y': quietY(o.levels, chart), 'text-anchor': 'end'},
+        `sell from ${clock(o.sellFrom)}`,
+      ),
+    ] : null,
+    levelLines(o.levels, chart),
+    s('polyline', {class: 'price', points: polyline(o.bars, chart)}),
+    buys.map(m => s('path', {class: 'mark-buy', d: `M${chart.x(m.t).toFixed(1)},${(chart.y(m.price) + 3).toFixed(1)} l-5,9 h10 z`})),
+    sells.map(m => s('path', {class: 'mark-sell', d: `M${chart.x(m.t).toFixed(1)},${(chart.y(m.price) - 3).toFixed(1)} l-5,-9 h10 z`})),
+    refused.map((g) => {
+      const near = closeNear(o.bars, g.t);
+      const y = Math.min(H - PAD.b - 4, (near === null ? H - PAD.b - 10 : chart.y(near)) + 14);
+      const {x} = g;
+      return s(
+        'g',
+        {class: 'mark-refused'},
+        s('line', {x1: x - 3.5, y1: y - 3.5, x2: x + 3.5, y2: y + 3.5}),
+        s('line', {x1: x + 3.5, y1: y - 3.5, x2: x - 3.5, y2: y + 3.5}),
+        g.count > 1 ? s('text', {x: x + 6, y: y + 4}, `${g.count}×`) : null,
+      );
+    }),
+    o.ticks.map((tk, i) => s('text', {
+      'class': 'axis',
+      'x': chart.x(tk.t).toFixed(1),
+      'y': H - 6,
+      'text-anchor': ['start', 'end'][[0, o.ticks.length - 1].indexOf(i)] || 'middle',
+    }, tk.label)),
+  );
+  return card('chart-card', svg, h(
+    'ul',
+    {class: 'legend'},
+    h('li', null, h('span', {'class': 'key-line', 'aria-hidden': 'true'}), o.caption),
+    buys.length ? h('li', null, '▲ bought') : null,
+    sells.length ? h('li', null, '▼ sold') : null,
+    refused.length ? h('li', {class: 'down'}, '✕ sell refused') : null,
+    h('li', null, h('span', {'class': 'key-dash stop', 'aria-hidden': 'true'}), 'stop'),
+    h('li', null, h('span', {'class': 'key-dash target', 'aria-hidden': 'true'}), 'target'),
+  ));
+}
+
+/**
+ * @description The chart, or why there is none.
+ * @param {Object} r Results.
+ * @param {Object} o {agent, symbol, position, plan, detail, now}
+ * @param {Function} retry Retry.
+ * @returns {HTMLElement} card
+ */
+function chartPart(r, o, retry) {
+  if(!r.bars.ok) {
+    return errorCard('the prices', r.bars, retry);
+  }
+  const b = r.bars.body;
+  let bars = b.bars.map(x => ({t: Date.parse(x.t), c: x.c})).filter(x => isNum(x.t) && isNum(x.c));
+  if(!bars.length) {
+    return card('pad', h('p', {class: 'muted'}, 'No prices yet.'));
+  }
+  const stop = o.agent === 'day' ? o.position && o.position.stop : o.plan && o.plan.exitPlan && o.plan.exitPlan.stop;
+  const target = o.agent === 'day' ? o.position && o.position.target : o.plan && o.plan.exitPlan && o.plan.exitPlan.target;
+  const levels = [
+    isNum(target) ? {price: target, label: 'Target', cls: 'target'} : null,
+    o.position && isNum(o.position.avgCost) ? {price: o.position.avgCost, label: 'Cost', cls: 'cost'} : null,
+    isNum(stop) ? {price: stop, label: 'Stop', cls: 'stop'} : null,
+  ].filter(Boolean);
+  let xDomain;
+  let ticks;
+  let sellFrom = null;
+  const feed = `${b.feed === 'sip' ? 'SIP' : 'IEX'}${b.stale ? ', stale' : ''}`;
+  let caption;
+  if(b.range === '1D') {
+    const date = etDate(bars[bars.length - 1].t);
+    const sf = o.position && msOf(o.position.sellFrom);
+    const close = sf && etDate(sf) === date ? new Date(sf + HALF_HOUR).toISOString() : null;
+    const win = sessionWindow({date, close});
+    xDomain = [win.open, win.close];
+    bars = bars.filter(x => x.t >= win.open && x.t <= win.close);
+    ticks = [win.open, ...within([etWallToMs(date, '12:00'), etWallToMs(date, '14:00')], [win.open + HALF_HOUR, win.close - HALF_HOUR]), win.close]
+      .map(t => ({t, label: clock(t)}));
+    sellFrom = sf && etDate(sf) === date ? sf : null;
+    caption = `${date === etDate(o.now) ? 'today' : shortDate(date)}, 5-min, ${feed}`;
+  } else {
+    xDomain = [bars[0].t, bars[bars.length - 1].t];
+    const mid = bars[Math.floor(bars.length / 2)].t;
+    ticks = [xDomain[0], mid, xDomain[1]].map(t => ({t, label: shortDate(etDate(t))}));
+    caption = `1 month, daily, ${feed}`;
+  }
+  if(!bars.length) {
+    return card('pad', h('p', {class: 'muted'}, 'No prices of the session yet.'));
+  }
+  const marks = {buys: [], sells: [], refused: []};
+  if(o.agent === 'day') {
+    for(const od of o.detail.orders) {
+      if((od.status === 'filled' || od.status === 'partially_filled') && od.filledAt) {
+        marks[od.side === 'buy' ? 'buys' : 'sells'].push({t: Date.parse(od.filledAt), price: od.filledAvgPrice});
+      } else if(od.status === 'refused' && od.side === 'sell') {
+        marks.refused.push({t: Date.parse(od.submittedAt)});
+      }
+    }
+  } else {
+    for(const f of o.detail.fills) {
+      marks[f.side === 'buy' ? 'buys' : 'sells'].push({t: Date.parse(f.time), price: f.price});
+    }
+  }
+  return priceChart({symbol: o.symbol, bars, xDomain, ticks, levels, sellFrom, caption, ...marks});
+}
+
+/**
+ * @description The figures grid.
+ * @param {Object} o {agent, position, plan, detail, now}
+ * @returns {HTMLElement} card
+ */
+function factsCard(o) {
+  const p = o.position;
+  const cell = (k, v) => h('div', null, k, h('b', {class: 'num'}, v));
+  let last;
+  if(o.agent === 'day') {
+    last = [cell('Bought', when(p.boughtAt, o.now).replace(/^today /, '')), cell('Sell from', when(p.sellFrom, o.now).replace(/^today /, ''))];
+  } else {
+    const firstBuy = o.detail.fills.find(f => f.side === 'buy');
+    const reviewBy = o.plan && o.plan.exitPlan ? o.plan.exitPlan.reviewBy : null;
+    last = [cell('Bought', firstBuy ? shortDate(etDate(firstBuy.time)) : '—'), cell('Review by', reviewBy ? shortDate(reviewBy) : '—')];
+  }
+  return card(
+    'facts',
+    cell('Shares', qty(p.qty)),
+    cell('Avg cost', money(p.avgCost)),
+    cell('Value', money(p.valueUsd)),
+    h('div', null, 'Unrealized', h('b', null, signedMoney(p.unrealizedUsd))),
+    ...last,
+  );
+}
+
+/**
+ * @description Why Claude bought it (or its plan), and the sources.
+ * @param {Object} plan Plan entry.
+ * @param {string} agent Agent.
+ * @returns {Array<HTMLElement>} content
+ */
+function planPart(plan, agent) {
+  const buying = plan.action === 'buy' || plan.action === 'add';
+  const from = agent === 'day' && plan.session ? `${plan.session.replace(/^0/, '')} session`
+    : `${plan.origin === 'checkin' ? 'check-in' : 'review'} ${shortDate(etDate(plan.createdAt))}`;
+  const aside = [from, conf(plan.confidence)].filter(Boolean).join(' · ');
+  const exit = plan.exitPlan
+    ? [`Stop ${money(plan.exitPlan.stop)}`, `target ${money(plan.exitPlan.target)}`, plan.exitPlan.reviewBy ? `review by ${shortDate(plan.exitPlan.reviewBy)}` : null]
+      .filter(Boolean).join(' · ')
+    : null;
+  const sources = plan.sources.map((src) => {
+    const url = safeUrl(src.url);
+    const main = src.title || src.label;
+    const where = url ? hostOf(url) : null;
+    const inner = [chip(sourceChip(src.type), 'src-chip'),
+      h('span', {class: 'grow'}, main, where && where !== main ? h('span', {class: 'dom'}, where) : null),
+      url ? chevron() : null];
+    return h('li', null, url
+      ? h('a', {class: 'src', href: url, target: '_blank', rel: 'noopener noreferrer'}, inner)
+      : h('div', {class: 'src'}, inner));
+  });
+  return [
+    heading(buying ? 'Why Claude bought' : `Claude's plan · ${plan.action}`, aside),
+    card('pad mv', plan.thesis || 'No reason recorded.', exit ? h('p', {class: 'exit-plan num'}, exit) : null),
+    sources.length ? card('list sources', h('ul', {class: 'plain'}, sources)) : null,
+  ];
+}
+
+const ORDER_PILL = Object.freeze({
+  refused: ['✕ Refused', 'bad'],
+  filled: ['✓ Filled', 'ok'],
+  partially_filled: ['Part filled', 'warn'],
+  open: ['Open', 'info'],
+  submitted: ['Sent', 'neutral'],
+  cancelled: ['Cancelled', 'neutral'],
+  unknown: ['? Unknown', 'warn'],
+});
+
+/**
+ * @description The day trader's orders of the symbol, newest first.
+ * @param {Object[]} orders Orders.
+ * @param {number} now Now.
+ * @returns {Array<HTMLElement>|null} content
+ */
+function ordersPart(orders, now) {
+  if(!orders.length) {
+    return null;
+  }
+  const rows = [...orders].reverse().map((od) => {
+    const head = [when(od.submittedAt, now).replace(/^today /, ''), od.side === 'buy' ? 'Buy' : 'Sell', isNum(od.qty) ? qty(od.qty) : null]
+      .filter(Boolean).join(' ');
+    const title = isNum(od.limitPrice) ? `${head} · limit ${money(od.limitPrice)}` : head;
+    let sub;
+    if(od.status === 'refused') {
+      sub = `Refused by Alpaca: ${od.error || 'no reason given'}`;
+    } else if(od.status === 'filled' || od.status === 'partially_filled') {
+      const total = isNum(od.filledQty) && isNum(od.filledAvgPrice) ? ` · ${money(od.filledQty * od.filledAvgPrice)}` : '';
+      sub = `Filled ${od.status === 'partially_filled' ? `${qty(od.filledQty)} ` : ''}at ${money(od.filledAvgPrice)}${total}`;
+    } else if(od.status === 'unknown') {
+      sub = 'Its answer was lost';
+    } else {
+      sub = od.error || '';
+    }
+    const [text, kind] = ORDER_PILL[od.status] || [od.status, 'neutral'];
+    return h(
+      'li',
+      {class: 'item'},
+      h('div', {class: 'grow'}, h('div', {class: 't num'}, title), h('div', {class: 's num'}, [od.kind, sub].filter(Boolean).join(' · '))),
+      h('span', {class: ['pill', 'nodot', kind]}, text),
+    );
+  });
+  return [heading('Orders'), card('list ord', h('ul', {class: 'plain'}, rows))];
+}
+
+/**
+ * @description The warning about an exit (failing, blocked), when no alert of the status already says it.
+ * @param {Object} p Day holding.
+ * @param {Object} detail Symbol detail.
+ * @param {number} now Now.
+ * @returns {HTMLElement|null} banner
+ */
+function exitWarning(p, detail, now) {
+  const f = p.flags;
+  if(!f.exitFailing && !f.exitBlocked) {
+    return null;
+  }
+  const refusedToday = detail.orders.filter(od => od.status === 'refused' && etDate(od.submittedAt) === etDate(now)).length;
+  const title = f.exitFailing ? `Exit failing · ${p.exitFailingReason || 'reason unknown'}` : `Can't sell yet · ${p.exitBlockedReason || ''}`;
+  const parts = [];
+  if(f.exitFailing && p.exitFailingSince) {
+    parts.push(`Failing since ${clock(p.exitFailingSince)} (${p.exitFailingCount} ${p.exitFailingCount === 1 ? 'run' : 'runs'}).`);
+  }
+  if(refusedToday) {
+    parts.push(`${refusedToday} sell ${refusedToday === 1 ? 'try' : 'tries'} refused today.`);
+  }
+  if(detail.nextRunAt) {
+    parts.push(`Next try ${clock(detail.nextRunAt)} (${countdown(detail.nextRunAt, now)}).`);
+  }
+  return h(
+    'div',
+    {class: 'banner urgent static', role: 'status'},
+    h('span', {'class': 'b-ic', 'aria-hidden': 'true'}, '!'),
+    h('span', {class: 'b-text'}, h('strong', null, title), h('span', {class: 'b-t'}, parts.join(' '))),
+  );
+}
+
+export default {
+  tab: params => params.agent,
+  title: params => params.symbol,
+  back: params => ({href: `#/${params.agent}`, label: params.agent === 'day' ? 'Day' : 'Swing'}),
+  primary: 'detail',
+  /**
+   * @description Valid params only: agent swing or day and a symbol of the trader's rule.
+   * @param {Object} params {agent, symbol}.
+   * @returns {boolean} whether they are
+   */
+  valid: params => (params.agent === 'day' || params.agent === 'swing') && SYMBOL_RE.test(params.symbol || ''),
+  requests: params => ({
+    status: '/v1/status',
+    detail: params.agent === 'day' ? `/v1/day/symbols/${params.symbol}` : `/v1/symbols/${params.symbol}`,
+    bars: `/v1/bars/${params.symbol}?range=${params.agent === 'day' ? '1D' : '1M'}`,
+  }),
+  banner: (alert, params) => alert.agent === params.agent && alert.symbol === params.symbol,
+  stripAgent: true,
+  bannerAfterHead: true,
+  /**
+   * @description Renders the holding.
+   * @param {Object} r Results by key.
+   * @param {Object} ctx {now, retry, params}.
+   * @returns {Array<Node>} content
+   */
+  render(r, ctx) {
+    const {agent, symbol} = ctx.params;
+    if(!r.detail.ok) {
+      return [h('h1', {class: 'detail-title', tabindex: '-1'}, symbol), errorCard(`${symbol}`, r.detail, ctx.retry)];
+    }
+    const d = r.detail.body;
+    const p = d.position;
+    const plan = d.plan || null;
+    const statusAlerts = r.status.ok ? r.status.body.alerts.filter(a => a.agent === agent && a.symbol === symbol) : [];
+    const out = [
+      h(
+        'div',
+        {class: 'detail-head'},
+        h(
+          'div',
+          null,
+          h('h1', {class: 'detail-title', tabindex: '-1'}, symbol, agent === 'day' && p ? chip(HORIZON[p.horizon] || p.horizon) : null),
+          h('div', {class: 'muted small'}, `${d.name || symbol} · ${p ? 'held by' : 'not held by'} ${AGENT_NAME[agent]}`),
+        ),
+        p ? h(
+          'div',
+          {class: 'right'},
+          h('div', {class: 'price num'}, money(p.price)),
+          h('div', {class: 'small nowrap'}, signedMoney(p.dayChangeUsd), ' (', signedPct(p.dayChangePct), ') today'),
+        ) : null,
+      ),
+      agent === 'day' && p && !statusAlerts.length ? exitWarning(p, d, ctx.now) : null,
+      chartPart(r, {agent, symbol, position: p, plan, detail: d, now: ctx.now}, ctx.retry),
+      p ? factsCard({agent, position: p, plan, detail: d, now: ctx.now}) : card('pad', h('p', {class: 'muted'}, `${AGENT_NAME[agent]} holds no ${symbol} now.`)),
+      why(d.unknownReason, agent === 'day' ? d.nextRunUnknownReason : null),
+    ];
+    if(plan) {
+      out.push(...planPart(plan, agent));
+    }
+    if(agent === 'day') {
+      out.push(...ordersPart(d.orders, ctx.now) || []);
+      if(d.lotsToday.length) {
+        out.push(heading('Sold today'), card('list', h('ul', {class: 'plain'}, d.lotsToday.map(l => h(
+          'li',
+          {class: 'item'},
+          h(
+            'div',
+            {class: 'grow'},
+            h('div', {class: 't num'}, `${qty(l.qty)} sh at ${money(l.sellPrice)}`),
+            h('div', {class: 's num'}, `bought at ${money(l.buyPrice)} · ${clock(l.soldAt)}`),
+          ),
+          h('div', {class: 'r'}, signedMoney(l.pnlUsd), h('div', null, signedPct(l.pnlPct))),
+        )))));
+      }
+    } else if(d.fills.length) {
+      out.push(heading('Fills'), card('list ord', h('ul', {class: 'plain'}, [...d.fills].reverse().map(f => h(
+        'li',
+        {class: 'item'},
+        h(
+          'div',
+          {class: 'grow'},
+          h('div', {class: 't num'}, `${shortDate(etDate(f.time))} ${f.side === 'buy' ? 'Buy' : 'Sell'} ${qty(f.qty)} at ${money(f.price)}`),
+          h('div', {class: 's'}, f.kind || ''),
+        ),
+        pill(f.side === 'buy' ? 'Bought' : 'Sold', 'neutral'),
+      )))));
+    }
+    return out;
+  },
+};

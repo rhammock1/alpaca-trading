@@ -40,7 +40,7 @@ export function msOf(t) {
 /**
  * @description The ET wall clock of an instant.
  * @param {number} ms Instant.
- * @returns {{year: number, month: number, day: number, hour: number, minute: number, second: number}} parts
+ * @returns { {year: number, month: number, day: number, hour: number, minute: number, second: number} } parts
  */
 export function etParts(ms) {
   const out = {};
@@ -81,7 +81,7 @@ export function clock(t) {
 /**
  * @description A calendar date (YYYY-MM-DD, or an instant's ET date) as {y, m, d} and its weekday.
  * @param {*} dateOrInstant "2026-11-27" or an instant.
- * @returns {{y: number, m: number, d: number, weekday: number}} date
+ * @returns { {y: number, m: number, d: number, weekday: number} } date
  */
 function calendarOf(dateOrInstant) {
   const date = typeof dateOrInstant === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateOrInstant)
@@ -247,8 +247,8 @@ export function etWallToMs(date, hhmm) {
 
 /**
  * @description A trading day's regular session: 9:30 ET to its close (16:00 ET when not given).
- * @param {{date: string, close: string|null}} day Day.
- * @returns {{open: number, close: number}} instants
+ * @param { {date: string, close: string|null} } day Day.
+ * @returns { {open: number, close: number} } instants
  */
 export function sessionWindow({date, close}) {
   const closeMs = msOf(close);
@@ -257,14 +257,14 @@ export function sessionWindow({date, close}) {
 
 /**
  * @description A trading day's label: "Fri Nov 27 · half day", "Tue Dec 1".
- * @param {{date: string, halfDay: boolean|null}} day Day.
+ * @param { {date: string, halfDay: boolean|null} } day Day.
  * @returns {string} text
  */
 export const tradingDayLabel = ({date, halfDay}) => (halfDay ? `${weekdayDate(date)} · half day` : weekdayDate(date));
 
 /**
  * @description When a day closes: "closes early at 13:00", "closes at 16:00", or null when unknown.
- * @param {{halfDay: boolean|null, close: string|null}} day Day.
+ * @param { {halfDay: boolean|null, close: string|null} } day Day.
  * @returns {string|null} text
  */
 export function closeLabel({halfDay, close}) {
@@ -287,7 +287,7 @@ const SESSION_REASONS = Object.freeze({
 /**
  * @description Why a planning session was skipped or failed, in words. "no_time" names the close on a half day.
  * @param {string|null} reason The day agent's reason.
- * @param {{halfDay: boolean|null, close: string|null}} day Its day.
+ * @param { {halfDay: boolean|null, close: string|null} } day Its day.
  * @returns {string|null} text
  */
 export function sessionReason(reason, day) {

@@ -44,7 +44,7 @@ function signOf(rounded, n, plus) {
 /**
  * @description Dollars: "$2,005.57", "−$0.05", with sign "+$2.52". Null or not a number is a dash.
  * @param {*} n Dollars.
- * @param {{sign?: boolean, whole?: boolean}} [opts] sign: write "+" on a gain; whole: no cents.
+ * @param { {sign?: boolean, whole?: boolean} } [opts] sign: write "+" on a gain; whole: no cents.
  * @returns {string} text
  */
 export function money(n, {sign = false, whole = false} = {}) {
@@ -58,7 +58,7 @@ export function money(n, {sign = false, whole = false} = {}) {
 /**
  * @description Percent with two decimals, signed by default: "+0.12%", "−2.36%", "0.00%".
  * @param {*} n Percent units (0.64 means 0.64%).
- * @param {{sign?: boolean}} [opts]
+ * @param { {sign?: boolean} } [opts]
  * @returns {string} text
  */
 export function pct(n, {sign = true} = {}) {
@@ -146,7 +146,7 @@ export const conf = c => (isNum(c) ? `conf ${String(Math.round(c * 100) / 100)}`
  * @param {*} value Value.
  * @param {Function} fmt Formatter.
  * @param {string|null} reason Why it would be unknown.
- * @returns {{text: string, reason: string|null}} text and reason (null when known)
+ * @returns { {text: string, reason: string|null} } text and reason (null when known)
  */
 export function known(value, fmt, reason) {
   if(isNum(value)) {

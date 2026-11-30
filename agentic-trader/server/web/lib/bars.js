@@ -9,8 +9,8 @@ const clamp01 = v => Math.min(1, Math.max(0, v));
  * @description Where the price and the average cost sit between the stop (0) and the target (1), clamped, and what to
  * say: "2.0% above stop" in the lower half, "3.0% to target" in the upper, "0.1% below stop", "at stop", "at target",
  * "past target". Null without a stop, a target above it and a price.
- * @param {{stop: *, target: *, price: *, avgCost?: *}} h Holding.
- * @returns {{pricePos: number, costPos: number|null, belowStop: boolean, aboveTarget: boolean, note: string}|null} bar
+ * @param { {stop: *, target: *, price: *, avgCost?: *} } h Holding.
+ * @returns { {pricePos: number, costPos: number|null, belowStop: boolean, aboveTarget: boolean, note: string}|null } bar
  */
 export function rangeBar({stop, target, price, avgCost}) {
   if(!isNum(stop) || !isNum(target) || !isNum(price) || target <= stop) {
