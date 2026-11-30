@@ -12,7 +12,7 @@ const {sleeveDayPnl} = require('../../src/sleeve-close');
 const {ET_TZ, etDate} = require('../../src/time');
 const {shortDate} = require('../activity-text');
 const {agentAlerts, killSwitchAlert, newestFirst, staleAlert} = require('../alerts');
-const {NOT_STARTED, hasStarted, isDust, isRunnerJob, nextSession, readCalendar} = require('../day-state');
+const {MIN_HOLDING_USD, NOT_STARTED, hasStarted, isDust, isRunnerJob, nextSession, readCalendar} = require('../day-state');
 const {isStale, nextRunOf, SCHEDULES} = require('../run-times');
 const {addDays, cents, pct, journalDay, lastDays, numOrNull, readHalts, readPlan, readSleeveRecord} = require('../state-read');
 const {readAgent} = require('../swing-state');
@@ -248,7 +248,8 @@ function comingUp({now, today, swingPlan, swingRecords, day, rows}) {
 }
 
 /**
- * @description The symbols an agent holds, by its own books, without the day trader's dust.
+ * @description The symbols an agent holds, by its own books, without the day trader's dust (by its price, or, unpriced, by its
+ *   value at cost).
  * @param {string} agent Agent id.
  * @param {Object[]} positions readAgent's positions (its own shares; Alpaca's prices when known).
  * @returns {string[]} symbols, sorted
@@ -257,7 +258,10 @@ function heldOf(agent, positions) {
   const isHeld = (p) => {
     const qty = numOrNull(p.qty);
     const value = {price: numOrNull(p.current_price), avg: numOrNull(p.avg_entry_price)};
-    return qty !== null && qty > 0 && !(agent === 'day' && isDust(qty, value));
+    // Without a price (Alpaca not reached), the value at cost says whether it is dust.
+    const isTinyAtCost = value.avg !== null && qty * value.avg < MIN_HOLDING_USD - 1e-9;
+    const isTiny = value.price === null ? isTinyAtCost : isDust(qty, value);
+    return qty !== null && qty > 0 && !(agent === 'day' && isTiny);
   };
   return (Array.isArray(positions) ? positions : []).filter(isHeld).map(p => p.symbol).sort();
 }

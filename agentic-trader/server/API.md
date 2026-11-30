@@ -540,8 +540,8 @@ change (each sleeve's equity against its previous recorded close). Any part unkn
 `unknownReason` names the agent and why. `todayPct` is the change over yesterday's combined close.
 
 **Alert**: `{agent, severity: "urgent"|"warning", kind, title, detail, since, count, symbol?}`: what the owner must look at
-now, only from files. The journal read is the agent's of the **previous trading day** (by the day runner's calendar; the
-previous weekday when it does not say) **and today**, in order, and every rule below holds across both (`held_past_deadline`
+now, only from files. The journal read is the agent's of **every day from the previous trading day through today** (by the
+day runner's calendar; the previous weekday when it does not say; weekends and holidays in between included), in order, and every rule below holds across both (`held_past_deadline`
 looks back 5 days). Records of a **dry run** (any record of its cycle has `mode: "dry-run"`) neither raise nor clear
 anything. **Repeats** are one alert per agent, kind and symbol: `since` is the first record since it was last over, `title` and
 `detail` are the newest record's, `count` is how many records (runs) raised it. Sorted newest `since` first; an alert without
@@ -555,11 +555,11 @@ anything. **Repeats** are one alert per agent, kind and symbol: `since` is the f
 | `exits_not_sent` | day | `exits_at_risk` (a run could send no exits); one per symbol, or one for "what is held" | `urgent` | a later **runner** run (`day_run_end` whose job is not `planning session`, `daily report` or `rehearsal`) ended without a halt, or an own sell of the symbol was sent or filled later, or it is not held any more |
 | `held_past_deadline` | day | `held_past_deadline` of the last 5 days | `urgent` | an own sell of the symbol was sent or filled later, or it is not held any more |
 | `dispute_short` | both | `account_disputed` with status `short`, of a symbol the agent itself holds | `urgent` | a later account check of the agent (`attribution`) does not list the symbol as short |
-| `sync_failed` | both | state: the newest finished run of the agent that got as far as its sync (its end has no `halted`, or a halt for the sync) started after the last successful sync (`order-agent.json` `lastSyncAt`); the newest `attribution_sync_failed` gives the words | `urgent` when no sells were possible, else `warning` | a sync succeeds after that run's start |
-| `lock_stuck` | both | `exits_blocked_by_lock` | `urgent` | a later run of the agent took the lock and checked the account (`attribution`) |
+| `sync_failed` | both | state: the newest finished run of the agent that got as far as its sync (its end has no `halted`, or a halt for the sync) started after the last successful sync (`order-agent.json` `lastSyncAt`). Without `lastSyncAt` (the trader drops it after a good sync with a fill conflict, and on a ledger rebuild): only a run halted for the sync, or an `attribution_sync_failed` in the window. The newest `attribution_sync_failed` gives the words | `urgent` when no sells were possible, else `warning` | a sync succeeds after that run's start |
+| `lock_stuck` | both | `exits_blocked_by_lock`; `detail` gives the lock's age as of that run's time | `urgent` | a later run of the agent took the lock and checked the account (`attribution`) |
 | `report_failed` | both | `report_error` | `warning` | a later `report` record with `closeRecorded: true`, or a close of that day or later is on record (`sleeve-close.json`) |
 | `day_pnl_unknown` | both | state: the agent has started and no previous close is on record (`since` is today's `day_pnl_unknown`, else `null`) | `warning` | a previous close is on record |
-| `kill_switch_holding` | both | state: one of the agent's kill switch files is present while it holds shares (the day trader's dust left out); `since` is the file's mtime | `urgent` | the file is gone, or nothing is held |
+| `kill_switch_holding` | both | state: one of the agent's kill switch files is present while it holds shares (the day trader's dust left out: by price, or, without one, by its value at cost under $1.05); `since` is the file's mtime | `urgent` | the file is gone, or nothing is held |
 | `agent_stale` | both | state: its run window has been open two intervals and no run was seen in the last two (as `state: "stale"`, but whatever the halts) | `urgent` | a run is seen |
 
 A run of swing is its monitor (`monitor_start` / `monitor_end`); of the day trader, its runner (`day_run_start` /

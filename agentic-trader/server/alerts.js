@@ -2,8 +2,8 @@
  * What the owner must look at now, for GET /v1/status: built only from each agent's own files, and each kind with the rule by
  * which it is over (server/API.md "Alerts" has the table; test/server-status.test.js checks each open and over).
  *
- * The journal read is the previous trading day's and today's (by the calendar the day runner keeps; the previous weekday when
- * it does not say), in order, and the same rules hold across both; held_past_deadline looks back 5 days. Records of a dry run
+ * The journal read is every day from the previous trading day's through today's (by the calendar the day runner keeps; the
+ * previous weekday when it does not say; weekends and holidays in between included), in order, and the same rules hold across both; held_past_deadline looks back 5 days. Records of a dry run
  * (any record of its cycle says mode dry-run) neither raise nor clear anything. Repeats are one alert per agent, kind and
  * symbol: `since` is the first record since it was last over, the words are the newest record's, `count` how many.
  *
@@ -19,8 +19,9 @@
  *   dispute_short         account_disputed short, of a symbol the agent holds; over once a later account check
  *                         (`attribution`) does not list it as short.
  *   sync_failed           the newest finished run that got as far as its sync (no halt, or a halt for the sync) started after
- *                         the agent's last successful sync (order-agent.json lastSyncAt), or there is none on record. The
- *                         newest attribution_sync_failed gives the words.
+ *                         the agent's last successful sync (order-agent.json lastSyncAt). Without lastSyncAt (dropped after a
+ *                         fill conflict or a rebuild): a run halted for the sync, or an attribution_sync_failed in the window.
+ *                         The newest attribution_sync_failed gives the words.
  *   lock_stuck            exits_blocked_by_lock; over once a later run took the lock and checked the account (`attribution`).
  *   report_failed         report_error; over once a `report` record says its close was recorded, or a close of that day or
  *                         later is on record (sleeve-close.json).
@@ -276,8 +277,8 @@ function journalAlerts({agent, records, isHeld, killSwitch}) {
             severity: 'urgent',
             kind: 'lock_stuck',
             title: `${name}: the account lock is stuck`,
-            detail: `Another process has held it${minutes === null ? '' : ` for ${minutes} minutes`}; no exits are sent until it `
-              + 'is free.',
+            detail: `Another process has held it${minutes === null ? '' : ` for ${minutes} minutes`} as of the run at `
+              + `${hhmm(r.ts)}; no exits are sent until it is free.`,
           };
         });
         break;
@@ -309,18 +310,34 @@ function journalAlerts({agent, records, isHeld, killSwitch}) {
 }
 
 /**
- * @description Whether the last sync failed: the newest finished run that got to its sync started after the last good one.
+ * @description Whether the last sync failed: the newest finished run that got to its sync started after the last good one;
+ *   without a last good one on record, only a run halted for the sync or an attribution_sync_failed in the window says so.
  * @param {Object} p {agent, runs, lastSyncAt, syncWords}.
  * @returns {Object|null} alert
  */
 function syncAlert({agent, runs, lastSyncAt, syncWords}) {
-  const synced = runs.filter(x => x.startTs && (!x.end.halted || /sync/.test(String(x.end.halted)))).pop();
   const syncMs = Date.parse(lastSyncAt);
-  if(!synced || Date.parse(synced.startTs) <= syncMs) {
-    return null;
-  }
   const words = syncWords;
-  const isAll = (words && words.sells === 'none possible') || /sync/.test(String(synced.end.halted));
+  let since;
+  let haltedForSync = false;
+  if(Number.isNaN(syncMs)) {
+    // The trader drops lastSyncAt after a good sync with a fill conflict, and when the ledger is rebuilt: only a run that
+    // says its sync failed counts then.
+    const halted = runs.filter(x => /sync/.test(String(x.end.halted))).pop();
+    if(!halted && !words) {
+      return null;
+    }
+    haltedForSync = !!halted;
+    since = words ? words.ts : halted.startTs || halted.end.ts;
+  } else {
+    const synced = runs.filter(x => x.startTs && (!x.end.halted || /sync/.test(String(x.end.halted)))).pop();
+    if(!synced || Date.parse(synced.startTs) <= syncMs) {
+      return null;
+    }
+    haltedForSync = /sync/.test(String(synced.end.halted));
+    since = words && !(Date.parse(words.ts) <= syncMs) ? words.ts : synced.startTs;
+  }
+  const isAll = (words && words.sells === 'none possible') || haltedForSync;
   return {
     agent,
     severity: isAll ? 'urgent' : 'warning',
@@ -328,7 +345,7 @@ function syncAlert({agent, runs, lastSyncAt, syncWords}) {
     title: `${NAMES[agent]}: fills could not be synced`,
     detail: `${say(words && words.error, 'The last run did not sync its fills')}. `
       + `${isAll ? 'No buys or sells' : 'No buys; sells continue'} until a sync works.`,
-    since: words && !(Date.parse(words.ts) <= syncMs) ? words.ts : synced.startTs,
+    since,
     count: 1,
   };
 }
@@ -341,8 +358,12 @@ function syncAlert({agent, runs, lastSyncAt, syncWords}) {
  */
 function agentAlerts(o) {
   const {agent, cache, journals, stateDir, logDir, now, today, rows, books, lastSyncAt, started, killSwitch} = o;
-  const recent = new Set([previousTradingDay(today, rows), today]);
-  const days = agent === 'day' ? lastDays(today, DEADLINE_LOOKBACK_DAYS).reverse() : [...recent];
+  const recent = new Set();
+  for(let day = previousTradingDay(today, rows); day <= today; day = addDays(day, 1)) {
+    recent.add(day); // weekends and holidays in between too
+  }
+  const lookback = lastDays(today, DEADLINE_LOOKBACK_DAYS).reverse();
+  const days = agent === 'day' ? [...new Set([...recent, ...lookback])].sort() : [...recent];
   const all = days.flatMap(day => journalDay(journals, logDir, day).map(r => ({...r, isRecent: recent.has(day)})));
   const dry = new Set(all.filter(r => r.mode === 'dry-run').map(r => r.cycleId));
   const records = all.filter(r => !dry.has(r.cycleId));

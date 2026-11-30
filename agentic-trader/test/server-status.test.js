@@ -260,7 +260,7 @@ test('alerts: a failed sync until a later sync; a stuck lock until a run checked
   const stuck = {ts: '2026-12-02T15:46:50.000Z', event: 'exits_blocked_by_lock', lockPath: '/secret/place/cycle.lock', holder: {pid: 1}, ageMs: 400000};
   const locked = await statusOf(dirs => journal(dirs.logDir, [stuck]));
   assert.deepEqual(alertsOf(locked, 'lock_stuck').map(a => [a.agent, a.detail]), [
-    ['swing', 'Another process has held it for 6 minutes; no exits are sent until it is free.'],
+    ['swing', 'Another process has held it for 6 minutes as of the run at 10:46 ET; no exits are sent until it is free.'],
   ]);
   assert.ok(!JSON.stringify(locked).includes('/secret/place'));
   const freed = await statusOf(dirs => journal(dirs.logDir, [stuck, {ts: '2026-12-02T15:46:55.000Z', event: 'attribution', disputed: {}}]));
@@ -685,7 +685,7 @@ test('alerts: one per agent and kind (and symbol), since the first, with a count
   });
   const lock = alertsOf(body, 'lock_stuck');
   assert.deepEqual(lock.map(a => [a.since, a.count, a.detail]), [
-    ['2026-12-02T15:30:00.000Z', 12, 'Another process has held it for 17 minutes; no exits are sent until it is free.'],
+    ['2026-12-02T15:30:00.000Z', 12, 'Another process has held it for 17 minutes as of the run at 10:41 ET; no exits are sent until it is free.'],
   ]);
   assert.deepEqual(alertsOf(body, 'exits_not_sent').map(a => [a.since, a.count, a.detail]), [
     ['2026-12-02T15:46:01.000Z', 2, 'B. The next run tries again.'],
@@ -796,4 +796,57 @@ test('activity: the day trader\'s own symbols are those of its books and plan (a
     assert.equal(items.find(i => i.title === 'Can\'t sell KO yet').body, 'Kill switch file present. Nothing is sold while a kill switch is on');
     assert.equal(items.find(i => i.title === 'Held past the deadline · SPY').body, 'Sold from the next open, unless a kill switch is on');
   });
+});
+
+// ---------------------------------------------------------------- fix round 2
+
+test('alerts: without lastSyncAt (dropped after a fill conflict or a rebuild) a sync failed only if a run says so', async () => {
+  const dropSync = dirs => fs.writeFileSync(
+    path.join(dirs.day.stateDir, 'order-agent.json'),
+    JSON.stringify({heldBack: [], laggingOrders: [], dropped: [], oldCursor: {fills: null, orders: null}}),
+  );
+  const quiet = await statusOf(dropSync);
+  assert.equal(alertsOf(quiet, 'sync_failed').length, 0, 'a good run without lastSyncAt is no failure');
+  const halted = await statusOf((dirs) => {
+    dropSync(dirs);
+    journal(dirs.day.logDir, [
+      {ts: '2026-12-02T15:46:00.000Z', cycleId: 'r3', event: 'day_run_start', job: 'run', mode: 'paper'},
+      {ts: '2026-12-02T15:46:30.000Z', cycleId: 'r3', event: 'day_run_end', job: 'run', mode: 'paper', halted: 'attribution sync failed'},
+    ]);
+  });
+  assert.equal(alertsOf(halted, 'sync_failed').length, 1, 'a run halted for the sync');
+  const said = await statusOf((dirs) => {
+    dropSync(dirs);
+    journal(dirs.day.logDir, [{ts: '2026-12-02T15:46:10.000Z', event: 'attribution_sync_failed', error: 'x', sells: 'none possible'}]);
+  });
+  assert.equal(alertsOf(said, 'sync_failed').length, 1, 'an attribution_sync_failed in the window');
+});
+
+test('alerts: every journal day from the previous trading day on is read; a stuck lock says as of which run', async () => {
+  // Monday after Thanksgiving week: Friday the 27th is the previous trading day; Saturday's journal is read too.
+  const monday = () => new Date('2026-11-30T15:00:00Z');
+  const body = await statusOf((dirs) => {
+    journal(dirs.logDir, [{ts: '2026-11-28T15:00:00.000Z', event: 'exits_blocked_by_lock', ageMs: 7 * 60e3}], '2026-11-28');
+  }, {now: monday});
+  assert.deepEqual(alertsOf(body, 'lock_stuck').map(a => a.detail), [
+    'Another process has held it for 7 minutes as of the run at 10:00 ET; no exits are sent until it is free.',
+  ]);
+});
+
+test('alerts: a kill switch with unpriced holdings counts them unless they are dust at cost', async () => {
+  const fail = async () => {
+    const err = new Error('down');
+    err.upstreamStatus = 503;
+    throw err;
+  };
+  const body = await withSample({
+    day: true,
+    alpaca: {getPositions: fail, getOpenOrders: fail},
+    prepare: dirs => fs.writeFileSync(path.join(dirs.root, 'KILL_SWITCH_day'), ''),
+  }, async ({get}) => (await get('/v1/status')).body);
+  assert.deepEqual(
+    alertsOf(body, 'kill_switch_holding').map(a => a.title), 
+    ['Day trader: kill switch on while holding KO, NVDA, SPY'],
+    'XLV (0.004 sh at $150 cost) is dust at cost',
+  );
 });
