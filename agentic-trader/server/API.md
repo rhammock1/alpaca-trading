@@ -42,13 +42,25 @@ disagree.
 
 ## Conventions
 
-- **Auth.** Every request needs `Authorization: Bearer <token>`. The only exception is `GET /v1/health`.
+- **Auth.** Every `/v1/*` request needs `Authorization: Bearer <token>` or a valid browser session cookie (see
+  [Browser sign-in](#browser-sign-in)). `POST /v1/devices` takes the Bearer header only. The exceptions are
+  `GET /v1/health`, the sign-in routes and the [static files](#static-files).
+- **Methods.** `GET` and `HEAD` for every read and the static files; `POST` only on `/v1/devices`, `/v1/session` and
+  `/v1/session/logout`. Anything else is 405 with an `Allow` header.
+- **Headers.** Every response (JSON, static files, errors, health) carries
+  `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src
+  'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`, `X-Content-Type-Options: nosniff`,
+  `Referrer-Policy: no-referrer`, `Cross-Origin-Opener-Policy: same-origin`, `Cross-Origin-Resource-Policy: same-origin`
+  and `Permissions-Policy: camera=(), microphone=(), geolocation=()`. JSON and HTML are `Cache-Control: no-store`.
 - **Errors.** These are always `{"error": "<code>"}`:
   - `400 bad_request`: a bad symbol, `days`, `kind`, `range` or `symbols`, or a bad device registration.
   - `401 unauthorized`.
+  - `403 forbidden`: a sign-in or logout from another origin.
   - `404 not_found`.
   - `405 method_not_allowed`.
-  - `429 rate_limited`.
+  - `415 unsupported_media_type`: a sign-in or logout that is not `application/json`.
+  - `429 rate_limited`: over 60 requests a minute from one address (health excepted), or over 10 sign-in attempts an
+    hour. `Retry-After` says in how many seconds.
   - `413 too_large`: a request body over the limit (1 KB for `POST /v1/devices`).
   - `500 internal`.
   - `502 upstream`: Alpaca failed and nothing is cached yet (state endpoints).
@@ -784,6 +796,42 @@ one line of the notify config is read.
 - A devices file that isn't valid JSON with a `devices` list is never overwritten: the answer is 500.
 
 Response: `{"ok": true}`. The token is never echoed.
+
+## Browser sign-in
+
+For the web app. The server speaks plain HTTP over WireGuard, so the cookie is not `Secure` (a browser would not send a
+`Secure` cookie over HTTP); WireGuard encrypts the link and the server binds only to its address.
+
+- `POST /v1/session` with `Content-Type: application/json` and `{"token": "<the app token>"}` (at most 1 KB, else 413; a
+  body without a string `token` is 400). The right token: 204 and
+  `Set-Cookie: trader_session=<value>; Max-Age=2592000; Path=/; HttpOnly; SameSite=Strict`. A wrong one: 401, always
+  400 ms after the request came in, whatever its length (both sides are hashed and compared in constant time). At most 10
+  attempts an hour per address (429), on top of the 60 a minute.
+- `POST /v1/session/logout` with `Content-Type: application/json`: 204 and
+  `Set-Cookie: trader_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict`. No auth needed.
+- Both refuse (403) an `Origin` header other than the server's own (`http://` + the `Host` header) and a
+  `Sec-Fetch-Site` other than `same-origin`; requests without either (not a browser) pass. With `SameSite=Strict` and the
+  JSON content type this is defence in depth against cross-site requests.
+- The cookie value is `v1.<expiry, epoch seconds>.<base64url HMAC-SHA256(key, "web-session|v1|" + expiry)>`, with
+  key = HMAC-SHA256(token, `"trader-web-cookie-key"`). Nothing is stored: a restart keeps every cookie, a new token logs
+  every browser out. Cookies last 30 days; a tampered, expired, malformed or other-version cookie is 401. Neither the token
+  nor the cookie is ever journaled or sent back: bodies and journaled errors drop keys naming a cookie and anything shaped
+  like the cookie value.
+
+## Static files
+
+The web app, from `server/web/`, listed and read into memory once at startup. No auth: without a session, the app shows
+its sign-in when `/v1/status` answers 401.
+
+- `GET /` and `GET /index.html`: the shell (`index.html`), `text/html`, `no-store`. Its `{{asset:<name>}}` placeholders
+  are filled in with `/assets/<name>?v=<version>`.
+- `GET /assets/<name>`: only the files of the allowlist: regular files (no symlinks) directly in `server/web/` or in its
+  `views/` and `lib/` folders (no deeper), with a plain name and one of the types html, css, js (`text/javascript`), svg,
+  webmanifest (`application/manifest+json`) and png. The path is looked up as sent, never joined to a folder or decoded:
+  anything else under `/assets` is 404.
+- `ETag` is the file's sha256; `If-None-Match` with it gives 304. The version is its first 16 hex digits.
+  `?v=<the current version>` is cached `public, max-age=86400, immutable`; without it, or with another, `no-store`.
+- Static requests count toward the 60 a minute.
 
 ## Sources
 

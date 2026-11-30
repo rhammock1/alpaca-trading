@@ -1,0 +1,9 @@
+{
+  "name": "Trader (paper)",
+  "short_name": "Trader",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#1f6f4a",
+  "icons": [{"src": "/assets/icon.svg", "sizes": "any", "type": "image/svg+xml"}]
+}

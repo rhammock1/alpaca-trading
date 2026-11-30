@@ -403,6 +403,7 @@ test('no server source requires a trading module (static, catches lazy requires)
   assert.ok(files.includes(path.join('routes', 'overview.js')), 'subdirectories are scanned');
   assert.ok(files.includes('day-state.js') && files.includes(path.join('routes', 'day.js')), 'the day trader\'s modules are scanned');
   assert.ok(['alerts.js', 'run-times.js', path.join('routes', 'status.js')].every(f => files.includes(f)), 'status modules are scanned');
+  assert.ok(['web-session.js', 'static-files.js', 'headers.js'].every(f => files.includes(f)), 'sign-in and static modules are scanned');
   for(const f of files) {
     const src = fs.readFileSync(path.join(dir, f), 'utf8');
     const specs = [...src.matchAll(/\b(?:require|import)\s*\(\s*([^)]*?)\s*\)/g)].map(m => m[1]);
