@@ -14,7 +14,8 @@ const {etDate} = require('../../src/time');
 const {clientError} = require('../app');
 const {orderKind} = require('../activity-text');
 const {
-  NOT_STARTED, OVERDUE_MS, callsOf, drawdownHalted, exitTrouble, factsOf, hasStarted, holdingsBySymbol, isDust,
+  NOT_STARTED, OVERDUE_MS, callsOf, callsOfDay, drawdownHalted, exitTrouble, factsOf, hasStarted, holdingsBySymbol,
+  isDust,
   journalCostUsd, lastRun, nextRun, nextSession, ordersOf, readCalendar, readDayConfig, readKept, readMarks,
   readOrderPlans, readSpend, sessionOfEntry, sessionRows,
 } = require('../day-state');
@@ -535,10 +536,10 @@ async function daySessions(ctx, deps) {
   const marks = readMarks(cache, dirs.stateDir, date);
   const isToday = date === etDate(now);
   // The marks are of one day: another's are none (as the day report reads them), today's may be unreadable (null).
-  const sessions = isToday ? marks.sessions : {};
+  const sessions = isToday ? marks.rehearsals && marks.sessions : {};
   body.sessions = sessionRows({date, rows, records, sessions, now, isToday});
-  const asked = records.filter(r => r.event === 'llm_decision' && typeof r.session === 'string');
-  body.calls = isToday && marks.sessions !== null ? callsOf(marks) : asked.length;
+  // Another day's marks are gone: its calls are the journal's.
+  body.calls = callsOfDay(isToday ? marks : {...marks, sessions: null}, records);
   body.rehearsals = isToday ? marks.rehearsals : null;
   if(marks.sessions === null && date === etDate(now)) {
     body.unknownReason = 'day-sessions.json is unreadable: what came of today\'s sessions is from the journal';

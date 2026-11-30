@@ -68,6 +68,7 @@ const rows = () => {
   }
   return pick([out, out, out.slice(0, 10), null, [], [{date: 'x'}]]);
 };
+const LATE_MS = Number(new Function('MINUTE_MS', 'return ' + /\\nconst LATE_MS = ([^;]+);/.exec(src('day-session.js'))[1])(60000));
 const bad = [];
 const checks = {};
 const same = (rule, input, a, b) => {
@@ -101,9 +102,10 @@ for(let i = 0; i < 400; i += 1) {
   const llm = session.dayConfig(raw).llm;
   same('dayConfig', raw, {capUsd: llm.monthlySpendCapUsd, maxCalls: llm.maxCallsPerDay}, server.configCaps(raw));
 
-  const qty = pick([null, 0.001, 0.004, 0.5, 2]);
-  const px = pick([null, 0.5, 80, 150.2, 250]);
+  // Around both thresholds: a value near $1.05, a price near 60% of the cost.
   const cost = pick([null, 100, 150, 300]);
+  const px = pick([null, 0.5, 250, (cost || 100) * pick([0.58, 0.59, 0.599, 0.601, 0.61, 0.62, 1, 1.3])]);
+  const qty = pick([null, 0.5, 2, ...[0.99, 1.03, 1.04, 1.049, 1.051, 1.06, 1.1].map(v => v / (px || 1))]);
   same('isDust', {qty, px, cost}, isDust(qty, {price: px, avg: cost}), server.isDust(qty, {price: px, avg: cost}));
 
   const kept = random() < 0.5 ? undefined : {symbol: 'SYM', firstFillTime: holding.firstFillTime,
@@ -118,6 +120,26 @@ for(let i = 0; i < 400; i += 1) {
   const c = {today, entries, keptTight: new Map(kept ? [['SYM', kept]] : []), tightened: new Map(), event: () => {}};
   same('factsNow', {fh, avg, kept, entries}, factsNow(c, fh, {avg_entry_price: avg}),
     server.factsNow({h: fh, avg, today, entries, kept}));
+}
+
+same('constants', {}, {MIN_HOLDING_USD: executor.MIN_HOLDING_USD, MIN_PRICE_OF_COST, LATE_MS},
+  {MIN_HOLDING_USD: server.MIN_HOLDING_USD, MIN_PRICE_OF_COST: server.MIN_PRICE_OF_COST, LATE_MS: server.LATE_MS});
+
+// Which sessions are missed (day-session.js dueSession), at times around their starts plus 20 minutes.
+const fullCalendar = (() => { let c = null; while(!c || c.length < 15) { c = rows(); } return c; })();
+for(let i = 0; i < 300; i += 1) {
+  const day = pick(fullCalendar.slice(1, -1)).date;
+  const starts = session.sessionsFor(fullCalendar.find(r => r.date === day));
+  const anchor = pick(starts).at.getTime() + pick([LATE_MS, 0]);
+  const now = new Date(anchor + Math.round((random() - 0.5) * 30 * 60e3) + pick([0, 1, -1, 1000, -1000]));
+  const outcomes = ['saved', 'failed', 'skipped_late', 'skipped_cost', undefined];
+  const ran = Object.fromEntries(starts.filter(() => random() < 0.3).map(s => [s.id, {startedAt: 't', outcome: pick(outcomes)}]));
+  const original = session.dueSession({now, calendar: fullCalendar, marks: {date: day, sessions: ran}}).missed;
+  const records = Object.keys(ran).filter(id => ran[id].outcome === 'failed')
+    .map(id => ({event: 'day_session_failed', session: id, reason: 'x'}));
+  const mine = server.sessionRows({date: day, rows: fullCalendar, records, sessions: ran, now, isToday: true})
+    .filter(x => x.state === 'missed').map(x => x.id);
+  same('missed', {day, now, ran}, original, mine);
 }
 
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'agt-parity-'));
@@ -148,6 +170,11 @@ for(let i = 0; i < 120; i += 1) {
   const sessionsToday = Object.fromEntries(ids.filter(() => random() < 0.4)
     .map(id => [id, pick([{startedAt: 't'}, {startedAt: 't', outcome: pick(['saved', 'failed', 'skipped', 'skipped_late', 'dry_run'])}])]));
   if(marks === 'torn') { fs.writeFileSync(path.join(stateDir, 'day-sessions.json'), '{torn'); }
+  const rehearsed = pick(['none', 'torn', 'other day', 'today']);
+  if(rehearsed !== 'none') {
+    fs.writeFileSync(path.join(stateDir, 'day-rehearsals.json'), rehearsed === 'torn' ? '{torn'
+      : JSON.stringify({date: rehearsed === 'today' ? day : '2026-12-01', calls: 2, costUsd: 0.4}));
+  }
   if(marks === 'other day' || marks === 'today') {
     fs.writeFileSync(path.join(stateDir, 'day-sessions.json'), JSON.stringify({date: marks === 'today' ? day : '2026-12-01', sessions: sessionsToday}));
   }
@@ -156,10 +183,11 @@ for(let i = 0; i < 120; i += 1) {
   const original = sessionFacts({records, stateDir, day, calendar, config});
   const read = server.readMarks(new StateCache(), stateDir, day);
   const asked = records.filter(r => r.event === 'llm_decision' && typeof r.session === 'string');
-  const mine = original.rows.map(({id}) => ({id, outcome: server.sessionOutcome({id, marks: read.sessions, records, asked})}));
+  const known = read.rehearsals && read.sessions;
+  const mine = original.rows.map(({id}) => ({id, outcome: server.sessionOutcome({id, marks: known, records, asked})}));
   same('session outcomes', {records, marks, sessionsToday}, original.rows.map(r => ({id: r.id, outcome: r.outcome})), mine);
   const counted = calendarLib.coversDay(day, calendar) && calendar.some(r => r.date === day)
-    ? server.sessionRows({date: day, rows: calendar, records, sessions: read.sessions, now: new Date('2026-12-03T00:00:00Z'), isToday: false})
+    ? server.sessionRows({date: day, rows: calendar, records, sessions: known, now: new Date('2026-12-03T00:00:00Z'), isToday: false})
     : null;
   if(counted) {
     for(const row of original.rows) {
@@ -169,7 +197,7 @@ for(let i = 0; i < 120; i += 1) {
       }
     }
   }
-  same('session calls', {records, marks}, original.calls, read.sessions === null ? asked.length : server.callsOf(read));
+  same('session calls', {records, marks, rehearsed}, original.calls, server.callsOfDay(read, records));
 }
 fs.rmSync(tmp, {recursive: true, force: true});
 console.log(JSON.stringify({bad: bad.slice(0, 5), checks}));
@@ -182,8 +210,9 @@ test('parity: every rule the server restates gives what the day agent\'s own cod
   const {bad, checks} = JSON.parse(r.stdout.trim().split('\n').pop());
   assert.deepEqual(bad, [], JSON.stringify(bad, null, 1));
   const rules = ['defaultFacts', 'sellBy', 'callsOf', 'dayConfig', 'isDust', 'factsNow', 'drawdown', 'session outcomes',
-    'session buys', 'session calls'];
+    'session buys', 'session calls', 'missed'];
   for(const rule of rules) {
     assert.ok(checks[rule] >= 30, `${rule}: ${checks[rule]} checks`);
   }
+  assert.equal(checks.constants, 1);
 });

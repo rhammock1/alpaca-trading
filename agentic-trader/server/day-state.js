@@ -220,6 +220,20 @@ function callsOf({sessions, rehearsals}) {
 }
 
 /**
+ * @description The calls of a day as the day report counts them (day-report.js sessionFacts): its marks and rehearsals, or,
+ *   when the marks cannot be read (or are not of that day), the llm_decision records that name a session.
+ * @param {{sessions: (Object|null), rehearsals: (Object|null)}} marks The day's marks (sessions null: none to go by).
+ * @param {Object[]} records The day's journal.
+ * @returns {number} calls
+ */
+function callsOfDay(marks, records) {
+  if(marks.sessions === null || marks.rehearsals === null) {
+    return records.filter(r => r.event === 'llm_decision' && typeof r.session === 'string').length;
+  }
+  return callsOf(marks);
+}
+
+/**
  * @description The exit records (order-plan.json), cached by mtime.
  * @param {Object} cache State cache.
  * @param {string} stateDir State directory.
@@ -705,10 +719,13 @@ function ordersOf(records, symbol, {isOurs, kindOf, openIds}) {
 }
 
 module.exports = {
+  LATE_MS,
   MIN_HOLDING_USD,
+  MIN_PRICE_OF_COST,
   NOT_STARTED,
   OVERDUE_MS,
   callsOf,
+  callsOfDay,
   configCaps,
   defaultFacts,
   drawdownHalted,
