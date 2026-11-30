@@ -474,6 +474,19 @@ test('static: / and /index.html serve the shell without auth; assets with their 
       assertSecurityHeaders(r, p);
     }
     const shell = (await raw(port, {path: '/'})).text;
+    const touch = files.asset('apple-touch-icon.png');
+    assert.ok(shell.includes(`<link rel="apple-touch-icon" sizes="180x180" href="/assets/apple-touch-icon.png?v=${touch.version}">`));
+    const png = await new Promise((resolve, reject) => {
+      http.get({host: '127.0.0.1', port, path: `/assets/apple-touch-icon.png?v=${touch.version}`}, (res) => {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => resolve({headers: res.headers, body: Buffer.concat(chunks)}));
+      }).on('error', reject);
+    });
+    assert.equal(png.headers['content-type'], 'image/png');
+    assert.deepEqual(png.body, touch.body);
+    assert.equal(png.body.subarray(1, 4).toString(), 'PNG');
+    assert.deepEqual([png.body.readUInt32BE(16), png.body.readUInt32BE(20)], [180, 180], 'a 180 px square (IHDR)');
     const types = {
       'app.css': 'text/css; charset=utf-8',
       'app.js': 'text/javascript; charset=utf-8',
@@ -773,7 +786,7 @@ test('static: {{asset:name}} in html, css, js and the manifest gives the name wi
 
 test('the real web files: every reference to an asset carries its version', async () => {
   const files = loadWebFiles(WEB_DIR);
-  for(const file of [files.shell, ...files.names().map(n => files.asset(n))]) {
+  for(const file of [files.shell, ...files.names().filter(n => !n.endsWith('.png')).map(n => files.asset(n))]) {
     const {name} = file;
     const text = file.body.toString();
     assert.ok(!/\{\{/.test(text), `${name}: every placeholder filled`);
