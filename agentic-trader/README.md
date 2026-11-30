@@ -701,15 +701,16 @@ agent's figures never include swing's or the owner's shares, and swing's never t
   `logs/` or `reports/` (tests enforce all of this). Its only writes are its own journal (`logs/app-server/`) and the APNs
   devices file that `notify` reads (`~/.config/notify/apns-devices.json`), when the old iOS app registers for push.
 - **Network.** It binds only to `server.bindAddress` (the Mac's WireGuard IP) and `server.port` (default 8787) from
-  `config.json`, and refuses `0.0.0.0`, `::` and loopback. If the address isn't up yet, it logs that (then once an hour) and
-  retries every 30 s. Plain HTTP; WireGuard encrypts the traffic. A request whose `Host` is not exactly that address and port is
-  refused (421), so open it by its IP, never by a name.
+  `config.json`, and refuses `0.0.0.0`, `::` and loopback. If the address isn't up yet, it logs that (then once an
+  hour) and retries every 30 s. Plain HTTP; WireGuard encrypts the traffic. A request whose `Host` is not exactly that
+  address and port is refused (421), so open it by its IP, never by a name.
 - **Sign-in.** The phone's browser posts the token once (`POST /v1/session`); the server answers with a cookie
   (`HttpOnly; SameSite=Strict`, 30 days, renewed while in use in its last 10 days) holding an HMAC derived from the
   token. Nothing is stored on the server: a restart keeps you signed in, and a new token signs every browser out. Wrong
   tokens are answered slowly and at most 10 times an hour. Requests are limited per address: 300 a minute signed in, 60
-  without the token or cookie. The token itself (at least 32 characters) lives in the Keychain service `trader-app-token`; the server
-  refuses to start without it. The API also takes `Authorization: Bearer <token>` (the iOS app, `curl`).
+  without the token or cookie. The token itself (at least 32 characters) lives in the Keychain service
+  `trader-app-token`; the server refuses to start without it. The API also takes `Authorization: Bearer <token>` (the iOS
+  app, `curl`).
 - **Headers.** Every response carries a strict CSP (no inline scripts or styles, nothing from elsewhere), `nosniff`,
   `no-referrer`, `X-Frame-Options: DENY` and `no-store` on API and HTML. Static files come only from a list made at
   startup from `server/web/`.

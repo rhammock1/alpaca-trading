@@ -4,9 +4,13 @@
     "items",
     "items[].agent",
     "items[].body",
+    "items[].count",
+    "items[].firstTime",
+    "items[].id",
     "items[].kind",
     "items[].time",
-    "items[].title"
+    "items[].title",
+    "nextBefore"
   ],
   "/v1/bars/:symbol": [
     "bars",

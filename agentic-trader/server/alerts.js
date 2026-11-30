@@ -520,7 +520,7 @@ const booksAlert = ({agent, problem}) => ({
   agent,
   severity: 'urgent',
   kind: 'books_unreadable',
-  title: `${NAMES[agent]}: its books can't be read`,
+  title: `${NAMES[agent]}: ${/disagree/.test(String(problem)) ? 'its books disagree' : 'its books can\'t be read'}`,
   detail: `${say(problem, 'The books are unknown')}. No buys until they are fixed (ledger check).`,
   since: null,
   count: 1,

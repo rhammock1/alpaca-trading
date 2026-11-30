@@ -113,7 +113,7 @@ function agentStatus(p) {
     state = 'halted';
     const reasons = halts.length ? [`${haltReasons.join('; ')} (sells go on)`] : [];
     if(booksProblem) {
-      reasons.push(`its books can't be read: ${booksProblem}; no buys until they are fixed`);
+      reasons.push(`its books are unknown: ${booksProblem}; no buys until they are fixed`);
     }
     stateReason = reasons.join('; ');
   } else if(stale.stale) {

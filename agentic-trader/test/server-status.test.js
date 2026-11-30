@@ -218,7 +218,7 @@ test('status: books that cannot be read halt the agent with the reason and an ur
     fs.writeFileSync(file, `{"torn":\n${fs.readFileSync(file, 'utf8')}`);
   });
   assert.equal(torn.agents.day.state, 'halted');
-  assert.match(torn.agents.day.stateReason, /its books can't be read: ledger\.jsonl is unreadable/);
+  assert.match(torn.agents.day.stateReason, /its books are unknown: ledger\.jsonl is unreadable/);
   assert.deepEqual(torn.agents.day.haltReasons, []);
   assert.equal(torn.agents.swing.state, 'running', 'the day trader\'s books are its own');
   const alert = alertsOf(torn, 'books_unreadable');

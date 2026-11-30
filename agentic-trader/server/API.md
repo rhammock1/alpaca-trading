@@ -623,7 +623,7 @@ anything. **Repeats** are one alert per agent, kind and symbol: `since` is the f
 | `day_pnl_unknown` | both | state: the agent has started and no previous close is on record (`since` is today's `day_pnl_unknown`, else `null`) | `warning` | a previous close is on record |
 | `kill_switch_holding` | both | state: one of the agent's kill switch files is present while it holds shares (the day trader's dust left out: by price, or, without one, by its value at cost under $1.05); `since` is the file's mtime | `urgent` | the file is gone, or nothing is held |
 | `agent_stale` | both | state: as `state: "stale"` (in the window open now, or outside one by the last that ended), whatever the halts; the detail says it in the same words | `urgent` | a run is seen |
-| `books_unreadable` | both | state: the agent has started and its ledger or `cost-basis.json` can't be read, or they disagree (readAgent's problem, which the detail names) | `urgent` | the books read and agree |
+| `books_unreadable` | both | state: the agent has started and its ledger or `cost-basis.json` can't be read, or they disagree (readAgent's problem, which the detail names; the title says "its books disagree" or "its books can't be read") | `urgent` | the books read and agree |
 
 A run of swing is its monitor (`monitor_start` / `monitor_end`); of the day trader, its runner (`day_run_start` /
 `day_run_end` with `job: "run"`, i.e. not `planning session`, `daily report` or `rehearsal`). "Not held": the agent's own
