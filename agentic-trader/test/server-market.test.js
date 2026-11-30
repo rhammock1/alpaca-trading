@@ -86,6 +86,8 @@ async function startMarket(opts = {}) {
     token: TOKEN,
     now: () => new Date(clock.t),
     devicesFile,
+    bindAddress: '127.0.0.1',
+    port: 0,
     journal: {write: () => {}},
     routes: createMarketRoutes(opts),
   });

@@ -3,12 +3,15 @@
  * writes plan/ledger state or takes state/cycle.lock.
  *
  * Order, per request:
+ *   0. a Host header other than exactly <bindAddress>:<port> (<bindAddress> on port 80; IPv6 in brackets) -> 421
+ *      {error: "misdirected"}, health included (DNS rebinding)
  *   1. GET or HEAD /v1/health -> {ok: true}, no auth
- *   2. per-IP 60 requests/minute on every other request, before auth so failed attempts count -> 429
- *   3. static files (server/static-files.js), no auth: GET or HEAD / and /index.html -> the shell, /assets/<name> ->
- *      a file of the startup allowlist, looked up by the raw path; anything else under /assets -> 404
+ *   2. static files (server/static-files.js), no auth, their own 600 requests/minute per IP (-> 429): GET or HEAD / and
+ *      /index.html -> the shell, /assets/<name> -> a file of the startup allowlist, looked up by the raw path; anything
+ *      else under /assets -> 404
+ *   3. per-IP 60 requests/minute on every other request, before auth so failed attempts count -> 429
  *   4. POST /v1/session {token} and POST /v1/session/logout (browser sign-in, server/web-session.js): an Origin other
- *      than the server's own, or a cross-site Sec-Fetch-Site -> 403; not application/json -> 415; sign-in only:
+ *      than http://<the allowed host>, or a cross-site Sec-Fetch-Site -> 403; not application/json -> 415; sign-in only:
  *      10 attempts an hour per IP -> 429, a wrong token -> 401 after a fixed delay, else 204 and the cookie
  *   5. methods: GET and HEAD for reads; POST only on /v1/devices, /v1/session and /v1/session/logout; else 405
  *   6. Authorization: Bearer <token> (scheme case-insensitive), constant-time compare, or a valid session cookie
@@ -22,6 +25,7 @@
  */
 
 const crypto = require('crypto');
+const net = require('net');
 const path = require('path');
 const {getAgent} = require('../src/agents');
 const {Journal} = require('../src/journal');
@@ -35,6 +39,7 @@ const {CLEAR_COOKIE, cookieKey, issueCookie, verifyCookie, sessionCookieOf} = re
 const RATE_LIMIT_PER_MINUTE = 60;
 const RATE_WINDOW_MS = 60e3;
 const MAX_BODY_BYTES = 16 * 1024;
+const STATIC_LIMIT_PER_MINUTE = 600;
 const SESSION_LIMIT_PER_HOUR = 10;
 const SESSION_WINDOW_MS = 3600e3;
 const MAX_SESSION_BODY_BYTES = 1024;
@@ -195,21 +200,30 @@ function sendFile(req, res, file, isImmutable) {
 }
 
 /**
- * @description Whether a browser says the request comes from another site: an Origin that is not this server's (by the
- *   Host header), or a Sec-Fetch-Site other than same-origin. Requests without either (not a browser) pass.
+ * @description The one Host header the server answers: <bindAddress>:<port>, without the port on 80, IPv6 in brackets.
+ * @param {string} bindAddress IP the server binds to.
+ * @param {number} port Its port.
+ * @returns {string} host
+ */
+function allowedHostOf(bindAddress, port) {
+  const host = net.isIPv6(bindAddress) ? `[${bindAddress}]` : bindAddress;
+  return port === 80 ? host : `${host}:${port}`;
+}
+
+/**
+ * @description Whether a browser says the request comes from another site: an Origin other than the allowed one, or a
+ *   Sec-Fetch-Site other than same-origin. Requests without either (not a browser) pass.
  * @param {import('http').IncomingMessage} req
+ * @param {string} allowedOrigin http://<allowed host>.
  * @returns {boolean}
  */
-function isCrossOrigin(req) {
-  const {origin, host} = req.headers;
+function isCrossOrigin(req, allowedOrigin) {
+  const {origin} = req.headers;
   const site = req.headers['sec-fetch-site'];
   if(site !== undefined && site !== 'same-origin') {
     return true;
   }
-  if(origin === undefined) {
-    return false;
-  }
-  return typeof host !== 'string' || !host || String(origin).toLowerCase() !== `http://${host.toLowerCase()}`;
+  return origin !== undefined && origin !== allowedOrigin;
 }
 
 /**
@@ -298,6 +312,8 @@ function readJsonBody(req, {maxBytes = MAX_BODY_BYTES} = {}) {
  * @param {string} deps.devicesFile APNs devices file (the only file the server writes, Task 5).
  * @param {Object} [deps.journal] {write(event, data)}; defaults to a Journal in logDir/app-server.
  * @param {Object<string, Function>} [deps.routes] Handlers by route name, overriding the stubs.
+ * @param {string} deps.bindAddress The IP the server binds to (for the Host allowlist).
+ * @param {number} deps.port Its port; 0 (tests on an ephemeral port) means the port the request came in on.
  * @param {string} [deps.webDir] Static files (default server/web), listed and read once here.
  * @param {number} [deps.sessionFailDelayMs] How long a wrong sign-in takes (default 400 ms; tests).
  * @returns {import('http').RequestListener}
@@ -309,6 +325,13 @@ function createApp(deps = {}) {
     throw new Error('createApp needs the app token');
   }
   assertLimitsOf(getAgent('swing'), limits);
+  const {bindAddress, port} = deps;
+  if(typeof bindAddress !== 'string' || !net.isIP(bindAddress)) {
+    throw new Error('createApp needs the bind address (an IP) for its Host allowlist');
+  }
+  if(!Number.isInteger(port) || port < 0 || port > 65535) {
+    throw new Error('createApp needs the port (0-65535) for its Host allowlist');
+  }
   registerSecret(token);
   const tokenDigest = crypto.createHash('sha256').update(token).digest();
   const key = cookieKey(token);
@@ -323,6 +346,7 @@ function createApp(deps = {}) {
   }
   const ctxBase = Object.freeze({stateDir, logDir, reportsDir, limits, config, alpaca, now, devicesFile, readJsonBody});
   const rateLimit = makeLimiter(RATE_LIMIT_PER_MINUTE, RATE_WINDOW_MS, now);
+  const staticLimit = makeLimiter(STATIC_LIMIT_PER_MINUTE, RATE_WINDOW_MS, now);
   const sessionLimit = makeLimiter(SESSION_LIMIT_PER_HOUR, SESSION_WINDOW_MS, now);
 
   /**
@@ -368,14 +392,15 @@ function createApp(deps = {}) {
    * @param {import('http').ServerResponse} res
    * @param {string} which 'signIn' or 'logout'.
    * @param {bigint} startedNs When the request came in (hrtime).
+   * @param {string} host The allowed host.
    * @returns {Promise<void>}
    */
-  async function session(req, res, which, startedNs) {
+  async function session(req, res, which, startedNs, host) {
     if(req.method !== 'POST') {
       sendJson(res, 405, {error: 'method_not_allowed'}, {allow: 'POST'});
       return;
     }
-    if(isCrossOrigin(req)) {
+    if(isCrossOrigin(req, `http://${host}`)) {
       req.resume();
       sendJson(res, 403, {error: 'forbidden'});
       return;
@@ -417,6 +442,12 @@ function createApp(deps = {}) {
    */
   async function handle(req, res) {
     const startedNs = process.hrtime.bigint();
+    const host = allowedHostOf(bindAddress, port || req.socket.localPort);
+    if(req.headers.host !== host) {
+      req.resume();
+      sendJson(res, 421, {error: 'misdirected'});
+      return;
+    }
     let url;
     try {
       url = new URL(req.url, 'http://app.invalid');
@@ -431,18 +462,20 @@ function createApp(deps = {}) {
       sendJson(res, 200, {ok: true});
       return;
     }
-    const {limited, retryAfterS} = rateLimit(req.socket.remoteAddress || 'unknown');
+    const ip = req.socket.remoteAddress || 'unknown';
+    const isStatic = rawPath === '/' || rawPath === '/index.html' || rawPath === '/assets' || rawPath.startsWith(ASSETS_PREFIX)
+      || pathname.startsWith(ASSETS_PREFIX);
+    const {limited, retryAfterS} = isStatic ? staticLimit(ip) : rateLimit(ip);
     if(limited) {
       sendJson(res, 429, {error: 'rate_limited'}, {'retry-after': String(retryAfterS)});
       return;
     }
-    if(rawPath === '/' || rawPath === '/index.html' || rawPath === '/assets' || rawPath.startsWith(ASSETS_PREFIX)
-      || pathname.startsWith(ASSETS_PREFIX)) {
+    if(isStatic) {
       serveStatic(req, res, rawPath, url);
       return;
     }
     if(Object.hasOwn(SESSION_ROUTES, pathname)) {
-      await session(req, res, SESSION_ROUTES[pathname], startedNs);
+      await session(req, res, SESSION_ROUTES[pathname], startedNs, host);
       return;
     }
     const candidates = routesForPath(pathname);
@@ -502,11 +535,13 @@ function createApp(deps = {}) {
 
 module.exports = {
   createApp,
+  allowedHostOf,
   readJsonBody,
   clientError,
   ROUTES,
   RATE_LIMIT_PER_MINUTE,
   MAX_BODY_BYTES,
   SESSION_LIMIT_PER_HOUR,
+  STATIC_LIMIT_PER_MINUTE,
   SESSION_FAIL_DELAY_MS,
 };

@@ -13,6 +13,8 @@ const {createApp} = require('../server/app');
 const {redactBody} = require('../server/redact');
 const {COOKIE_NAME, MAX_AGE_S, cookieKey, issueCookie, verifyCookie, sessionCookieOf} = require('../server/web-session');
 const {loadWebFiles} = require('../server/static-files');
+const {allowedHostOf} = require('../server/app');
+const {startServer} = require('../server/index');
 const {makeLimits} = require('./helpers');
 const {fsWrites} = require('./server-fs-spy');
 
@@ -53,6 +55,8 @@ async function listen(overrides = {}) {
     journal: {events, write: (event, data = {}) => events.push({event, ...data})},
     now: () => new Date(clock.t),
     sessionFailDelayMs: 0,
+    bindAddress: '127.0.0.1',
+    port: 0,
     routes: {plan: () => ({body: {reached: true}}), devices: () => ({body: {stored: true}})},
     ...overrides,
   });
@@ -364,7 +368,7 @@ test('sign-in: 10 attempts an hour per address, on top of 60 requests a minute',
   const minute = await listen();
   try {
     for(let i = 0; i < 59; i++) {
-      assert.equal((await raw(minute.port, {path: '/'})).status, 200, `request ${i}`);
+      assert.equal((await raw(minute.port, {path: '/v1/plan', headers: {authorization: `Bearer ${TOKEN}`}})).status, 200, `request ${i}`);
     }
     assert.equal((await signIn(minute.port, TOKEN)).status, 204, 'the 60th request this minute');
     assert.equal((await signIn(minute.port, TOKEN)).status, 429, 'sign-ins count toward the 60 a minute');
@@ -436,7 +440,7 @@ test('static: / and /index.html serve the shell without auth; assets with their 
       assert.equal(r.headers['content-type'], type);
       assert.equal(r.headers['cache-control'], 'public, max-age=86400, immutable');
       assert.equal(r.headers.etag, etag);
-      assert.equal(r.text, fs.readFileSync(path.join(WEB_DIR, name), 'utf8'));
+      assert.equal(r.text, files.asset(name).body.toString('utf8'));
       assert.equal(etag, `"${crypto.createHash('sha256').update(r.text).digest('hex')}"`);
       assertSecurityHeaders(r, name);
       for(const q of ['', '?v=0000000000000000', `?v=${version}x`, '?x=1']) {
@@ -636,6 +640,8 @@ test('read-only: loading the web files, signing in and serving them write, creat
     devicesFile: path.join(dir, 'devices.json'),
     journal: {write: () => {}},
     sessionFailDelayMs: 0,
+    bindAddress: '127.0.0.1',
+    port: 0,
   };
   const server = http.createServer();
   await new Promise((resolve) => {
@@ -655,5 +661,175 @@ test('read-only: loading the web files, signing in and serving them write, creat
     assert.deepEqual(writes, []);
   } finally {
     server.close();
+  }
+});
+
+// ---------------------------------------------------------------- static limit, module versions, Host allowlist
+
+test('static requests have their own limit of 600 a minute and leave the 60 a minute to the API', async () => {
+  const {port, server, clock} = await listen();
+  try {
+    const auth = {authorization: `Bearer ${TOKEN}`};
+    for(let i = 0; i < 600; i++) {
+      const p = ['/', '/index.html', '/assets/app.js', '/assets/nope.js'][i % 4];
+      assert.notEqual((await raw(port, {path: p})).status, 429, `static ${i}`);
+    }
+    const limited = await raw(port, {path: '/assets/app.css'});
+    assert.equal(limited.status, 429);
+    assert.deepEqual(limited.body, {error: 'rate_limited'});
+    assertSecurityHeaders(limited, 'static 429');
+    for(let i = 0; i < 60; i++) {
+      assert.equal((await raw(port, {path: '/v1/plan', headers: auth})).status, 200, `api ${i}: static requests do not count`);
+    }
+    assert.equal((await raw(port, {path: '/v1/plan', headers: auth})).status, 429);
+    clock.t += 61e3;
+    assert.equal((await raw(port, {path: '/'})).status, 200, 'a minute later');
+  } finally {
+    server.close();
+  }
+});
+
+test('static: {{asset:name}} in html, css, js and the manifest gives the name with its version; versions cascade', () => {
+  const web = tmp();
+  fs.writeFileSync(path.join(web, 'index.html'), '<html data-x="1"><script type="module" src="{{asset:app.js}}"></script>');
+  fs.writeFileSync(path.join(web, 'app.js'), 'import home from \'{{asset:views/home.js}}\';\nexport default home;\n');
+  fs.mkdirSync(path.join(web, 'views'));
+  fs.mkdirSync(path.join(web, 'lib'));
+  fs.writeFileSync(path.join(web, 'views', 'home.js'), 'import {fmt} from \'{{asset:lib/format.js}}\';\nexport default fmt;\n');
+  fs.writeFileSync(path.join(web, 'lib', 'format.js'), 'export const fmt = v => String(v);\n');
+  fs.writeFileSync(path.join(web, 'app.css'), '.x { background: url("{{asset:icon.svg}}"); }');
+  fs.writeFileSync(path.join(web, 'icon.svg'), '<svg xmlns="http://www.w3.org/2000/svg"/>');
+  fs.writeFileSync(path.join(web, 'manifest.webmanifest'), '{"icons": [{"src": "{{asset:icon.svg}}"}]}');
+  const sha = b => crypto.createHash('sha256').update(b).digest('hex');
+  const first = loadWebFiles(web);
+  const format = first.asset('lib/format.js');
+  const home = first.asset('views/home.js');
+  const app = first.asset('app.js');
+  assert.equal(home.body.toString(), `import {fmt} from '/assets/lib/format.js?v=${format.version}';\nexport default fmt;\n`);
+  assert.equal(home.etag, `"${sha(home.body)}"`, 'the version is of what is served');
+  assert.equal(app.body.toString(), `import home from '/assets/views/home.js?v=${home.version}';\nexport default home;\n`);
+  assert.match(first.shell.body.toString(), new RegExp(`/assets/app\\.js\\?v=${app.version}`));
+  const icon = first.asset('icon.svg').version;
+  assert.equal(first.asset('app.css').body.toString(), `.x { background: url("/assets/icon.svg?v=${icon}"); }`);
+  assert.equal(first.asset('manifest.webmanifest').body.toString(), `{"icons": [{"src": "/assets/icon.svg?v=${icon}"}]}`);
+  fs.writeFileSync(path.join(web, 'lib', 'format.js'), 'export const fmt = v => String(v).trim();\n');
+  const second = loadWebFiles(web);
+  assert.notEqual(second.asset('views/home.js').version, home.version, 'a changed import changes its importer');
+  assert.notEqual(second.asset('app.js').version, app.version, 'and so on up');
+  fs.writeFileSync(path.join(web, 'lib', 'format.js'), 'import \'{{asset:views/home.js}}\';\n');
+  assert.throws(() => loadWebFiles(web), /cycle/);
+  fs.writeFileSync(path.join(web, 'lib', 'format.js'), 'import \'{{asset:lib/nope.js}}\';\n');
+  assert.throws(() => loadWebFiles(web), /lib\/nope\.js/);
+});
+
+test('the real web files: every reference to an asset carries its version', async () => {
+  const files = loadWebFiles(WEB_DIR);
+  for(const file of [files.shell, ...files.names().map(n => files.asset(n))]) {
+    const {name} = file;
+    const text = file.body.toString();
+    assert.ok(!/\{\{/.test(text), `${name}: every placeholder filled`);
+    for(const m of text.matchAll(/\/assets\/[^"'\s)?]+(\?v=[0-9a-f]{16})?/g)) {
+      assert.ok(m[1], `${name}: ${m[0]} has its version`);
+    }
+  }
+  assert.match(files.asset('manifest.webmanifest').body.toString(), /\/assets\/icon\.svg\?v=/);
+});
+
+test('Host: only <bindAddress>:<port> is served; anything else is 421 before anything, health included', async () => {
+  assert.equal(allowedHostOf('10.0.0.5', 8787), '10.0.0.5:8787');
+  assert.equal(allowedHostOf('10.0.0.5', 80), '10.0.0.5');
+  assert.equal(allowedHostOf('fd00::5', 8787), '[fd00::5]:8787');
+  assert.equal(allowedHostOf('fd00::5', 80), '[fd00::5]');
+  const base = {token: TOKEN, limits: makeLimits(), logDir: tmp(), journal: {write: () => {}}};
+  assert.throws(() => createApp({...base, port: 8787}), /bind address/);
+  assert.throws(() => createApp({...base, bindAddress: 'localhost', port: 8787}), /bind address/);
+  assert.throws(() => createApp({...base, bindAddress: '10.0.0.5', port: 70000}), /port/);
+  assert.throws(() => createApp({...base, bindAddress: '10.0.0.5'}), /port/);
+  const {port, server, journal} = await listen();
+  try {
+    const own = `127.0.0.1:${port}`;
+    for(const host of ['evil.example', '127.0.0.1', `127.0.0.1:${port + 1}`, `localhost:${port}`, `${own}.evil.example`,
+      `127.0.0.2:${port}`, `${own}:1`, `${own}/`, `[::1]:${port}`]) {
+      for(const [method, p] of [['GET', '/v1/health'], ['GET', '/'], ['GET', '/assets/app.js'], ['GET', '/v1/plan'],
+        ['POST', '/v1/session']]) {
+        const r = await raw(port, {
+          method,
+          path: p,
+          headers: {'host': host, 'authorization': `Bearer ${TOKEN}`, 'content-type': 'application/json'},
+          body: method === 'POST' ? JSON.stringify({token: TOKEN}) : undefined,
+        });
+        assert.equal(r.status, 421, `${JSON.stringify(host)} ${p}`);
+        assert.deepEqual(r.body, {error: 'misdirected'});
+        assert.equal(r.headers['set-cookie'], undefined);
+        assertSecurityHeaders(r, `421 ${host}`);
+        assert.equal(r.headers['cache-control'], 'no-store');
+      }
+    }
+    assert.equal(journal.events.length, 0, 'nothing is journaled');
+    assert.equal((await raw(port, {path: '/v1/health', headers: {host: own}})).status, 200);
+    assert.equal((await signIn(port, TOKEN, {origin: `http://${own}`})).status, 204, 'the allowed origin');
+  } finally {
+    server.close();
+  }
+});
+
+test('Host: the Origin of a sign-in must be the allowed host\'s, whatever Host says', async () => {
+  const app = createApp({
+    stateDir: tmp(),
+    logDir: tmp(),
+    reportsDir: tmp(),
+    limits: makeLimits(),
+    config: {},
+    alpaca: {},
+    token: TOKEN,
+    journal: {write: () => {}},
+    sessionFailDelayMs: 0,
+    bindAddress: '10.0.0.5',
+    port: 8787,
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const {port} = server.address();
+    const headers = {'host': '10.0.0.5:8787', 'content-type': 'application/json'};
+    assert.equal((await raw(port, {path: '/v1/health', headers: {host: '10.0.0.5:8787'}})).status, 200);
+    assert.equal((await raw(port, {path: '/v1/health'})).status, 421, 'its own loopback address is not its host');
+    const ok = await raw(port, {method: 'POST', path: '/v1/session', headers: {...headers, origin: 'http://10.0.0.5:8787'}, body: JSON.stringify({token: TOKEN})});
+    assert.equal(ok.status, 204);
+    const other = await raw(port, {method: 'POST', path: '/v1/session', headers: {...headers, origin: `http://127.0.0.1:${port}`}, body: JSON.stringify({token: TOKEN})});
+    assert.equal(other.status, 403);
+  } finally {
+    server.close();
+  }
+});
+
+test('Host: startServer on the loopback test path allows its own host and port', async () => {
+  const dir = tmp();
+  const handle = await startServer({
+    bindAddress: '127.0.0.1',
+    port: 0,
+    allowLoopback: true,
+    listInterfaces: () => ({lo0: [{address: '127.0.0.1'}]}),
+    journal: {write: () => {}},
+    stateDir: dir,
+    logDir: dir,
+    reportsDir: dir,
+    limits: makeLimits(),
+    config: {},
+    alpaca: {},
+    token: TOKEN,
+    devicesFile: path.join(dir, 'devices.json'),
+    routes: {plan: () => ({body: {reached: true}})},
+  });
+  try {
+    await handle.ready;
+    const {port} = handle.address();
+    const r = await raw(port, {path: '/v1/plan', headers: {authorization: `Bearer ${TOKEN}`}});
+    assert.equal(r.status, 200);
+    assert.equal((await raw(port, {path: '/v1/health', headers: {host: `localhost:${port}`}})).status, 421);
+  } finally {
+    await handle.close();
   }
 });

@@ -4,9 +4,12 @@
  *
  * - Listed: regular files (never symlinks) directly in web/ and in its views/ and lib/ folders (real folders, not
  *   symlinks; nothing deeper), whose names are plain and whose type is html, css, js, svg, webmanifest or png.
- * - index.html is the shell, served at / and /index.html only. Its `{{asset:<name>}}` placeholders become
- *   `/assets/<name>?v=<version>`; a placeholder naming no listed asset stops the server from starting.
- * - Each file's ETag is its sha256; its version (the ?v query) is the first 16 hex digits of it.
+ * - index.html is the shell, served at / and /index.html only.
+ * - In the shell and in every css, js and webmanifest file, `{{asset:<name>}}` becomes `/assets/<name>?v=<version>`, so
+ *   every reference (module imports included) names the file's current version and can be cached for a day. A placeholder
+ *   naming no listed asset, or a cycle of them, stops the server from starting.
+ * - Each file's ETag is the sha256 of what is served (placeholders filled in); its version (the ?v query) is the first 16
+ *   hex digits of it. A file's version thus changes with any file it names.
  */
 
 const crypto = require('crypto');
@@ -27,6 +30,8 @@ const NAME_RE = /^[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9_-]+)*\.(?:html|css|js|svg|webm
 const MAX_NAME = 64;
 const VERSION_DIGITS = 16;
 const PLACEHOLDER_RE = /\{\{asset:([^}]*)\}\}/g;
+// Types whose placeholders are filled in.
+const TEMPLATED = Object.freeze(['.html', '.css', '.js', '.webmanifest']);
 
 /**
  * @description Reads a regular file without following a symlink.
@@ -50,10 +55,10 @@ function entryOf(name, body) {
 }
 
 /**
- * @description The plain regular files of one folder of web/ (not the shell).
+ * @description The plain regular files of one folder of web/ (not the shell), as read.
  * @param {string} webDir web/.
  * @param {string} folder '' or a subfolder.
- * @returns {Object[]} entries
+ * @returns {{name: string, body: Buffer}[]} files
  */
 function listFolder(webDir, folder) {
   const dir = path.join(webDir, folder);
@@ -72,7 +77,7 @@ function listFolder(webDir, folder) {
     .filter(d => d.isFile() && d.name.length <= MAX_NAME && NAME_RE.test(d.name) && !(folder === '' && d.name === SHELL))
     .map((d) => {
       const name = folder ? `${folder}/${d.name}` : d.name;
-      return entryOf(name, readNoFollow(path.join(dir, d.name)));
+      return {name, body: readNoFollow(path.join(dir, d.name))};
     });
 }
 
@@ -82,24 +87,52 @@ function listFolder(webDir, folder) {
  * @returns {{shell: Object, asset: Function, names: Function}} the shell, an asset by name (or null), the asset names
  */
 function loadWebFiles(webDir) {
-  const assets = new Map();
+  const raw = new Map();
   for(const folder of ['', ...SUBFOLDERS]) {
-    listFolder(webDir, folder).forEach(e => assets.set(e.name, e));
+    listFolder(webDir, folder).forEach(f => raw.set(f.name, f.body));
   }
   let html;
   try {
-    html = readNoFollow(path.join(webDir, SHELL)).toString('utf8');
+    html = readNoFollow(path.join(webDir, SHELL));
   } catch(err) {
     throw new Error(`the web app needs a plain ${SHELL} in ${webDir} (${err.code || err.message})`);
   }
-  const filled = html.replace(PLACEHOLDER_RE, (all, name) => {
-    const e = assets.get(name);
-    if(!e) {
-      throw new Error(`${SHELL} names an asset that is not served: ${name}`);
+  const assets = new Map();
+  const resolving = [];
+
+  /**
+   * @description A file with its placeholders filled in, the files it names first.
+   * @param {string} name File name.
+   * @param {Buffer} body As read.
+   * @returns {Object} entry
+   */
+  function resolve(name, body) {
+    if(!TEMPLATED.includes(path.extname(name).toLowerCase())) {
+      return entryOf(name, body);
     }
-    return `/assets/${name}?v=${e.version}`;
-  });
-  const shell = entryOf(SHELL, Buffer.from(filled, 'utf8'));
+    resolving.push(name);
+    const text = body.toString('utf8').replace(PLACEHOLDER_RE, (all, dep) => {
+      if(!raw.has(dep)) {
+        throw new Error(`${name} names an asset that is not served: ${dep}`);
+      }
+      if(resolving.includes(dep)) {
+        throw new Error(`a cycle of asset placeholders: ${[...resolving, dep].join(' -> ')}`);
+      }
+      if(!assets.has(dep)) {
+        assets.set(dep, resolve(dep, raw.get(dep)));
+      }
+      return `/assets/${dep}?v=${assets.get(dep).version}`;
+    });
+    resolving.pop();
+    return entryOf(name, Buffer.from(text, 'utf8'));
+  }
+
+  for(const [name, body] of raw) {
+    if(!assets.has(name)) {
+      assets.set(name, resolve(name, body));
+    }
+  }
+  const shell = resolve(SHELL, html);
   return Object.freeze({
     shell,
     asset: name => (typeof name === 'string' && assets.has(name) ? assets.get(name) : null),

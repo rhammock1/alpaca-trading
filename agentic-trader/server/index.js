@@ -126,7 +126,7 @@ async function startServer({
   const log = journal || new Journal({cycleId: 'app-server', dir: path.join(deps.logDir || LOG_DIR, 'app-server'), echo: true});
   const stateRoutes = createStateRoutes(killSwitchPath ? {killSwitchPath} : {});
   const routes = {...stateRoutes, ...createMarketRoutes(), ...deps.routes};
-  const server = http.createServer(app || createApp({...deps, routes, journal: log}));
+  const server = http.createServer(app || createApp({...deps, bindAddress, port, routes, journal: log}));
   server.requestTimeout = 15e3;
   server.headersTimeout = 10e3;
   server.keepAliveTimeout = 5e3;

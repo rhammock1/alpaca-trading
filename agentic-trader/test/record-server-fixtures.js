@@ -44,6 +44,8 @@ async function startSample({variant = 'ok', planted = '', alpaca, limits, day = 
     token: TOKEN,
     now,
     devicesFile: path.join(dirs.root, 'devices.json'),
+    bindAddress: '127.0.0.1',
+    port: 0,
     journal: {write: () => {}},
     routes: {
       ...createStateRoutes({

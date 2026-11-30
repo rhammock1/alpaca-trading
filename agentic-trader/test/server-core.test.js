@@ -42,6 +42,8 @@ async function listen(overrides = {}) {
     alpaca: {},
     token: TOKEN,
     devicesFile: path.join(dir, 'devices.json'),
+    bindAddress: '127.0.0.1',
+    port: 0,
     journal,
     ...overrides,
   });

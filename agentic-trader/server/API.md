@@ -45,6 +45,9 @@ disagree.
 - **Auth.** Every `/v1/*` request needs `Authorization: Bearer <token>` or a valid browser session cookie (see
   [Browser sign-in](#browser-sign-in)). `POST /v1/devices` takes the Bearer header only. The exceptions are
   `GET /v1/health`, the sign-in routes and the [static files](#static-files).
+- **Host.** Every request (health included) must carry exactly `Host: <server.bindAddress>:<server.port>` (no port
+  when it is 80; an IPv6 address in brackets), else 421 `{"error": "misdirected"}`. This shuts out DNS rebinding: the
+  app is reached by its WireGuard IP only, never by a name.
 - **Methods.** `GET` and `HEAD` for every read and the static files; `POST` only on `/v1/devices`, `/v1/session` and
   `/v1/session/logout`. Anything else is 405 with an `Allow` header.
 - **Headers.** Every response (JSON, static files, errors, health) carries
@@ -56,11 +59,12 @@ disagree.
   - `400 bad_request`: a bad symbol, `days`, `kind`, `range` or `symbols`, or a bad device registration.
   - `401 unauthorized`.
   - `403 forbidden`: a sign-in or logout from another origin.
+  - `421 misdirected`: a `Host` header other than the server's address and port.
   - `404 not_found`.
   - `405 method_not_allowed`.
   - `415 unsupported_media_type`: a sign-in or logout that is not `application/json`.
-  - `429 rate_limited`: over 60 requests a minute from one address (health excepted), or over 10 sign-in attempts an
-    hour. `Retry-After` says in how many seconds.
+  - `429 rate_limited`: over 60 API requests a minute from one address (health and static files excepted), over 600
+    static-file requests a minute, or over 10 sign-in attempts an hour. `Retry-After` says in how many seconds.
   - `413 too_large`: a request body over the limit (1 KB for `POST /v1/devices`).
   - `500 internal`.
   - `502 upstream`: Alpaca failed and nothing is cached yet (state endpoints).
@@ -809,7 +813,7 @@ For the web app. The server speaks plain HTTP over WireGuard, so the cookie is n
   attempts an hour per address (429), on top of the 60 a minute.
 - `POST /v1/session/logout` with `Content-Type: application/json`: 204 and
   `Set-Cookie: trader_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict`. No auth needed.
-- Both refuse (403) an `Origin` header other than the server's own (`http://` + the `Host` header) and a
+- Both refuse (403) an `Origin` header other than the server's own (`http://<bindAddress>:<port>`, as for Host) and a
   `Sec-Fetch-Site` other than `same-origin`; requests without either (not a browser) pass. With `SameSite=Strict` and the
   JSON content type this is defence in depth against cross-site requests.
 - The cookie value is `v1.<expiry, epoch seconds>.<base64url HMAC-SHA256(key, "web-session|v1|" + expiry)>`, with
@@ -823,15 +827,23 @@ For the web app. The server speaks plain HTTP over WireGuard, so the cookie is n
 The web app, from `server/web/`, listed and read into memory once at startup. No auth: without a session, the app shows
 its sign-in when `/v1/status` answers 401.
 
-- `GET /` and `GET /index.html`: the shell (`index.html`), `text/html`, `no-store`. Its `{{asset:<name>}}` placeholders
-  are filled in with `/assets/<name>?v=<version>`.
+- `GET /` and `GET /index.html`: the shell (`index.html`), `text/html`, `no-store`.
+- **References (for the web app's code).** In `index.html` and in every css, js and webmanifest file, write each reference
+  to another file as `{{asset:<name>}}`, e.g. `import {fmt} from '{{asset:lib/format.js}}';` or
+  `<link rel="stylesheet" href="{{asset:app.css}}">`. At startup the server replaces it with
+  `/assets/<name>?v=<version>`, so every module, stylesheet and icon is fetched with its current version and cached for a
+  day; nothing inline, so the CSP stays as it is. Never write a bare relative import (`./views/x.js`): it works but is
+  fetched again on every load (`no-store`). A placeholder naming a file that is not served, or a cycle of placeholders
+  (modules importing each other), stops the server from starting. Files with placeholders cannot be imported by Node
+  directly, so keep `lib/*` free of imports (pure, unit-testable) or test them through `loadWebFiles`.
 - `GET /assets/<name>`: only the files of the allowlist: regular files (no symlinks) directly in `server/web/` or in its
   `views/` and `lib/` folders (no deeper), with a plain name and one of the types html, css, js (`text/javascript`), svg,
   webmanifest (`application/manifest+json`) and png. The path is looked up as sent, never joined to a folder or decoded:
   anything else under `/assets` is 404.
-- `ETag` is the file's sha256; `If-None-Match` with it gives 304. The version is its first 16 hex digits.
+- `ETag` is the sha256 of the file as served (placeholders filled in); `If-None-Match` with it gives 304. The version is
+  its first 16 hex digits, so a file's version changes with every file it names.
   `?v=<the current version>` is cached `public, max-age=86400, immutable`; without it, or with another, `no-store`.
-- Static requests count toward the 60 a minute.
+- Static requests have their own limit, 600 a minute per address; they do not count toward the API's 60.
 
 ## Sources
 
