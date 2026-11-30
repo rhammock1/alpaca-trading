@@ -1025,11 +1025,11 @@ function dayJournal() {
         type: 'limit',
         status: 'accepted',
       }),
-      at(DAY_RUN, '2026-12-02T15:45:00.000Z', 'day_run_start', {job: 'runner', mode: 'paper', offline: false}),
+      at(DAY_RUN, '2026-12-02T15:45:00.000Z', 'day_run_start', {job: 'run', mode: 'paper', offline: false}),
       at(DAY_RUN, '2026-12-02T15:45:03.000Z', 'order_error', {clientOrderId: 'day-dr20261202154500-stop-1', symbol: 'NVDA', side: 'sell', kind: 'stop', error: 'trading halted for NVDA'}),
       at(DAY_RUN, '2026-12-02T15:45:04.000Z', 'exits_failed', {exits: {NVDA: 'trading halted for NVDA'}}),
       at(DAY_RUN, '2026-12-02T15:45:05.000Z', 'attribution', {agents: {}, heldBack: 0, lagging: 0, disputed: {}}),
-      at(DAY_RUN, '2026-12-02T15:45:06.000Z', 'day_run_end', {job: 'runner', runId: DAY_RUN, mode: 'paper', submitted: 0, errors: ['trading halted for NVDA']}),
+      at(DAY_RUN, '2026-12-02T15:45:06.000Z', 'day_run_end', {job: 'run', runId: DAY_RUN, mode: 'paper', submitted: 0, errors: ['trading halted for NVDA']}),
     ].join(''),
   };
 }

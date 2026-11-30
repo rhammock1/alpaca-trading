@@ -117,7 +117,7 @@ test('day overview: the day sleeve, its day, since its start against SPY, its ha
     assert.deepEqual(o.buys.disputedSymbols, []);
     assert.deepEqual(o.lastRun, {
       at: '2026-12-02T15:45:06.000Z',
-      job: 'runner',
+      job: 'run',
       mode: 'paper',
       ok: false,
       halted: null,
@@ -724,9 +724,9 @@ test('failing exits: since when and how many runs in a row; the day runner\'s ne
     assert.equal(d.position.exitFailingCount, 1);
   });
   const run = (id, ts, failed) => [
-    {event: 'day_run_start', cycleId: id, job: 'runner', mode: 'paper', ts: `2026-12-02T${ts}:00.000Z`},
+    {event: 'day_run_start', cycleId: id, job: 'run', mode: 'paper', ts: `2026-12-02T${ts}:00.000Z`},
     ...failed ? [{event: 'exits_failed', cycleId: id, exits: {NVDA: 'halted'}, ts: `2026-12-02T${ts}:04.000Z`}] : [],
-    {event: 'day_run_end', cycleId: id, job: 'runner', mode: 'paper', errors: [], ts: `2026-12-02T${ts}:06.000Z`},
+    {event: 'day_run_end', cycleId: id, job: 'run', mode: 'paper', errors: [], ts: `2026-12-02T${ts}:06.000Z`},
   ];
   const later = () => new Date('2026-12-02T16:01:00.000Z');
   const append = records => dirs => fs.appendFileSync(

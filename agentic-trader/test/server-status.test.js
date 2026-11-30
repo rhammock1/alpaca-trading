@@ -109,9 +109,10 @@ test('status: both agents running, their runs, both sleeves together, the failin
     severity: 'urgent',
     kind: 'exits_failing',
     title: 'Day trader: exits failing for NVDA',
-    detail: 'Trading halted for NVDA. Failed in 1 run since 10:45 ET; the next run tries again in 5 minutes.',
+    detail: 'Trading halted for NVDA. Failed in 1 run since 10:45 ET. The next run tries again in 5 minutes.',
     since: '2026-12-02T15:45:04.000Z',
     symbol: 'NVDA',
+    count: 1,
   }]);
   assert.equal(body.alertsTotal, 1);
   assert.deepEqual(body.comingUp, [
@@ -125,7 +126,7 @@ test('status: both agents running, their runs, both sleeves together, the failin
       count: 2,
       symbols: ['KO', 'NVDA'],
     },
-    {agent: 'swing', kind: 'swing_review', title: 'Swing weekly review', detail: 'plan for the week of Dec 7', at: '2026-12-06T23:00:00.000Z'},
+    {agent: 'swing', kind: 'swing_review', title: 'Swing weekly review', detail: 'plan for the week of Dec 7', at: '2026-12-06T23:00:00.000Z', state: 'due'},
   ]);
   assert.equal(body.comingUpUnknownReason, null);
 });
@@ -195,7 +196,7 @@ test('alerts: exits failing are over once an own sell was sent or the holding is
     {ts: '2026-12-02T15:46:06.000Z', cycleId: 'dry', event: 'exits_failed', exits: {KO: 'dry'}},
   ]));
   assert.deepEqual(alertsOf(again, 'exits_failing').map(a => [a.symbol, a.since, a.detail]), [
-    ['NVDA', '2026-12-02T15:45:04.000Z', 'Still halted. Failed in 2 runs since 10:45 ET; the next run tries again in 5 minutes.'],
+    ['NVDA', '2026-12-02T15:45:04.000Z', 'Still halted. Failed in 2 runs since 10:45 ET. The next run tries again in 5 minutes.'],
   ], 'AMZN is not held; a dry run says nothing');
 });
 
@@ -244,7 +245,12 @@ test('alerts: a short dispute of a held symbol until an account check no longer 
 
 test('alerts: a failed sync until a later sync; a stuck lock until a run checked the account', async () => {
   const failed = {ts: '2026-12-02T15:46:10.000Z', event: 'attribution_sync_failed', error: 'timeout', sells: 'none possible'};
-  const open = await statusOf(dirs => journal(dirs.day.logDir, [failed]));
+  const run = [
+    {ts: '2026-12-02T15:46:00.000Z', cycleId: 'r3', event: 'day_run_start', job: 'run', mode: 'paper'},
+    failed,
+    {ts: '2026-12-02T15:46:30.000Z', cycleId: 'r3', event: 'day_run_end', job: 'run', mode: 'paper', errors: []},
+  ];
+  const open = await statusOf(dirs => journal(dirs.day.logDir, run));
   assert.deepEqual(alertsOf(open, 'sync_failed').map(a => [a.agent, a.severity, a.detail]), [
     ['day', 'urgent', 'Timeout. No buys or sells until a sync works.'],
   ]);
@@ -265,7 +271,8 @@ test('alerts: a failed report until a report; an unknown day P&L until a close i
   const error = {ts: '2026-12-02T15:46:10.000Z', event: 'report_error', error: 'disk full'};
   const open = await statusOf(dirs => journal(dirs.day.logDir, [error]));
   assert.deepEqual(alertsOf(open, 'report_failed').map(a => [a.agent, a.severity]), [['day', 'warning']]);
-  const made = await statusOf(dirs => journal(dirs.day.logDir, [error, {ts: '2026-12-02T15:46:20.000Z', event: 'report', day: '2026-12-02'}]));
+  const made = await statusOf(dirs => journal(dirs.day.logDir, [error,
+    {ts: '2026-12-02T15:46:20.000Z', event: 'report', day: '2026-12-02', closeRecorded: true}]));
   assert.equal(alertsOf(made, 'report_failed').length, 0);
 
   const unknown = {ts: '2026-12-02T15:46:10.000Z', event: 'day_pnl_unknown', reason: 'no close on record'};
@@ -276,7 +283,7 @@ test('alerts: a failed report until a report; an unknown day P&L until a close i
     fs.rmSync(path.join(dirs.day.stateDir, 'sleeve-close.json'));
   });
   assert.deepEqual(alertsOf(missing, 'day_pnl_unknown').map(a => [a.agent, a.detail]), [
-    ['day', 'No close on record. No buys until a close is on record.'],
+    ['day', 'No close from before today (the daily report writes it). No buys until a close is on record.'],
   ]);
 });
 
@@ -312,6 +319,7 @@ test('alerts: durable alerts not sent yet, until sent or given up; newest first,
       title: 'Day trader: an alert has not reached your phone',
       detail: 'Exits failing: NVDA (halted). (1 failed send)',
       since: '2026-12-02T15:40:00.000Z',
+      count: 1,
     },
     {
       agent: 'swing',
@@ -320,6 +328,7 @@ test('alerts: durable alerts not sent yet, until sent or given up; newest first,
       title: 'Swing trader: an alert has not reached your phone',
       detail: 'Report',
       since: '2026-12-02T15:30:00.000Z',
+      count: 1,
     },
   ], 'one failure in 30 minutes counts; sent, failed 12 times and 3 days old are over');
 
@@ -606,5 +615,185 @@ test('no response carries a secret, a notify path, a lock path or a raw journal 
       const {text} = await get(route);
       assert.ok(!/"ts":|"cycleId"|PLANTEDSECRET|cycle\.lock|notify/.test(text), route);
     }
+  });
+});
+
+// ---------------------------------------------------------------- fix round 1
+
+test('the day runner as it really journals (runDay, createDayRun): running, its last run and its next', async (t) => {
+  const {DayMarket, dayOn, et} = require('./day-market'); // eslint-disable-line global-require
+  const {StateCache} = require('../server/state-cache'); // eslint-disable-line global-require
+  const {runFacts} = require('../server/routes/status'); // eslint-disable-line global-require
+  const {nextRun} = require('../server/day-state'); // eslint-disable-line global-require
+  const {readJournal} = require('../src/journal'); // eslint-disable-line global-require
+  const MON = '2026-11-23';
+  t.mock.timers.enable({apis: ['Date'], now: et(MON, '09:40')});
+  const d = dayOn(new DayMarket(), {t});
+  await d.runAt(MON, '09:40');
+  await d.runAt(MON, '09:45');
+  const records = readJournal(MON, d.dirs.logDir);
+  const starts = records.filter(r => r.event === 'day_run_start');
+  const ends = records.filter(r => r.event === 'day_run_end');
+  assert.ok(starts.length >= 2 && ends.length >= 2, 'the runner journals its start and end');
+  assert.ok(starts.every(r => r.job === 'run'), `the runner's job is ${starts.map(r => r.job)}`);
+  const facts = runFacts(new StateCache(), d.dirs.logDir, MON, 'day');
+  const last = ends.filter(r => r.job === 'run').pop();
+  assert.equal(facts.lastRunAt, last.ts);
+  assert.equal(facts.phaseMs, Date.parse(records.find(r => r.event === 'day_run_start' && r.cycleId === last.cycleId).ts));
+  const at = new Date(et(MON, '09:47'));
+  assert.equal(isStale({agent: 'day', lastSeenMs: facts.lastSeenMs, now: at, rows: CALENDAR}), false);
+  const next = nextRunOf({agent: 'day', phaseMs: facts.phaseMs, now: at, rows: CALENDAR});
+  assert.equal(next.at, new Date(facts.phaseMs + 300e3).toISOString());
+  assert.equal(nextRun(records, CALENDAR, at).at, next.at, 'the day holdings say the same');
+  t.mock.timers.reset();
+});
+
+test('a planning session, a daily report or a rehearsal is not the runner', async () => {
+  const body = await statusOf(dirs => journal(dirs.day.logDir, [
+    {ts: '2026-12-02T15:46:00.000Z', cycleId: 'p', event: 'day_run_start', job: 'planning session', mode: 'paper'},
+    {ts: '2026-12-02T15:46:30.000Z', cycleId: 'p', event: 'day_run_end', job: 'planning session', mode: 'paper', errors: []},
+    {ts: '2026-12-02T15:46:40.000Z', cycleId: 't', event: 'day_run_end', job: 'daily report', mode: 'paper', errors: []},
+  ]));
+  assert.equal(body.agents.day.lastRunAt, '2026-12-02T15:45:06.000Z');
+  assert.equal(body.agents.day.nextRunAt, '2026-12-02T15:50:00.000Z');
+});
+
+test('alerts: a sync that fails again after a success shows while the newest finished run started after it', async () => {
+  const failed = {ts: '2026-12-02T14:00:00.000Z', event: 'attribution_sync_failed', error: 'timeout', sells: 'none possible'};
+  const before = await statusOf(dirs => journal(dirs.day.logDir, [failed]));
+  assert.equal(alertsOf(before, 'sync_failed').length, 0, 'the last run (10:45) started before the sync of 10:45:02');
+  const again = await statusOf(dirs => journal(dirs.day.logDir, [failed,
+    {ts: '2026-12-02T15:46:00.000Z', cycleId: 'r3', event: 'day_run_start', job: 'run', mode: 'paper'},
+    {ts: '2026-12-02T15:46:30.000Z', cycleId: 'r3', event: 'day_run_end', job: 'run', mode: 'paper', errors: []}]));
+  assert.deepEqual(alertsOf(again, 'sync_failed').map(a => [a.agent, a.severity, a.detail]), [
+    ['day', 'urgent', 'Timeout. No buys or sells until a sync works.'],
+  ], 'today\'s event gives the words');
+  const locked = await statusOf(dirs => journal(dirs.day.logDir, [
+    {ts: '2026-12-02T15:46:00.000Z', cycleId: 'r3', event: 'day_run_start', job: 'run', mode: 'paper'},
+    {ts: '2026-12-02T15:46:30.000Z', cycleId: 'r3', event: 'day_run_end', job: 'run', mode: 'paper', halted: 'locked'}]));
+  assert.equal(alertsOf(locked, 'sync_failed').length, 0, 'a run that never got to sync says nothing of the sync');
+});
+
+test('alerts: one per agent and kind (and symbol), since the first, with a count; real alerts are not pushed out', async () => {
+  const body = await statusOf((dirs) => {
+    journal(dirs.logDir, Array.from({length: 12}, (_, i) => (
+      {ts: `2026-12-02T15:${String(30 + i).padStart(2, '0')}:00.000Z`, cycleId: `l${i}`, event: 'exits_blocked_by_lock', ageMs: (6 + i) * 60e3})));
+    journal(dirs.day.logDir, [
+      {ts: '2026-12-02T15:46:01.000Z', cycleId: 'r1', event: 'exits_at_risk', symbols: ['what is held (the books could not be read)'], reason: 'a'},
+      {ts: '2026-12-02T15:46:02.000Z', cycleId: 'r2', event: 'exits_at_risk', symbols: ['what is held (the books could not be read)'], reason: 'b'},
+    ]);
+  });
+  const lock = alertsOf(body, 'lock_stuck');
+  assert.deepEqual(lock.map(a => [a.since, a.count, a.detail]), [
+    ['2026-12-02T15:30:00.000Z', 12, 'Another process has held it for 17 minutes; no exits are sent until it is free.'],
+  ]);
+  assert.deepEqual(alertsOf(body, 'exits_not_sent').map(a => [a.since, a.count, a.detail]), [
+    ['2026-12-02T15:46:01.000Z', 2, 'B. The next run tries again.'],
+  ]);
+  assert.equal(alertsOf(body, 'exits_failing').length, 1);
+});
+
+test('alerts: only the runner\'s end clears "no exits could be sent"; dry runs neither raise nor clear', async () => {
+  const atRisk = {ts: '2026-12-02T15:46:10.000Z', cycleId: 'r', event: 'exits_at_risk', symbols: ['KO'], reason: 'locked'};
+  const planning = await statusOf(dirs => journal(dirs.day.logDir, [atRisk,
+    {ts: '2026-12-02T15:46:20.000Z', cycleId: 'p', event: 'day_run_end', job: 'planning session', mode: 'paper', errors: []}]));
+  assert.equal(alertsOf(planning, 'exits_not_sent').length, 1);
+  const dry = await statusOf((dirs) => {
+    journal(dirs.logDir, [{ts: '2026-12-02T15:46:50.000Z', event: 'exits_blocked_by_lock', ageMs: 1e6}]);
+    journal(dirs.logDir, [
+      {ts: '2026-12-02T15:46:51.000Z', cycleId: 'dry', event: 'monitor_start', mode: 'dry-run'},
+      {ts: '2026-12-02T15:46:52.000Z', cycleId: 'dry', event: 'attribution', disputed: {}},
+      {ts: '2026-12-02T15:46:53.000Z', cycleId: 'dry', event: 'report_error', error: 'dry'},
+    ]);
+  });
+  assert.equal(alertsOf(dry, 'lock_stuck').length, 1, 'a dry run\'s account check clears nothing');
+  assert.equal(alertsOf(dry, 'report_failed').length, 0, 'a dry run raises nothing');
+});
+
+test('alerts: given up alerts stay as never delivered for that day and the next session', async () => {
+  const gaveUp = day => ({ts: `${day}T20:00:00.000Z`, event: 'alert_given_up', id: 'x', failures: 12, message: 'Trader: NVDA lost', reason: '12 failed sends'});
+  const today = await statusOf(dirs => journal(dirs.day.logDir, [gaveUp('2026-12-01')], '2026-12-01'));
+  assert.deepEqual(alertsOf(today, 'alert_never_delivered').map(a => [a.agent, a.severity, a.detail]), [
+    ['day', 'urgent', 'NVDA lost (12 failed sends)'],
+  ]);
+  const older = await statusOf(dirs => journal(dirs.day.logDir, [gaveUp('2026-11-30')], '2026-11-30'));
+  assert.equal(alertsOf(older, 'alert_never_delivered').length, 0);
+  const failures = Array.from({length: 12}, (_, i) => ({failed: 'many', at: new Date(Date.parse('2026-12-01T10:00:00Z') + (i * 31 * 60e3)).toISOString()}));
+  const unsettled = await statusOf(dirs => fs.writeFileSync(path.join(dirs.day.stateDir, 'pending-alerts.jsonl'), pendingText([
+    {add: {id: 'many', at: '2026-12-01T09:00:00.000Z', message: 'Trader: given up', opts: {}}}, ...failures,
+    {add: {id: 'young', at: '2026-12-02T15:46:00.000Z', message: 'Trader: just now', opts: {}}},
+  ])));
+  assert.deepEqual(alertsOf(unsettled, 'alert_never_delivered').map(a => a.detail), ['Given up (12 failed sends)']);
+  assert.equal(alertsOf(unsettled, 'alert_not_delivered').length, 0, 'one a minute old, not failed yet, is still on its way');
+});
+
+test('alerts: a kill switch while holding shares, and runs that stopped coming, are urgent', async () => {
+  const killed = await statusOf(dirs => fs.writeFileSync(path.join(dirs.root, 'KILL_SWITCH_day'), ''));
+  assert.deepEqual(alertsOf(killed, 'kill_switch_holding').map(a => [a.agent, a.severity, a.title]), [
+    ['day', 'urgent', 'Day trader: kill switch on while holding KO, NVDA, SPY'],
+  ], 'XLV is dust');
+  assert.match(alertsOf(killed, 'exits_failing')[0].detail, /Nothing is sold while a kill switch is on/);
+  const later = await statusOf(() => {}, {now: () => new Date(NOW.getTime() + (20 * 60e3))});
+  assert.deepEqual(alertsOf(later, 'agent_stale').map(a => [a.agent, a.severity, a.since]), [['day', 'urgent', '2026-12-02T15:45:06.000Z']]);
+});
+
+test('alerts: the previous trading day counts with today; day P&L unknown from state; a report clears with its close', async () => {
+  const monday = () => new Date('2026-11-30T15:00:00Z');
+  const stuck = day => ({ts: `${day}T17:00:00.000Z`, event: 'exits_blocked_by_lock', ageMs: 1e6});
+  const friday = await statusOf(dirs => journal(dirs.day.logDir, [stuck('2026-11-27')], '2026-11-27'), {now: monday});
+  assert.deepEqual(alertsOf(friday, 'lock_stuck').map(a => a.since), ['2026-11-27T17:00:00.000Z'], 'Friday is Monday\'s previous trading day');
+  const wednesday = await statusOf(dirs => journal(dirs.day.logDir, [stuck('2026-11-25')], '2026-11-25'), {now: monday});
+  assert.equal(alertsOf(wednesday, 'lock_stuck').length, 0, 'two trading days back');
+
+  const noClose = await statusOf(dirs => fs.rmSync(path.join(dirs.day.stateDir, 'sleeve-close.json')));
+  const pnl = alertsOf(noClose, 'day_pnl_unknown');
+  assert.deepEqual(pnl.map(a => [a.agent, a.since]), [['day', null]], 'from state, without an event');
+  assert.equal(noClose.alerts[noClose.alerts.length - 1].kind, 'day_pnl_unknown', 'since null sorts last');
+
+  const error = {ts: '2026-12-01T21:30:00.000Z', event: 'report_error', error: 'disk full'};
+  const notClosed = await statusOf(dirs => journal(dirs.day.logDir, [error,
+    {ts: '2026-12-01T21:40:00.000Z', event: 'report', day: '2026-12-01', closeRecorded: false}], '2026-12-01'));
+  assert.equal(alertsOf(notClosed, 'report_failed').length, 0, 'the sample has the close of Dec 1 on record');
+  const lost = await statusOf((dirs) => {
+    journal(dirs.day.logDir, [error, {ts: '2026-12-01T21:40:00.000Z', event: 'report', day: '2026-12-01', closeRecorded: false}], '2026-12-01');
+    fs.writeFileSync(path.join(dirs.day.stateDir, 'sleeve-close.json'), JSON.stringify({date: '2026-11-30', equityUsd: 1001.9}));
+  });
+  assert.equal(alertsOf(lost, 'report_failed').length, 1, 'a report without its close does not clear it');
+  const recorded = await statusOf((dirs) => {
+    journal(dirs.day.logDir, [error, {ts: '2026-12-01T21:40:00.000Z', event: 'report', day: '2026-12-01', closeRecorded: true}], '2026-12-01');
+    fs.writeFileSync(path.join(dirs.day.stateDir, 'sleeve-close.json'), JSON.stringify({date: '2026-11-30', equityUsd: 1001.9}));
+  });
+  assert.equal(alertsOf(recorded, 'report_failed').length, 0);
+});
+
+test('coming up: a Sunday review past its time shows as missed or failed; next runs say when holidays were not known', async () => {
+  const sunday = () => new Date('2026-12-07T00:30:00Z'); // Sunday 19:30 ET
+  const missed = await statusOf(() => {}, {now: sunday});
+  const review = missed.comingUp.find(i => i.kind === 'swing_review');
+  assert.deepEqual([review.state, review.at], ['missed', '2026-12-06T23:00:00.000Z']);
+  const failed = await statusOf(dirs => journal(dirs.logDir, [{ts: '2026-12-06T23:05:00.000Z', event: 'review_end', error: 'no output'}], '2026-12-06'), {now: sunday});
+  assert.equal(failed.comingUp.find(i => i.kind === 'swing_review').state, 'failed');
+  const before = await statusOf(() => {});
+  assert.equal(before.comingUp.find(i => i.kind === 'swing_review').state, 'due');
+  const unknown = nextRunOf({agent: 'day', phaseMs: Date.parse('2026-12-04T20:55:00Z'), now: new Date('2026-12-05T15:00:00Z'), rows: null});
+  assert.equal(unknown.basis, 'last_run_holidays_unknown');
+});
+
+test('activity: the day trader\'s own symbols are those of its books and plan (agents/day/state); kill switch words', async () => {
+  await withSample({
+    day: true,
+    prepare: dirs => journal(dirs.day.logDir, [
+      {ts: '2026-12-02T15:46:01.000Z', event: 'cost_basis_unknown', symbol: 'DIS', qty: 1, price: 2},
+      {ts: '2026-12-02T15:46:02.000Z', event: 'cost_basis_unknown', symbol: 'ZZZ', qty: 1, price: 2},
+      {ts: '2026-12-02T15:46:03.000Z', cycleId: 'k', event: 'exits_failed', exits: {KO: 'kill switch file present'}},
+      {ts: '2026-12-02T15:46:04.000Z', event: 'held_past_deadline', symbols: ['SPY'], isSynced: true},
+    ]),
+  }, async ({get}) => {
+    const {items} = (await get('/v1/activity?agent=day&days=1')).body;
+    const titles = items.map(i => i.title);
+    assert.ok(titles.includes('Cost basis unknown · DIS'), 'DIS is in the day trader\'s books');
+    assert.ok(!titles.some(t => /ZZZ/.test(t)), 'ZZZ is nobody\'s of the day trader');
+    assert.equal(items.find(i => i.title === 'Can\'t sell KO yet').body, 'Kill switch file present. Nothing is sold while a kill switch is on');
+    assert.equal(items.find(i => i.title === 'Held past the deadline · SPY').body, 'Sold from the next open, unless a kill switch is on');
   });
 });

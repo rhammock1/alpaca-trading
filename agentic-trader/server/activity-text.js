@@ -1046,7 +1046,8 @@ const DAY_EVENT_TEXT = Object.freeze({
     return {
       kind: 'alert',
       title: `Can't sell ${symbolsText(symbols, 'a holding')} yet`,
-      body: `${sentence(whys.join('; ') || 'Its exit failed')}. The next run tries again in 5 minutes`,
+      body: `${sentence(whys.join('; ') || 'Its exit failed')}. ${whys.some(w => /kill switch/i.test(w))
+        ? 'Nothing is sold while a kill switch is on' : 'The next run tries again in 5 minutes'}`,
     };
   },
   exits_at_risk: r => ({
@@ -1058,7 +1059,7 @@ const DAY_EVENT_TEXT = Object.freeze({
   held_past_deadline: r => ({
     kind: 'alert',
     title: `Held past the deadline · ${symbolsText(r.symbols, 'a holding')}`,
-    body: `${r.isSynced === false ? 'As of the last sync. ' : ''}Sold from the next open`,
+    body: `${r.isSynced === false ? 'As of the last sync. ' : ''}Sold from the next open, unless a kill switch is on`,
   }),
   sells_left_for_next_run: r => ({
     kind: 'alert',

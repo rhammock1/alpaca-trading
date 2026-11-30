@@ -22,8 +22,8 @@
       "stateReason": null,
       "killSwitch": false,
       "haltReasons": [],
-      "lastRunAt": "2026-12-02T15:45:06.000Z",
-      "nextRunAt": "2026-12-02T15:50:00.000Z",
+      "lastRunAt": "2026-12-02T15:46:20.000Z",
+      "nextRunAt": "2026-12-02T15:51:00.000Z",
       "nextRunIsEstimate": true,
       "nextRunBasis": "last_run",
       "nextRunUnknownReason": null,
@@ -49,7 +49,8 @@
       "kind": "report_failed",
       "title": "Swing trader: the daily report failed",
       "detail": "Reports/ is not writable. It is made again on its schedule.",
-      "since": "2026-12-02T15:46:50.000Z"
+      "since": "2026-12-02T15:46:50.000Z",
+      "count": 1
     },
     {
       "agent": "day",
@@ -57,16 +58,18 @@
       "kind": "sync_failed",
       "title": "Day trader: fills could not be synced",
       "detail": "Alpaca answered 503. No buys; sells continue until a sync works.",
-      "since": "2026-12-02T15:46:10.000Z"
+      "since": "2026-12-02T15:46:10.000Z",
+      "count": 1
     },
     {
       "agent": "day",
       "severity": "urgent",
       "kind": "exits_failing",
       "title": "Day trader: exits failing for NVDA",
-      "detail": "Trading halted for NVDA. Failed in 1 run since 10:45 ET; the next run tries again in 5 minutes.",
+      "detail": "Trading halted for NVDA. Failed in 1 run since 10:45 ET. The next run tries again in 5 minutes.",
+      "symbol": "NVDA",
       "since": "2026-12-02T15:45:04.000Z",
-      "symbol": "NVDA"
+      "count": 1
     },
     {
       "agent": "day",
@@ -74,7 +77,8 @@
       "kind": "alert_not_delivered",
       "title": "Day trader: an alert has not reached your phone",
       "detail": "No exits could be sent for NVDA: the sync of fills failed. The next run tries again.",
-      "since": "2026-12-02T15:30:00.000Z"
+      "since": "2026-12-02T15:30:00.000Z",
+      "count": 1
     }
   ],
   "alertsTotal": 4,
@@ -103,7 +107,8 @@
       "kind": "swing_review",
       "title": "Swing weekly review",
       "detail": "plan for the week of Dec 7",
-      "at": "2026-12-06T23:00:00.000Z"
+      "at": "2026-12-06T23:00:00.000Z",
+      "state": "due"
     }
   ],
   "comingUpUnknownReason": null

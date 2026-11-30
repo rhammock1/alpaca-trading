@@ -35,7 +35,7 @@ disagree.
 | `day-symbol-NVDA.json` | `GET /v1/day/symbols/NVDA` | day sample (NVDA's exit failing) |
 | `status.json` | `GET /v1/status` | day sample (both running; NVDA's exits failing) |
 | `status-not-started.json` | `GET /v1/status` | the day agent has no state yet |
-| `status-alerts.json` | `GET /v1/status` | day sample plus a day alert not sent yet, a failed day sync and a failed swing report |
+| `status-alerts.json` | `GET /v1/status` | day sample plus a day alert not sent yet, a day run whose sync failed and a failed swing report |
 | `activity-day.json` | `GET /v1/activity?days=7&agent=day` | day sample |
 | `activity-all.json` | `GET /v1/activity?days=7&agent=all` | day sample (both agents merged) |
 | `activity-all-alerts.json` | `GET /v1/activity?days=7&agent=all&kind=alerts` | day sample |
@@ -455,7 +455,7 @@ journal, `agents/day/logs/`), or both merged newest first. Each item gains `agen
 "alert"`); without `agent`, `alerts` is still a 400, as it always was. A day trader that has not started has no items.
 
 In the day trader's feed, records about an order that is not the day trader's (prefix `day-`) are left out, and disputes,
-unknown costs and unusable fills of symbols not in its ledger, cost basis or plan are too. Its failing exits
+unknown costs and unusable fills of symbols not in its ledger, cost basis or plan (`agents/day/state/plan.json`) are too. Its failing exits
 (`exits_failed`, journaled by every run while they fail) collapse to the latest record per day and set of symbols. Its
 `day_event` records are journaled once a day each.
 
@@ -470,9 +470,9 @@ no words. Titles for a sample record with symbol `SYM`:
 | Event | Kind | Title |
 |---|---|---|
 | `llm_decision` (a planning session) | `checkin` | `Planning session 09:45 · $0.31`; body `5 accepted, 1 rejected: AMZN (confidence 0.5 below minimum 0.6)`. A rehearsal is `info` `Rehearsal planning call · $0.25`; no usable output is `alert` |
-| `exits_failed` | `alert` | `Can't sell SYM yet`; body the reasons and `The next run tries again in 5 minutes` |
+| `exits_failed` | `alert` | `Can't sell SYM yet`; body the reasons and `The next run tries again in 5 minutes` (`Nothing is sold while a kill switch is on` when a reason is the kill switch) |
 | `exits_at_risk` | `alert` | `No exits could be sent · SYM` |
-| `held_past_deadline` | `alert` | `Held past the deadline · SYM` |
+| `held_past_deadline` | `alert` | `Held past the deadline · SYM`; body `Sold from the next open, unless a kill switch is on` |
 | `sells_left_for_next_run` / `buys_left_for_next_run` | `alert` / `info` | `Sells left for the next run · SYM` / `Buys left ...` |
 | `cancel_refused`, `exit_not_replaced`, `resell_failed`, `tighten_failed` | `alert` | `Cancel refused · SYM`, `Sell not replaced · SYM`, `Sell could not be sent again`, `Exit not tightened · SYM` |
 | `reprice_skipped`, `exit_needs_no_replacement`, `day_cancel_dry_run` | `info` | `Sell not repriced · SYM`, `Sell kept · SYM`, `Dry run · would cancel an order of SYM` |
@@ -520,7 +520,8 @@ nextRunBasis, nextRunUnknownReason, everyMinutes, alerts}`.
   present), `halted` (a halt file: today's daily-loss halt or the drawdown halt; `haltReasons` and `stateReason` say which;
   sells go on), `stale` (its run window has been open for two intervals and no run was seen in the last two), `running`.
 - `lastRunAt`: the end of its last scheduled run of the last 7 days (swing `monitor_end`, the day trader's runner
-  `day_run_end`; dry runs left out). A run that found the lock taken (`skip_locked`, `day_run_skipped`) also counts for
+  `day_run_end` with `job: "run"`, as `src/day-runner.js` writes it; planning sessions, daily reports, rehearsals and dry
+  runs left out). A run that found the lock taken (`skip_locked`, `day_run_skipped`) also counts for
   `stale`.
 - `nextRunAt` is an **estimate**. launchd starts swing's monitor every 30 minutes (StartInterval 1800) and the day runner every
   5 (300) from when they were loaded; a run does something only inside its gate: swing Mon–Fri 09:40–15:40 ET, the day
@@ -529,7 +530,8 @@ nextRunBasis, nextRunUnknownReason, everyMinutes, alerts}`.
   calendar the day runner keeps (`agents/day/state/day-calendar.json`; a day it does not cover is taken as a weekday with the
   full hours). With a run on record the ticks keep its phase (the start of the run that ended last, or a later start) and
   `nextRunAt` is the first tick inside a window (`nextRunBasis: "last_run"`); without one it is the next window's opening
-  (`"window_opens"`), or `null` with `nextRunUnknownReason` inside an open window. (The day holdings' `nextRunAt` uses
+  (`"window_opens"`), or `null` with `nextRunUnknownReason` inside an open window. The basis ends in `_holidays_unknown`
+  when the calendar did not cover a day up to that run (weekdays were assumed). (The day holdings' `nextRunAt` uses
   today's runs only, so it is `null` before the first run of a day, where this one carries yesterday's phase over.)
 - `alerts`: how many of `alerts` (all of them, not only the 10 shown) are this agent's.
 
@@ -537,22 +539,33 @@ nextRunBasis, nextRunUnknownReason, everyMinutes, alerts}`.
 change (each sleeve's equity against its previous recorded close). Any part unknown makes the sum `null`, and
 `unknownReason` names the agent and why. `todayPct` is the change over yesterday's combined close.
 
-**Alert**: `{agent, severity: "urgent"|"warning", kind, title, detail, since, symbol?}`: what the owner must look at now,
-only from files. `since` is when it began (its journal record or its pending line). Each kind is over by a rule:
+**Alert**: `{agent, severity: "urgent"|"warning", kind, title, detail, since, count, symbol?}`: what the owner must look at
+now, only from files. The journal read is the agent's of the **previous trading day** (by the day runner's calendar; the
+previous weekday when it does not say) **and today**, in order, and every rule below holds across both (`held_past_deadline`
+looks back 5 days). Records of a **dry run** (any record of its cycle has `mode: "dry-run"`) neither raise nor clear
+anything. **Repeats** are one alert per agent, kind and symbol: `since` is the first record since it was last over, `title` and
+`detail` are the newest record's, `count` is how many records (runs) raised it. Sorted newest `since` first; an alert without
+`since` comes last.
 
 | `kind` | Agent | From | Severity | Over when |
 |---|---|---|---|---|
-| `alert_not_delivered` | both | an alert in `state/pending-alerts.jsonl` with no `done` line | `urgent` for a high-priority alert, else `warning` | a `done` line says it was sent, or it is given up: 12 failed sends that count (one per 30 minutes) or 3 days old (the agent journals `alert_given_up`, which Activity shows) |
-| `exits_failing` | day | today's `exits_failed` of a real (not dry) run naming the symbol | `urgent` | an own (`day-`) sell of it was sent (`order_submitted`) or filled later, or it is not held any more |
-| `exits_not_sent` | day | today's `exits_at_risk` (a run could send no exits) | `urgent` | a later real runner run ended without a halt, or an own sell of the symbol was sent or filled later, or it is not held any more |
-| `held_past_deadline` | day | `held_past_deadline` of the last 5 days' journals | `urgent` | an own sell of the symbol was sent or filled later, or it is not held any more |
-| `dispute_short` | both | today's `account_disputed` with status `short`, of a symbol the agent itself holds | `urgent` | a later account check of the agent (`attribution`) does not list the symbol as short |
-| `sync_failed` | both | today's `attribution_sync_failed` | `urgent` when no sells were possible, else `warning` | the agent's last successful sync (`order-agent.json` `lastSyncAt`) is later |
-| `lock_stuck` | both | today's `exits_blocked_by_lock` | `urgent` | a later run of the agent took the lock and checked the account (`attribution`) |
-| `report_failed` | both | today's `report_error` | `warning` | a later `report` record |
-| `day_pnl_unknown` | both | today's `day_pnl_unknown` | `warning` | the previous close is on record now (`sleeve-close.json`) |
+| `alert_not_delivered` | both | an alert in `state/pending-alerts.jsonl` with no `done` line, that failed at least once or is 2 minutes old (younger, it is still on its way) | `urgent` for a high-priority alert, else `warning` | a `done` line says it was sent, or it is given up (then `alert_never_delivered`) |
+| `alert_never_delivered` | both | an alert given up: 12 failed sends that count (one per 30 minutes) or 3 days old, still in the pending file or journaled as `alert_given_up` | `urgent` | shown for the rest of that day and the next trading day (the journal window) |
+| `exits_failing` | day | `exits_failed` naming the symbol | `urgent` | an own (`day-`) sell of it was sent (`order_submitted`) or filled later, or it is not held any more |
+| `exits_not_sent` | day | `exits_at_risk` (a run could send no exits); one per symbol, or one for "what is held" | `urgent` | a later **runner** run (`day_run_end` whose job is not `planning session`, `daily report` or `rehearsal`) ended without a halt, or an own sell of the symbol was sent or filled later, or it is not held any more |
+| `held_past_deadline` | day | `held_past_deadline` of the last 5 days | `urgent` | an own sell of the symbol was sent or filled later, or it is not held any more |
+| `dispute_short` | both | `account_disputed` with status `short`, of a symbol the agent itself holds | `urgent` | a later account check of the agent (`attribution`) does not list the symbol as short |
+| `sync_failed` | both | state: the newest finished run of the agent that got as far as its sync (its end has no `halted`, or a halt for the sync) started after the last successful sync (`order-agent.json` `lastSyncAt`); the newest `attribution_sync_failed` gives the words | `urgent` when no sells were possible, else `warning` | a sync succeeds after that run's start |
+| `lock_stuck` | both | `exits_blocked_by_lock` | `urgent` | a later run of the agent took the lock and checked the account (`attribution`) |
+| `report_failed` | both | `report_error` | `warning` | a later `report` record with `closeRecorded: true`, or a close of that day or later is on record (`sleeve-close.json`) |
+| `day_pnl_unknown` | both | state: the agent has started and no previous close is on record (`since` is today's `day_pnl_unknown`, else `null`) | `warning` | a previous close is on record |
+| `kill_switch_holding` | both | state: one of the agent's kill switch files is present while it holds shares (the day trader's dust left out); `since` is the file's mtime | `urgent` | the file is gone, or nothing is held |
+| `agent_stale` | both | state: its run window has been open two intervals and no run was seen in the last two (as `state: "stale"`, but whatever the halts) | `urgent` | a run is seen |
 
-"Not held": the agent's own ledger has no shares of it; if its ledger cannot be read, a holding counts as still held. A
+A run of swing is its monitor (`monitor_start` / `monitor_end`); of the day trader, its runner (`day_run_start` /
+`day_run_end` with `job: "run"`, i.e. not `planning session`, `daily report` or `rehearsal`). "Not held": the agent's own
+ledger has no shares of it; if its ledger cannot be read, a holding counts as still held. With a kill switch on, the texts of
+`exits_failing`, `exits_not_sent` and `held_past_deadline` say "Nothing is sold while a kill switch is on." A
 `dispute_short` shows no share counts, and `lock_stuck` no lock path or pid. Texts from the journal or the pending file are
 redacted and clipped to 200 characters. The pending rule is `src/pending-alerts.js`'s with the request's clock (a test
 compares the two on random files).
@@ -562,7 +575,7 @@ compares the two on random files).
 | `kind` | What | `at` |
 |---|---|---|
 | `same_day_sells` | the day trader's holdings to be sold today (not dust), with `count` and `symbols` | the earliest `sellFrom` (15:30 ET on a full day) |
-| `swing_review` | the next weekly review, `detail` "plan for the week of Dec 7" | Sunday 18:00 ET (the next one, once today's plan is saved) |
+| `swing_review` | the weekly review, with `state`: `due` (the next one, `detail` "plan for the week of Dec 7"), or, on a Sunday 30 minutes past 18:00 without a plan saved today, `failed` (a `review_end` with an error or halt today; `detail` says it) or `missed` | Sunday 18:00 ET (today's, when `failed` or `missed`) |
 | `day_session` | the day trader's next planning session (from its calendar), `detail` "the 11:00 session" | its start; `null` with the reason in `detail` when the calendar does not say |
 
 The day trader's items appear once it has started. Without Alpaca, `same_day_sells` is left out and

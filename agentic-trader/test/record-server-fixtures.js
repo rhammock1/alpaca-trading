@@ -85,8 +85,8 @@ async function startSample({variant = 'ok', planted = '', alpaca, limits, day = 
 }
 
 /**
- * @description More for the owner to look at (status-alerts): an alert of the day trader's not sent yet, a sync of its that
- *   failed, and a failed report of swing's.
+ * @description More for the owner to look at (status-alerts): an alert of the day trader's not sent yet, a run of its whose
+ *   sync failed, and a failed report of swing's.
  * @param {Object} dirs Sample dirs.
  */
 function withAlerts(dirs) {
@@ -100,7 +100,11 @@ function withAlerts(dirs) {
   const line = r => `${JSON.stringify({cycleId: 'fixture', ...r})}\n`;
   fs.appendFileSync(
     path.join(dirs.day.logDir, '2026-12-02.jsonl'),
-    line({ts: '2026-12-02T15:46:10.000Z', event: 'attribution_sync_failed', error: 'Alpaca answered 503', sells: 'from proven positions'}),
+    [
+      {ts: '2026-12-02T15:46:00.000Z', cycleId: 'dr20261202154600', event: 'day_run_start', job: 'run', mode: 'paper', offline: false},
+      {ts: '2026-12-02T15:46:10.000Z', event: 'attribution_sync_failed', error: 'Alpaca answered 503', sells: 'from proven positions'},
+      {ts: '2026-12-02T15:46:20.000Z', cycleId: 'dr20261202154600', event: 'day_run_end', job: 'run', mode: 'paper', errors: []},
+    ].map(line).join(''),
   );
   fs.appendFileSync(
     path.join(dirs.logDir, '2026-12-02.jsonl'),

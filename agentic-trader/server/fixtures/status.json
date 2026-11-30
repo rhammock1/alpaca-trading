@@ -48,9 +48,10 @@
       "severity": "urgent",
       "kind": "exits_failing",
       "title": "Day trader: exits failing for NVDA",
-      "detail": "Trading halted for NVDA. Failed in 1 run since 10:45 ET; the next run tries again in 5 minutes.",
+      "detail": "Trading halted for NVDA. Failed in 1 run since 10:45 ET. The next run tries again in 5 minutes.",
+      "symbol": "NVDA",
       "since": "2026-12-02T15:45:04.000Z",
-      "symbol": "NVDA"
+      "count": 1
     }
   ],
   "alertsTotal": 1,
@@ -79,7 +80,8 @@
       "kind": "swing_review",
       "title": "Swing weekly review",
       "detail": "plan for the week of Dec 7",
-      "at": "2026-12-06T23:00:00.000Z"
+      "at": "2026-12-06T23:00:00.000Z",
+      "state": "due"
     }
   ],
   "comingUpUnknownReason": null

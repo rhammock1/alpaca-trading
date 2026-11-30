@@ -6,12 +6,13 @@
  */
 
 const {activeKillSwitch} = require('../../src/agents');
+const {redactClip} = require('../../src/journal');
 const {etInstant} = require('../../src/market-calendar');
 const {sleeveDayPnl} = require('../../src/sleeve-close');
 const {ET_TZ, etDate} = require('../../src/time');
 const {shortDate} = require('../activity-text');
-const {agentAlerts} = require('../alerts');
-const {NOT_STARTED, hasStarted, nextSession, readCalendar} = require('../day-state');
+const {agentAlerts, killSwitchAlert, newestFirst, staleAlert} = require('../alerts');
+const {NOT_STARTED, hasStarted, isDust, isRunnerJob, nextSession, readCalendar} = require('../day-state');
 const {isStale, nextRunOf, SCHEDULES} = require('../run-times');
 const {addDays, cents, pct, journalDay, lastDays, numOrNull, readHalts, readPlan, readSleeveRecord} = require('../state-read');
 const {readAgent} = require('../swing-state');
@@ -20,14 +21,17 @@ const {holdingRows, limitsOf} = require('./day');
 const MAX_ALERTS = 10;
 const RUN_LOOKBACK_DAYS = 7;
 const REVIEW_TIME = '18:00';
+// The first scheduled tick after 18:00 comes within 30 minutes.
+const REVIEW_GRACE_MS = 30 * 60e3;
 const ET_TIME = new Intl.DateTimeFormat('en-US', {timeZone: ET_TZ, hour: '2-digit', minute: '2-digit', hourCycle: 'h23'});
 const SWING_NOT_STARTED = 'the swing trader has not started: it has no ledger or cost basis yet';
 // Journal events that mark a scheduled run's start and end, and others that show a run came (it found the lock taken).
 const RUN_EVENTS = Object.freeze({
   swing: {start: r => r.event === 'monitor_start', end: r => r.event === 'monitor_end', seen: r => r.event === 'skip_locked'},
+  // The runner's (day-runner.js job 'run'), not a planning session's, the daily report's or a rehearsal's.
   day: {
-    start: r => r.event === 'day_run_start' && r.job === 'runner',
-    end: r => r.event === 'day_run_end' && r.job === 'runner',
+    start: r => r.event === 'day_run_start' && isRunnerJob(r),
+    end: r => r.event === 'day_run_end' && isRunnerJob(r),
     seen: r => r.event === 'day_run_skipped',
   },
 });
@@ -50,8 +54,9 @@ const msOf = ts => (typeof ts === 'string' ? Date.parse(ts) : NaN);
  */
 function runFacts(journals, logDir, today, agent) {
   const kinds = RUN_EVENTS[agent];
-  const records = lastDays(today, RUN_LOOKBACK_DAYS).reverse().flatMap(day => journalDay(journals, logDir, day))
-    .filter(r => r.mode !== 'dry-run' && !Number.isNaN(msOf(r.ts)));
+  const all = lastDays(today, RUN_LOOKBACK_DAYS).reverse().flatMap(day => journalDay(journals, logDir, day));
+  const dry = new Set(all.filter(r => r.mode === 'dry-run').map(r => r.cycleId));
+  const records = all.filter(r => !dry.has(r.cycleId) && !Number.isNaN(msOf(r.ts)));
   const last = test => records.filter(test).pop();
   const end = last(kinds.end);
   const start = last(kinds.start);
@@ -166,25 +171,34 @@ function combinedOf(parts) {
 }
 
 /**
- * @description When the next weekly review of swing is due: Sunday 18:00 ET, unless today's plan is saved.
+ * @description The weekly review of swing: Sunday 18:00 ET (scheduled ticks until 23:59). Today's, once past its first ticks
+ *   without a plan saved, is `failed` (a review_end with an error or halt today) or `missed`; otherwise the next one is `due`.
  * @param {Object} plan Swing's plan, or null.
+ * @param {Object[]} records Swing's journal of today.
  * @param {Date} now Clock reading.
  * @returns {Object} coming-up item
  */
-function nextReview(plan, now) {
+function nextReview(plan, records, now) {
   const today = etDate(now);
   const isReviewed = !!plan && typeof plan.reviewId === 'string' && etDate(new Date(plan.createdAt)) === today;
-  for(let i = 0; i < 8; i += 1) {
+  const item = (day, state, detail) => ({
+    agent: 'swing',
+    kind: 'swing_review',
+    title: 'Swing weekly review',
+    detail,
+    at: etInstant(day, REVIEW_TIME).toISOString(),
+    state,
+  });
+  const isSunday = day => new Date(`${day}T12:00:00Z`).getUTCDay() === 0;
+  if(isSunday(today) && !isReviewed && now.getTime() >= etInstant(today, REVIEW_TIME).getTime() + REVIEW_GRACE_MS) {
+    const failed = records.filter(r => r.event === 'review_end' && r.mode !== 'dry-run' && (r.error || r.halted)).pop();
+    return failed ? item(today, 'failed', `today's review failed: ${redactClip(String(failed.error || failed.halted), 150)}`)
+      : item(today, 'missed', 'no plan saved today; the schedule tries until 23:59');
+  }
+  for(let i = isSunday(today) && isReviewed ? 1 : 0; i < 8; i += 1) {
     const day = addDays(today, i);
-    const isSunday = new Date(`${day}T12:00:00Z`).getUTCDay() === 0;
-    if(isSunday && !(i === 0 && (isReviewed || etDate(new Date(now.getTime() + 60e3)) !== today))) {
-      return {
-        agent: 'swing',
-        kind: 'swing_review',
-        title: 'Swing weekly review',
-        detail: `plan for the week of ${shortDate(addDays(day, 1))}`,
-        at: etInstant(day, REVIEW_TIME).toISOString(),
-      };
+    if(isSunday(day)) {
+      return item(day, 'due', `plan for the week of ${shortDate(addDays(day, 1))}`);
     }
   }
   return null;
@@ -192,10 +206,10 @@ function nextReview(plan, now) {
 
 /**
  * @description What comes up next: today's same-day sells of the day trader, the next weekly review, the next planning session.
- * @param {Object} p {now, today, swingPlan, day (null: not started), rows}.
+ * @param {Object} p {now, today, swingPlan, swingRecords (today's journal), day (null: not started), rows}.
  * @returns {{items: Object[], unknownReason: (string|null)}} items, soonest first
  */
-function comingUp({now, today, swingPlan, day, rows}) {
+function comingUp({now, today, swingPlan, swingRecords, day, rows}) {
   const items = [];
   let unknownReason = null;
   if(day && day.rows) {
@@ -215,7 +229,7 @@ function comingUp({now, today, swingPlan, day, rows}) {
   } else if(day) {
     unknownReason = 'the day trader\'s holdings are not known (Alpaca could not be reached)';
   }
-  const review = nextReview(swingPlan, now);
+  const review = nextReview(swingPlan, swingRecords, now);
   if(review) {
     items.push(review);
   }
@@ -231,6 +245,21 @@ function comingUp({now, today, swingPlan, day, rows}) {
   }
   items.sort((a, b) => (a.at === null) - (b.at === null) || String(a.at).localeCompare(String(b.at)));
   return {items, unknownReason};
+}
+
+/**
+ * @description The symbols an agent holds, by its own books, without the day trader's dust.
+ * @param {string} agent Agent id.
+ * @param {Object[]} positions readAgent's positions (its own shares; Alpaca's prices when known).
+ * @returns {string[]} symbols, sorted
+ */
+function heldOf(agent, positions) {
+  const isHeld = (p) => {
+    const qty = numOrNull(p.qty);
+    const value = {price: numOrNull(p.current_price), avg: numOrNull(p.avg_entry_price)};
+    return qty !== null && qty > 0 && !(agent === 'day' && isDust(qty, value));
+  };
+  return (Array.isArray(positions) ? positions : []).filter(isHeld).map(p => p.symbol).sort();
 }
 
 /**
@@ -273,9 +302,28 @@ async function status(ctx, {swing, day, upstream}) {
     const d = dirs[agent];
     const s = sleeveOf({agentId: agent, ...d, today, positions, orders});
     sleeves[agent] = s;
-    alerts.push(...agentAlerts({agent, ...d, now, today, books: s.read.books, lastSyncAt: s.read.lastSyncAt}));
+    const killed = readHalts(d.cache, d.stateDir, today, d.killSwitchPath).halts.find(h => h.kind === 'kill_switch');
+    const {lastSyncAt, books} = s.read;
+    const killSwitch = !!killed;
+    const isStarted = started[agent];
+    alerts.push(...agentAlerts({agent, ...d, now, today, rows, books, lastSyncAt, started: isStarted, killSwitch}));
+    if(started[agent]) {
+      const facts = runFacts(d.journals, d.logDir, today, agent);
+      if(isStale({agent, lastSeenMs: facts.lastSeenMs, now, rows})) {
+        alerts.push(staleAlert({agent, lastSeenMs: facts.lastSeenMs, everyMinutes: SCHEDULES[agent].everyMs / 60e3}));
+      }
+      const killAlert = killed && killSwitchAlert({
+        agent,
+        held: heldOf(agent, s.read.positions),
+        since: killed.since,
+        file: killed.reason.split(' ')[0],
+      });
+      if(killAlert) {
+        alerts.push(killAlert);
+      }
+    }
   }
-  alerts.sort((a, b) => String(b.since).localeCompare(String(a.since)) || a.agent.localeCompare(b.agent));
+  alerts.sort(newestFirst);
   const agents = Object.fromEntries(['swing', 'day'].map(agent => [agent, agentStatus({
     agent,
     started: started[agent],
@@ -299,6 +347,7 @@ async function status(ctx, {swing, day, upstream}) {
     now,
     today,
     swingPlan: readPlan(swing.cache, ctx.stateDir).plan,
+    swingRecords: journalDay(swing.journals, ctx.logDir, today),
     day: started.day ? {rows: dayRows} : null,
     rows,
   });

@@ -487,6 +487,17 @@ function exitTrouble(records, isOurs) {
   return {failing, blocked};
 }
 
+// The jobs of createDayRun (day-run.js) that are not the runner's (day-runner.js job 'run').
+const NOT_RUNNER_JOBS = new Set(['planning session', 'daily report', 'rehearsal']);
+
+/**
+ * @description Whether a day_run_start or day_run_end record is the runner's: its job is none of the planning session's, the
+ *   daily report's or a rehearsal's.
+ * @param {Object} r Journal record.
+ * @returns {boolean} whether it is
+ */
+const isRunnerJob = r => typeof r.job === 'string' && !NOT_RUNNER_JOBS.has(r.job);
+
 /**
  * @description When the day runner runs next. launchd starts it every 5 minutes (runner plist StartInterval 300) from when it
  *   was loaded, and a run does something only on a weekday from 09:28 to 16:02 ET and not 2 minutes past the close
@@ -497,7 +508,8 @@ function exitTrouble(records, isOurs) {
  * @returns {{at: (string|null), unknownReason: (string|null)}} next run
  */
 function nextRun(records, rows, now) {
-  const starts = records.filter(r => r.event === 'day_run_start' && r.job === 'runner' && !Number.isNaN(Date.parse(r.ts)));
+  const starts = records.filter(r => r.event === 'day_run_start' && isRunnerJob(r) && r.mode !== 'dry-run'
+    && !Number.isNaN(Date.parse(r.ts)));
   if(!starts.length) {
     return {at: null, unknownReason: 'the day runner has not run today'};
   }
@@ -735,6 +747,7 @@ module.exports = {
   hasStarted,
   holdingsBySymbol,
   isDust,
+  isRunnerJob,
   journalCostUsd,
   lastRun,
   nextRun,

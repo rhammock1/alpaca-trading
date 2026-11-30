@@ -62,24 +62,28 @@ function windowOf(schedule, day, rows) {
  *   (last + n × interval) and the first one inside a window is the answer; without one, the next window's opening.
  * @param {Object} p {agent ('swing'|'day'), phaseMs (when a run last started, or null), now (Date), rows (calendar rows)}.
  * @returns {{at: (string|null), basis: (string|null), unknownReason: (string|null)}} next run; basis 'last_run' or
- *   'window_opens'
+ *   'window_opens', with '_holidays_unknown' when the calendar did not cover a day up to that run (weekdays were assumed)
  */
 function nextRunOf({agent, phaseMs, now, rows}) {
   const schedule = SCHEDULES[agent];
   const nowMs = now.getTime();
   const isPhase = Number.isFinite(phaseMs);
   const today = etDate(now);
+  let isGuess = false;
   for(let i = 0; i < SEARCH_DAYS; i += 1) {
-    const w = windowOf(schedule, addDays(today, i), rows);
+    const day = addDays(today, i);
+    const w = windowOf(schedule, day, rows);
+    isGuess = isGuess || !coversDay(day, rows);
+    const suffix = isGuess ? '_holidays_unknown' : '';
     if(w !== null && w.endMs > nowMs) {
       const fromMs = Math.max(w.openMs, nowMs + 1);
       if(isPhase) {
         const at = phaseMs + (Math.max(Math.ceil((fromMs - phaseMs) / schedule.everyMs), 0) * schedule.everyMs);
         if(at <= w.endMs) {
-          return {at: new Date(at).toISOString(), basis: 'last_run', unknownReason: null};
+          return {at: new Date(at).toISOString(), basis: `last_run${suffix}`, unknownReason: null};
         }
       } else if(nowMs < w.openMs) {
-        return {at: new Date(w.openMs).toISOString(), basis: 'window_opens', unknownReason: null};
+        return {at: new Date(w.openMs).toISOString(), basis: `window_opens${suffix}`, unknownReason: null};
       } else {
         const every = schedule.everyMs / MINUTE_MS;
         return {at: null, basis: null, unknownReason: `no run on record; it starts every ${every} minutes while the window is open`};

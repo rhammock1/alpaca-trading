@@ -81,7 +81,7 @@
   },
   "lastRun": {
     "at": "2026-12-02T15:45:06.000Z",
-    "job": "runner",
+    "job": "run",
     "mode": "paper",
     "ok": false,
     "halted": null,
