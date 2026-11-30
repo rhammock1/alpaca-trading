@@ -14,7 +14,7 @@ const {NOW} = require('./server-state-fixture');
 const {makeLimits} = require('./helpers');
 const {registerSecret} = require('../src/journal');
 const {SCHEDULES, isStale, nextRunOf, windowOf} = require('../server/run-times');
-const {openPending} = require('../server/alerts');
+const {openPending, recentDays} = require('../server/alerts');
 
 const FIXTURES = path.join(__dirname, '..', 'server', 'fixtures');
 const fixture = name => JSON.parse(fs.readFileSync(path.join(FIXTURES, `${name}.json`), 'utf8'));
@@ -849,4 +849,50 @@ test('alerts: a kill switch with unpriced holdings counts them unless they are d
     ['Day trader: kill switch on while holding KO, NVDA, SPY'],
     'XLV (0.004 sh at $150 cost) is dust at cost',
   );
+});
+
+// ---------------------------------------------------------------- task 3 commit 1
+
+test('alerts: today\'s journal is always read, even when no previous trading day is known', () => {
+  assert.deepEqual([...recentDays('2026-12-02', undefined)], ['2026-12-02']);
+  assert.deepEqual([...recentDays('2026-12-02', null)], ['2026-12-02']);
+  assert.deepEqual([...recentDays('2026-11-30', '2026-11-27')], ['2026-11-27', '2026-11-28', '2026-11-29', '2026-11-30']);
+});
+
+test('alerts: without lastSyncAt, a failed sync is over once a later runner run finished without a halt', async () => {
+  const dropSync = dirs => fs.writeFileSync(
+    path.join(dirs.day.stateDir, 'order-agent.json'),
+    JSON.stringify({heldBack: [], laggingOrders: [], dropped: [], oldCursor: {fills: null, orders: null}}),
+  );
+  // 15:45:03 falls inside the sample's runner run of 15:45:00-15:45:06, which ended without a halt.
+  const failed = {ts: '2026-12-02T15:45:03.000Z', event: 'attribution_sync_failed', error: 'timeout', sells: 'some'};
+  const during = await statusOf((dirs) => {
+    dropSync(dirs);
+    journal(dirs.day.logDir, [failed]);
+  });
+  assert.equal(alertsOf(during, 'sync_failed').length, 1, 'the run that failed to sync is no later run');
+  const later = await statusOf((dirs) => {
+    dropSync(dirs);
+    journal(dirs.day.logDir, [failed,
+      {ts: '2026-12-02T15:46:00.000Z', cycleId: 'r4', event: 'day_run_start', job: 'run', mode: 'paper'},
+      {ts: '2026-12-02T15:46:30.000Z', cycleId: 'r4', event: 'day_run_end', job: 'run', mode: 'paper'},
+    ]);
+  });
+  assert.equal(alertsOf(later, 'sync_failed').length, 0, 'the run of 15:46 synced');
+  const plan = await statusOf((dirs) => {
+    dropSync(dirs);
+    journal(dirs.day.logDir, [failed,
+      {ts: '2026-12-02T15:46:00.000Z', cycleId: 'p4', event: 'day_run_start', job: 'planning session', mode: 'paper'},
+      {ts: '2026-12-02T15:46:30.000Z', cycleId: 'p4', event: 'day_run_end', job: 'planning session', mode: 'paper'},
+    ]);
+  });
+  assert.equal(alertsOf(plan, 'sync_failed').length, 1, 'a planning session is not the runner');
+  const haltedLater = await statusOf((dirs) => {
+    dropSync(dirs);
+    journal(dirs.day.logDir, [failed,
+      {ts: '2026-12-02T15:46:00.000Z', cycleId: 'r4', event: 'day_run_start', job: 'run', mode: 'paper'},
+      {ts: '2026-12-02T15:46:30.000Z', cycleId: 'r4', event: 'day_run_end', job: 'run', mode: 'paper', halted: 'attribution sync failed'},
+    ]);
+  });
+  assert.equal(alertsOf(haltedLater, 'sync_failed').length, 1, 'a later run halted for the sync keeps it open');
 });

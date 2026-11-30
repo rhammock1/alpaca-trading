@@ -20,7 +20,8 @@
  *                         (`attribution`) does not list it as short.
  *   sync_failed           the newest finished run that got as far as its sync (no halt, or a halt for the sync) started after
  *                         the agent's last successful sync (order-agent.json lastSyncAt). Without lastSyncAt (dropped after a
- *                         fill conflict or a rebuild): a run halted for the sync, or an attribution_sync_failed in the window.
+ *                         fill conflict or a rebuild): a run halted for the sync, or an attribution_sync_failed in the window,
+ *                         unless a later runner run started after it and finished without a halt.
  *                         The newest attribution_sync_failed gives the words.
  *   lock_stuck            exits_blocked_by_lock; over once a later run took the lock and checked the account (`attribution`).
  *   report_failed         report_error; over once a `report` record says its close was recorded, or a close of that day or
@@ -150,6 +151,22 @@ function previousTradingDay(today, rows) {
     return weekday;
   }
   return tradingDays(rows).filter(d => d < today).pop();
+}
+
+/**
+ * @description The journal days read as recent: from the previous trading day through today, weekends and holidays in
+ *   between included; today always, even when no previous trading day is known.
+ * @param {string} today ET date.
+ * @param {string|null|undefined} start The previous trading day.
+ * @returns {Set<string>} ET dates, in order
+ */
+function recentDays(today, start) {
+  const recent = new Set();
+  for(let day = start; typeof day === 'string' && day < today; day = addDays(day, 1)) {
+    recent.add(day);
+  }
+  recent.add(today);
+  return recent;
 }
 
 /**
@@ -327,6 +344,12 @@ function syncAlert({agent, runs, lastSyncAt, syncWords}) {
     if(!halted && !words) {
       return null;
     }
+    // A runner run that started after the last word of a failure and finished without a halt has synced.
+    const failedMs = [words && words.ts, halted && halted.end.ts].filter(Boolean).map(ts => Date.parse(ts));
+    const lastFailMs = Math.max(...failedMs);
+    if(runs.some(x => !x.end.halted && x.startTs && Date.parse(x.startTs) > lastFailMs)) {
+      return null;
+    }
     haltedForSync = !!halted;
     since = words ? words.ts : halted.startTs || halted.end.ts;
   } else {
@@ -358,10 +381,7 @@ function syncAlert({agent, runs, lastSyncAt, syncWords}) {
  */
 function agentAlerts(o) {
   const {agent, cache, journals, stateDir, logDir, now, today, rows, books, lastSyncAt, started, killSwitch} = o;
-  const recent = new Set();
-  for(let day = previousTradingDay(today, rows); day <= today; day = addDays(day, 1)) {
-    recent.add(day); // weekends and holidays in between too
-  }
+  const recent = recentDays(today, previousTradingDay(today, rows));
   const lookback = lastDays(today, DEADLINE_LOOKBACK_DAYS).reverse();
   const days = agent === 'day' ? [...new Set([...recent, ...lookback])].sort() : [...recent];
   const all = days.flatMap(day => journalDay(journals, logDir, day).map(r => ({...r, isRecent: recent.has(day)})));
@@ -457,4 +477,4 @@ const staleAlert = ({agent, lastSeenMs, everyMinutes}) => ({
   count: 1,
 });
 
-module.exports = {agentAlerts, killSwitchAlert, newestFirst, openPending, previousTradingDay, staleAlert};
+module.exports = {agentAlerts, killSwitchAlert, newestFirst, openPending, previousTradingDay, recentDays, staleAlert};
