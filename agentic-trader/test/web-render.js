@@ -2,7 +2,10 @@
  * Render check of the web app with a real browser (not part of `npm run agent:test`: it needs Playwright, which is
  * not a dependency of this repository). It serves the real app in-process on 127.0.0.1 over the recorded fixtures'
  * sample state (both agents, with alerts), signs in with the sample token, and screenshots every screen at 390x844.
- * It fails on any console error, page error or CSP violation, and records every response field the app reads.
+ * It fails on any console error, page error or CSP violation, and records every response field the app reads. It runs
+ * in WebKit (the engine of iPhone Safari; `npx playwright install webkit` in PLAYWRIGHT_DIR), or in Chromium with
+ * BROWSER=chromium, as a phone (touch, mobile viewport, 3x); at every screenshot it also checks that nothing makes the
+ * page wider than the screen, at 390x844 and at 375x667 (Safari would zoom the whole page out).
  *
  *   PLAYWRIGHT_DIR=<folder with node_modules/playwright> node agentic-trader/test/web-render.js <screenshot dir>
  *
@@ -81,6 +84,50 @@ const TRACE = `
   };
 `;
 
+const PHONE = Object.freeze({viewport: {width: 390, height: 844}, deviceScaleFactor: 3, isMobile: true, hasTouch: true});
+const SIZES = Object.freeze([{width: 390, height: 844}, {width: 375, height: 667}]);
+
+/**
+ * @description Checks, at each phone size, that the page is no wider than the screen: the document's scroll width
+ * within the window's, and the window as wide as the screen (a mobile browser widens its layout viewport to fit wide
+ * content and zooms the page out). Names the elements that stick out past the right edge. Restores the size.
+ * @param {Object} page Page.
+ * @param {string[]} problems Collected problems.
+ * @param {string} name The screen and state.
+ * @returns {Promise<void>}
+ */
+async function checkFits(page, problems, name) {
+  const was = page.viewportSize();
+  for(const size of SIZES) {
+    // eslint-disable-next-line no-await-in-loop
+    await page.setViewportSize(size);
+    // eslint-disable-next-line no-await-in-loop
+    await page.waitForTimeout(30);
+    // eslint-disable-next-line no-await-in-loop
+    const m = await page.evaluate((w) => {
+      const de = document.documentElement;
+      const scroller = (el) => {
+        for(let p = el.parentElement; p; p = p.parentElement) {
+          if(/auto|scroll|hidden|clip/.test(getComputedStyle(p).overflowX)) {
+            return p;
+          }
+        }
+        return null;
+      };
+      const wide = [...document.body.querySelectorAll('*')].filter((el) => {
+        const r = el.getBoundingClientRect();
+        // Inside a sideways scroller only what escapes it counts: absolute or fixed boxes placed by an outer box.
+        return r.width && r.right > w + 0.5 && (!scroller(el) || /absolute|fixed/.test(getComputedStyle(el).position));
+      }).slice(0, 4).map(el => `${el.tagName.toLowerCase()}.${[...el.classList].join('.')} ${Math.round(el.getBoundingClientRect().right)}`);
+      return {scrollWidth: de.scrollWidth, innerWidth: window.innerWidth, wide};
+    }, size.width);
+    expect(problems, m.scrollWidth <= m.innerWidth && m.innerWidth === size.width,
+      `${name} at ${size.width}x${size.height}: nothing wider than the screen (scrollWidth ${m.scrollWidth}, innerWidth ${m.innerWidth}; ${m.wide.join(', ') || '-'})`);
+  }
+  await page.setViewportSize(was);
+  await page.waitForTimeout(30);
+}
+
 /**
  * @description A page of a fresh browser context: phone viewport, the sample's clock, the trace, and every console
  * error, page error and CSP violation collected.
@@ -90,7 +137,7 @@ const TRACE = `
  * @returns {Promise<{context: Object, page: Object}>} page
  */
 async function phonePage(browser, problems, at = NOW.getTime() + 30e3) {
-  const context = await browser.newContext({viewport: {width: 390, height: 844}, deviceScaleFactor: 2, colorScheme: 'light'});
+  const context = await browser.newContext({...PHONE, colorScheme: 'light'});
   const page = await context.newPage();
   await page.clock.install({time: new Date(at)});
   await page.addInitScript(TRACE);
@@ -116,13 +163,23 @@ async function phonePage(browser, problems, at = NOW.getTime() + 30e3) {
  * @param {Object} page Page.
  * @param {string} outDir Screenshot folder.
  * @param {string[]} shots Collected file names.
+ * @param {string[]} problems Collected problems (the width check's).
  * @returns {{shot: Function, go: Function, signIn: Function}} helpers
  */
-function helpers(page, outDir, shots) {
+function helpers(page, outDir, shots, problems) {
   const shot = async (name, opts = {}) => {
     await page.waitForTimeout(150);
+    await checkFits(page, problems, name);
     const file = path.join(outDir, `${name}.png`);
+    const before = problems.length;
     await page.screenshot({path: file, ...opts});
+    // WebKit: the page's CSP refuses the stylesheet Playwright injects for the screenshot itself; only that is dropped.
+    await page.waitForTimeout(50);
+    for(let i = problems.length - 1; i >= before; i--) {
+      if(/^console error: (Refused to apply a stylesheet because its hash, its nonce, or 'unsafe-inline' does not appear|CSP violation: style-src-elem inline$)/.test(problems[i])) {
+        problems.splice(i, 1);
+      }
+    }
     shots.push(file);
   };
   const go = async (hash, waitFor) => {
@@ -421,7 +478,7 @@ async function checkRanges(page, problems, shot, agent, symbol) {
 async function passAll(browser, {outDir, problems, shots, fields}) {
   const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
   const {context, page} = await phonePage(browser, problems);
-  const {shot, go, signIn} = helpers(page, outDir, shots);
+  const {shot, go, signIn} = helpers(page, outDir, shots, problems);
   try {
     await page.goto(`${sample.base}/`);
     await page.waitForSelector('form.login-form');
@@ -491,7 +548,7 @@ async function passAll(browser, {outDir, problems, shots, fields}) {
     await shot('15-unreachable');
     // The browser logs the refused fetches themselves; those are expected here.
     for(let i = problems.length - 1; i >= 0; i--) {
-      if(/ERR_CONNECTION_REFUSED|Failed to load resource: net::/.test(problems[i])) {
+      if(/ERR_CONNECTION_REFUSED|Failed to load resource: (net::|Could not connect to the server)/.test(problems[i])) {
         problems.splice(i, 1);
       }
     }
@@ -517,7 +574,7 @@ async function passAll(browser, {outDir, problems, shots, fields}) {
 async function passRanges(browser, {outDir, problems, shots, fields}, agent, symbol) {
   const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
   const {context, page} = await phonePage(browser, problems);
-  const {shot, signIn} = helpers(page, outDir, shots);
+  const {shot, signIn} = helpers(page, outDir, shots, problems);
   try {
     // Straight to the holding (back there after the sign-in), so the Overview's reads do not spend the budget.
     await page.goto(`${sample.base}/#/holding/${agent}/${symbol}`);
@@ -557,7 +614,7 @@ async function passRanges(browser, {outDir, problems, shots, fields}, agent, sym
 async function passClosedAndStale(browser, {outDir, problems, shots, fields}) {
   const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
   const {context, page} = await phonePage(browser, problems, Date.parse('2026-12-02T22:30:00Z'));
-  const {shot, go, signIn} = helpers(page, outDir, shots);
+  const {shot, go, signIn} = helpers(page, outDir, shots, problems);
   try {
     await page.goto(`${sample.base}/`);
     await page.waitForSelector('form.login-form');
@@ -653,7 +710,7 @@ async function passClosedAndStale(browser, {outDir, problems, shots, fields}) {
 async function passOldTrades(browser, {outDir, problems, shots}) {
   const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
   const {context, page} = await phonePage(browser, problems);
-  const {shot, go, signIn} = helpers(page, outDir, shots);
+  const {shot, go, signIn} = helpers(page, outDir, shots, problems);
   try {
     await page.goto(`${sample.base}/`);
     await page.waitForSelector('form.login-form');
@@ -703,7 +760,7 @@ async function passOldTrades(browser, {outDir, problems, shots}) {
 async function passUnknown(browser, {outDir, problems, shots, fields}) {
   const sample = await startSample({variant: 'unknown'});
   const {context, page} = await phonePage(browser, problems);
-  const {shot, go, signIn} = helpers(page, outDir, shots);
+  const {shot, go, signIn} = helpers(page, outDir, shots, problems);
   try {
     await page.goto(`${sample.base}/`);
     await page.waitForSelector('form.login-form');
@@ -734,7 +791,7 @@ async function passUnknown(browser, {outDir, problems, shots, fields}) {
 async function passHalt(browser, {outDir, problems, shots, fields}) {
   const sample = await startSample({prepare: withDailyLossHalt});
   const {context, page} = await phonePage(browser, problems);
-  const {shot, go, signIn} = helpers(page, outDir, shots);
+  const {shot, go, signIn} = helpers(page, outDir, shots, problems);
   try {
     await page.goto(`${sample.base}/`);
     await page.waitForSelector('form.login-form');
@@ -753,6 +810,59 @@ async function passHalt(browser, {outDir, problems, shots, fields}) {
 
 
 /**
+ * @description Pass 6: many holdings (29 in the strip; the quotes take at most 30), the longest symbols among them, on a
+ * sample of its own (Alpaca's budget): the strip scrolls inside its own box and no screen is wider than the phone,
+ * light and dark.
+ * @param {Object} browser Browser.
+ * @param {Object} env {outDir, problems, shots}.
+ * @returns {Promise<void>}
+ */
+async function passManyHoldings(browser, {outDir, problems, shots}) {
+  const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
+  const {context, page} = await phonePage(browser, problems);
+  const {shot, go, signIn} = helpers(page, outDir, shots, problems);
+  const more = async (route, n, prefix) => {
+    const res = await route.fetch();
+    const b = await res.json();
+    if(!res.ok()) {
+      await route.fulfill({response: res});
+      return;
+    }
+    const extra = Array.from({length: n}, (_, i) => ({...b.positions[i % b.positions.length], symbol: `${prefix}${String.fromCharCode(65 + i)}WXY${i % 3 ? '' : '.B'}`}));
+    await route.fulfill({response: res, json: {...b, positions: [...b.positions, ...extra]}});
+  };
+  try {
+    await page.route('**/v1/holdings', r => more(r, 10, 'S'));
+    await page.route('**/v1/day/holdings', r => more(r, 10, 'D'));
+    await page.goto(`${sample.base}/`);
+    await page.waitForSelector('form.login-form');
+    await signIn(TOKEN);
+    await page.waitForSelector('.agent');
+    await page.waitForFunction(() => document.querySelectorAll('.ticker .tick').length === 29);
+    const list = await page.locator('.ticker-list').evaluate(el => ({w: el.clientWidth, sw: el.scrollWidth}));
+    expect(problems, list.sw > list.w && list.w <= 375, `many holdings: the strip scrolls inside its box: ${JSON.stringify(list)}`);
+    await shot('40-overview-many-holdings');
+    await page.locator('.ticker-list').evaluate((el) => {
+      el.scrollLeft = el.scrollWidth;
+    });
+    await shot('40b-overview-many-holdings-scrolled');
+    await page.emulateMedia({colorScheme: 'dark'});
+    await shot('40c-overview-many-holdings-dark');
+    await go('#/swing', '.hold');
+    await shot('41-swing-many-holdings-dark');
+    await page.emulateMedia({colorScheme: 'light'});
+    await shot('41b-swing-many-holdings');
+  } catch(err) {
+    await page.screenshot({path: path.join(outDir, 'failure.png')}).catch(() => {});
+    throw err;
+  } finally {
+    await context.close();
+    await sample.close().catch(() => {});
+    fs.rmSync(sample.dirs.root, {recursive: true, force: true});
+  }
+}
+
+/**
  * @description Pass 4 (the reviewer's probes): /v1/status failing (500, 429, dropped) keeps the alerts, marked, and says
  * so; hostile strings in the data stay text; a slow server still refreshes once a minute.
  * @param {Object} browser Browser.
@@ -762,7 +872,7 @@ async function passHalt(browser, {outDir, problems, shots, fields}) {
 async function passProbes(browser, {outDir, problems, shots}) {
   const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
   const {context, page} = await phonePage(browser, problems);
-  const {shot, go, signIn} = helpers(page, outDir, shots);
+  const {shot, go, signIn} = helpers(page, outDir, shots, problems);
   const count = sel => page.locator(sel).count();
   const first = problems.length;
   try {
@@ -880,10 +990,12 @@ async function main(outDir) {
     throw new Error('set PLAYWRIGHT_DIR to a folder with node_modules/playwright (never this repository)');
   }
   // eslint-disable-next-line global-require, import/no-dynamic-require
-  const {chromium} = require(path.join(dir, 'node_modules', 'playwright'));
+  const pw = require(path.join(dir, 'node_modules', 'playwright'));
+  const engine = process.env.BROWSER || 'webkit';
   fs.mkdirSync(outDir, {recursive: true});
   const env = {outDir, problems: [], shots: [], fields: {}};
-  const browser = await chromium.launch();
+  const browser = await pw[engine].launch();
+  console.log(`engine: ${engine} ${browser.version()}`);
   try {
     await passAll(browser, env);
     await passUnknown(browser, env);
@@ -893,6 +1005,7 @@ async function main(outDir) {
     await passRanges(browser, env, 'swing', 'MSFT');
     await passClosedAndStale(browser, env);
     await passOldTrades(browser, env);
+    await passManyHoldings(browser, env);
   } catch(err) {
     console.error(`PROBLEMS SO FAR:\n${env.problems.join('\n')}`);
     throw err;

@@ -66,6 +66,11 @@ html {
   text-size-adjust: 100%;
 }
 
+/*
+ * Nothing may make the page wider than the screen: iOS Safari would zoom the whole page out to fit it. What is wider
+ * scrolls in its own box (the ticker strip) or wraps (long names, URLs, numbers).
+ */
+
 body {
   margin: 0;
   min-height: 100vh;
@@ -76,6 +81,7 @@ body {
   line-height: 1.35;
   -webkit-font-smoothing: antialiased;
   font-variant-numeric: tabular-nums;
+  overflow-wrap: break-word;
   padding: env(safe-area-inset-top) 0 calc(var(--tabbar-h) + env(safe-area-inset-bottom) + 16px);
 }
 
@@ -109,8 +115,12 @@ main:focus {
   position: absolute;
   width: 1px;
   height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
   overflow: hidden;
   clip: rect(0 0 0 0);
+  clip-path: inset(50%);
   white-space: nowrap;
 }
 
@@ -230,6 +240,7 @@ ul.plain {
 
 .view,
 .banner-slot {
+  min-width: 0;
   max-width: 40rem;
   margin: 0 auto;
   padding: 0 16px;
@@ -539,7 +550,7 @@ ul.plain {
 
 .duo {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   gap: 10px;
 }
 
@@ -700,13 +711,13 @@ ul.plain {
 
 .kv {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
   border-top: 1px solid var(--line);
   margin-top: 12px;
 }
 
 .kv.kv3 {
-  grid-template-columns: 1fr 1fr 1.3fr;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 1.3fr);
 }
 
 .kv div {
@@ -1121,7 +1132,7 @@ ul.plain {
 
 .facts {
   display: grid;
-  grid-template-columns: repeat(3, 1fr);
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 10px 8px;
   padding: 12px 14px;
 }
@@ -1243,7 +1254,7 @@ ul.plain {
   background: var(--tab);
   border-top: 1px solid var(--line);
   display: grid;
-  grid-template-columns: repeat(4, 1fr);
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   padding: 6px 0 env(safe-area-inset-bottom);
   min-height: var(--tabbar-h);
 }
@@ -1421,6 +1432,8 @@ ul.plain {
 
 .ticker {
   margin-top: 4px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .ticker-head {
@@ -1431,8 +1444,15 @@ ul.plain {
   margin: 0 4px 6px;
 }
 
-/* Scrolled sideways by hand; it never moves by itself. */
+/*
+ * Scrolled sideways by hand; it never moves by itself. It is the containing block of what is absolutely placed in it
+ * (each tick's visually hidden agent name): otherwise those boxes escape the scroller, stretch the document past the
+ * screen and iOS Safari zooms the whole page out.
+ */
 .ticker-list {
+  position: relative;
+  min-width: 0;
+  max-width: 100%;
   display: flex;
   gap: 8px;
   overflow-x: auto;
@@ -1448,6 +1468,7 @@ ul.plain {
 }
 
 .tick {
+  position: relative;
   display: flex;
   flex-direction: column;
   justify-content: center;
