@@ -3,6 +3,8 @@
  * sends the HttpOnly session cookie by itself; this code never sees it.
  */
 
+import {chunkPaths, mergeChunks} from '{{asset:lib/batch.js}}';
+
 const TIMEOUT_MS = 15e3;
 
 /**
@@ -24,7 +26,7 @@ function fetchWithTimeout(path, init = {}) {
  * @returns {Promise<{ok: boolean, status: number, body: *, network: boolean, error: string|null, retryAfterS: number|null}>}
  *   result; a network failure (server unreachable) has status 0 and network true; retryAfterS: a 429's Retry-After
  */
-export async function get(path) {
+async function getOne(path) {
   let res;
   try {
     res = await fetchWithTimeout(path, {headers: {accept: 'application/json'}});
@@ -41,6 +43,18 @@ export async function get(path) {
   const retry = Number(res.headers.get('retry-after'));
   const retryAfterS = Number.isFinite(retry) && retry > 0 ? retry : null;
   return {ok: res.ok && body !== null, status: res.status, body, network: false, error, retryAfterS};
+}
+
+/**
+ * @description GETs one API path; quotes and sparklines of more than 30 symbols (the server's most) in chunks of 30, each
+ *   its own request, merged into one result (lib/batch.js).
+ * @param {string} path e.g. /v1/status.
+ * @returns {Promise<{ok: boolean, status: number, body: *, network: boolean, error: string|null, retryAfterS: number|null}>}
+ *   result, as getOne() says it
+ */
+export async function get(path) {
+  const paths = chunkPaths(path);
+  return paths.length === 1 ? getOne(path) : mergeChunks(path, await Promise.all(paths.map(getOne)));
 }
 
 /**

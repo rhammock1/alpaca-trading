@@ -23,26 +23,49 @@ const PARTS = new Intl.DateTimeFormat('en-US', {
 });
 
 /**
- * @description An instant in milliseconds, or NaN.
+ * @description Whether a string is a real calendar date, YYYY-MM-DD ("2026-02-30" is not).
+ * @param {*} date Value.
+ * @returns {boolean} whether it is
+ */
+function isDate(date) {
+  if(typeof date !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(date)) {
+    return false;
+  }
+  const ms = Date.parse(`${date}T00:00:00Z`);
+  return Number.isFinite(ms) && new Date(ms).toISOString().slice(0, 10) === date;
+}
+
+// The furthest instant a Date can hold; past it (or NaN, Infinity) a time is unknown.
+const MAX_MS = 8.64e15;
+
+/**
+ * @description An instant in milliseconds, or NaN when missing, unparseable or out of a Date's range (every time
+ *   helper then says a dash or null: a bad time in the data never breaks a screen).
  * @param {*} t ISO string, Date or milliseconds.
  * @returns {number} ms
  */
 export function msOf(t) {
+  let ms = Number.NaN;
   if(typeof t === 'number') {
-    return t;
+    ms = t;
+  } else if(t instanceof Date) {
+    ms = t.getTime();
+  } else if(typeof t === 'string') {
+    // Some engines roll an impossible day over ("2026-02-30" is March 2); that is not a time.
+    ms = isDate(t.slice(0, 10)) || !/^\d{4}-\d{2}-\d{2}/.test(t) ? Date.parse(t) : Number.NaN;
   }
-  if(t instanceof Date) {
-    return t.getTime();
-  }
-  return typeof t === 'string' ? Date.parse(t) : Number.NaN;
+  return Number.isFinite(ms) && Math.abs(ms) <= MAX_MS ? ms : Number.NaN;
 }
 
 /**
- * @description The ET wall clock of an instant.
+ * @description The ET wall clock of an instant; null when the instant is unknown.
  * @param {number} ms Instant.
- * @returns { {year: number, month: number, day: number, hour: number, minute: number, second: number} } parts
+ * @returns { {year: number, month: number, day: number, hour: number, minute: number, second: number}|null } parts
  */
 export function etParts(ms) {
+  if(Number.isNaN(msOf(ms))) {
+    return null;
+  }
   const out = {};
   for(const p of PARTS.formatToParts(new Date(ms))) {
     if(p.type !== 'literal') {
@@ -55,13 +78,13 @@ export function etParts(ms) {
 const pad2 = n => String(n).padStart(2, '0');
 
 /**
- * @description The ET date of an instant, YYYY-MM-DD.
+ * @description The ET date of an instant, YYYY-MM-DD; null when the instant is unknown.
  * @param {*} t Instant.
- * @returns {string} date
+ * @returns {string|null} date
  */
 export function etDate(t) {
   const p = etParts(msOf(t));
-  return `${p.year}-${pad2(p.month)}-${pad2(p.day)}`;
+  return p ? `${p.year}-${pad2(p.month)}-${pad2(p.day)}` : null;
 }
 
 /**
@@ -79,7 +102,8 @@ export function clock(t) {
 }
 
 /**
- * @description A calendar date (YYYY-MM-DD, or an instant's ET date) as {y, m, d} and its weekday.
+ * @description A calendar date (YYYY-MM-DD, or an instant's ET date) as {y, m, d} and its weekday; NaN parts when
+ *   unknown.
  * @param {*} dateOrInstant "2026-11-27" or an instant.
  * @returns { {y: number, m: number, d: number, weekday: number} } date
  */
@@ -87,6 +111,9 @@ function calendarOf(dateOrInstant) {
   const date = typeof dateOrInstant === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(dateOrInstant)
     ? dateOrInstant
     : etDate(dateOrInstant);
+  if(!isDate(date)) {
+    return {y: Number.NaN, m: Number.NaN, d: Number.NaN, weekday: Number.NaN};
+  }
   const [y, m, d] = date.split('-').map(Number);
   return {y, m, d, weekday: new Date(Date.UTC(y, m - 1, d)).getUTCDay()};
 }
@@ -126,12 +153,15 @@ export const monthName = month => MONTHS[Number(String(month).slice(5, 7)) - 1] 
 export const updatedLabel = asOf => `Updated ${clock(asOf)} ET`;
 
 /**
- * @description Days between two ET dates (b - a).
+ * @description Days between two ET dates (b - a); NaN when either is not a date.
  * @param {string} a YYYY-MM-DD.
  * @param {string} b YYYY-MM-DD.
  * @returns {number} days
  */
 function daysBetween(a, b) {
+  if(!isDate(a) || !isDate(b)) {
+    return Number.NaN;
+  }
   return Math.round((Date.parse(`${b}T00:00:00Z`) - Date.parse(`${a}T00:00:00Z`)) / DAY);
 }
 
@@ -256,7 +286,7 @@ function span(minutes) {
  */
 export function countdown(t, nowMs) {
   const ms = msOf(t);
-  if(Number.isNaN(ms)) {
+  if(Number.isNaN(ms) || Number.isNaN(msOf(nowMs))) {
     return null;
   }
   const minutes = Math.floor(Math.abs(ms - nowMs) / MINUTE);
@@ -279,12 +309,15 @@ export function isStale(asOf, stale, nowMs) {
 }
 
 /**
- * @description The instant of an ET wall-clock time on an ET date (DST-aware).
+ * @description The instant of an ET wall-clock time on an ET date (DST-aware); NaN when either is not one.
  * @param {string} date YYYY-MM-DD.
  * @param {string} hhmm "09:30".
  * @returns {number} ms
  */
 export function etWallToMs(date, hhmm) {
+  if(!isDate(date) || typeof hhmm !== 'string' || !/^\d{1,2}:\d{2}$/.test(hhmm)) {
+    return Number.NaN;
+  }
   const [h, m] = hhmm.split(':').map(Number);
   const [y, mo, d] = date.split('-').map(Number);
   const wall = Date.UTC(y, mo - 1, d, h, m);
@@ -403,6 +436,9 @@ export function marketOpen(nowMs, day) {
  */
 export function axisTicks(range, {times = [], open, close} = {}) {
   if(range === '1D') {
+    if(Number.isNaN(msOf(open)) || Number.isNaN(msOf(close))) {
+      return [];
+    }
     const date = etDate(open);
     const inner = [etWallToMs(date, '12:00'), etWallToMs(date, '14:00')]
       .filter(t => t >= open + (30 * MINUTE) && t <= close - (30 * MINUTE));
@@ -413,11 +449,14 @@ export function axisTicks(range, {times = [], open, close} = {}) {
   }
   const picks = [...new Set([times[0], times[Math.floor(times.length / 2)], times[times.length - 1]])];
   const label = (t) => {
+    const c = calendarOf(t);
+    if(Number.isNaN(c.m)) {
+      return DASH;
+    }
     if(range === '1W') {
-      return `${WEEKDAYS[calendarOf(t).weekday]} ${clock(t)}`;
+      return `${WEEKDAYS[c.weekday]} ${clock(t)}`;
     }
     if(range === '1Y') {
-      const c = calendarOf(t);
       return `${MONTHS[c.m - 1]} ${c.y}`;
     }
     return shortDate(t);

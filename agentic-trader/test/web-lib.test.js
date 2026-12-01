@@ -1,6 +1,6 @@
 /*
  * The web app's pure helpers (server/web/lib/*): money and percent with their sign, ET times and countdowns, half-day
- * aware labels, stop/target bar positions and chart scaling. They are ES modules without imports, so Node loads them from
+ * aware labels, stop/target bar positions, chart scaling and the chunks of a request of more than 30 symbols. They are ES modules without imports, so Node loads them from
  * their text as they are served.
  */
 const test = require('node:test');
@@ -149,6 +149,74 @@ test('time: countdowns and age', async () => {
   assert.equal(t.isStale('2026-11-30T16:58:59Z', false, NOON), true, 'over 3 minutes old');
   assert.equal(t.isStale('2026-11-30T17:02:00Z', true, NOON), true, 'stale: true');
   assert.equal(t.isStale(null, false, NOON), true, 'no time');
+});
+
+test('time: a missing, unparseable or out-of-range time is a dash or null, never an exception', async () => {
+  const t = await load('time.js');
+  const bad = [null, undefined, '', 'soon', '2026-13-45T99:00:00Z', '2026-13-45', '2026-02-30', '0000-00-00', 'Invalid Date', Number.NaN, Infinity, -Infinity, 9e15, {}, [], true];
+  for(const x of bad) {
+    const what = `for ${String(x)}`;
+    assert.equal(t.etDate(x), null, `etDate ${what}`);
+    assert.equal(t.etParts(t.msOf(x)), null, `etParts ${what}`);
+    assert.equal(t.clock(x), '—', `clock ${what}`);
+    assert.equal(t.shortDate(x), '—', `shortDate ${what}`);
+    assert.equal(t.weekdayDate(x), '—', `weekdayDate ${what}`);
+    assert.equal(t.when(x, NOON), '—', `when ${what}`);
+    assert.equal(t.ranAt(x, NOON), '—', `ranAt ${what}`);
+    assert.equal(t.clockOrWhen(x, NOON), '—', `clockOrWhen ${what}`);
+    assert.equal(t.countdown(x, NOON), null, `countdown ${what}`);
+    assert.equal(t.isStale(x, false, NOON), true, `isStale ${what}`);
+    assert.equal(t.dayHeading(x, NOON), '—', `dayHeading ${what}`);
+    assert.equal(t.updatedLabel(x), 'Updated — ET', `updatedLabel ${what}`);
+    assert.equal(t.closeLabel({halfDay: true, close: x}), null, `closeLabel ${what}`);
+    assert.ok(Number.isNaN(t.etWallToMs(x, '09:30')), `etWallToMs ${what}`);
+    assert.deepEqual(t.axisTicks('1D', {open: x, close: x}), [], `axisTicks ${what}`);
+    assert.deepEqual(t.axisTicks('1W', {times: [x]}).map(k => k.label), ['—'], `axisTicks 1W ${what}`);
+  }
+  // A good instant said from a bad "now" still says something, and a good time with a bad now has no countdown.
+  assert.equal(t.when('2026-11-30T20:30:00Z', Number.NaN), 'Nov 30 15:30');
+  assert.equal(t.countdown('2026-11-30T20:30:00Z', Number.NaN), null);
+  assert.equal(t.etWallToMs('2026-11-30', 'soon'), Number.NaN);
+  // Quotes without a trade time are left out of the live line, not shown as a time.
+  assert.equal(t.liveStatus({quotes: {quotes: [{t: null}, {t: 'garbage'}]}, open: false, polling: false, now: NOON}).text, 'Closed');
+  // Still the real answers for good input.
+  assert.equal(t.etDate('2026-11-30T17:02:00Z'), '2026-11-30');
+  assert.equal(t.when('2026-11-30T20:30:00Z', NOON), 'today 15:30');
+});
+
+test('batch: quotes and sparklines of more than 30 symbols go in sorted chunks of at most 30, merged back', async () => {
+  const b = await load('batch.js');
+  const syms = n => Array.from({length: n}, (_, i) => `S${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`);
+  // 6 swing + 25 day + SPY: 32 symbols, the most the app can need.
+  const all = syms(32);
+  const q = `/v1/quotes?symbols=${[...all].reverse().join(',')}`;
+  const paths = b.chunkPaths(q);
+  assert.equal(paths.length, 2);
+  assert.deepEqual(paths, [`/v1/quotes?symbols=${all.slice(0, 30).join(',')}`, `/v1/quotes?symbols=${all.slice(30).join(',')}`], 'sorted, so the same set always makes the same chunks (the server caches each)');
+  const s = b.chunkPaths(`/v1/sparklines?symbols=${all.join(',')}&range=1D`);
+  assert.deepEqual(s, [`/v1/sparklines?symbols=${all.slice(0, 30).join(',')}&range=1D`, `/v1/sparklines?symbols=${all.slice(30).join(',')}&range=1D`]);
+  assert.equal(b.chunkPaths(`/v1/sparklines?range=1M&symbols=${all.join(',')}`)[1], `/v1/sparklines?range=1M&symbols=${all.slice(30).join(',')}`);
+  // 30 or fewer, other paths, duplicates: untouched.
+  assert.deepEqual(b.chunkPaths(`/v1/quotes?symbols=${all.slice(0, 30).join(',')}`), [`/v1/quotes?symbols=${all.slice(0, 30).join(',')}`]);
+  assert.deepEqual(b.chunkPaths(`/v1/quotes?symbols=${[...all.slice(0, 30), ...all.slice(0, 5)].join(',')}`).length, 1);
+  assert.deepEqual(b.chunkPaths('/v1/status'), ['/v1/status']);
+  assert.deepEqual(b.chunkPaths(null), [null]);
+  assert.equal(b.MAX_SYMBOLS, 30);
+
+  const ok = body => ({ok: true, status: 200, body, network: false, error: null, retryAfterS: null});
+  const m = b.mergeChunks(q, [ok({stale: false, quotes: [{symbol: 'SAA'}]}), ok({stale: false, quotes: [{symbol: 'SBE'}]})]);
+  assert.deepEqual(m, ok({stale: false, quotes: [{symbol: 'SAA'}, {symbol: 'SBE'}]}));
+  const st = b.mergeChunks(q, [
+    ok({stale: true, staleAsOf: '2026-11-30T17:00:00Z', quotes: []}), ok({stale: true, staleAsOf: '2026-11-30T16:58:00Z', quotes: []}),
+  ]);
+  assert.deepEqual(st.body, {stale: true, staleAsOf: '2026-11-30T16:58:00Z', quotes: []}, 'stale if any chunk is, as of the oldest');
+  const sp = b.mergeChunks('/v1/sparklines?symbols=A&range=1D', [ok({stale: false, series: [{symbol: 'A'}]}), ok({stale: true, staleAsOf: 'x', series: [{symbol: 'B'}]})]);
+  assert.deepEqual(sp.body, {stale: true, staleAsOf: 'x', series: [{symbol: 'A'}, {symbol: 'B'}]});
+  // One chunk failing fails the whole (its reason is shown); one result is itself.
+  const bad = {ok: false, status: 503, body: {error: 'busy'}, network: false, error: 'busy', retryAfterS: null};
+  assert.equal(b.mergeChunks(q, [ok({stale: false, quotes: []}), bad]), bad);
+  const one = ok({stale: false, quotes: []});
+  assert.equal(b.mergeChunks(q, [one]), one);
 });
 
 test('time: ET wall clock to an instant, across DST', async () => {

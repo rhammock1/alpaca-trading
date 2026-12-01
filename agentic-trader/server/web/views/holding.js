@@ -412,7 +412,8 @@ function exitWarning(p, detail, now) {
     parts.push(`${refusedToday} sell ${refusedToday === 1 ? 'try' : 'tries'} refused today.`);
   }
   if(detail.nextRunAt) {
-    parts.push(`Next try ${clock(detail.nextRunAt)} (${countdown(detail.nextRunAt, now)}).`);
+    const left = countdown(detail.nextRunAt, now);
+    parts.push(left ? `Next try ${clock(detail.nextRunAt)} (${left}).` : `Next try ${clock(detail.nextRunAt)} (time unknown).`);
   }
   return h(
     'div',

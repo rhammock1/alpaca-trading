@@ -8,7 +8,7 @@
 
 import {h} from '{{asset:dom.js}}';
 import {heldFor, isNum, money, plural, qty} from '{{asset:lib/format.js}}';
-import {clock, closeLabel, countdown, monthName, sessionReason, shortDate, tradingDayLabel, when} from '{{asset:lib/time.js}}';
+import {clock, closeLabel, countdown, monthName, msOf, sessionReason, shortDate, tradingDayLabel, when} from '{{asset:lib/time.js}}';
 import {rangeBar} from '{{asset:lib/bars.js}}';
 import {
   card, chip, errorCard, heading, liveFigures, liveSlot, priceLine, quoteOf, quoteOpts, quotesPath, rangeTrack,
@@ -85,18 +85,28 @@ function buysCard(ov) {
  * @returns {HTMLElement} div
  */
 function deadlineLine(p, now) {
+  const left = countdown(p.sellFrom, now);
   let right;
   if(p.flags.overdue) {
-    right = h('span', {class: 'down due'}, `! overdue · ${countdown(p.sellFrom, now)}`);
+    right = h('span', {class: 'down due'}, left ? `! overdue · ${left}` : '! overdue');
   } else if(p.flags.due) {
     right = h('span', {class: 'due'}, 'due now');
   } else {
-    right = h('span', {class: 'num'}, h('span', {'aria-hidden': 'true'}, '⏱ '), countdown(p.sellFrom, now) || '—');
+    right = h('span', {class: 'num'}, h('span', {'aria-hidden': 'true'}, '⏱ '), left || '—');
   }
+  // A missing or unreadable time is a dash and says so; it never breaks the screen.
+  const known = Number.isFinite(msOf(p.sellFrom));
   return h(
     'div',
     {class: 'clock'},
-    h('span', null, 'Sell from ', h('b', {class: 'num'}, when(p.sellFrom, now)), p.sellFromAssumed ? ' at the earliest' : ''),
+    h(
+      'span',
+      null,
+      'Sell from ',
+      h('b', {class: 'num'}, when(p.sellFrom, now)),
+      known ? null : h('span', {class: 'muted'}, ' · time unknown'),
+      known && p.sellFromAssumed ? ' at the earliest' : '',
+    ),
     right,
   );
 }

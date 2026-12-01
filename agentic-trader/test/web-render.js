@@ -84,7 +84,23 @@ const TRACE = `
   };
 `;
 
-const PHONE = Object.freeze({viewport: {width: 390, height: 844}, deviceScaleFactor: 3, isMobile: true, hasTouch: true});
+/**
+ * @description Asserts, collecting a problem when it does not hold.
+ * @param {string[]} problems Collected problems.
+ * @param {boolean} ok Condition.
+ * @param {string} what What should hold.
+ */
+const expect = (problems, ok, what) => {
+  if(!ok) {
+    problems.push(`expected: ${what}`);
+  }
+};
+
+const PHONE_VIEW = Object.freeze({width: 390, height: 844});
+const PHONE = Object.freeze({viewport: PHONE_VIEW, deviceScaleFactor: 3, isMobile: true, hasTouch: true});
+// What WebKit logs when the page's CSP refuses the stylesheet Playwright injects for a screenshot.
+const SHOT_CSP = new RegExp('^console error: (Refused to apply a stylesheet because its hash, its nonce, or '
+  + '\'unsafe-inline\' does not|CSP violation: style-src-elem inline$)');
 const SIZES = Object.freeze([{width: 390, height: 844}, {width: 375, height: 667}]);
 
 /**
@@ -121,8 +137,9 @@ async function checkFits(page, problems, name) {
       }).slice(0, 4).map(el => `${el.tagName.toLowerCase()}.${[...el.classList].join('.')} ${Math.round(el.getBoundingClientRect().right)}`);
       return {scrollWidth: de.scrollWidth, innerWidth: window.innerWidth, wide};
     }, size.width);
-    expect(problems, m.scrollWidth <= m.innerWidth && m.innerWidth === size.width,
-      `${name} at ${size.width}x${size.height}: nothing wider than the screen (scrollWidth ${m.scrollWidth}, innerWidth ${m.innerWidth}; ${m.wide.join(', ') || '-'})`);
+    const at = `${name} at ${size.width}x${size.height}`;
+    const why = `scrollWidth ${m.scrollWidth}, innerWidth ${m.innerWidth}; ${m.wide.join(', ') || '-'}`;
+    expect(problems, m.scrollWidth <= m.innerWidth && m.innerWidth === size.width, `${at}: nothing wider than the screen (${why})`);
   }
   await page.setViewportSize(was);
   await page.waitForTimeout(30);
@@ -176,7 +193,7 @@ function helpers(page, outDir, shots, problems) {
     // WebKit: the page's CSP refuses the stylesheet Playwright injects for the screenshot itself; only that is dropped.
     await page.waitForTimeout(50);
     for(let i = problems.length - 1; i >= before; i--) {
-      if(/^console error: (Refused to apply a stylesheet because its hash, its nonce, or 'unsafe-inline' does not appear|CSP violation: style-src-elem inline$)/.test(problems[i])) {
+      if(SHOT_CSP.test(problems[i])) {
         problems.splice(i, 1);
       }
     }
@@ -214,18 +231,6 @@ async function collectReads(page, fields, problems) {
     }
   }
 }
-
-/**
- * @description Asserts, collecting a problem when it does not hold.
- * @param {string[]} problems Collected problems.
- * @param {boolean} ok Condition.
- * @param {string} what What should hold.
- */
-const expect = (problems, ok, what) => {
-  if(!ok) {
-    problems.push(`expected: ${what}`);
-  }
-};
 
 /**
  * @description The Overview's ticker strip: every holding of both agents, a link each, sideways scroll and no motion of
@@ -810,9 +815,11 @@ async function passHalt(browser, {outDir, problems, shots, fields}) {
 
 
 /**
- * @description Pass 6: many holdings (29 in the strip; the quotes take at most 30), the longest symbols among them, on a
- * sample of its own (Alpaca's budget): the strip scrolls inside its own box and no screen is wider than the phone,
- * light and dark.
+ * @description Pass 6: more holdings than the app can need (9 swing, two of them also held by the day trader, and 25 day:
+ * 32 symbols, over the server's 30 a request, as 6 swing, 25 day and SPY would be), the longest symbols among them, on a sample of its own (Alpaca's budget): quotes and
+ * sparklines go in chunks of at most 30 and are merged (real prices still shown); the strip scrolls inside its own box and
+ * no screen is wider than the phone, light and dark; day holdings with a missing or odd time say a dash and why, and the
+ * Day screen still shows.
  * @param {Object} browser Browser.
  * @param {Object} env {outDir, problems, shots}.
  * @returns {Promise<void>}
@@ -821,24 +828,45 @@ async function passManyHoldings(browser, {outDir, problems, shots}) {
   const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
   const {context, page} = await phonePage(browser, problems);
   const {shot, go, signIn} = helpers(page, outDir, shots, problems);
-  const more = async (route, n, prefix) => {
+  // Odd times a day holding may carry: none, empty, words, an impossible day, out of a Date's range, long past.
+  const ODD = [null, '', 'soon', '2026-02-30T15:30:00Z', 9e15, '2019-01-02T15:30:00Z', undefined];
+  const more = async (route, upTo, prefix, odd) => {
     const res = await route.fetch();
     const b = await res.json();
     if(!res.ok()) {
       await route.fulfill({response: res});
       return;
     }
-    const extra = Array.from({length: n}, (_, i) => ({...b.positions[i % b.positions.length], symbol: `${prefix}${String.fromCharCode(65 + i)}WXY${i % 3 ? '' : '.B'}`}));
+    const n = Math.max(0, upTo - b.positions.length);
+    const extra = Array.from({length: n}, (_, i) => {
+      const p = {...b.positions[i % b.positions.length], symbol: `${prefix}${String.fromCharCode(65 + i)}WXY${i % 3 ? '' : '.B'}`};
+      if(odd && i < ODD.length) {
+        p.sellFrom = ODD[i];
+        p.boughtAt = ODD[(i + 3) % ODD.length];
+        p.flags = {...p.flags, overdue: i % 2 === 0, due: i % 2 === 0};
+      }
+      return p;
+    });
     await route.fulfill({response: res, json: {...b, positions: [...b.positions, ...extra]}});
   };
+  const quoteSets = [];
+  page.on('request', (req) => {
+    const m = /\/v1\/(quotes|sparklines)\?(?:.*&)?symbols=([^&]*)/.exec(req.url());
+    if(m) {
+      quoteSets.push([m[1], decodeURIComponent(m[2]).split(',').length]);
+    }
+  });
   try {
-    await page.route('**/v1/holdings', r => more(r, 10, 'S'));
-    await page.route('**/v1/day/holdings', r => more(r, 10, 'D'));
+    await page.route('**/v1/holdings', r => more(r, 9, 'S', false));
+    await page.route('**/v1/day/holdings', r => more(r, 25, 'D', true));
     await page.goto(`${sample.base}/`);
     await page.waitForSelector('form.login-form');
     await signIn(TOKEN);
     await page.waitForSelector('.agent');
-    await page.waitForFunction(() => document.querySelectorAll('.ticker .tick').length === 29);
+    await page.waitForFunction(() => document.querySelectorAll('.ticker .tick').length === 34);
+    await page.waitForFunction(() => /\$/.test(document.querySelector('.ticker [data-q-price="XLE"]').textContent));
+    expect(problems, quoteSets.length > 0 && quoteSets.every(([, n]) => n <= 30), `many holdings: every request of at most 30 symbols: ${JSON.stringify(quoteSets)}`);
+    expect(problems, quoteSets.filter(([k]) => k === 'quotes').map(([, n]) => n).join(',') === '30,2', `many holdings: 32 quotes in a chunk of 30 and one of 2: ${JSON.stringify(quoteSets)}`);
     const list = await page.locator('.ticker-list').evaluate(el => ({w: el.clientWidth, sw: el.scrollWidth}));
     expect(problems, list.sw > list.w && list.w <= 375, `many holdings: the strip scrolls inside its box: ${JSON.stringify(list)}`);
     await shot('40-overview-many-holdings');
@@ -852,6 +880,21 @@ async function passManyHoldings(browser, {outDir, problems, shots}) {
     await shot('41-swing-many-holdings-dark');
     await page.emulateMedia({colorScheme: 'light'});
     await shot('41b-swing-many-holdings');
+    quoteSets.length = 0;
+    await go('#/day', '.sess');
+    await page.waitForSelector('.hold .spark-cell');
+    expect(problems, await page.locator('.holds .hold').count() === 25, `many holdings: the day screen shows its 25 holdings, got ${await page.locator('.holds .hold').count()}`);
+    const clocks = await page.locator('.holds .hold .clock').allTextContents();
+    const unknown = clocks.filter(t => /Sell from — · time unknown/.test(t)).length;
+    expect(problems, unknown === 6, `many holdings: each missing or unreadable sell-from time is a dash and why (6): ${unknown}`);
+    expect(problems, clocks.every(t => !/null|undefined|NaN|Invalid/.test(t)), `many holdings: no null, NaN or Invalid in the deadlines: ${clocks.join(' | ')}`);
+    expect(problems, quoteSets.length > 0 && quoteSets.every(([, n]) => n <= 30), `many holdings (day): every request of at most 30 symbols: ${JSON.stringify(quoteSets)}`);
+    expect(problems, /\$/.test(await page.locator('.holds [data-q-price="KO"]').first().textContent()), 'many holdings (day): a real holding still has its price');
+    await shot('42-day-many-holdings');
+    await shot('42b-day-many-holdings-full', {fullPage: true});
+    await page.emulateMedia({colorScheme: 'dark'});
+    await shot('42c-day-many-holdings-dark');
+    await page.emulateMedia({colorScheme: 'light'});
   } catch(err) {
     await page.screenshot({path: path.join(outDir, 'failure.png')}).catch(() => {});
     throw err;
