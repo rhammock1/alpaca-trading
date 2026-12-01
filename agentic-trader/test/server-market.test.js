@@ -12,6 +12,7 @@ const {makeLimits} = require('./helpers');
 const {createMarketRoutes} = require('../server/routes');
 const {barsWindow, RANGES} = require('../server/routes/bars');
 const {quoteFor} = require('../server/routes/quotes');
+const {sparklineSeries} = require('../server/routes/sparklines');
 const {dataEnd, chooseFeed} = require('../server/market-feed');
 const {withDevicesLock, upsertDevice, devicesFileFromNotifyConfig} = require('../server/devices-file');
 const {startSample} = require('./record-server-fixtures');
@@ -49,8 +50,8 @@ function marketAlpaca() {
       if(opts.feed === 'sip' && state.denySip) {
         throw upstreamError(403);
       }
-      const bars = state.bars ? state.bars(opts) : [{t: '2026-12-02T14:30:00Z', o: 1, h: 2, l: 0.5, c: 1.5, v: 100, n: 3, vw: 1.2}];
-      return {[symbols[0]]: bars};
+      const one = sym => (state.bars ? state.bars(opts, sym) : [{t: '2026-12-02T14:30:00Z', o: 1, h: 2, l: 0.5, c: 1.5, v: 100, n: 3, vw: 1.2}]);
+      return Object.fromEntries(symbols.map(sym => [sym, one(sym)]).filter(([, bars]) => bars !== undefined));
     },
     getSnapshots: async (symbols, opts) => {
       calls.push({method: 'getSnapshots', symbols, ...opts});
@@ -241,9 +242,9 @@ test('cache hit within TTL', async () => {
     await req('/v1/bars/AAPL?range=1Y');
     assert.equal(count('getBars'), 4, 'keyed by symbol');
     await req('/v1/quotes?symbols=MSFT,AAPL');
-    clock.t += 29e3;
+    clock.t += 9e3;
     await req('/v1/quotes?symbols=AAPL,MSFT');
-    assert.equal(count('getSnapshots'), 1, 'quotes 30 s, order-independent key');
+    assert.equal(count('getSnapshots'), 1, 'quotes 10 s, order-independent key');
     clock.t += 2e3;
     await req('/v1/quotes?symbols=MSFT,AAPL');
     assert.equal(count('getSnapshots'), 2);
@@ -340,6 +341,153 @@ test('quotes day-change math', async () => {
     assert.deepEqual(r.body.quotes[0], {symbol: 'SPY', price: 606.7, prevClose: 604.1, dayChangeUsd: 2.6, dayChangePct: 0.43, t: '2026-12-02T15:46:58.000Z'});
     assert.equal(r.body.quotes[1].price, null);
     assert.ok(!/NaN|undefined/.test(r.text));
+  });
+});
+
+// ---------------------------------------------------------------- sparklines
+
+/**
+ * @description 1D sample bars by symbol: MSFT trades today (and closed yesterday at 431 on its 15:55 ET bar, with an
+ *   after-hours bar after it); NVDA's newest session is yesterday's; ZZZ has none.
+ * @param {Object} opts getBars options.
+ * @param {string} sym Symbol.
+ * @returns {(Object[]|undefined)} Alpaca bars
+ */
+function sparkBars(opts, sym) {
+  const bar = (t, c) => ({t, o: c, h: c, l: c, c, v: 10, n: 1, vw: c});
+  if(opts.timeframe === '1Day') {
+    return {MSFT: [bar('2026-11-30T05:00:00Z', 420), bar('2026-12-01T05:00:00Z', 431), bar('2026-12-02T05:00:00Z', 434)]}[sym];
+  }
+  return {
+    MSFT: [
+      bar('2026-12-01T20:50:00Z', 430),
+      bar('2026-12-01T20:55:00Z', 431), // 15:55 ET: the regular session's last bar
+      bar('2026-12-01T21:05:00Z', 432), // after hours
+      bar('2026-12-02T14:35:00Z', 434),
+      bar('2026-12-02T14:30:00Z', 433),
+      {t: 'garbage', c: 1},
+    ],
+    NVDA: [bar('2026-11-30T20:55:00Z', 188), bar('2026-12-01T20:00:00Z', 189), bar('2026-12-01T20:55:00Z', 190)],
+  }[sym];
+}
+
+test('sparklines: one multi-symbol bars request; 1D is the session /v1/bars 1D shows, with the previous close', async () => {
+  await withMarket({}, async ({req, fake}) => {
+    fake.state.bars = sparkBars;
+    const r = await req('/v1/sparklines?symbols=MSFT,NVDA,ZZZ&range=1D');
+    assert.equal(r.status, 200, r.text);
+    const calls = fake.calls.filter(c => c.method === 'getBars');
+    assert.equal(calls.length, 1, 'one Alpaca request for every symbol');
+    const w = barsWindow('1D', NOW);
+    assert.deepEqual(calls[0], {method: 'getBars', symbols: ['MSFT', 'NVDA', 'ZZZ'], timeframe: '5Min', start: w.start, end: w.end, feed: 'iex'});
+    assert.deepEqual(r.body, {
+      range: '1D',
+      timeframe: '5Min',
+      feed: 'iex',
+      feedFallback: false,
+      stale: false,
+      series: [
+        {symbol: 'MSFT', date: '2026-12-02', prevClose: 431, points: [{t: '2026-12-02T14:30:00.000Z', c: 433}, {t: '2026-12-02T14:35:00.000Z', c: 434}]},
+        {symbol: 'NVDA', date: '2026-12-01', prevClose: 188, points: [{t: '2026-12-01T20:00:00.000Z', c: 189}, {t: '2026-12-01T20:55:00.000Z', c: 190}]},
+        {symbol: 'ZZZ', date: null, prevClose: null, points: []},
+      ],
+    });
+    // The same session and closes as /v1/bars 1D.
+    const bars = await req('/v1/bars/MSFT?range=1D');
+    assert.deepEqual(r.body.series[0].points, bars.body.bars.map(b => ({t: b.t, c: b.c})));
+    // A previous session with only after-hours bars has no regular close to show.
+    assert.equal(sparklineSeries('X', [{t: '2026-12-01T21:30:00Z', c: 5}, {t: '2026-12-02T15:00:00Z', c: 6}], '1D').prevClose, null);
+  });
+});
+
+test('sparklines: 1M is a month of daily closes, without a previous close', async () => {
+  await withMarket({}, async ({req, fake}) => {
+    fake.state.bars = sparkBars;
+    const r = await req('/v1/sparklines?symbols=MSFT,ZZZ&range=1M');
+    assert.equal(r.status, 200, r.text);
+    const w = barsWindow('1M', NOW);
+    assert.deepEqual(fake.calls.at(-1), {method: 'getBars', symbols: ['MSFT', 'ZZZ'], timeframe: '1Day', start: w.start, end: w.end, feed: 'iex'});
+    assert.equal(r.body.timeframe, '1Day');
+    assert.deepEqual(r.body.series, [
+      {symbol: 'MSFT', points: [{t: '2026-11-30T05:00:00.000Z', c: 420}, {t: '2026-12-01T05:00:00.000Z', c: 431}, {t: '2026-12-02T05:00:00.000Z', c: 434}]},
+      {symbol: 'ZZZ', points: []},
+    ]);
+  });
+});
+
+test('sparklines: symbols and range are validated; duplicates collapse, order kept', async () => {
+  await withMarket({}, async ({req, fake}) => {
+    fake.state.bars = sparkBars;
+    const thirtyOne = Array.from({length: 31}, (_, i) => `A${String.fromCharCode(65 + (i % 26))}${i > 25 ? 'Z' : ''}`);
+    const bad = ['', '?symbols=', '?symbols=MSFT,', '?symbols=msft', '?symbols=MSFT,BAD!', `?symbols=${thirtyOne.join(',')}`,
+      '?symbols=MSFT&range=1W', '?symbols=MSFT&range=1d', '?symbols=MSFT&range=', '?symbols=MS%20FT'];
+    for(const q of bad) {
+      const r = await req(`/v1/sparklines${q}`);
+      assert.equal(r.status, 400, q);
+      assert.deepEqual(r.body, {error: 'bad_request'});
+    }
+    assert.equal(fake.calls.length, 0, 'nothing asked of Alpaca for a bad request');
+    const r = await req('/v1/sparklines?symbols=NVDA,MSFT,NVDA');
+    assert.equal(r.body.range, '1D', 'range defaults to 1D');
+    assert.deepEqual(r.body.series.map(x => x.symbol), ['NVDA', 'MSFT']);
+    assert.deepEqual(fake.calls.at(-1).symbols, ['NVDA', 'MSFT']);
+    assert.equal((await req(`/v1/sparklines?symbols=${thirtyOne.slice(0, 30).join(',')}&range=1M`)).body.series.length, 30);
+  });
+});
+
+test('sparklines: cached 2 min (1D) and 1 h (1M) by symbol set; feed, stale and 503 as for bars', async () => {
+  await withMarket({}, async ({req, fake, clock}) => {
+    fake.state.bars = sparkBars;
+    const count = () => fake.calls.filter(c => c.method === 'getBars').length;
+    const fresh = await req('/v1/sparklines?symbols=MSFT,NVDA&range=1D');
+    clock.t += 119e3;
+    await req('/v1/sparklines?symbols=NVDA,MSFT&range=1D');
+    assert.equal(count(), 1, '1D 2 min, order-independent key');
+    clock.t += 2e3;
+    await req('/v1/sparklines?symbols=MSFT,NVDA&range=1D');
+    assert.equal(count(), 2);
+    await req('/v1/sparklines?symbols=MSFT&range=1M');
+    clock.t += 3599e3;
+    await req('/v1/sparklines?symbols=MSFT&range=1M');
+    assert.equal(count(), 3, '1M 1 h');
+    await req('/v1/sparklines?symbols=MSFT&range=1D');
+    assert.equal(count(), 4, 'keyed by range and symbols');
+    // Alpaca fails: the cached copy, marked stale.
+    fake.state.fail = 500;
+    clock.t += 10 * 60e3;
+    const stale = await req('/v1/sparklines?symbols=MSFT&range=1D');
+    assert.equal(stale.status, 200);
+    assert.equal(stale.body.stale, true);
+    assert.equal(typeof stale.body.staleAsOf, 'string');
+    assert.deepEqual(stale.body.series[0].points, fresh.body.series[0].points);
+    const none = await req('/v1/sparklines?symbols=KO&range=1D');
+    assert.equal(none.status, 503);
+    assert.deepEqual(none.body, {error: 'market data unavailable'});
+    // Saturday: SIP; a SIP 403 is repeated once on IEX and labelled.
+    fake.state.fail = null;
+    clock.t = Date.parse('2026-12-05T15:00:00Z');
+    let r = await req('/v1/sparklines?symbols=MSFT&range=1M');
+    assert.equal(r.body.feed, 'sip');
+    fake.state.denySip = true;
+    const before = fake.calls.length;
+    r = await req('/v1/sparklines?symbols=NVDA&range=1M');
+    assert.equal(r.body.feed, 'iex');
+    assert.equal(r.body.feedFallback, true);
+    assert.deepEqual(fake.calls.slice(before).map(c => c.feed), ['sip', 'iex']);
+  });
+});
+
+test('sparklines and quotes count toward the shared Alpaca budget of 20 calls a minute', async () => {
+  await withMarket({}, async ({req, fake}) => {
+    fake.state.bars = sparkBars;
+    const syms = Array.from({length: 20}, (_, i) => `Q${String.fromCharCode(65 + i)}`);
+    for(const s of syms) {
+      assert.equal((await req(`/v1/quotes?symbols=${s}`)).status, 200);
+    }
+    const r = await req('/v1/sparklines?symbols=MSFT&range=1M');
+    assert.equal(r.status, 503);
+    assert.deepEqual(r.body, {error: 'busy'});
+    assert.equal(fake.calls.length, 20);
   });
 });
 
@@ -557,7 +705,8 @@ test('devices write is the only write (hash of the state dir unchanged)', async 
     const {stateDir, logDir, reportsDir, root} = s.dirs;
     const before = [stateDir, logDir, reportsDir].map(treeHash);
     const rootBefore = fs.readdirSync(root).sort();
-    for(const p of ['/v1/bars/MSFT?range=1D', '/v1/bars/MSFT?range=1Y', '/v1/quotes?symbols=MSFT,SPY', '/v1/bars/bad!']) {
+    for(const p of ['/v1/bars/MSFT?range=1D', '/v1/bars/MSFT?range=1Y', '/v1/quotes?symbols=MSFT,SPY', '/v1/bars/bad!',
+      '/v1/sparklines?symbols=MSFT,KO&range=1D', '/v1/sparklines?symbols=MSFT&range=1M']) {
       await s.get(p);
     }
     const r = await s.post('/v1/devices', {token: HEX64, environment: 'production'});
@@ -580,7 +729,7 @@ test('market responses carry no secret-looking keys', async () => {
       }
       return v && typeof v === 'object' ? Object.entries(v).flatMap(([k, x]) => [k, ...keys(x)]) : [];
     };
-    for(const r of [await req('/v1/bars/MSFT?range=1D'), await req('/v1/quotes?symbols=MSFT'),
+    for(const r of [await req('/v1/bars/MSFT?range=1D'), await req('/v1/quotes?symbols=MSFT'), await req('/v1/sparklines?symbols=MSFT'),
       await req('/v1/devices', {method: 'POST', body: {token: HEX64, environment: 'sandbox'}})]) {
       for(const k of keys(r.body)) {
         assert.ok(!SECRET_KEY.test(k), k);
@@ -634,6 +783,7 @@ test('startServer wires the market and device routes by default', async () => {
     const headers = {authorization: `Bearer ${TOKEN}`};
     assert.equal((await fetch(`${base}/v1/bars/MSFT?range=1W`, {headers})).status, 200);
     assert.equal((await fetch(`${base}/v1/quotes?symbols=MSFT`, {headers})).status, 200);
+    assert.equal((await fetch(`${base}/v1/sparklines?symbols=MSFT,SPY&range=1M`, {headers})).status, 200);
     const res = await fetch(`${base}/v1/devices`, {method: 'POST', headers, body: JSON.stringify({token: HEX64, environment: 'sandbox'})});
     assert.equal(res.status, 200);
     assert.equal(readDevices(path.join(dir, 'devices.json')).devices.length, 1);

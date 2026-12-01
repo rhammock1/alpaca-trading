@@ -1,0 +1,64 @@
+{
+  "feed": "iex",
+  "feedFallback": false,
+  "stale": true,
+  "staleAsOf": "2026-12-02T15:47:00.000Z",
+  "quotes": [
+    {
+      "symbol": "COST",
+      "price": 933.9,
+      "prevClose": 935,
+      "dayChangeUsd": -1.1,
+      "dayChangePct": -0.12,
+      "t": "2026-12-02T15:46:58.000Z"
+    },
+    {
+      "symbol": "KO",
+      "price": 72.3,
+      "prevClose": 71.6,
+      "dayChangeUsd": 0.7,
+      "dayChangePct": 0.98,
+      "t": "2026-12-02T15:46:58.000Z"
+    },
+    {
+      "symbol": "MSFT",
+      "price": 438.2,
+      "prevClose": 433,
+      "dayChangeUsd": 5.2,
+      "dayChangePct": 1.2,
+      "t": "2026-12-02T15:46:58.000Z"
+    },
+    {
+      "symbol": "NVDA",
+      "price": 194.8,
+      "prevClose": 191.2,
+      "dayChangeUsd": 3.6,
+      "dayChangePct": 1.88,
+      "t": "2026-12-02T15:46:58.000Z"
+    },
+    {
+      "symbol": "SPY",
+      "price": 606.7,
+      "prevClose": 604.1,
+      "dayChangeUsd": 2.6,
+      "dayChangePct": 0.43,
+      "t": "2026-12-02T15:46:58.000Z"
+    },
+    {
+      "symbol": "XLE",
+      "price": 89.1,
+      "prevClose": 90.2,
+      "dayChangeUsd": -1.1,
+      "dayChangePct": -1.22,
+      "t": "2026-12-02T15:46:58.000Z"
+    },
+    {
+      "symbol": "XLV",
+      "price": 150.2,
+      "prevClose": 149.5,
+      "dayChangeUsd": 0.7,
+      "dayChangePct": 0.47,
+      "t": "2026-12-02T15:46:58.000Z"
+    }
+  ]
+}

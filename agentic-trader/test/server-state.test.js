@@ -283,7 +283,8 @@ test('one Alpaca cache for every route: browsing every screen again and again st
   }]));
   const swingHolding = s => ['/v1/status', `/v1/symbols/${s}`, `/v1/bars/${s}?range=1M`];
   const dayHolding = s => ['/v1/status', `/v1/day/symbols/${s}`, `/v1/bars/${s}?range=1D`, '/v1/day/sessions?date=2026-12-02'];
-  // What each screen of the web app loads (server/web/views/*.js requests and follow).
+  // What each screen of the web app loads from the state endpoints (server/web/views/*.js requests and follow); the prices
+  // and charts the screens add are in the next test.
   const screens = [
     ['/v1/status', '/v1/overview', '/v1/day/overview'],
     ['/v1/status', '/v1/overview', '/v1/holdings', '/v1/plan'],
@@ -313,6 +314,65 @@ test('one Alpaca cache for every route: browsing every screen again and again st
   for(const name of ['getAccount', 'getPositions', 'getOpenOrders']) {
     assert.ok(perMinute.every(list => list.filter(c => c.name === name).length <= 4), `${name} at most once in 15 s`);
   }
+});
+
+test('an open Overview polling quotes every 15 s, plus browsing a screen every 5 s, stays within 20 calls a minute', async () => {
+  let t = NOW.getTime();
+  const fake = fakeAlpaca({day: true});
+  const calls = [];
+  const counting = Object.fromEntries(Object.entries(fake.client).map(([name, fn]) => [name, (...args) => {
+    calls.push({name, t});
+    return fn(...args);
+  }]));
+  // What the web app asks for (server/web/views/*.js requests and follow): one quote set, both agents' holdings, on
+  // every screen that shows prices; each agent's sparklines; the holding chart in each of its ranges.
+  const quotes = '/v1/quotes?symbols=COST,KO,MSFT,NVDA,SPY,XLE,XLV';
+  const both = ['/v1/holdings', '/v1/day/holdings', '/v1/day/sessions', quotes];
+  const swingHolding = (s, range) => ['/v1/status', `/v1/symbols/${s}`, `/v1/bars/${s}?range=${range}`];
+  const dayHolding = (s, range) => ['/v1/status', `/v1/day/symbols/${s}`, `/v1/bars/${s}?range=${range}`, '/v1/day/sessions?date=2026-12-02'];
+  const screens = [
+    ['/v1/status', '/v1/overview', '/v1/day/overview', ...both],
+    ['/v1/status', '/v1/overview', '/v1/plan', ...both, '/v1/sparklines?symbols=XLE,COST,SPY,MSFT,NVDA&range=1M'],
+    ['/v1/status', '/v1/day/overview', '/v1/day/trades', '/v1/day/sessions?date=2026-12-01', ...both,
+      '/v1/sparklines?symbols=NVDA,KO,SPY,XLV&range=1D'],
+    ['/v1/status', '/v1/activity?days=7&agent=all'],
+    ['/v1/status', '/v1/activity?days=7&agent=all&kind=alerts'],
+    ...['SPY', 'NVDA', 'COST', 'MSFT', 'XLE'].map(s => swingHolding(s, '1M')),
+    ...['1D', '1W', '3M', '1Y'].map(r => swingHolding('MSFT', r)),
+    ...['KO', 'NVDA', 'SPY', 'XLV'].map(s => dayHolding(s, '1D')),
+    ...['1W', '1M'].map(r => dayHolding('NVDA', r)),
+  ];
+  const MINUTES = 10;
+  const WARM_UP_MS = 120e3; // the first visits fill the cache: asset names, headlines, a month or a year of daily bars
+  const quoteResults = [];
+  await withSample({day: true, alpaca: counting, now: () => new Date(t)}, async ({get}) => {
+    let nextPoll = t;
+    for(let i = 0; t < NOW.getTime() + (MINUTES * 60e3); i += 1) {
+      const paths = [...screens[i % screens.length]];
+      if(t >= nextPoll) {
+        paths.push(quotes); // the Overview's poll, on another phone or tab
+        nextPoll += 15e3;
+      }
+      // eslint-disable-next-line no-await-in-loop
+      const results = await Promise.all(paths.map(get));
+      results.forEach(r => assert.ok(r.status === 200 || (r.status === 503 && r.body.error === 'busy'), r.text));
+      if(t >= NOW.getTime() + WARM_UP_MS) {
+        results.forEach(r => assert.equal(r.status, 200, `after the warm-up every screen loads: ${r.text}`));
+        quoteResults.push(...results.filter((r, k) => paths[k] === quotes));
+      }
+      t += 5e3;
+    }
+  });
+  // Any 60 s, not only each clock minute: the budget's own window.
+  const busiest = Math.max(...calls.map(c => calls.filter(d => d.t <= c.t && c.t - d.t < 60e3).length));
+  assert.ok(busiest <= 20, `the busiest 60 s had ${busiest} Alpaca calls`);
+  const perMinute = Array.from({length: MINUTES}, (_, m) => calls.filter(c => Math.floor((c.t - NOW.getTime()) / 60e3) === m));
+  for(const list of perMinute) {
+    assert.ok(list.filter(c => c.name === 'getSnapshots').length <= 6, 'quotes at most once in 10 s');
+  }
+  // When browsing and the poll meet at the budget, a poll gets the last quotes (at most 25 s old), marked stale.
+  const stale = quoteResults.filter(r => r.body.stale).length;
+  assert.ok(quoteResults.length >= 30 && stale <= 2, `${stale} of ${quoteResults.length} polls stale`);
 });
 
 // ---------------------------------------------------------------- holdings

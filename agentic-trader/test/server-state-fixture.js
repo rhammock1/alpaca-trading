@@ -240,6 +240,25 @@ function fakeAlpaca({planted = '', day = false} = {}) {
     getBars: async (symbols, opts) => {
       record('getBars', {symbols, ...opts});
       const start = String(opts.start || '').slice(0, 10);
+      if(symbols.length > 1) {
+        // A multi-symbol request (sparklines): MSFT's sample bars, scaled so each held symbol's last close is its price.
+        const held = [...POSITIONS, ...day ? DAY_POSITIONS : []];
+        const base = msftBars(opts);
+        const out = {};
+        for(const sym of symbols) {
+          const p = held.find(x => x.symbol === sym);
+          if(p && base.length) {
+            const k = p.price / base[base.length - 1].c;
+            // A stock down today (XLE, COST) gets the curve mirrored around its price, so it falls instead.
+            const scale = v => cents(p.price < p.lastday ? (2 * p.price) - (v * k) : v * k);
+            out[sym] = base.map((b) => {
+              const [o, h, l, c] = [b.o, b.h, b.l, b.c].map(scale);
+              return {...b, o, h: Math.max(o, h, l, c), l: Math.min(o, h, l, c), c, vw: scale(b.vw)};
+            });
+          }
+        }
+        return out;
+      }
       if(symbols.includes('MSFT')) {
         return {MSFT: msftBars(opts)};
       }
@@ -260,7 +279,8 @@ function fakeAlpaca({planted = '', day = false} = {}) {
     getSnapshots: async (symbols, opts) => {
       record('getSnapshots', {symbols, ...opts});
       const out = {};
-      for(const p of POSITIONS.filter(x => symbols.includes(x.symbol))) {
+      const held = [...POSITIONS, ...day ? DAY_POSITIONS.filter(d => !POSITIONS.some(p => p.symbol === d.symbol)) : []];
+      for(const p of held.filter(x => symbols.includes(x.symbol))) {
         out[p.symbol] = {
           latestTrade: {t: '2026-12-02T15:46:58Z', p: p.price, s: 10, x: 'V'},
           dailyBar: {t: '2026-12-02T05:00:00Z', o: p.lastday, h: p.price, l: p.lastday, c: p.price, v: 1000},

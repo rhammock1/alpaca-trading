@@ -1,6 +1,6 @@
 /*
  * Records server/fixtures/*.json (the iOS decoding contract) from the real state-endpoint handlers running over the
- * fake sample state in test/server-state-fixture.js, plus the bars and quotes endpoints over its fake Alpaca. Never
+ * fake sample state in test/server-state-fixture.js, plus the bars, quotes and sparklines endpoints over its fake Alpaca. Never
  * hand-edit the fixtures: run
  *   node agentic-trader/test/record-server-fixtures.js
  * test/server-state.test.js ("fixtures match handler output") fails when they drift from the handlers.
@@ -128,6 +128,46 @@ function withDailyLossHalt(dirs) {
   );
 }
 
+// Every holding of both agents in the sample, as the web app asks for their quotes (sorted, so every screen shares one).
+const BOTH_AGENTS_SYMBOLS = 'COST,KO,MSFT,NVDA,SPY,XLE,XLV';
+
+/**
+ * @description A recording served from the cache after Alpaca failed (quotes-stale): the fake answers the first
+ *   market-data call, then fails; the second request comes a minute later.
+ * @param {Object} r Recording.
+ * @returns {Promise<Object>} the second response's body
+ */
+async function recordStale(r) {
+  const clock = {t: NOW.getTime()};
+  const {client} = fakeAlpaca({day: r.day === true});
+  let failing = false;
+  const alpaca = {
+    ...client,
+    getSnapshots: async (...args) => {
+      if(failing) {
+        const err = new Error('HTTP 503');
+        err.upstreamStatus = 503;
+        throw err;
+      }
+      return client.getSnapshots(...args);
+    },
+  };
+  const s = await startSample({variant: r.variant, day: r.day === true, alpaca, now: () => new Date(clock.t)});
+  try {
+    await s.get(r.path);
+    failing = true;
+    clock.t += 60e3;
+    const res = await s.get(r.path);
+    if(res.status !== 200 || res.body.stale !== true) {
+      throw new Error(`${r.path} (stale) returned ${res.status}: ${res.text}`);
+    }
+    return res.body;
+  } finally {
+    await s.close();
+    fs.rmSync(s.dirs.root, {recursive: true, force: true});
+  }
+}
+
 const RECORDINGS = Object.freeze([
   {name: 'overview', variant: 'ok', path: '/v1/overview'},
   {name: 'overview-unknown', variant: 'unknown', path: '/v1/overview'},
@@ -140,6 +180,10 @@ const RECORDINGS = Object.freeze([
   {name: 'bars-MSFT-1M', variant: 'ok', path: '/v1/bars/MSFT?range=1M'},
   {name: 'bars-MSFT-1D', variant: 'ok', path: '/v1/bars/MSFT?range=1D'},
   {name: 'quotes', variant: 'ok', path: '/v1/quotes?symbols=MSFT,NVDA,SPY,ZZZZ'},
+  {name: 'quotes-both', variant: 'ok', day: true, path: `/v1/quotes?symbols=${BOTH_AGENTS_SYMBOLS}`},
+  {name: 'quotes-stale', variant: 'ok', day: true, stale: true, path: `/v1/quotes?symbols=${BOTH_AGENTS_SYMBOLS}`},
+  {name: 'sparklines-1D', variant: 'ok', day: true, path: '/v1/sparklines?symbols=NVDA,KO,SPY,XLV,ZZZZ&range=1D'},
+  {name: 'sparklines-1M', variant: 'ok', path: '/v1/sparklines?symbols=XLE,COST,SPY,MSFT,NVDA,ZZZZ&range=1M'},
   {name: 'day-overview', variant: 'ok', day: true, path: '/v1/day/overview'},
   {name: 'day-overview-not-started', variant: 'ok', path: '/v1/day/overview'},
   {name: 'day-holdings', variant: 'ok', day: true, path: '/v1/day/holdings'},
@@ -163,6 +207,11 @@ const RECORDINGS = Object.freeze([
 async function recordFixtures() {
   const out = {};
   for(const r of RECORDINGS) {
+    if(r.stale) {
+      // eslint-disable-next-line no-await-in-loop
+      out[r.name] = await recordStale(r);
+      continue; // eslint-disable-line no-continue
+    }
     // eslint-disable-next-line no-await-in-loop
     const s = await startSample({variant: r.variant, day: r.day === true, prepare: r.prepare});
     try {
@@ -209,5 +258,6 @@ module.exports = {
   fixtureText,
   FIXTURE_DIR,
   RECORDINGS,
+  BOTH_AGENTS_SYMBOLS,
   TOKEN,
 };

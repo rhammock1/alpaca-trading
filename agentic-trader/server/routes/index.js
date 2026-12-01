@@ -18,6 +18,7 @@ const {status} = require('./status');
 const {dayOverview, dayHoldings, dayTrades, daySessions, daySymbol} = require('./day');
 const {bars} = require('./bars');
 const {quotes} = require('./quotes');
+const {sparklines} = require('./sparklines');
 const {registerDevice} = require('./devices');
 
 const JOURNAL_CACHE_DAYS = 64;
@@ -84,7 +85,7 @@ function createStateRoutes({
 }
 
 /**
- * @description Builds the bars, quotes and devices handlers.
+ * @description Builds the bars, quotes, sparklines and devices handlers.
  * @param {{upstream?: Object, lockfPath?: string, lockWaitS?: number}} [opts] upstream: the Alpaca cache, shared with
  *   createStateRoutes (default: a new one); devices-lock overrides for tests.
  * @returns {Object<string, Function>} handlers keyed by route name
@@ -94,6 +95,7 @@ function createMarketRoutes({upstream = createUpstream(), lockfPath, lockWaitS} 
   return {
     bars: ctx => bars(ctx, deps),
     quotes: ctx => quotes(ctx, deps),
+    sparklines: ctx => sparklines(ctx, deps),
     devices: ctx => registerDevice(ctx, deps),
   };
 }

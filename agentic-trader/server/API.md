@@ -3,7 +3,7 @@
 Read-only JSON API for the web app (`server/web/`, served by the same server) and the older Swing Trader iOS app (superseded,
 still answered). Served by `node agentic-trader/cli.js serve` on the Mac's WireGuard address. This file covers the swing
 state endpoints (overview, holdings, symbol detail, plan, activity), the status of both agents (`/v1/status`), the day
-trader's endpoints (`/v1/day/*`), the market-data endpoints (bars, quotes), device registration, the browser sign-in and the
+trader's endpoints (`/v1/day/*`), the market-data endpoints (bars, quotes, sparklines), device registration, the browser sign-in and the
 static files.
 
 **Auth, in short.** The iOS app and `curl` send `Authorization: Bearer <token>`. A browser signs in once with
@@ -21,7 +21,7 @@ HMAC derived from the token: a new token signs every browser out); `POST /v1/ses
 | `GET /v1/activity?days=&kind=&agent=` | Bearer or cookie | swing (default), `day` or `all` |
 | `GET /v1/status` | Bearer or cookie | [both agents, alerts, coming up](#get-v1status) |
 | `GET /v1/day/overview`, `/v1/day/holdings`, `/v1/day/trades?date=`, `/v1/day/sessions?date=`, `/v1/day/symbols/:symbol` | Bearer or cookie | [the day trader](#the-day-trader) |
-| `GET /v1/bars/:symbol?range=`, `GET /v1/quotes?symbols=` | Bearer or cookie | market data |
+| `GET /v1/bars/:symbol?range=`, `GET /v1/quotes?symbols=`, `GET /v1/sparklines?symbols=&range=` | Bearer or cookie | market data |
 | `POST /v1/devices` | Bearer only | iOS push registration |
 
 The recorded responses in [`fixtures/`](fixtures/) are the iOS decoding contract (and the web app's: `test/web-fields.json`
@@ -48,6 +48,10 @@ disagree.
 | `bars-MSFT-1M.json` | `GET /v1/bars/MSFT?range=1M` | normal (Wednesday 10:47 ET, so IEX) |
 | `bars-MSFT-1D.json` | `GET /v1/bars/MSFT?range=1D` | normal |
 | `quotes.json` | `GET /v1/quotes?symbols=MSFT,NVDA,SPY,ZZZZ` | normal; `ZZZZ` has no snapshot, so its numbers are `null` |
+| `quotes-both.json` | `GET /v1/quotes?symbols=COST,KO,MSFT,NVDA,SPY,XLE,XLV` | day sample: every holding of both agents, as the web app asks |
+| `quotes-stale.json` | the same | day sample; Alpaca failed a minute after the first read, so the cached quotes, `stale` |
+| `sparklines-1D.json` | `GET /v1/sparklines?symbols=NVDA,KO,SPY,XLV,ZZZZ&range=1D` | day sample; `ZZZZ` has no bars |
+| `sparklines-1M.json` | `GET /v1/sparklines?symbols=XLE,COST,SPY,MSFT,NVDA,ZZZZ&range=1M` | normal |
 | `day-overview.json` | `GET /v1/day/overview` | normal, with the day agent's sample (`writeDayState`) |
 | `day-overview-not-started.json` | `GET /v1/day/overview` | the day agent has no state yet |
 | `day-holdings.json` | `GET /v1/day/holdings` | day sample |
@@ -94,7 +98,7 @@ disagree.
   - `413 too_large`: a request body over the limit (1 KB for `POST /v1/devices`).
   - `500 internal`.
   - `502 upstream`: Alpaca failed and nothing is cached yet (state endpoints).
-  - `503 {"error": "market data unavailable"}`: bars or quotes, when Alpaca failed and nothing is cached yet.
+  - `503 {"error": "market data unavailable"}`: bars, quotes or sparklines, when Alpaca failed and nothing is cached yet.
   - `503 {"error": "busy"}`: `POST /v1/devices` could not get the devices-file lock within 2 s, or a read needed an
     Alpaca call over the server's budget of the minute with nothing cached (`Retry-After: 30`). Retry later.
 - **Money** fields end in `Usd` (or are prices). They're plain numbers in dollars, rounded to cents.
@@ -131,7 +135,8 @@ disagree.
     - latest trades: 30 s
     - asset names: 1 h
     - news headlines: 1 h
-    - quotes: 30 s; intraday bars (1D, 1W): 2 min; daily bars (1M, 3M, 1Y): 1 h
+    - quotes: 10 s (the web app polls them every 15 s while the market is open); intraday bars (1D, 1W) and 1D
+      sparklines: 2 min; daily bars (1M, 3M, 1Y) and 1M sparklines: 1 h
     - account, positions and open orders: 15 s (one read serves every screen's requests)
   - Concurrent reads of one thing share one call. The server makes at most 20 Alpaca calls in any minute (both agents
     share 200), asset names and headlines at most 15 of them. Over that, a read serves its cached copy as stale; with
@@ -830,6 +835,32 @@ dropped; the order is kept. Anything else is 400. The data is Alpaca snapshots; 
 | `quotes[].t` | Time of the latest trade (ISO UTC). |
 
 A symbol Alpaca has no snapshot for gets `null` for every number and for `t`.
+
+Cached 10 s per symbol set (in any order). The web app asks for one set, every holding of both agents (sorted), on each
+screen that shows prices, and polls it every 15 s while a screen is visible and the market is open: at most one call in
+10 s, 4 to 6 a minute of the 20.
+
+## `GET /v1/sparklines?symbols=A,B&range=1D|1M`
+
+Small close-price series for the holding rows. `symbols` as for quotes (1 to 30, `SYMBOL_RE`, duplicates dropped, order
+kept; anything else is 400). `range` is `1D` (the default) or `1M`; anything else, an empty one included, is 400. Every
+symbol comes from **one** multi-symbol Alpaca bars request (Alpaca splits a very large answer into pages of 10,000 bars,
+each a request of its own; 30 symbols of 1D can take 3 or 4), with the window, feed, fallback and stale rules of
+[bars](#get-v1barssymbolrange1d1w1m3m1y). Cached per range and symbol set (in any order): 2 min for 1D, 1 h for 1M. It
+counts toward the server's Alpaca budget like any other read.
+
+| Field | Meaning |
+|---|---|
+| `range`, `timeframe` | As requested; `5Min` for 1D, `1Day` for 1M. |
+| `feed`, `feedFallback`, `stale` (`staleAsOf`) | As for bars. |
+| `series[]` | One per requested symbol, in request order. |
+| `series[].symbol` | The symbol. |
+| `series[].points[]` | `{t, c}`: the bar's start (ISO UTC) and close, oldest first. `[]` when Alpaca has no bars of it. |
+| `series[].date` | 1D only: the ET date of the session shown, the one `/v1/bars/:symbol?range=1D` shows (the newest with bars in the window), or `null` without bars. |
+| `series[].prevClose` | 1D only: the previous session's regular close, the close of its last 5-minute bar starting before 16:00 ET (on a half day that can be an after-hours bar), or `null` when the window has no earlier session with such a bar. |
+
+- **1D**: the 5-minute closes of the session `/v1/bars 1D` shows, extended hours included.
+- **1M**: the daily closes of `/v1/bars 1M` (31 calendar days); no `date` or `prevClose`.
 
 ## `POST /v1/devices`
 

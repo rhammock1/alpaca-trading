@@ -1,6 +1,6 @@
 /*
  * GET /v1/quotes?symbols=A,B (at most 30): latest price and day change from Alpaca snapshots. See server/API.md.
- * Cached 30 s per symbol set; stale and 503 behaviour as for bars.
+ * Cached 10 s per symbol set (a screen polls every 15 s while the market is open); stale and 503 behaviour as for bars.
  */
 
 const {SYMBOL_RE} = require('../../src/limits');
@@ -9,7 +9,7 @@ const {clientError} = require('../app');
 const {cents, pct, numOrNull} = require('../state-read');
 const {chooseFeed, withFeed, unavailable} = require('../market-feed');
 
-const QUOTES_TTL_MS = 30e3;
+const QUOTES_TTL_MS = 10e3;
 const MAX_SYMBOLS = 30;
 
 /**
