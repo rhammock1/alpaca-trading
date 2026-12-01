@@ -8,9 +8,9 @@
 
 import {h, replace} from '{{asset:dom.js}}';
 import {get, signOut} from '{{asset:api.js}}';
-import {clock, isStale, marketOpen, refreshStep, updatedLabel} from '{{asset:lib/time.js}}';
+import {clock, isStale, liveOpen, refreshStep, updatedLabel} from '{{asset:lib/time.js}}';
 import {bannerState} from '{{asset:lib/alerts.js}}';
-import {alertBanner, applyQuotes, card, fillLive, flashChanged} from '{{asset:ui.js}}';
+import {alertBanner, card, fillLive, flashChanged, patchLiveRows} from '{{asset:ui.js}}';
 import overview from '{{asset:views/overview.js}}';
 import swing from '{{asset:views/swing.js}}';
 import day from '{{asset:views/day.js}}';
@@ -20,6 +20,8 @@ import {renderLogin} from '{{asset:views/login.js}}';
 
 const REFRESH_MS = 60e3;
 const QUOTES_POLL_MS = 15e3;
+// No good quotes for this long while polling (two polls and a margin) and the prices are marked stale.
+const QUOTES_LATE_MS = (2 * QUOTES_POLL_MS) + 5e3;
 const LABEL_TICK_MS = 30e3;
 const ICON_URL = '{{asset:icon.svg}}';
 
@@ -46,10 +48,12 @@ const state = {
   // When the oldest cached Alpaca value a stale response fell back to was fetched (its staleAsOf), or null.
   pricesAsOf: null,
   afterLogin: '#/overview',
-  // The screen's live prices (view.live()): {path, day}, the last quotes body (null when they failed), and the prices
-  // last seen, to highlight a change.
+  // The screen's live prices (view.live(): {path, day, parts}), its results (the latest quotes put in), when quotes last
+  // came (client clock) and whether the last poll failed, and the prices last seen, to highlight a change.
   live: null,
-  quotes: null,
+  results: null,
+  quotesOkAt: 0,
+  quotesFailed: false,
   seenPrices: new Map(),
   polling: false,
 };
@@ -348,20 +352,66 @@ async function load({quiet, focus = null}) {
 }
 
 /**
+ * @description The latest quotes body of the screen, or null.
+ * @returns {Object|null} body
+ */
+function quotesBody() {
+  const q = state.results && state.results.quotes;
+  return q && q.ok ? q.body : null;
+}
+
+/**
+ * @description Whether the session counts as open for live prices now (lib/time.js liveOpen()).
+ * @param {number} now Now.
+ * @returns {boolean} whether it does
+ */
+const openNow = now => Boolean(state.live) && liveOpen(now, state.live.day, quotesBody());
+
+/**
  * @description Whether the screen polls its quotes now: it has prices, the page is visible and the session is open.
  * @returns {boolean} whether it does
  */
 function pollingNow() {
-  return Boolean(state.live) && document.visibilityState === 'visible' && marketOpen(Date.now(), state.live.day);
+  return Boolean(state.live) && document.visibilityState === 'visible' && openNow(Date.now());
+}
+
+/**
+ * @description While the session is open: since when the polls have brought no quotes (the last one failed, or the
+ * last good one is over two polls old), or null.
+ * @param {number} now Now.
+ * @returns { {asOf: string}|null } stale since
+ */
+function liveStaleNow(now) {
+  if(!quotesBody() || !state.quotesOkAt || !openNow(now)) {
+    return null;
+  }
+  const late = state.quotesFailed || now - state.quotesOkAt > QUOTES_LATE_MS;
+  return late ? {asOf: new Date(state.quotesOkAt).toISOString()} : null;
 }
 
 /**
  * @description Writes the live-price line (Live, Closed, Stale) of the screen.
+ * @param {number} now Now.
  */
-function showLive() {
+function showLive(now) {
   state.polling = pollingNow();
-  const open = Boolean(state.live) && marketOpen(Date.now(), state.live.day);
-  fillLive(els.view, {quotes: state.quotes, open, polling: state.polling});
+  const liveStale = state.results ? state.results.liveStale || null : null;
+  fillLive(els.view, {quotes: quotesBody(), open: openNow(now), polling: state.polling, liveStale, now});
+}
+
+/**
+ * @description Builds the screen's live rows again from the latest quotes and puts in those that changed (a price, a
+ * figure, a stale mark, a countdown), highlights changed prices, and writes the live line.
+ */
+function refreshLive() {
+  if(!state.live) {
+    return;
+  }
+  const now = Date.now();
+  state.results.liveStale = liveStaleNow(now);
+  patchLiveRows(els.view, state.live.parts(now, state.results));
+  flashChanged(els.view, state.seenPrices);
+  showLive(now);
 }
 
 /**
@@ -372,38 +422,46 @@ function showLive() {
  */
 function startLive(view, results, params) {
   state.live = view.live ? view.live(results, params) : null;
-  state.quotes = state.live && results.quotes && results.quotes.ok ? results.quotes.body : null;
+  state.results = results;
   if(!state.live) {
     return;
   }
+  if(results.quotes && results.quotes.ok) {
+    state.quotesOkAt = Date.now();
+    state.quotesFailed = false;
+  }
   flashChanged(els.view, state.seenPrices);
-  showLive();
+  showLive(Date.now());
 }
 
 /**
- * @description Every 15 s: polls the screen's quotes when it polls (pollingNow), and writes them in place.
+ * @description Every 15 s: polls the screen's quotes when it polls (pollingNow), then puts in the rows that changed,
+ * whether or not it polled (a quote can turn stale with time).
  * @returns {Promise<void>}
  */
 async function pollQuotes() {
-  showLive();
-  if(!state.polling || !state.live.path) {
+  if(!state.live) {
     return;
   }
-  const {seq} = state;
-  const r = await get(state.live.path);
-  if(seq !== state.seq || !state.live) {
-    return;
+  if(pollingNow() && state.live.path) {
+    const {seq} = state;
+    const r = await get(state.live.path);
+    if(seq !== state.seq || !state.live) {
+      return;
+    }
+    if(r.status === 401) {
+      toLogin();
+      return;
+    }
+    if(r.ok) {
+      state.results.quotes = r;
+      state.quotesOkAt = Date.now();
+      state.quotesFailed = false;
+    } else {
+      state.quotesFailed = true;
+    }
   }
-  if(r.status === 401) {
-    toLogin();
-    return;
-  }
-  if(r.ok) {
-    state.quotes = r.body;
-    applyQuotes(els.view, r.body, {open: marketOpen(Date.now(), state.live.day), now: Date.now()});
-    flashChanged(els.view, state.seenPrices);
-  }
-  showLive();
+  refreshLive();
 }
 
 /**
@@ -440,7 +498,9 @@ function scheduleRefresh() {
 window.addEventListener('hashchange', () => load({quiet: false}));
 document.addEventListener('visibilitychange', () => {
   maybeRefresh();
-  showLive();
+  if(state.live) {
+    showLive(Date.now());
+  }
 });
 setInterval(pollQuotes, QUOTES_POLL_MS);
 setInterval(updateLabel, LABEL_TICK_MS);

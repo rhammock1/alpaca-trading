@@ -42,7 +42,7 @@ function marketAlpaca() {
   const calls = [];
   const state = {fail: null, denySip: false, snapshots: {}};
   const client = {
-    getBars: async (symbols, opts) => {
+    getBars: async (symbols, {onExtraPage: _paging, ...opts}) => {
       calls.push({method: 'getBars', symbols, ...opts});
       if(state.fail) {
         throw upstreamError(state.fail);
@@ -347,13 +347,12 @@ test('quotes day-change math', async () => {
 // ---------------------------------------------------------------- sparklines
 
 /**
- * @description 1D sample bars by symbol: MSFT trades today (and closed yesterday at 431 on its 15:55 ET bar, with an
- *   after-hours bar after it); NVDA's newest session is yesterday's; ZZZ has none.
+ * @description Every sample bar of a symbol, whatever the window.
  * @param {Object} opts getBars options.
  * @param {string} sym Symbol.
  * @returns {(Object[]|undefined)} Alpaca bars
  */
-function sparkBars(opts, sym) {
+function allSparkBars(opts, sym) {
   const bar = (t, c) => ({t, o: c, h: c, l: c, c, v: 10, n: 1, vw: c});
   if(opts.timeframe === '1Day') {
     return {MSFT: [bar('2026-11-30T05:00:00Z', 420), bar('2026-12-01T05:00:00Z', 431), bar('2026-12-02T05:00:00Z', 434)]}[sym];
@@ -367,19 +366,38 @@ function sparkBars(opts, sym) {
       bar('2026-12-02T14:30:00Z', 433),
       {t: 'garbage', c: 1},
     ],
-    NVDA: [bar('2026-11-30T20:55:00Z', 188), bar('2026-12-01T20:00:00Z', 189), bar('2026-12-01T20:55:00Z', 190)],
+    NVDA: [bar('2026-11-30T20:55:00Z', 188), bar('2026-12-01T20:55:00Z', 190), bar('2026-12-02T15:00:00Z', 191)],
   }[sym];
 }
 
-test('sparklines: one multi-symbol bars request; 1D is the session /v1/bars 1D shows, with the previous close', async () => {
-  await withMarket({}, async ({req, fake}) => {
+/**
+ * @description Sample bars by symbol, inside the requested window as Alpaca gives them: MSFT and NVDA trade today and
+ *   traded yesterday; ZZZ has none.
+ * @param {Object} opts getBars options.
+ * @param {string} sym Symbol.
+ * @returns {(Object[]|undefined)} Alpaca bars
+ */
+function sparkBars(opts, sym) {
+  const inWindow = list => list && list.filter(b => b.t === 'garbage' || (b.t >= opts.start && b.t <= opts.end));
+  return inWindow(allSparkBars(opts, sym));
+}
+
+test('sparklines: one multi-symbol bars request; 1D is today\'s bars from 04:00 ET (the session /v1/bars 1D shows)', async () => {
+  await withMarket({}, async ({req, fake, clock}) => {
     fake.state.bars = sparkBars;
     const r = await req('/v1/sparklines?symbols=MSFT,NVDA,ZZZ&range=1D');
     assert.equal(r.status, 200, r.text);
     const calls = fake.calls.filter(c => c.method === 'getBars');
     assert.equal(calls.length, 1, 'one Alpaca request for every symbol');
-    const w = barsWindow('1D', NOW);
-    assert.deepEqual(calls[0], {method: 'getBars', symbols: ['MSFT', 'NVDA', 'ZZZ'], timeframe: '5Min', start: w.start, end: w.end, feed: 'iex'});
+    // From 04:00 ET of the window's last day (09:00Z in EST), not six days back: 30 symbols fit one page of 10,000.
+    assert.deepEqual(calls[0], {
+      method: 'getBars',
+      symbols: ['MSFT', 'NVDA', 'ZZZ'],
+      timeframe: '5Min',
+      start: '2026-12-02T09:00:00.000Z',
+      end: NOW.toISOString(),
+      feed: 'iex',
+    });
     assert.deepEqual(r.body, {
       range: '1D',
       timeframe: '5Min',
@@ -387,16 +405,21 @@ test('sparklines: one multi-symbol bars request; 1D is the session /v1/bars 1D s
       feedFallback: false,
       stale: false,
       series: [
-        {symbol: 'MSFT', date: '2026-12-02', prevClose: 431, points: [{t: '2026-12-02T14:30:00.000Z', c: 433}, {t: '2026-12-02T14:35:00.000Z', c: 434}]},
-        {symbol: 'NVDA', date: '2026-12-01', prevClose: 188, points: [{t: '2026-12-01T20:00:00.000Z', c: 189}, {t: '2026-12-01T20:55:00.000Z', c: 190}]},
-        {symbol: 'ZZZ', date: null, prevClose: null, points: []},
+        {symbol: 'MSFT', date: '2026-12-02', points: [{t: '2026-12-02T14:30:00.000Z', c: 433}, {t: '2026-12-02T14:35:00.000Z', c: 434}]},
+        {symbol: 'NVDA', date: '2026-12-02', points: [{t: '2026-12-02T15:00:00.000Z', c: 191}]},
+        {symbol: 'ZZZ', date: null, points: []},
       ],
     });
     // The same session and closes as /v1/bars 1D.
     const bars = await req('/v1/bars/MSFT?range=1D');
     assert.deepEqual(r.body.series[0].points, bars.body.bars.map(b => ({t: b.t, c: b.c})));
-    // A previous session with only after-hours bars has no regular close to show.
-    assert.equal(sparklineSeries('X', [{t: '2026-12-01T21:30:00Z', c: 5}, {t: '2026-12-02T15:00:00Z', c: 6}], '1D').prevClose, null);
+    // No previous close of its own (the web app draws the quote's): after a 13:00 close the last bar before 16:00 is
+    // an after-hours one.
+    assert.deepEqual(Object.keys(sparklineSeries('X', [{t: '2026-12-02T15:00:00Z', c: 6}], '1D')).sort(), ['date', 'points', 'symbol']);
+    // Closed (Saturday): Friday from 04:00 ET to its 20:00.
+    clock.t = Date.parse('2026-12-05T15:00:00Z');
+    await req('/v1/sparklines?symbols=MSFT&range=1D');
+    assert.deepEqual([fake.calls.at(-1).start, fake.calls.at(-1).end], ['2026-12-04T09:00:00.000Z', '2026-12-05T01:00:00.000Z']);
   });
 });
 
@@ -488,6 +511,147 @@ test('sparklines and quotes count toward the shared Alpaca budget of 20 calls a 
     assert.equal(r.status, 503);
     assert.deepEqual(r.body, {error: 'busy'});
     assert.equal(fake.calls.length, 20);
+  });
+});
+
+test('alpaca-read: every page of bars after the first is announced (onExtraPage), so the budget can charge it', async () => {
+  const {createAlpacaRead} = require('../server/alpaca-read'); // eslint-disable-line global-require
+  const tokens = ['p2', 'p3', null];
+  let n = 0;
+  const fetchImpl = async () => {
+    const next = tokens[n];
+    n += 1;
+    return {ok: true, status: 200, json: async () => ({bars: {SPY: [{t: `2026-12-0${n}T05:00:00Z`, c: n}]}, next_page_token: next})};
+  };
+  const client = createAlpacaRead({keyId: 'PKTEST123', secretKey: 'sssss', fetchImpl});
+  const pages = [];
+  const out = await client.getBars(['SPY'], {timeframe: '1Day', onExtraPage: () => pages.push(n)});
+  assert.equal(n, 3);
+  assert.deepEqual(pages, [1, 2], 'before the 2nd and 3rd request');
+  assert.equal(out.SPY.length, 3);
+  // A refusal stops the paging before the request is made.
+  n = 0;
+  await assert.rejects(client.getBars(['SPY'], {
+    timeframe: '1Day',
+    onExtraPage: () => {
+      throw new Error('no budget');
+    },
+  }), /no budget/);
+  assert.equal(n, 1);
+});
+
+/**
+ * @description Starts the market routes over the real alpaca-read and an HTTP fake that pages bars as Alpaca does.
+ * @param {Function} bars (opts, symbol) => Alpaca bars.
+ * @param {Object} clock {t}.
+ * @returns {Promise<Object>} {req, close, requests}
+ */
+async function startHttpMarket(bars, clock) {
+  const {createAlpacaRead} = require('../server/alpaca-read'); // eslint-disable-line global-require
+  const {alpacaHttpFake} = require('./alpaca-http-fake'); // eslint-disable-line global-require
+  const requests = [];
+  const fakeClient = {
+    getBars: async (symbols, opts) => Object.fromEntries(symbols.map(sym => [sym, bars(opts, sym)])),
+    getSnapshots: async () => ({}),
+  };
+  const alpaca = createAlpacaRead({keyId: 'PKTEST123', secretKey: 'sssss', fetchImpl: alpacaHttpFake(fakeClient, requests)});
+  const dir = tmp();
+  const app = createApp({
+    stateDir: dir,
+    logDir: dir,
+    reportsDir: dir,
+    limits: makeLimits(),
+    config: {},
+    alpaca,
+    token: TOKEN,
+    now: () => new Date(clock.t),
+    devicesFile: path.join(dir, 'devices.json'),
+    bindAddress: '127.0.0.1',
+    port: 0,
+    journal: {write: () => {}},
+    routes: createMarketRoutes(),
+  });
+  const server = http.createServer(app);
+  await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const req = async (p) => {
+    const res = await fetch(`${base}${p}`, {headers: {authorization: `Bearer ${TOKEN}`}});
+    const text = await res.text();
+    return {status: res.status, body: text ? JSON.parse(text) : null};
+  };
+  const close = () => new Promise((resolve) => {
+    server.close(() => {
+      fs.rmSync(dir, {recursive: true, force: true});
+      resolve();
+    });
+    server.closeAllConnections();
+  });
+  return {req, close, requests};
+}
+
+/**
+ * @description 5-minute bars of every extended-hours minute (04:00-20:00 ET) in a window: Alpaca's most for a symbol.
+ * @param {Object} opts getBars options.
+ * @returns {Object[]} bars
+ */
+function fullDayBars(opts) {
+  const out = [];
+  const step = opts.timeframe === '1Day' ? 864e5 : 5 * 60e3;
+  for(let t = Date.parse(opts.start); t <= Date.parse(opts.end); t += step) {
+    out.push({t: new Date(t).toISOString(), o: 1, h: 1, l: 1, c: 1 + ((t / step) % 7), v: 1});
+  }
+  return out;
+}
+
+test('sparklines: 30 symbols of a full extended-hours day are one HTTP request (Alpaca pages 10,000 bars)', async () => {
+  const clock = {t: Date.parse('2026-12-05T15:00:00Z')}; // Saturday: Friday's whole day, 04:00-20:00 ET
+  const m = await startHttpMarket(fullDayBars, clock);
+  try {
+    const thirty = Array.from({length: 30}, (_, i) => `A${String.fromCharCode(65 + (i % 26))}${i > 25 ? 'Z' : ''}`);
+    const r = await m.req(`/v1/sparklines?symbols=${thirty.join(',')}&range=1D`);
+    assert.equal(r.status, 200);
+    assert.equal(r.body.series[0].points.length, 193, '04:00 to 20:00 inclusive, every 5 minutes');
+    assert.equal(m.requests.length, 1, 'one page');
+    const month = await m.req(`/v1/sparklines?symbols=${thirty.join(',')}&range=1M`);
+    assert.equal(month.status, 200);
+    assert.equal(m.requests.length, 2);
+  } finally {
+    await m.close();
+  }
+});
+
+test('the budget charges every HTTP request: each page of bars and the SIP 403 retry take a slot', async () => {
+  const clock = {t: Date.parse('2026-12-05T15:00:00Z')};
+  // A fake that answers with 5-minute bars whatever the timeframe: a month of 4 symbols is 35,712 bars, 4 pages.
+  const many = opts => fullDayBars({...opts, timeframe: '5Min'});
+  const m = await startHttpMarket(many, clock);
+  try {
+    for(let i = 0; i < 17; i += 1) {
+      assert.equal((await m.req(`/v1/quotes?symbols=Q${String.fromCharCode(65 + i)}`)).status, 200);
+    }
+    const four = 'AA,BB,CC,DD';
+    const short = await m.req(`/v1/sparklines?symbols=${four}&range=1M`);
+    assert.deepEqual([short.status, short.body], [503, {error: 'busy'}], 'the 4th page would be the 21st request');
+    assert.equal(m.requests.length, 20, '17 quotes and 3 pages; the 4th never sent');
+    clock.t += 60e3;
+    const ok = await m.req(`/v1/sparklines?symbols=${four}&range=1M`);
+    assert.equal(ok.status, 200);
+    assert.equal(m.requests.length, 24, 'a minute later: 4 pages, 4 slots');
+    assert.ok(ok.body.series[3].points.length > 9000, 'every page joined');
+  } finally {
+    await m.close();
+  }
+  await withMarket({}, async ({req, fake, clock: c}) => {
+    c.t = Date.parse('2026-12-05T15:00:00Z'); // SIP
+    for(let i = 0; i < 19; i += 1) {
+      assert.equal((await req(`/v1/quotes?symbols=Q${String.fromCharCode(65 + i)}`)).status, 200);
+    }
+    fake.state.denySip = true;
+    const r = await req('/v1/sparklines?symbols=MSFT&range=1M');
+    assert.deepEqual([r.status, r.body], [503, {error: 'busy'}], 'the IEX retry would be the 21st request');
+    assert.deepEqual(fake.calls.slice(19).map(x => x.feed), ['sip'], 'refused before it was made');
   });
 });
 

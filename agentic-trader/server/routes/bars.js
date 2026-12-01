@@ -105,10 +105,10 @@ async function bars(ctx, {upstream}) {
   const up = upstream.session(ctx.now);
   let got;
   try {
-    got = await up.get(`bars:${symbol}:${range}`, w.ttlMs, async () => {
+    got = await up.get(`bars:${symbol}:${range}`, w.ttlMs, async (extra) => {
       const {timeframe, start, end} = w;
-      const fetchBars = feed => ctx.alpaca.getBars([symbol], {timeframe, start, end, feed});
-      const r = await withFeed(chooseFeed(now), fetchBars);
+      const fetchBars = feed => ctx.alpaca.getBars([symbol], {timeframe, start, end, feed, onExtraPage: extra});
+      const r = await withFeed(chooseFeed(now), fetchBars, extra);
       return {...r, value: barsView((r.value || {})[symbol], w.lastSessionOnly)};
     });
   } catch(err) {

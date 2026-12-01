@@ -5,7 +5,8 @@
  *   span), otherwise the last weekday 20:00 ET. Exchange holidays are not modelled: on a holiday the window simply
  *   counts as live and IEX is used, which is always allowed.
  * - SIP when that end is more than 15 minutes ago (the free plan allows SIP data older than 15 min), IEX otherwise.
- * - If Alpaca refuses SIP with 403, the request is repeated on IEX and the response says `feedFallback: true`.
+ * - If Alpaca refuses SIP with 403, the request is repeated on IEX (one more request of the budget) and the response says
+ *   `feedFallback: true`.
  */
 
 const {etMidnight, ET_TZ} = require('../src/time');
@@ -76,18 +77,20 @@ function chooseFeed(now) {
 }
 
 /**
- * @description Runs fn(feed); a SIP 403 is retried once on IEX.
+ * @description Runs fn(feed); a SIP 403 is retried once on IEX, after extra() (the budget's slot for that request).
  * @param {('sip'|'iex')} feed
  * @param {Function} fn async (feed) => value
+ * @param {Function} [extra] Takes a budget slot for the retry (throws when none is left).
  * @returns {Promise<{value: *, feed: string, feedFallback: boolean}>}
  */
-async function withFeed(feed, fn) {
+async function withFeed(feed, fn, extra = () => {}) {
   try {
     return {value: await fn(feed), feed, feedFallback: false};
   } catch(err) {
     if(feed !== 'sip' || !err || err.upstreamStatus !== 403) {
       throw err;
     }
+    extra();
     return {value: await fn('iex'), feed: 'iex', feedFallback: true};
   }
 }

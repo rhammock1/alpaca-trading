@@ -36,6 +36,42 @@ export function statePill(agent) {
 const AGENT_TAG = Object.freeze({swing: ['S', 'Swing'], day: ['D', 'Day']});
 
 /**
+ * @description The strip's holdings: [agent, symbol], swing's first.
+ * @param {Object} r Results (holdings, dayHoldings).
+ * @returns {Array<string[]>} holdings
+ */
+const stripRows = r => [
+  ...r.holdings.ok ? r.holdings.body.positions.map(p => ['swing', p.symbol]) : [],
+  ...r.dayHoldings.ok ? r.dayHoldings.body.positions.map(p => ['day', p.symbol]) : [],
+];
+
+/**
+ * @description One tick of the strip: symbol, agent, price and today's change, a link to the holding.
+ * @param {string} agent Agent.
+ * @param {string} symbol Symbol.
+ * @param {Object} r Results (quotes).
+ * @param {Object} o quoteOpts().
+ * @returns {HTMLElement} li
+ */
+function tick(agent, symbol, r, o) {
+  const [tag, name] = AGENT_TAG[agent];
+  const {price, chg} = quoteFigures(symbol, quoteOf(r.quotes, symbol), o);
+  return h('li', {'data-live-row': `tick:${agent}:${symbol}`}, h(
+    'a',
+    {class: 'tick', href: `#/holding/${agent}/${symbol}`},
+    h(
+      'span',
+      {class: 't-top'},
+      h('span', {class: 't-sym'}, symbol),
+      h('span', {'class': ['t-tag', agent], 'aria-hidden': 'true'}, tag),
+      h('span', {class: 'visually-hidden'}, ` ${name}, `),
+    ),
+    price,
+    chg,
+  ));
+}
+
+/**
  * @description The ticker strip: every holding of both agents (symbol, agent, price, day change), each a link to it,
  * scrolled sideways by hand (it never moves by itself). The live line says Live, Closed or Stale.
  * @param {Object} r Results (holdings, dayHoldings, quotes, session).
@@ -43,29 +79,9 @@ const AGENT_TAG = Object.freeze({swing: ['S', 'Swing'], day: ['D', 'Day']});
  * @returns {HTMLElement} section
  */
 function tickerStrip(r, now) {
-  const rows = [
-    ...r.holdings.ok ? r.holdings.body.positions.map(p => ['swing', p.symbol]) : [],
-    ...r.dayHoldings.ok ? r.dayHoldings.body.positions.map(p => ['day', p.symbol]) : [],
-  ];
-  const quotesFailed = r.quotes && !r.quotes.ok ? r.quotes : null;
   const o = quoteOpts(r, r.session.ok ? r.session.body : null, now);
-  const items = rows.map(([agent, symbol]) => {
-    const [tag, name] = AGENT_TAG[agent];
-    const {price, chg} = quoteFigures(symbol, quoteOf(r.quotes, symbol), o);
-    return h('li', null, h(
-      'a',
-      {class: 'tick', href: `#/holding/${agent}/${symbol}`},
-      h(
-        'span',
-        {class: 't-top'},
-        h('span', {class: 't-sym'}, symbol),
-        h('span', {'class': ['t-tag', agent], 'aria-hidden': 'true'}, tag),
-        h('span', {class: 'visually-hidden'}, ` ${name}, `),
-      ),
-      price,
-      chg,
-    ));
-  });
+  const items = stripRows(r).map(([agent, symbol]) => tick(agent, symbol, r, o));
+  const quotesFailed = r.quotes && !r.quotes.ok ? r.quotes : null;
   const missing = [
     r.holdings.ok ? null : 'swing\'s holdings could not be loaded',
     r.dayHoldings.ok ? null : 'the day trader\'s holdings could not be loaded',
@@ -315,11 +331,20 @@ export default {
     return path ? {quotes: path} : {};
   },
   /**
-   * @description The prices this screen polls, and today's calendar for whether the session is open.
+   * @description The prices this screen polls, today's calendar for whether the session is open, and its ticks built
+   *   again from the latest quotes (app.js puts in place those that changed).
    * @param {Object} r Results.
-   * @returns { {path: string|null, day: Object|null} } live prices
+   * @returns { {path: string|null, day: Object|null, parts: Function} } live prices
    */
-  live: r => ({path: quotesPath(r.holdings, r.dayHoldings), day: r.session.ok ? r.session.body : null}),
+  live(r) {
+    const day = r.session.ok ? r.session.body : null;
+    const rows = stripRows(r);
+    return {
+      path: quotesPath(r.holdings, r.dayHoldings),
+      day,
+      parts: (now, latest) => rows.map(([agent, symbol]) => [`tick:${agent}:${symbol}`, tick(agent, symbol, latest, quoteOpts(latest, day, now))]),
+    };
+  },
   banner: () => true,
   alertTotal: st => st.alertsTotal,
   /**

@@ -85,7 +85,7 @@ async function quotes(ctx, {upstream}) {
   try {
     const fetchSnapshots = feed => ctx.alpaca.getSnapshots(symbols, {feed});
     const key = `quotes:${[...symbols].sort().join(',')}`;
-    got = await up.get(key, QUOTES_TTL_MS, () => withFeed(chooseFeed(ctx.now()), fetchSnapshots));
+    got = await up.get(key, QUOTES_TTL_MS, extra => withFeed(chooseFeed(ctx.now()), fetchSnapshots, extra));
   } catch(err) {
     return unavailable(err);
   }

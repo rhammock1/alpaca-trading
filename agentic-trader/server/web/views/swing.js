@@ -9,7 +9,10 @@ import {h} from '{{asset:dom.js}}';
 import {conf, isNum, money, plural, qty} from '{{asset:lib/format.js}}';
 import {shortDate} from '{{asset:lib/time.js}}';
 import {rangeBar} from '{{asset:lib/bars.js}}';
-import {card, chevron, chip, errorCard, heading, liveSlot, priceLine, quoteOpts, quotesPath, rangeTrack, signedMoney, signedPct, why} from '{{asset:ui.js}}';
+import {
+  card, chevron, chip, errorCard, heading, liveFigures, liveSlot, priceLine, quoteOf, quoteOpts, quotesPath, rangeTrack,
+  signedMoney, signedPct, why,
+} from '{{asset:ui.js}}';
 
 /**
  * @description The sleeve card.
@@ -86,22 +89,23 @@ function statusCard(ov) {
  */
 function holdingRow(p, r, o) {
   const plan = p.plan || {};
-  const bar = rangeBar({stop: plan.stop, target: plan.target, price: p.price, avgCost: p.avgCost});
-  return h('li', null, h(
+  const fig = liveFigures(p, quoteOf(r.quotes, p.symbol));
+  const bar = rangeBar({stop: plan.stop, target: plan.target, price: fig.price, avgCost: p.avgCost});
+  return h('li', {'data-live-row': `swing:${p.symbol}`}, h(
     'a',
     {class: 'hold', href: `#/holding/swing/${p.symbol}`},
     h(
       'div',
       {class: 'l1'},
       h('span', null, h('span', {class: 'sym'}, p.symbol), p.name ? h('span', {class: 'nm'}, p.name) : null),
-      h('span', {class: 'pl'}, signedMoney(p.unrealizedUsd), h('span', {class: 'sep'}, ' · '), signedPct(p.unrealizedPct)),
+      h('span', {class: 'pl'}, signedMoney(fig.unrealizedUsd), h('span', {class: 'sep'}, ' · '), signedPct(fig.unrealizedPct)),
     ),
     priceLine(p.symbol, r, o, '1M'),
     h(
       'div',
       {class: 'l2'},
       h('span', {class: 'num'}, `${qty(p.qty)} sh @ ${money(p.avgCost)}`),
-      h('span', {class: 'num'}, money(p.valueUsd)),
+      h('span', {class: 'num'}, money(fig.valueUsd)),
     ),
     bar ? h(
       'div',
@@ -215,11 +219,20 @@ export default {
     return more;
   },
   /**
-   * @description The prices this screen polls, and today's calendar for whether the session is open.
+   * @description The prices this screen polls, today's calendar for whether the session is open, and its rows built
+   *   again from the latest quotes (app.js puts in place those that changed).
    * @param {Object} r Results.
-   * @returns { {path: string|null, day: Object|null} } live prices
+   * @returns { {path: string|null, day: Object|null, parts: Function} } live prices
    */
-  live: r => ({path: quotesPath(r.holdings, r.dayHoldings), day: r.session.ok ? r.session.body : null}),
+  live(r) {
+    const day = r.session.ok ? r.session.body : null;
+    const positions = r.holdings.ok ? r.holdings.body.positions : [];
+    return {
+      path: quotesPath(r.holdings, r.dayHoldings),
+      day,
+      parts: (now, latest) => positions.map(p => [`swing:${p.symbol}`, holdingRow(p, latest, quoteOpts(latest, day, now))]),
+    };
+  },
   banner: alert => alert.agent === 'swing',
   alertTotal: st => st.agents.swing.alerts,
   stripAgent: true,

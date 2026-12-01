@@ -427,23 +427,53 @@ export function axisTicks(range, {times = [], open, close} = {}) {
 
 /**
  * @description What the live-price line says: "Prices unavailable" (no quotes), "Stale · prices as of 11:58" (the
- * server fell back to cached quotes), "Live" (polling while the session is open), else "Closed · last price 16:00" (the
- * newest trade among the quotes; "Open · last price ..." while the session is open but the screen does not poll).
- * @param { {quotes: Object|null, open: boolean, polling: boolean} } o The last /v1/quotes body (null when it failed),
- *   whether the session is open and whether the screen polls.
+ * server fell back to cached quotes: its time; or the last polls failed or are late: the time of the last good one),
+ * "Stale · last trade 10:46" (open, but every quote's trade is over 15 minutes old), "Live" (polling while the session is
+ * open and quotes arrive), else "Closed · last price 16:00" (the newest trade among
+ * the quotes; "Open · last price ..." while the session is open but the screen does not poll).
+ * @param { {quotes: Object|null, open: boolean, polling: boolean, liveStale?: {asOf: string}|null} } o The last
+ *   /v1/quotes body (null when none came), whether the session is open, whether the screen polls, whether (since
+ *   when) the polls stopped bringing quotes, and now.
  * @returns { {kind: 'live'|'paused'|'closed'|'stale'|'none', text: string} } status
  */
-export function liveStatus({quotes, open, polling}) {
+export function liveStatus({quotes, open, polling, liveStale = null, now = Date.now()}) {
   if(!quotes) {
     return {kind: 'none', text: 'Prices unavailable'};
   }
   if(quotes.stale) {
     return {kind: 'stale', text: `Stale · prices as of ${clock(quotes.staleAsOf)}`};
   }
+  if(liveStale) {
+    return {kind: 'stale', text: `Stale · prices as of ${clock(liveStale.asOf)}`};
+  }
+  const times = quotes.quotes.map(q => msOf(q.t)).filter(t => !Number.isNaN(t));
+  if(open && times.length && times.every(t => now - t > 15 * MINUTE)) {
+    return {kind: 'stale', text: `Stale · last trade ${clock(Math.max(...times))}`};
+  }
   if(open && polling) {
     return {kind: 'live', text: 'Live'};
   }
-  const times = quotes.quotes.map(q => msOf(q.t)).filter(t => !Number.isNaN(t));
   const word = open ? 'Open' : 'Closed';
   return {kind: open ? 'paused' : 'closed', text: times.length ? `${word} · last price ${clock(Math.max(...times))}` : word};
+}
+
+// A trade older than this, for every holding, means the session is not trading (a holiday the app has no calendar of).
+const QUIET_MS = 15 * MINUTE;
+
+/**
+ * @description Whether the session counts as open for live prices: marketOpen(); and without the day trader's calendar
+ * for today, not when every quote's last trade is over 15 minutes old (a holiday: the app neither polls nor says Live
+ * then; the 60 s refresh brings the first new trade).
+ * @param {number} nowMs Now.
+ * @param { {date: string, tradingDay: boolean|null, close: string|null}|null } day Today's sessions response, or null.
+ * @param { {quotes: Array<{t: string|null}>}|null } quotes The last /v1/quotes body, or null.
+ * @returns {boolean} whether it is
+ */
+export function liveOpen(nowMs, day, quotes) {
+  if(!marketOpen(nowMs, day)) {
+    return false;
+  }
+  const known = day && day.date === etDate(nowMs) && day.tradingDay === true;
+  const times = quotes ? quotes.quotes.map(q => msOf(q.t)).filter(t => !Number.isNaN(t)) : [];
+  return known || !times.length || times.some(t => nowMs - t <= QUIET_MS);
 }

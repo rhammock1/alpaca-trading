@@ -5,7 +5,9 @@
  *   - ttlMs > 0 serves a cached value younger than ttlMs without calling Alpaca (account, positions and open orders:
  *     LIVE_TTL_MS, 15 s);
  *   - concurrent reads of one key share one call;
- *   - at most CALLS_PER_MINUTE (20) calls in any minute by the request clock; decorations (optional(): asset names,
+ *   - at most CALLS_PER_MINUTE (20) HTTP requests in any minute by the request clock: a read takes one slot, and each
+ *     further request it makes (another page of bars, the IEX retry of a refused SIP request) takes one more through the
+ *     `extra` function its fn is given, which throws budgetError() when none is left; decorations (optional(): asset names,
  *     headlines) stop at OPTIONAL_CALLS_PER_MINUTE (15), so figures keep the rest. Over the budget a read serves its cached
  *     value as stale, or else fails as `budgetSpent` (the app answers 503 busy);
  *   - when Alpaca fails, the last good value is served and the session is marked stale (the response says
@@ -73,9 +75,10 @@ function createUpstream() {
   }
 
   /**
-   * @description Calls Alpaca for a key once: a call already on its way is shared; a new one needs the budget.
+   * @description Calls Alpaca for a key once: a call already on its way is shared; a new one needs the budget, one slot
+   *   for its first request and one for each further request (fn calls `extra()` before making it).
    * @param {string} key Cache key.
-   * @param {Function} fn async () => value
+   * @param {Function} fn async (extra) => value
    * @param {number} t Clock reading (ms).
    * @param {number} limit Calls allowed in a minute.
    * @returns {Promise<*>} value; rejects with Alpaca's error or budgetError()
@@ -87,9 +90,14 @@ function createUpstream() {
     if(!take(t, limit)) {
       return Promise.reject(budgetError());
     }
+    const extra = () => {
+      if(!take(t, limit)) {
+        throw budgetError();
+      }
+    };
     const call = (async () => {
       try {
-        const value = await fn();
+        const value = await fn(extra);
         put(key, value, t);
         return value;
       } finally {
@@ -123,7 +131,7 @@ function createUpstream() {
        * @description Reads `key` through the cache.
        * @param {string} key Cache key.
        * @param {number} ttlMs Freshness window (0 = always call Alpaca, cache only for fallback).
-       * @param {Function} fn async () => value
+       * @param {Function} fn async (extra) => value; extra() takes a budget slot for each request after the first
        * @returns {Promise<*>}
        */
       async get(key, ttlMs, fn) {

@@ -110,7 +110,7 @@ export const within = (values, [lo, hi]) => values.filter(v => v >= lo && v <= h
  * the reference (the previous close, else the first close) in percent, with its direction.
  * @param {Array<{t: number, c: *}>} points Points with t in ms (those without a number skipped).
  * @param { {width: number, height: number, pad?: number, xDomain?: number[]|null, baseline?: *} } o Box size, padding,
- *   the time span (default: the points'), and the baseline price (null for none).
+ *   the time span (default: the points'), and the baseline price (null, or not above 0, for none).
  * @returns { {points: string, baselineY: number|null, end: {x: number, y: number}, changePct: number|null,
  *   direction: 'up'|'down'|'flat'|'none'}|null } geometry, or null without a point
  */
@@ -121,7 +121,7 @@ export function sparkline(points, {width, height, pad = 2, xDomain = null, basel
   }
   const [first] = pts;
   const last = pts[pts.length - 1];
-  const base = isNum(baseline) ? baseline : null;
+  const base = isNum(baseline) && baseline > 0 ? baseline : null;
   const ref = base === null ? first.c : base;
   const yDomain = paddedDomain([...pts.map(p => p.c), base], 0.06);
   const x = linear(xDomain || [first.t, last.t], [pad, width - pad]);
@@ -138,4 +138,19 @@ export function sparkline(points, {width, height, pad = 2, xDomain = null, basel
     changePct,
     direction,
   };
+}
+
+/**
+ * @description The index of the bar a time falls in: the last bar starting at or before it (-1 before the first). Used
+ * to draw 1W bar by bar, so nights and weekends take no room, and to put a marker on its bar.
+ * @param {number[]} times Bar start times (ms), oldest first.
+ * @param {number} t Time.
+ * @returns {number} index
+ */
+export function barIndexOf(times, t) {
+  let i = -1;
+  while(i + 1 < times.length && times[i + 1] <= t) {
+    i += 1;
+  }
+  return i;
 }

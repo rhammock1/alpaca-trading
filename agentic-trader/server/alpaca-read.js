@@ -115,17 +115,21 @@ function createAlpacaRead({keyId, secretKey, fetchImpl = globalThis.fetch, timeo
   const data = (p, params) => get(MARKET_DATA_BASE_URL, p, params);
 
   /**
-   * @description Historical bars for several symbols, following next_page_token.
+   * @description Historical bars for several symbols, following next_page_token (Alpaca pages 10,000 bars).
    * @param {string[]} symbols
-   * @param {{timeframe: string, start?: string, end?: string, feed?: string}} opts
+   * @param {{timeframe: string, start?: string, end?: string, feed?: string, onExtraPage?: Function}} opts onExtraPage:
+   *   called before each request after the first (the server's budget charges it; a throw stops the paging)
    * @returns {Promise<Object<string, Object[]>>} bars keyed by symbol
    */
-  async function getBars(symbols, {timeframe, start, end, feed} = {}) {
+  async function getBars(symbols, {timeframe, start, end, feed, onExtraPage} = {}) {
     const list = symbolList(symbols);
     checkFeed(feed, true);
     const out = {};
     let pageToken;
     for(let page = 0; page < MAX_BAR_PAGES; page++) {
+      if(page > 0 && onExtraPage) {
+        onExtraPage();
+      }
       // eslint-disable-next-line no-await-in-loop
       const body = await data('/v2/stocks/bars', {symbols: list, timeframe, start, end, feed, limit: 10000, page_token: pageToken});
       for(const [sym, bars] of Object.entries((body && body.bars) || {})) {

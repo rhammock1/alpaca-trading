@@ -229,6 +229,58 @@ async function checkTicker(page, problems, shot) {
     document.dispatchEvent(new Event('visibilitychange'));
   });
   page.off('request', onRequest);
+  // A failed poll: no longer Live, the last good prices marked stale; the next good poll is Live again.
+  await page.clock.runFor(15e3);
+  await page.route('**/v1/quotes?*', r => r.fulfill({status: 503, contentType: 'application/json', body: '{"error":"busy"}'}));
+  await page.clock.runFor(15e3);
+  await page.waitForSelector('.ticker [data-live].is-stale');
+  const failed = await page.locator('.ticker [data-live]').textContent();
+  expect(problems, /^⚠ Stale · prices as of \d+:\d\d$/.test(failed), `a failed poll: stale, not Live: ${failed}`);
+  expect(problems, await page.locator('.ticker .q-price.is-stale').count() === 9, 'a failed poll: every price marked stale');
+  await shot('03c-overview-poll-failed');
+  await page.unroute('**/v1/quotes?*');
+  await page.clock.runFor(15e3);
+  await page.waitForSelector('.ticker [data-live].is-live');
+  for(let i = problems.length - 1; i >= 0; i--) {
+    if(/Failed to load resource: the server responded with a status of 503/.test(problems[i])) {
+      problems.splice(i, 1);
+    }
+  }
+}
+
+/**
+ * @description Swing's rows with a new quote: the price, the gain, the value and the ring follow it; a row whose quote did
+ * not change is not rewritten.
+ * @param {Object} page Page.
+ * @param {string[]} problems Collected problems.
+ * @param {Function} shot Screenshot.
+ * @returns {Promise<void>}
+ */
+async function checkSwingLive(page, problems, shot) {
+  const row = sym => page.locator(`[data-live-row="swing:${sym}"]`);
+  const before = await row('XLE').textContent();
+  expect(problems, /−\$5\.93 · −4\.33%/.test(before) && /\$131\.00/.test(before), `XLE before: ${before}`);
+  const ring = async () => row('XLE').locator('.track-now').getAttribute('cx');
+  const ringBefore = await ring();
+  await page.evaluate(() => {
+    // A property, not an attribute (an attribute would make the node differ).
+    document.querySelector('[data-live-row="swing:COST"]').seenBefore = true;
+  });
+  await page.route('**/v1/quotes?*', async (route) => {
+    const res = await route.fetch();
+    const b = await res.json();
+    Object.assign(b.quotes.find(x => x.symbol === 'XLE'), {price: 91.1, dayChangeUsd: 0.9, dayChangePct: 1});
+    await route.fulfill({response: res, json: b});
+  });
+  await page.clock.runFor(15e3);
+  await page.waitForFunction(() => document.querySelector('[data-live-row="swing:XLE"] .q-price').textContent.includes('91.10'));
+  const after = await row('XLE').textContent();
+  expect(problems, /−\$2\.98 · −2\.18%/.test(after) && /\$133\.94/.test(after), `XLE at $91.10: gain and value follow: ${after}`);
+  expect(problems, Number(await ring().then(x => parseFloat(x))) > parseFloat(ringBefore), 'XLE at $91.10: the ring moves up');
+  const kept = await page.evaluate(() => document.querySelector('[data-live-row="swing:COST"]').seenBefore === true);
+  expect(problems, kept, 'an unchanged row is not rewritten');
+  await shot('05c-swing-live-quote');
+  await page.unroute('**/v1/quotes?*');
 }
 
 /**
@@ -269,7 +321,24 @@ async function checkRanges(page, problems, shot, agent, symbol) {
     expect(problems, ticks.length >= 2 && ticks.every(a => labels[range].test(a)), `${agent} ${symbol} ${range} axis: ${ticks}`);
     // eslint-disable-next-line no-await-in-loop
     const name = await page.locator('.seg-b[aria-pressed="true"]').getAttribute('aria-label');
-    expect(problems, name === {'1D': '1 day', '1W': '1 week', '1M': '1 month', '3M': '3 months', '1Y': '1 year'}[range], `the pressed button's name: ${name}`);
+    const words = {'1D': '1 day', '1W': '1 week', '1M': '1 month', '3M': '3 months', '1Y': '1 year'}[range];
+    expect(problems, name === `${range}, ${words}`, `the pressed button's name holds its visible text: ${name}`);
+    // No marker under a level label.
+    // eslint-disable-next-line no-await-in-loop
+    const overlaps = await page.evaluate(() => {
+      const boxes = sel => [...document.querySelectorAll(sel)].map(e => e.getBoundingClientRect());
+      const hit = (a, b) => a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom;
+      const labelBoxes = boxes('.chart .level-label');
+      return boxes('.chart .mark-buy, .chart .mark-sell, .chart .mark-refused').filter(m => labelBoxes.some(l => hit(m, l))).length;
+    });
+    expect(problems, overlaps === 0, `${agent} ${symbol} ${range}: ${overlaps} markers under a level label`);
+    if(range === '1W') {
+      // Bar by bar: the steps between points are all alike (no nights or weekends).
+      // eslint-disable-next-line no-await-in-loop
+      const xs = await page.locator('.chart .price').evaluate(el => el.getAttribute('points').split(' ').map(p => Number(p.split(',')[0])));
+      const steps = xs.slice(1).map((x, i) => x - xs[i]);
+      expect(problems, Math.max(...steps) - Math.min(...steps) < 0.2, `1W: even steps, got ${Math.min(...steps)} to ${Math.max(...steps)}`);
+    }
     // eslint-disable-next-line no-await-in-loop
     await shot(`11-holding-${agent}-${symbol}-${range}`);
   }
@@ -322,13 +391,20 @@ async function passAll(browser, {outDir, problems, shots, fields}) {
     expect(problems, /^1M [+−]\d/.test(await page.locator('.holds .spark-chg').first().textContent()), 'swing: a 1M change label with its sign');
     await shot('05-swing');
     await shot('05-swing-full', {fullPage: true});
+    await checkSwingLive(page, problems, shot);
     await page.emulateMedia({colorScheme: 'dark'});
     await shot('05b-swing-dark');
     await page.emulateMedia({colorScheme: 'light'});
     await go('#/day', '.sess');
     await page.waitForSelector('.hold .spark');
     expect(problems, await page.locator('.holds .spark-base').count() === 4, 'day (1D): the previous close as a baseline in each row');
-    expect(problems, /^1D [+−]\d/.test(await page.locator('.holds .spark-chg').first().textContent()), 'day: a 1D change label with its sign');
+    // One "today" figure per row: the quote's change; the sparkline says only "1D", coloured by the same move.
+    const dayLabels = await page.locator('.holds .spark-chg').allTextContents();
+    expect(problems, dayLabels.length === 4 && dayLabels.every(x => x === '1D'), `day: the sparklines are labelled 1D: ${dayLabels}`);
+    const dirs = await page.locator('.holds .hold').evaluateAll(rows => rows.map(r => [
+      r.querySelector('.spark').classList.contains('up') ? 'up' : 'down', r.querySelector('.q-chg').classList.contains('up') ? 'up' : 'down',
+    ]));
+    expect(problems, dirs.every(([a, b]) => a === b), `day: each sparkline goes the way of its quote's change: ${JSON.stringify(dirs)}`);
     await shot('06-day');
     await page.evaluate(() => window.scrollTo(0, 1100));
     await shot('07-day-scrolled');
@@ -447,6 +523,22 @@ async function passClosedAndStale(browser, {outDir, problems, shots, fields}) {
     await page.waitForTimeout(500);
     expect(problems, polls === 1, `the quotes once with the 60 s refresh, got ${polls}`);
     await shot('30-overview-closed');
+    // A 1D sparkline of an earlier day says which day.
+    await page.route('**/v1/sparklines?*', async (route) => {
+      const res = await route.fetch();
+      const b = await res.json();
+      for(const x of b.series) {
+        x.date = '2026-12-01';
+        x.points = x.points.map(p => ({...p, t: p.t.replace('2026-12-02', '2026-12-01')}));
+      }
+      await route.fulfill({response: res, json: b});
+    });
+    await go('#/day', '.hold .spark');
+    const earlier = await page.locator('.holds .spark-chg').allTextContents();
+    expect(problems, earlier.length === 4 && earlier.every(x => x === 'Dec 1'), `an earlier day's sparkline says its date: ${earlier}`);
+    expect(problems, await page.locator('.holds .spark-base').count() === 0, 'no previous close of another day under it');
+    await shot('30b-day-sparkline-earlier-day');
+    await page.unroute('**/v1/sparklines?*');
     await go('#/swing', '.hold .spark');
     expect(problems, /Closed/.test(await page.locator('.sec [data-live]').textContent()), 'swing: closed');
     await shot('31-swing-closed');
@@ -487,6 +579,38 @@ async function passClosedAndStale(browser, {outDir, problems, shots, fields}) {
         problems.splice(i, 1);
       }
     }
+  } catch(err) {
+    await page.screenshot({path: path.join(outDir, 'failure.png')}).catch(() => {});
+    throw err;
+  } finally {
+    await context.close();
+    await sample.close().catch(() => {});
+    fs.rmSync(sample.dirs.root, {recursive: true, force: true});
+  }
+}
+
+/**
+ * @description Pass 7: the polls succeed but no holding has traded for 16 minutes: every price marked stale, and the line
+ * says the last trade instead of Live (checked each tick, without a new load).
+ * @param {Object} browser Browser.
+ * @param {Object} env {outDir, problems, shots}.
+ * @returns {Promise<void>}
+ */
+async function passOldTrades(browser, {outDir, problems, shots}) {
+  const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
+  const {context, page} = await phonePage(browser, problems);
+  const {shot, signIn} = helpers(page, outDir, shots);
+  try {
+    await page.goto(`${sample.base}/`);
+    await page.waitForSelector('form.login-form');
+    await signIn(TOKEN);
+    await page.waitForSelector('.ticker [data-live].is-live');
+    await page.clock.runFor(16 * 60e3);
+    await page.waitForSelector('.ticker [data-live].is-stale');
+    const quiet = await page.locator('.ticker [data-live]').textContent();
+    expect(problems, /Stale · last trade 10:46/.test(quiet), `no trade in 16 minutes: ${quiet}`);
+    expect(problems, await page.locator('.ticker .q-price.is-stale').count() === 9, 'old trades: every price marked stale');
+    await shot('35-overview-no-trade-16-min');
   } catch(err) {
     await page.screenshot({path: path.join(outDir, 'failure.png')}).catch(() => {});
     throw err;
@@ -695,6 +819,7 @@ async function main(outDir) {
     await passRanges(browser, env, 'day', 'NVDA');
     await passRanges(browser, env, 'swing', 'MSFT');
     await passClosedAndStale(browser, env);
+    await passOldTrades(browser, env);
   } catch(err) {
     console.error(`PROBLEMS SO FAR:\n${env.problems.join('\n')}`);
     throw err;

@@ -316,14 +316,44 @@ test('one Alpaca cache for every route: browsing every screen again and again st
   }
 });
 
-test('an open Overview polling quotes every 15 s, plus browsing a screen every 5 s, stays within 20 calls a minute', async () => {
+test('the budget charges each request a read makes: its first, and each one more through extra()', async () => {
+  const {createUpstream} = require('../server/upstream'); // eslint-disable-line global-require
+  let t = NOW.getTime();
+  const up = createUpstream().session(() => new Date(t));
+  let requests = 0;
+  const threePages = async (extra) => {
+    requests += 1;
+    extra();
+    requests += 1;
+    extra();
+    requests += 1;
+    return 'three';
+  };
+  assert.equal(await up.get('bars:A', 0, threePages), 'three');
+  for(let i = 0; i < 17; i += 1) {
+    await up.get(`k${i}`, 0, async () => 1); // eslint-disable-line no-await-in-loop
+  }
+  await assert.rejects(up.get('k-more', 0, async () => 1), err => err.budgetSpent === true, '3 + 17 requests: none left');
+  // A read that runs out halfway serves its cached copy, stale.
+  t += 60e3;
+  for(let i = 0; i < 18; i += 1) {
+    await up.get(`m${i}`, 0, async () => 1); // eslint-disable-line no-await-in-loop
+  }
+  requests = 0;
+  assert.equal(await up.get('bars:A', 0, threePages), 'three');
+  assert.equal(requests, 2, 'the third request was never made');
+  assert.equal(up.stale, true);
+});
+
+test('an open Overview polling quotes every 15 s, plus browsing a screen every 5 s, stays within 20 requests a minute', async () => {
+  const {createAlpacaRead} = require('../server/alpaca-read'); // eslint-disable-line global-require
+  const {alpacaHttpFake} = require('./alpaca-http-fake'); // eslint-disable-line global-require
   let t = NOW.getTime();
   const fake = fakeAlpaca({day: true});
+  // Every HTTP request the server makes (bars paged by 10,000 as Alpaca does), by the request clock.
   const calls = [];
-  const counting = Object.fromEntries(Object.entries(fake.client).map(([name, fn]) => [name, (...args) => {
-    calls.push({name, t});
-    return fn(...args);
-  }]));
+  const http = alpacaHttpFake(fake.client, {push: r => calls.push({name: r.path, t})});
+  const counting = createAlpacaRead({keyId: 'PKTEST123', secretKey: 'sssss', fetchImpl: http});
   // What the web app asks for (server/web/views/*.js requests and follow): one quote set, both agents' holdings, on
   // every screen that shows prices; each agent's sparklines; the holding chart in each of its ranges.
   const quotes = '/v1/quotes?symbols=COST,KO,MSFT,NVDA,SPY,XLE,XLV';
@@ -368,7 +398,7 @@ test('an open Overview polling quotes every 15 s, plus browsing a screen every 5
   assert.ok(busiest <= 20, `the busiest 60 s had ${busiest} Alpaca calls`);
   const perMinute = Array.from({length: MINUTES}, (_, m) => calls.filter(c => Math.floor((c.t - NOW.getTime()) / 60e3) === m));
   for(const list of perMinute) {
-    assert.ok(list.filter(c => c.name === 'getSnapshots').length <= 6, 'quotes at most once in 10 s');
+    assert.ok(list.filter(c => c.name === '/v2/stocks/snapshots').length <= 6, 'quotes at most once in 10 s');
   }
   // When browsing and the poll meet at the budget, a poll gets the last quotes (at most 25 s old), marked stale.
   const stale = quoteResults.filter(r => r.body.stale).length;

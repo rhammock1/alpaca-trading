@@ -696,10 +696,12 @@ What it shows (paper only; every figure from the agent's own files and Alpaca's 
 - **Activity**: both journals in plain words, filterable by agent or alerts.
 
 Every screen loads again once a minute while it is visible. Prices on the Overview, Swing and Day screens are also polled
-every 15 s while the screen is visible and the session is open ("Live"); otherwise the line says "Closed · last price
-16:00", and "Stale · prices as of ..." when the server fell back to cached quotes. A changed price is highlighted briefly
-(without motion when the phone asks for reduced motion). The server caches quotes 10 s and reads at most 20 Alpaca calls a
-minute for every screen together.
+every 15 s while the screen is visible and the session is open ("Live"); a row's price, gain, value and stop/target ring
+follow the quote, and only rows that changed are redrawn. Otherwise the line says "Closed · last price 16:00"; "Stale ·
+prices as of ..." when the server fell back to cached quotes or the polls stopped bringing quotes; "Stale · last trade
+..." when no holding traded for 15 minutes. A day's sparkline ends at the live price, over the quote's previous close. A
+changed price is highlighted briefly (without motion when the phone asks for reduced motion). The server caches quotes
+10 s and makes at most 20 Alpaca requests a minute for every screen together (each page of bars counts).
 
 Unknown figures show a dash and the reason, never 0. The raw account's equity, cash and buying power never appear. The day
 agent's figures never include swing's or the owner's shares, and swing's never the day agent's or the owner's.

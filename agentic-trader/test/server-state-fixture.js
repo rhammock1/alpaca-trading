@@ -134,13 +134,14 @@ const etMidnightSeconds = day => Date.parse(`${day}T05:00:00Z`) / 1000;
  * @description Sample MSFT bars for a getBars request: 5Min and 30Min bars in regular hours (EST, 14:30-21:00Z)
  *   up to NOW, 1Day bars at ET midnight, all inside [start, end].
  * @param {{timeframe: string, start: string, end: string}} opts
+ * @param {number} [phase] Shifts the wave (0: MSFT's own), so each symbol of a multi-symbol request has its own shape.
  * @returns {Object[]} Alpaca-shaped bars
  */
-function msftBars({timeframe, start, end}) {
+function msftBars({timeframe, start, end}, phase = 0) {
   const from = Date.parse(start);
   const to = Math.min(Date.parse(end), NOW.getTime());
   const days = tradingDays(new Date(from).toISOString().slice(0, 10), new Date(to).toISOString().slice(0, 10));
-  const price = i => cents(433 + (Math.sin(i / 3) * 2) + (i * 0.05));
+  const price = i => cents(433 + (Math.sin((i + phase) / 3) * 2) + (i * 0.05));
   const bar = (t, i) => {
     const c = price(i);
     return {t, o: cents(c - 0.4), h: cents(c + 0.9), l: cents(c - 1.1), c, v: 1000 + ((i * 37) % 500), n: 50, vw: c};
@@ -237,16 +238,17 @@ function fakeAlpaca({planted = '', day = false} = {}) {
       record('getActivities', params);
       return [];
     },
-    getBars: async (symbols, opts) => {
+    getBars: async (symbols, {onExtraPage: _paging, ...opts}) => {
       record('getBars', {symbols, ...opts});
       const start = String(opts.start || '').slice(0, 10);
       if(symbols.length > 1) {
-        // A multi-symbol request (sparklines): MSFT's sample bars, scaled so each held symbol's last close is its price.
+        // A multi-symbol request (sparklines): MSFT's sample wave, shifted by a phase of the symbol's own (so a mix-up of
+        // symbols shows) and scaled so each held symbol's last close is its price.
         const held = [...POSITIONS, ...day ? DAY_POSITIONS : []];
-        const base = msftBars(opts);
         const out = {};
         for(const sym of symbols) {
           const p = held.find(x => x.symbol === sym);
+          const base = msftBars(opts, [...sym].reduce((a, ch) => a + ch.charCodeAt(0), 0) % 19);
           if(p && base.length) {
             const k = p.price / base[base.length - 1].c;
             // A stock down today (XLE, COST) gets the curve mirrored around its price, so it falls instead.

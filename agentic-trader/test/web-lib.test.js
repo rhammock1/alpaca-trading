@@ -317,7 +317,7 @@ test('chart: a sparkline scales its closes with the baseline into the box, and s
   const one = c.sparkline([{t: 1, c: 10}, {t: 2, c: null}], {width: 84, height: 28, baseline: null});
   assert.ok(!/NaN/.test(one.points) && one.points.split(' ').length === 1);
   assert.equal(c.sparkline([], {width: 84, height: 28}), null);
-  assert.equal(c.sparkline([{t: 1, c: 5}], {width: 84, height: 28, baseline: 0}).changePct, null, 'no change from a zero');
+  assert.equal(c.sparkline([{t: 1, c: 0}, {t: 2, c: 5}], {width: 84, height: 28}).changePct, null, 'no change from a zero');
 });
 
 test('format: one quote set for both agents, sorted and without duplicates', async () => {
@@ -363,11 +363,67 @@ test('time: chart axis labels by range: times for 1D and 1W, dates for 1M and 3M
 test('time: the live-price line says Live, Open, Closed with the last price, Stale or unavailable', async () => {
   const t = await load('time.js');
   const quotes = {stale: false, quotes: [{t: '2026-12-02T20:59:58Z'}, {t: null}, {t: '2026-12-02T20:15:00Z'}]};
-  assert.deepEqual(t.liveStatus({quotes, open: true, polling: true}), {kind: 'live', text: 'Live'});
-  assert.deepEqual(t.liveStatus({quotes, open: false, polling: false}), {kind: 'closed', text: 'Closed · last price 15:59'});
-  assert.deepEqual(t.liveStatus({quotes, open: true, polling: false}), {kind: 'paused', text: 'Open · last price 15:59'});
+  const at = Date.parse('2026-12-02T21:00:00Z');
+  assert.deepEqual(t.liveStatus({quotes, open: true, polling: true, now: at}), {kind: 'live', text: 'Live'});
+  assert.deepEqual(t.liveStatus({quotes, open: false, polling: false, now: at}), {kind: 'closed', text: 'Closed · last price 15:59'});
+  assert.deepEqual(t.liveStatus({quotes, open: true, polling: false, now: at}), {kind: 'paused', text: 'Open · last price 15:59'});
   assert.deepEqual(t.liveStatus({quotes: {stale: false, quotes: [{t: null}]}, open: false, polling: false}), {kind: 'closed', text: 'Closed'});
   const stale = {stale: true, staleAsOf: '2026-12-02T16:58:00Z', quotes: []};
   assert.deepEqual(t.liveStatus({quotes: stale, open: true, polling: true}), {kind: 'stale', text: 'Stale · prices as of 11:58'});
   assert.deepEqual(t.liveStatus({quotes: null, open: true, polling: true}), {kind: 'none', text: 'Prices unavailable'});
+});
+
+test('chart: a baseline at or under 0 is no baseline (fix round 1)', async () => {
+  const c = await load('chart.js');
+  for(const baseline of [0, -5]) {
+    const g = c.sparkline([{t: 0, c: 10}, {t: 1, c: 11}], {width: 84, height: 28, baseline});
+    assert.equal(g.baselineY, null, String(baseline));
+    assert.equal(g.changePct, 10, 'the change from the first close');
+  }
+});
+
+test('chart: a bar\'s index for a time, so 1W draws sessions side by side without nights and weekends', async () => {
+  const c = await load('chart.js');
+  const times = [100, 130, 160, 1000, 1030];
+  assert.equal(c.barIndexOf(times, 100), 0);
+  assert.equal(c.barIndexOf(times, 145), 1, 'inside a bar: that bar');
+  assert.equal(c.barIndexOf(times, 500), 2, 'overnight: the last bar before');
+  assert.equal(c.barIndexOf(times, 5000), 4, 'after the last bar: the last bar');
+  assert.equal(c.barIndexOf(times, 50), -1, 'before the first bar: none');
+  assert.equal(c.barIndexOf([], 50), -1);
+});
+
+test('time: Live only while quotes arrive: a failed or late poll says Stale with the last good time (fix round 1)', async () => {
+  const t = await load('time.js');
+  const quotes = {stale: false, quotes: [{t: '2026-12-02T15:46:58Z'}]};
+  const fresh = Date.parse('2026-12-02T15:47:30Z');
+  assert.deepEqual(t.liveStatus({quotes, open: true, polling: true, liveStale: null, now: fresh}), {kind: 'live', text: 'Live'});
+  assert.deepEqual(
+    t.liveStatus({quotes, open: true, polling: true, liveStale: {asOf: '2026-12-02T15:47:10Z'}}),
+    {kind: 'stale', text: 'Stale · prices as of 10:47'},
+  );
+  // The server's own fallback says when its copy is from.
+  // Open, but no trade in 15 minutes for any holding: not Live.
+  const late = Date.parse('2026-12-02T16:30:00Z');
+  assert.deepEqual(t.liveStatus({quotes, open: true, polling: true, liveStale: null, now: late}), {kind: 'stale', text: 'Stale · last trade 10:46'});
+  assert.equal(t.liveStatus({quotes, open: false, polling: false, now: late}).kind, 'closed');
+  const served = {stale: true, staleAsOf: '2026-12-02T15:44:00Z', quotes: []};
+  assert.deepEqual(
+    t.liveStatus({quotes: served, open: true, polling: true, liveStale: {asOf: '2026-12-02T15:47:10Z'}}),
+    {kind: 'stale', text: 'Stale · prices as of 10:44'},
+  );
+});
+
+test('time: without today\'s calendar, a weekday whose every quote is over 15 minutes old is not open (fix round 1)', async () => {
+  const t = await load('time.js');
+  const now = Date.parse('2026-11-26T16:00:00Z'); // Thanksgiving, 11:00 ET
+  const old = {quotes: [{t: '2026-11-25T21:00:00Z'}, {t: null}, {t: '2026-11-25T20:59:00Z'}]};
+  const fresh = {quotes: [{t: '2026-11-26T15:58:00Z'}, {t: '2026-11-25T21:00:00Z'}]};
+  assert.equal(t.liveOpen(now, null, old), false, 'a holiday the app does not know');
+  assert.equal(t.liveOpen(now, null, fresh), true, 'one trade in the last 15 minutes');
+  assert.equal(t.liveOpen(now, null, null), true, 'no quotes: by the clock');
+  assert.equal(t.liveOpen(now, null, {quotes: [{t: null}]}), true, 'no trade times: by the clock');
+  const known = {date: '2026-11-26', tradingDay: true, close: '2026-11-26T21:00:00Z'};
+  assert.equal(t.liveOpen(now, known, old), true, 'the calendar says trading: open, and the old quotes are stale');
+  assert.equal(t.liveOpen(Date.parse('2026-11-28T16:00:00Z'), null, fresh), false, 'Saturday');
 });

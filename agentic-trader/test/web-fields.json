@@ -292,6 +292,7 @@
     "quotes",
     "quotes[].dayChangePct",
     "quotes[].dayChangeUsd",
+    "quotes[].prevClose",
     "quotes[].price",
     "quotes[].symbol",
     "quotes[].t",
@@ -300,10 +301,10 @@
   ],
   "/v1/sparklines": [
     "series",
+    "series[].date",
     "series[].points",
     "series[].points[].c",
     "series[].points[].t",
-    "series[].prevClose",
     "series[].symbol",
     "stale"
   ],

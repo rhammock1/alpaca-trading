@@ -10,7 +10,10 @@ import {h} from '{{asset:dom.js}}';
 import {heldFor, isNum, money, plural, qty} from '{{asset:lib/format.js}}';
 import {clock, closeLabel, countdown, monthName, sessionReason, shortDate, tradingDayLabel, when} from '{{asset:lib/time.js}}';
 import {rangeBar} from '{{asset:lib/bars.js}}';
-import {card, chip, errorCard, heading, liveSlot, priceLine, quoteOpts, quotesPath, rangeTrack, signedMoney, signedPct, why} from '{{asset:ui.js}}';
+import {
+  card, chip, errorCard, heading, liveFigures, liveSlot, priceLine, quoteOf, quoteOpts, quotesPath, rangeTrack,
+  signedMoney, signedPct, why,
+} from '{{asset:ui.js}}';
 
 const HORIZON = Object.freeze({same_day: 'Same day', two_day: 'Two day'});
 const EXIT_REASON = Object.freeze({
@@ -140,8 +143,9 @@ function flagLines(p, nextRunAt) {
  * @returns {HTMLElement} li
  */
 function holdingRow(p, now, nextRunAt, prices) {
-  const bar = rangeBar({stop: p.stop, target: p.target, price: p.price, avgCost: p.avgCost});
-  return h('li', null, h(
+  const fig = liveFigures(p, quoteOf(prices.r.quotes, p.symbol));
+  const bar = rangeBar({stop: p.stop, target: p.target, price: fig.price, avgCost: p.avgCost});
+  return h('li', {'data-live-row': `day:${p.symbol}`}, h(
     'a',
     {class: 'hold', href: `#/holding/day/${p.symbol}`},
     h(
@@ -154,14 +158,14 @@ function holdingRow(p, now, nextRunAt, prices) {
         chip(HORIZON[p.horizon] || p.horizon, p.horizon === 'two_day' ? 'two' : null),
         p.flags.dust ? chip('dust') : null,
       ),
-      h('span', {class: 'pl'}, signedMoney(p.unrealizedUsd), h('span', {class: 'sep'}, ' · '), signedPct(p.unrealizedPct)),
+      h('span', {class: 'pl'}, signedMoney(fig.unrealizedUsd), h('span', {class: 'sep'}, ' · '), signedPct(fig.unrealizedPct)),
     ),
     priceLine(p.symbol, prices.r, prices.o, '1D'),
     h(
       'div',
       {class: 'l2'},
       h('span', {class: 'num'}, `${qty(p.qty)} sh @ ${money(p.avgCost)}`),
-      h('span', {class: 'num'}, money(p.valueUsd)),
+      h('span', {class: 'num'}, money(fig.valueUsd)),
     ),
     bar ? h('div', {class: 'range'}, rangeTrack(bar)) : null,
     h(
@@ -380,11 +384,21 @@ export default {
     return more;
   },
   /**
-   * @description The prices this screen polls, and today's calendar for whether the session is open.
+   * @description The prices this screen polls, today's calendar for whether the session is open, and its rows built
+   *   again from the latest quotes (app.js puts in place those that changed).
    * @param {Object} r Results.
-   * @returns { {path: string|null, day: Object|null} } live prices
+   * @returns { {path: string|null, day: Object|null, parts: Function} } live prices
    */
-  live: r => ({path: quotesPath(r.swingHoldings, r.holdings), day: r.sessions.ok ? r.sessions.body : null}),
+  live(r) {
+    const day = r.sessions.ok ? r.sessions.body : null;
+    const hd = r.holdings.ok ? r.holdings.body : null;
+    return {
+      path: quotesPath(r.swingHoldings, r.holdings),
+      day,
+      parts: (now, latest) => (hd ? hd.positions : [])
+        .map(p => [`day:${p.symbol}`, holdingRow(p, now, hd.nextRunAt, {r: latest, o: quoteOpts(latest, day, now)})]),
+    };
+  },
   banner: alert => alert.agent === 'day',
   alertTotal: st => st.agents.day.alerts,
   stripAgent: true,

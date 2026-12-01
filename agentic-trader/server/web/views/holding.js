@@ -8,7 +8,7 @@
 import {h, s} from '{{asset:dom.js}}';
 import {conf, hostOf, isNum, money, qty, safeUrl, sourceChip} from '{{asset:lib/format.js}}';
 import {axisTicks, clock, countdown, etDate, etWallToMs, msOf, sessionWindow, shortDate, when} from '{{asset:lib/time.js}}';
-import {groupMarkers, layout, polyline} from '{{asset:lib/chart.js}}';
+import {barIndexOf, groupMarkers, layout, polyline} from '{{asset:lib/chart.js}}';
 import {card, chevron, chip, errorCard, heading, pill, signedMoney, signedPct, why} from '{{asset:ui.js}}';
 
 export const SYMBOL_RE = /^[A-Z]{1,5}(\.[A-Z])?$/;
@@ -17,8 +17,9 @@ const HORIZON = Object.freeze({same_day: 'Same day', two_day: 'Two day'});
 const W = 358;
 const H = 186;
 const PAD = Object.freeze({l: 8, r: 10, t: 16, b: 22});
-const HALF_HOUR = 30 * 60e3;
 const LEVEL_KEY = Object.freeze({target: 'target', cost: 'average cost', stop: 'stop'});
+// About how wide a level label's character is (11 px bold), to keep markers out from under it.
+const LABEL_CHAR_PX = 6.6;
 const RANGES = Object.freeze(['1D', '1W', '1M', '3M', '1Y']);
 const RANGE_WORDS = Object.freeze({'1D': '1 day', '1W': '1 week', '1M': '1 month', '3M': '3 months', '1Y': '1 year'});
 const RANGE_CAPTION = Object.freeze({'1W': '1 week, 30-min', '1M': '1 month, daily', '3M': '3 months, daily', '1Y': '1 year, daily'});
@@ -26,12 +27,13 @@ const RANGE_CAPTION = Object.freeze({'1W': '1 week, 30-min', '1M': '1 month, dai
 const lastRange = {day: '1D', swing: '1M'};
 
 /**
- * @description The level lines (target, cost, stop) with labels that do not overlap.
+ * @description The level lines (target, cost, stop) with labels that do not overlap each other or a marker.
  * @param {Object[]} levels {price, label, cls}.
  * @param {Object} chart Layout.
+ * @param {Array<{x: number, y: number}>} [marks] Where the markers are (px).
  * @returns {SVGElement[]} lines and labels
  */
-function levelLines(levels, chart) {
+function levelLines(levels, chart, marks = []) {
   const placed = [];
   const out = [];
   for(const lv of [...levels].sort((a, b) => b.price - a.price)) {
@@ -41,8 +43,18 @@ function levelLines(levels, chart) {
       ty = y + 12;
     }
     placed.push(ty);
+    const text = `${lv.label} ${money(lv.price)}`;
+    // On the right, unless a marker is where the label would be: then on the left.
+    const width = (text.length * LABEL_CHAR_PX) + 8;
+    const under = m => m.x >= W - PAD.r - width && m.y >= ty - 16 && m.y <= ty + 8;
+    const left = marks.some(under);
     out.push(s('line', {class: ['level', lv.cls], x1: PAD.l, x2: W - PAD.r, y1: y.toFixed(1), y2: y.toFixed(1)}));
-    out.push(s('text', {'class': ['level-label', lv.cls], 'x': W - PAD.r, 'y': ty.toFixed(1), 'text-anchor': 'end'}, `${lv.label} ${money(lv.price)}`));
+    out.push(s('text', {
+      'class': ['level-label', lv.cls],
+      'x': left ? PAD.l : W - PAD.r,
+      'y': ty.toFixed(1),
+      'text-anchor': left ? 'start' : 'end',
+    }, text));
   }
   return out;
 }
@@ -94,6 +106,10 @@ function priceChart(o) {
   const sells = o.sells.filter(m => inX(m.t) && isNum(m.price));
   const refused = groupMarkers(o.refused.filter(m => inX(m.t)), chart.x, 14);
   const last = o.bars[o.bars.length - 1];
+  const refusedY = (g) => {
+    const near = closeNear(o.bars, g.t);
+    return Math.min(H - PAD.b - 4, (near === null ? H - PAD.b - 10 : chart.y(near)) + 14);
+  };
   const showSellFrom = Boolean(o.sellFrom && inX(o.sellFrom));
   const summary = [`${o.symbol} ${o.caption}`, last ? `last ${money(last.c)}` : null,
     ...o.levels.map(l => `${l.label.toLowerCase()} ${money(l.price)}`),
@@ -109,14 +125,17 @@ function priceChart(o) {
         `sell from ${clock(o.sellFrom)}`,
       ),
     ] : null,
-    levelLines(o.levels, chart),
+    levelLines(o.levels, chart, [
+      ...buys.map(m => ({x: chart.x(m.t), y: chart.y(m.price) + 8})),
+      ...sells.map(m => ({x: chart.x(m.t), y: chart.y(m.price) - 8})),
+      ...refused.map(g => ({x: g.x, y: refusedY(g)})),
+    ]),
     s('polyline', {class: 'price', points: polyline(o.bars, chart)}),
     last ? s('circle', {class: 'price-now', cx: chart.x(last.t).toFixed(1), cy: chart.y(last.c).toFixed(1), r: '3.5'}) : null,
     buys.map(m => s('path', {class: 'mark-buy', d: `M${chart.x(m.t).toFixed(1)},${(chart.y(m.price) + 3).toFixed(1)} l-5,9 h10 z`})),
     sells.map(m => s('path', {class: 'mark-sell', d: `M${chart.x(m.t).toFixed(1)},${(chart.y(m.price) - 3).toFixed(1)} l-5,-9 h10 z`})),
     refused.map((g) => {
-      const near = closeNear(o.bars, g.t);
-      const y = Math.min(H - PAD.b - 4, (near === null ? H - PAD.b - 10 : chart.y(near)) + 14);
+      const y = refusedY(g);
       const {x} = g;
       return s(
         'g',
@@ -176,7 +195,7 @@ function rangeControl(agent, current, refresh) {
       'class': 'seg-b',
       'data-range': range,
       'aria-pressed': String(range === current),
-      'aria-label': RANGE_WORDS[range],
+      'aria-label': `${range}, ${RANGE_WORDS[range]}`,
       'onclick': e => choose(range, e.currentTarget),
     }, range)),
   );
@@ -212,13 +231,14 @@ function chartPart(r, o, ctx) {
   let sellFrom = null;
   const feed = `${b.feed === 'sip' ? 'SIP' : 'IEX'}${b.stale ? ', stale' : ''}`;
   let caption;
-  // A fill or refused sell is drawn on its bar: daily bars start at ET midnight, 30-minute bars on the half hour.
+  // A fill or refused sell is drawn on its bar: a daily bar starts at ET midnight; 1W is drawn bar by bar (see below).
   const daily = b.timeframe === '1Day';
+  const times = bars.map(x => x.t);
   const place = (t) => {
     if(daily) {
       return etWallToMs(etDate(t), '00:00');
     }
-    return range === '1W' ? t - (t % HALF_HOUR) : t;
+    return range === '1W' ? barIndexOf(times, t) : t;
   };
   if(range === '1D') {
     const date = etDate(bars[bars.length - 1].t);
@@ -233,8 +253,13 @@ function chartPart(r, o, ctx) {
     sellFrom = sf && etDate(sf) === date ? sf : null;
     caption = `${date === etDate(o.now) ? 'today' : shortDate(date)}, 5-min, ${feed}${closeAssumed ? ', close assumed 16:00' : ''}`;
   } else {
-    xDomain = [bars[0].t, bars[bars.length - 1].t];
-    ticks = axisTicks(range, {times: bars.map(x => x.t)});
+    ticks = axisTicks(range, {times});
+    if(range === '1W') {
+      // Bar by bar: the sessions side by side, nights and weekends taking no room.
+      ticks = ticks.map(tk => ({...tk, t: barIndexOf(times, tk.t)}));
+      bars = bars.map((x, i) => ({t: i, c: x.c}));
+    }
+    xDomain = [bars[0].t, Math.max(bars[bars.length - 1].t, bars[0].t + 1)];
     caption = `${RANGE_CAPTION[range] || range}, ${feed}`;
   }
   if(!bars.length) {

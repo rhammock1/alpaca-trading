@@ -138,8 +138,9 @@ disagree.
     - quotes: 10 s (the web app polls them every 15 s while the market is open); intraday bars (1D, 1W) and 1D
       sparklines: 2 min; daily bars (1M, 3M, 1Y) and 1M sparklines: 1 h
     - account, positions and open orders: 15 s (one read serves every screen's requests)
-  - Concurrent reads of one thing share one call. The server makes at most 20 Alpaca calls in any minute (both agents
-    share 200), asset names and headlines at most 15 of them. Over that, a read serves its cached copy as stale; with
+  - Concurrent reads of one thing share one call. The server makes at most 20 Alpaca requests in any minute (both agents
+    share 200), asset names and headlines at most 15 of them. Every HTTP request counts: each further page of bars and
+    the IEX retry of a refused SIP request take a slot of their own, and are not sent when none is left. Over that, a read serves its cached copy as stale; with
     none, asset names and headlines are left out, and any other read makes the endpoint answer 503 `{error: "busy"}`
     with `Retry-After: 30` (the web app says the server is sparing Alpaca for the traders).
   - Cached Alpaca entries older than 1 h (the largest TTL) are pruned whenever a new entry is stored, so the stale
@@ -844,10 +845,10 @@ screen that shows prices, and polls it every 15 s while a screen is visible and 
 
 Small close-price series for the holding rows. `symbols` as for quotes (1 to 30, `SYMBOL_RE`, duplicates dropped, order
 kept; anything else is 400). `range` is `1D` (the default) or `1M`; anything else, an empty one included, is 400. Every
-symbol comes from **one** multi-symbol Alpaca bars request (Alpaca splits a very large answer into pages of 10,000 bars,
-each a request of its own; 30 symbols of 1D can take 3 or 4), with the window, feed, fallback and stale rules of
-[bars](#get-v1barssymbolrange1d1w1m3m1y). Cached per range and symbol set (in any order): 2 min for 1D, 1 h for 1M. It
-counts toward the server's Alpaca budget like any other read.
+symbol comes from **one** multi-symbol Alpaca bars request, with the feed, fallback and stale rules of
+[bars](#get-v1barssymbolrange1d1w1m3m1y). Alpaca pages a large answer by 10,000 bars; each page is a request of the
+budget (as is the IEX retry). 1D asks for one day only, at most 193 bars a symbol, so 30 symbols are one page; 1M is 22
+or so a symbol. Cached per range and symbol set (in any order): 2 min for 1D, 1 h for 1M.
 
 | Field | Meaning |
 |---|---|
@@ -856,11 +857,12 @@ counts toward the server's Alpaca budget like any other read.
 | `series[]` | One per requested symbol, in request order. |
 | `series[].symbol` | The symbol. |
 | `series[].points[]` | `{t, c}`: the bar's start (ISO UTC) and close, oldest first. `[]` when Alpaca has no bars of it. |
-| `series[].date` | 1D only: the ET date of the session shown, the one `/v1/bars/:symbol?range=1D` shows (the newest with bars in the window), or `null` without bars. |
-| `series[].prevClose` | 1D only: the previous session's regular close, the close of its last 5-minute bar starting before 16:00 ET (on a half day that can be an after-hours bar), or `null` when the window has no earlier session with such a bar. |
+| `series[].date` | 1D only: the ET date of the bars (the window's last day), or `null` without bars. |
 
-- **1D**: the 5-minute closes of the session `/v1/bars 1D` shows, extended hours included.
-- **1M**: the daily closes of `/v1/bars 1M` (31 calendar days); no `date` or `prevClose`.
+- **1D**: the 5-minute closes from 04:00 ET of the window's last day to its end (today once the window is open, else the
+  last weekday; extended hours included): the session `/v1/bars 1D` shows once that day has bars. On a holiday there are
+  none. There is no previous close here: the web app draws the quote's (`/v1/quotes` `prevClose`, the official one).
+- **1M**: the daily closes of `/v1/bars 1M` (31 calendar days); no `date`.
 
 ## `POST /v1/devices`
 
