@@ -1416,3 +1416,292 @@ ul.plain {
   display: block;
   margin: 10px auto 0;
 }
+
+/* ------------------------------------------------------------------ prices: ticker strip, sparklines, live quotes */
+
+.ticker {
+  margin-top: 4px;
+}
+
+.ticker-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin: 0 4px 6px;
+}
+
+/* Scrolled sideways by hand; it never moves by itself. */
+.ticker-list {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scroll-snap-type: x proximity;
+  padding: 2px 2px 6px;
+  margin: 0 -2px;
+}
+
+.ticker-list li {
+  flex: 0 0 auto;
+  scroll-snap-align: start;
+}
+
+.tick {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  gap: 1px;
+  min-width: 104px;
+  min-height: 64px;
+  padding: 8px 12px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+  color: var(--text);
+  text-decoration: none;
+}
+
+.t-top {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.t-sym {
+  font-weight: 700;
+  font-size: 15px;
+}
+
+.t-tag {
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1;
+  padding: 3px 5px;
+  border-radius: 5px;
+  background: var(--chip);
+  color: var(--muted);
+}
+
+.t-tag.day {
+  background: var(--purple-bg);
+  color: var(--purple);
+}
+
+.t-tag.swing {
+  background: var(--blue-bg);
+  color: var(--blue);
+}
+
+.tick .q-price {
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.tick .q-chg {
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.live {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  text-transform: none;
+  letter-spacing: 0;
+  white-space: nowrap;
+}
+
+.live-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--faint);
+}
+
+.live.is-live {
+  color: var(--green);
+}
+
+.live.is-live .live-dot {
+  background: var(--green);
+}
+
+.live.is-stale,
+.live.is-none {
+  color: var(--amber);
+}
+
+.live.is-stale .live-dot,
+.live.is-none .live-dot {
+  display: none;
+}
+
+.qline {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.spark-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.spark {
+  flex: 0 0 auto;
+  display: block;
+}
+
+.spark-line {
+  fill: none;
+  stroke: var(--muted);
+  stroke-width: 1.6;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.spark.up .spark-line {
+  stroke: var(--green);
+}
+
+.spark.down .spark-line {
+  stroke: var(--red);
+}
+
+.spark-end {
+  fill: var(--muted);
+}
+
+.spark.up .spark-end {
+  fill: var(--green);
+}
+
+.spark.down .spark-end {
+  fill: var(--red);
+}
+
+.spark-base {
+  stroke: var(--faint);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+  opacity: 0.7;
+}
+
+.spark-chg {
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.q-fig {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  text-align: right;
+}
+
+.q-fig .q-price {
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.q-fig .q-chg {
+  font-size: 12.5px;
+  white-space: nowrap;
+}
+
+.q-price {
+  border-radius: 4px;
+  padding: 0 2px;
+  margin: 0 -2px;
+}
+
+.q-price.is-stale {
+  color: var(--amber);
+}
+
+/* A price that changed: highlighted briefly (the colour fades; with reduced motion it just stays, then goes). */
+.q-flash-up {
+  background: var(--green-bg);
+}
+
+.q-flash-down {
+  background: var(--red-bg);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .q-flash-up {
+    animation: q-flash-up 1.6s ease-out forwards;
+  }
+
+  .q-flash-down {
+    animation: q-flash-down 1.6s ease-out forwards;
+  }
+}
+
+@keyframes q-flash-up {
+  from {
+    background: var(--green-bg);
+  }
+
+  to {
+    background: transparent;
+  }
+}
+
+@keyframes q-flash-down {
+  from {
+    background: var(--red-bg);
+  }
+
+  to {
+    background: transparent;
+  }
+}
+
+/* The chart's range buttons: a segmented control, 44 px targets. */
+.seg {
+  display: flex;
+  gap: 4px;
+  margin: 4px 10px 6px;
+  padding: 3px;
+  border-radius: 11px;
+  background: var(--chip);
+}
+
+.seg-b {
+  flex: 1;
+  min-height: 44px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--muted);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.seg-b[aria-pressed="true"] {
+  background: var(--card);
+  color: var(--text);
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.12);
+}
+
+.seg-b:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+
+.chart-card.is-loading .chart {
+  opacity: 0.45;
+}

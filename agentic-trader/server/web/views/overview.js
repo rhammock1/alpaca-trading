@@ -1,12 +1,16 @@
 /*
- * Overview: both sleeves added up, each agent's card, what comes up, Claude's spend this month.
- * Reads /v1/status, /v1/overview (swing) and /v1/day/overview.
+ * Overview: a ticker strip of every holding of both agents, both sleeves added up, each agent's card, what comes up,
+ * Claude's spend this month. Reads /v1/status, /v1/overview (swing), /v1/day/overview, both agents' holdings (for the
+ * strip's symbols), today's /v1/day/sessions (when the session is open) and the quotes of every holding.
  */
 
 import {h} from '{{asset:dom.js}}';
 import {money, plural, isNum} from '{{asset:lib/format.js}}';
 import {clock, clockOrWhen, countdown, monthName, ranAt, shortDate, weekdayDate} from '{{asset:lib/time.js}}';
-import {card, chevron, errorCard, heading, pill, row, signedMoney, signedPct, why} from '{{asset:ui.js}}';
+import {
+  card, chevron, errorCard, heading, liveSlot, pill, quoteFigures, quoteOf, quoteOpts, quotesPath, row, signedMoney,
+  signedPct, why,
+} from '{{asset:ui.js}}';
 
 /**
  * @description The pill of an agent's state, in words.
@@ -27,6 +31,53 @@ export function statePill(agent) {
     default:
       return pill(`Running${alerts}`, agent.alerts ? 'warn' : 'ok');
   }
+}
+
+const AGENT_TAG = Object.freeze({swing: ['S', 'Swing'], day: ['D', 'Day']});
+
+/**
+ * @description The ticker strip: every holding of both agents (symbol, agent, price, day change), each a link to it,
+ * scrolled sideways by hand (it never moves by itself). The live line says Live, Closed or Stale.
+ * @param {Object} r Results (holdings, dayHoldings, quotes, session).
+ * @param {number} now Now.
+ * @returns {HTMLElement} section
+ */
+function tickerStrip(r, now) {
+  const rows = [
+    ...r.holdings.ok ? r.holdings.body.positions.map(p => ['swing', p.symbol]) : [],
+    ...r.dayHoldings.ok ? r.dayHoldings.body.positions.map(p => ['day', p.symbol]) : [],
+  ];
+  const quotesFailed = r.quotes && !r.quotes.ok ? r.quotes : null;
+  const o = quoteOpts(r, r.session.ok ? r.session.body : null, now);
+  const items = rows.map(([agent, symbol]) => {
+    const [tag, name] = AGENT_TAG[agent];
+    const {price, chg} = quoteFigures(symbol, quoteOf(r.quotes, symbol), o);
+    return h('li', null, h(
+      'a',
+      {class: 'tick', href: `#/holding/${agent}/${symbol}`},
+      h(
+        'span',
+        {class: 't-top'},
+        h('span', {class: 't-sym'}, symbol),
+        h('span', {'class': ['t-tag', agent], 'aria-hidden': 'true'}, tag),
+        h('span', {class: 'visually-hidden'}, ` ${name}, `),
+      ),
+      price,
+      chg,
+    ));
+  });
+  const missing = [
+    r.holdings.ok ? null : 'swing\'s holdings could not be loaded',
+    r.dayHoldings.ok ? null : 'the day trader\'s holdings could not be loaded',
+    quotesFailed ? `prices: ${quotesFailed.error || 'no answer'}` : null,
+  ];
+  return h(
+    'section',
+    {'class': 'ticker', 'aria-label': 'Prices of every holding'},
+    h('div', {class: 'ticker-head'}, h('span', {class: 'lbl'}, 'Holdings'), liveSlot()),
+    items.length ? h('ul', {class: 'ticker-list plain'}, items) : h('p', {class: 'empty small'}, 'Nothing held.'),
+    why(...missing),
+  );
 }
 
 /**
@@ -246,7 +297,29 @@ export default {
   tab: 'overview',
   title: 'Overview',
   primary: 'status',
-  requests: () => ({status: '/v1/status', swing: '/v1/overview', day: '/v1/day/overview'}),
+  requests: () => ({
+    status: '/v1/status',
+    swing: '/v1/overview',
+    day: '/v1/day/overview',
+    holdings: '/v1/holdings',
+    dayHoldings: '/v1/day/holdings',
+    session: '/v1/day/sessions',
+  }),
+  /**
+   * @description The quotes of every holding of both agents.
+   * @param {Object} r Results.
+   * @returns {Object} more requests
+   */
+  follow(r) {
+    const path = quotesPath(r.holdings, r.dayHoldings);
+    return path ? {quotes: path} : {};
+  },
+  /**
+   * @description The prices this screen polls, and today's calendar for whether the session is open.
+   * @param {Object} r Results.
+   * @returns { {path: string|null, day: Object|null} } live prices
+   */
+  live: r => ({path: quotesPath(r.holdings, r.dayHoldings), day: r.session.ok ? r.session.body : null}),
   banner: () => true,
   alertTotal: st => st.alertsTotal,
   /**
@@ -259,10 +332,11 @@ export default {
     const swing = r.swing.ok ? r.swing.body : null;
     const day = r.day.ok ? r.day.body : null;
     if(!r.status.ok) {
-      return [errorCard('the status of both agents', r.status, ctx.retry)];
+      return [tickerStrip(r, ctx.now), errorCard('the status of both agents', r.status, ctx.retry)];
     }
     const status = r.status.body;
     const out = [
+      tickerStrip(r, ctx.now),
       combinedCard(status),
       h('div', {class: 'duo'}, swingCard(status.agents.swing, swing, ctx.now), dayCard(status.agents.day, day, ctx.now)),
       r.swing.ok ? null : errorCard('the swing overview', r.swing, ctx.retry),
@@ -271,7 +345,7 @@ export default {
       ...claudeSpend(swing, day) || [],
     ];
     if(swing && swing.status.halts.length) {
-      out.splice(2, 0, card(
+      out.splice(3, 0, card(
         'pad note-card',
         h('strong', null, 'Swing: '),
         swing.status.halts.map(x => `${x.kind.replace(/_/g, ' ')} halt${x.reason ? ` (${x.reason})` : ''}`).join(', '),

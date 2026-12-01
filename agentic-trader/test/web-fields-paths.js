@@ -11,6 +11,8 @@ const ENDPOINTS = Object.freeze([
   {key: '/v1/symbols/:symbol', re: /^\/v1\/symbols\/[^/?]+$/, fixtures: ['symbol-MSFT']},
   {key: '/v1/activity', re: /^\/v1\/activity(\?.*)?$/, fixtures: ['activity', 'activity-all', 'activity-day', 'activity-all-alerts']},
   {key: '/v1/bars/:symbol', re: /^\/v1\/bars\/[^/?]+(\?.*)?$/, fixtures: ['bars-MSFT-1D', 'bars-MSFT-1M']},
+  {key: '/v1/quotes', re: /^\/v1\/quotes\?.*$/, fixtures: ['quotes', 'quotes-both', 'quotes-stale']},
+  {key: '/v1/sparklines', re: /^\/v1\/sparklines\?.*$/, fixtures: ['sparklines-1D', 'sparklines-1M']},
   {key: '/v1/day/overview', re: /^\/v1\/day\/overview$/, fixtures: ['day-overview', 'day-overview-not-started']},
   {key: '/v1/day/holdings', re: /^\/v1\/day\/holdings$/, fixtures: ['day-holdings']},
   {key: '/v1/day/trades', re: /^\/v1\/day\/trades(\?.*)?$/, fixtures: ['day-trades']},

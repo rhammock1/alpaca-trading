@@ -203,3 +203,11 @@ const SOURCE_CHIPS = Object.freeze({sec: 'SEC', news: 'News', fred: 'FRED', web:
  * @returns {string} chip text
  */
 export const sourceChip = type => SOURCE_CHIPS[type] || 'Source';
+
+/**
+ * @description The distinct symbols of several lists, sorted: the one quote set every screen asks for, so all of them
+ * share the server's cached copy.
+ * @param {...Array<string>} lists Symbol lists.
+ * @returns {string[]} symbols
+ */
+export const symbolSet = (...lists) => [...new Set(lists.flat().filter(s => typeof s === 'string' && s))].sort();

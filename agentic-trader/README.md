@@ -680,17 +680,26 @@ it to the home screen. The API contract is [`server/API.md`](server/API.md).
 
 What it shows (paper only; every figure from the agent's own files and Alpaca's prices):
 
-- **Overview**: both sleeves (value, today, since start against SPY), each agent's state (running, halted, kill switch,
+- **Overview**: a strip of every holding of both agents (symbol, S or D, price, today's change; tap to open it), both
+  sleeves (value, today, since start against SPY), each agent's state (running, halted, kill switch,
   not started, stale), its last and next run, what is coming up (same-day sells from 15:30, the next planning session,
   swing's weekly review) and Claude's spend this month. An alert banner on every screen lists what needs a look now
   (exits failing or not sent, holdings past their deadline, sync failures, a stuck lock, alerts not delivered).
-- **Swing**: the swing sleeve, its holdings with the stop/target bar, waiting buys, this week's plan, rejected actions.
+- **Swing**: the swing sleeve, its holdings with a month's sparkline, the live price and the stop/target bar, waiting buys,
+  this week's plan, rejected actions.
 - **Day**: the day sleeve, whether buys are allowed (and why not), today's loss against its $75 stop, holdings soonest
-  deadline first (sell-from countdown, below stop, sell refused or resting), today's closed trades and the planning
+  deadline first (today's sparkline over the previous close, the live price, sell-from countdown, below stop, sell refused or resting), today's closed trades and the planning
   sessions of today and the previous trading day.
-- **Holding**: a chart with the cost, stop, target and sell-from lines, the facts, why Claude bought it, sources, and the
-  agent's own orders.
+- **Holding**: a chart in 1D, 1W, 1M, 3M or 1Y (the last range kept per agent while the page is open) with the cost,
+  stop, target and sell-from lines, buys and refused sells, the facts, why Claude bought it, sources, and the agent's own
+  orders.
 - **Activity**: both journals in plain words, filterable by agent or alerts.
+
+Every screen loads again once a minute while it is visible. Prices on the Overview, Swing and Day screens are also polled
+every 15 s while the screen is visible and the session is open ("Live"); otherwise the line says "Closed · last price
+16:00", and "Stale · prices as of ..." when the server fell back to cached quotes. A changed price is highlighted briefly
+(without motion when the phone asks for reduced motion). The server caches quotes 10 s and reads at most 20 Alpaca calls a
+minute for every screen together.
 
 Unknown figures show a dash and the reason, never 0. The raw account's equity, cash and buying power never appear. The day
 agent's figures never include swing's or the owner's shares, and swing's never the day agent's or the owner's.

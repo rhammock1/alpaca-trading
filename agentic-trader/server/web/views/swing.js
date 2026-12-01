@@ -1,13 +1,15 @@
 /*
- * Swing: the sleeve, its holdings with their stop/target bars, buys waiting at their limit, and this week's plan.
- * Reads /v1/overview, /v1/holdings and /v1/plan (and /v1/status for the banner).
+ * Swing: the sleeve, its holdings with a month's sparkline, their live price and their stop/target bars, buys waiting at
+ * their limit, and this week's plan. Reads /v1/overview, /v1/holdings and /v1/plan (and /v1/status for the banner), the
+ * month's sparklines, and the quotes of every holding of both agents (the day trader's holdings and today's sessions
+ * only for that set of symbols and whether the session is open: one set for every screen, so they share the server's copy).
  */
 
 import {h} from '{{asset:dom.js}}';
 import {conf, isNum, money, plural, qty} from '{{asset:lib/format.js}}';
 import {shortDate} from '{{asset:lib/time.js}}';
 import {rangeBar} from '{{asset:lib/bars.js}}';
-import {card, chevron, chip, errorCard, heading, rangeTrack, signedMoney, signedPct, why} from '{{asset:ui.js}}';
+import {card, chevron, chip, errorCard, heading, liveSlot, priceLine, quoteOpts, quotesPath, rangeTrack, signedMoney, signedPct, why} from '{{asset:ui.js}}';
 
 /**
  * @description The sleeve card.
@@ -76,11 +78,13 @@ function statusCard(ov) {
 }
 
 /**
- * @description A holding row with its stop/target bar.
+ * @description A holding row with its sparkline, live price and stop/target bar.
  * @param {Object} p Holdings row.
+ * @param {Object} r Results.
+ * @param {Object} o quoteFigures() options.
  * @returns {HTMLElement} link
  */
-function holdingRow(p) {
+function holdingRow(p, r, o) {
   const plan = p.plan || {};
   const bar = rangeBar({stop: plan.stop, target: plan.target, price: p.price, avgCost: p.avgCost});
   return h('li', null, h(
@@ -92,10 +96,11 @@ function holdingRow(p) {
       h('span', null, h('span', {class: 'sym'}, p.symbol), p.name ? h('span', {class: 'nm'}, p.name) : null),
       h('span', {class: 'pl'}, signedMoney(p.unrealizedUsd), h('span', {class: 'sep'}, ' · '), signedPct(p.unrealizedPct)),
     ),
+    priceLine(p.symbol, r, o, '1M'),
     h(
       'div',
       {class: 'l2'},
-      h('span', {class: 'num'}, `${qty(p.qty)} sh @ ${money(p.avgCost)} · now ${money(p.price)}`),
+      h('span', {class: 'num'}, `${qty(p.qty)} sh @ ${money(p.avgCost)}`),
       h('span', {class: 'num'}, money(p.valueUsd)),
     ),
     bar ? h(
@@ -184,14 +189,44 @@ export default {
   tab: 'swing',
   title: 'Swing',
   primary: 'overview',
-  requests: () => ({status: '/v1/status', overview: '/v1/overview', holdings: '/v1/holdings', plan: '/v1/plan'}),
+  requests: () => ({
+    status: '/v1/status',
+    overview: '/v1/overview',
+    holdings: '/v1/holdings',
+    plan: '/v1/plan',
+    dayHoldings: '/v1/day/holdings',
+    session: '/v1/day/sessions',
+  }),
+  /**
+   * @description The quotes of every holding of both agents, and the holdings' month sparklines.
+   * @param {Object} r Results.
+   * @returns {Object} more requests
+   */
+  follow(r) {
+    const more = {};
+    const quotes = quotesPath(r.holdings, r.dayHoldings);
+    const own = r.holdings.ok ? r.holdings.body.positions.map(p => p.symbol) : [];
+    if(quotes) {
+      more.quotes = quotes;
+    }
+    if(own.length) {
+      more.sparks = `/v1/sparklines?symbols=${own.join(',')}&range=1M`;
+    }
+    return more;
+  },
+  /**
+   * @description The prices this screen polls, and today's calendar for whether the session is open.
+   * @param {Object} r Results.
+   * @returns { {path: string|null, day: Object|null} } live prices
+   */
+  live: r => ({path: quotesPath(r.holdings, r.dayHoldings), day: r.session.ok ? r.session.body : null}),
   banner: alert => alert.agent === 'swing',
   alertTotal: st => st.agents.swing.alerts,
   stripAgent: true,
   /**
    * @description Renders the swing screen.
    * @param {Object} r Results by key.
-   * @param {Object} ctx {retry}.
+   * @param {Object} ctx {now, retry}.
    * @returns {Array<Node>} content
    */
   render(r, ctx) {
@@ -203,12 +238,13 @@ export default {
     }
     if(r.holdings.ok) {
       const hd = r.holdings.body;
-      out.push(heading(`Holdings · ${hd.positions.length}`, 'losers first'));
+      const o = quoteOpts(r, r.session.ok ? r.session.body : null, ctx.now);
+      out.push(heading(`Holdings · ${hd.positions.length}`, hd.positions.length ? liveSlot() : 'losers first'));
       out.push(card('list holds', hd.positions.length
-        ? h('ul', {class: 'plain'}, hd.positions.map(holdingRow))
+        ? h('ul', {class: 'plain'}, hd.positions.map(p => holdingRow(p, r, o)))
         : h('p', {class: 'empty'}, 'Nothing held.'), why(hd.unknownReason)));
       if(hd.positions.length) {
-        out.push(h('p', {class: 'note'}, 'Ring = price now · tick = average cost'));
+        out.push(h('p', {class: 'note'}, 'Losers first · line = 1 month of daily closes · ring = price · tick = average cost'));
       }
       if(hd.pending.length) {
         out.push(heading('Waiting to buy', plural(hd.pending.length, 'entry', 'entries')));

@@ -103,3 +103,39 @@ export function groupMarkers(items, x, minGap) {
  * @returns {number[]} values
  */
 export const within = (values, [lo, hi]) => values.filter(v => v >= lo && v <= hi);
+
+/**
+ * @description A sparkline's geometry: the closes as polyline points, oldest first, scaled into a small box together
+ * with the reference (a 1D sparkline's previous close, drawn as a faint baseline), the last point, and the change from
+ * the reference (the previous close, else the first close) in percent, with its direction.
+ * @param {Array<{t: number, c: *}>} points Points with t in ms (those without a number skipped).
+ * @param { {width: number, height: number, pad?: number, xDomain?: number[]|null, baseline?: *} } o Box size, padding,
+ *   the time span (default: the points'), and the baseline price (null for none).
+ * @returns { {points: string, baselineY: number|null, end: {x: number, y: number}, changePct: number|null,
+ *   direction: 'up'|'down'|'flat'|'none'}|null } geometry, or null without a point
+ */
+export function sparkline(points, {width, height, pad = 2, xDomain = null, baseline = null}) {
+  const pts = points.filter(p => isNum(p.t) && isNum(p.c)).sort((a, b) => a.t - b.t);
+  if(!pts.length) {
+    return null;
+  }
+  const [first] = pts;
+  const last = pts[pts.length - 1];
+  const base = isNum(baseline) ? baseline : null;
+  const ref = base === null ? first.c : base;
+  const yDomain = paddedDomain([...pts.map(p => p.c), base], 0.06);
+  const x = linear(xDomain || [first.t, last.t], [pad, width - pad]);
+  const y = linear(yDomain, [height - pad, pad]);
+  const changePct = ref > 0 ? Math.round(((last.c / ref) - 1) * 1e4) / 100 : null;
+  let direction = 'none';
+  if(changePct !== null) {
+    direction = Math.abs(changePct) < 0.005 ? 'flat' : ['down', 'up'][Number(changePct > 0)];
+  }
+  return {
+    points: pts.map(p => `${x(p.t).toFixed(1)},${y(p.c).toFixed(1)}`).join(' '),
+    baselineY: base === null ? null : Number(y(base).toFixed(1)),
+    end: {x: Number(x(last.t).toFixed(1)), y: Number(y(last.c).toFixed(1))},
+    changePct,
+    direction,
+  };
+}

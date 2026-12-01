@@ -1,13 +1,14 @@
 /*
  * Shared pieces of the web app's screens: cards, signed figures, pills, the stop/target bar, the alert banner, error
- * cards. Figures carry their sign in text; colour only repeats it.
+ * cards, sparklines and the live quote figures. Figures carry their sign in text; colour only repeats it.
  */
 
-import {h, s} from '{{asset:dom.js}}';
-import {DASH, money, pct, trend, withoutAgent} from '{{asset:lib/format.js}}';
+import {h, replace, s} from '{{asset:dom.js}}';
+import {DASH, isNum, money, pct, symbolSet, trend, withoutAgent} from '{{asset:lib/format.js}}';
 import {percentOf} from '{{asset:lib/bars.js}}';
+import {sparkline} from '{{asset:lib/chart.js}}';
 import {alertHref, bySeverity} from '{{asset:lib/alerts.js}}';
-import {clock, failureReason} from '{{asset:lib/time.js}}';
+import {clock, failureReason, liveStatus, marketOpen, msOf} from '{{asset:lib/time.js}}';
 
 /**
  * @description A signed dollar figure, coloured by its sign: "+$2.52".
@@ -165,3 +166,242 @@ export function alertBanner(bs, {stripAgent = false, retry = null} = {}) {
  * @returns {HTMLElement} div
  */
 export const row = (key, value) => h('div', {class: 'row'}, h('span', {class: 'k'}, key), h('span', {class: 'v num'}, value));
+
+// ------------------------------------------------------------------ prices
+
+// A quote older than this while the session is open is marked stale (an illiquid symbol on IEX can be).
+const QUOTE_OLD_MS = 15 * 60e3;
+const FLASH_MS = 1600;
+const SPARK_W = 84;
+const SPARK_H = 28;
+const RANGE_WORDS = Object.freeze({'1D': 'today', '1M': '1 month'});
+
+/**
+ * @description The path of the quotes of every holding of both agents (one set, sorted, for every screen), or null when
+ * nothing is held (or the holdings could not be loaded).
+ * @param {...Object} results api.get() results of /v1/holdings and /v1/day/holdings.
+ * @returns {string|null} path
+ */
+export function quotesPath(...results) {
+  const symbols = symbolSet(...results.map(r => (r && r.ok ? r.body.positions.map(p => p.symbol) : [])));
+  return symbols.length ? `/v1/quotes?symbols=${symbols.join(',')}` : null;
+}
+
+/**
+ * @description The quote of a symbol from a quotes result, or null.
+ * @param {Object|undefined} result api.get() result of /v1/quotes.
+ * @param {string} symbol Symbol.
+ * @returns {Object|null} quote
+ */
+export function quoteOf(result, symbol) {
+  return result && result.ok ? result.body.quotes.find(q => q.symbol === symbol) || null : null;
+}
+
+/**
+ * @description The series of a symbol from a sparklines result, or null.
+ * @param {Object|undefined} result api.get() result of /v1/sparklines.
+ * @param {string} symbol Symbol.
+ * @returns {Object|null} series
+ */
+export function seriesOf(result, symbol) {
+  return result && result.ok ? result.body.series.find(x => x.symbol === symbol) || null : null;
+}
+
+/**
+ * @description A sparkline and its change label ("1M +2.13%", "today −0.40%"): 1D over the session from its first
+ * point, with the previous close as a faint baseline; 1M over its days. Coloured by direction; the label says it too.
+ * A dash and why when there is nothing to draw.
+ * @param {string} symbol Symbol.
+ * @param {Object|null} series /v1/sparklines series.
+ * @param {string} range 1D or 1M.
+ * @param {string|null} failed Why the sparklines could not be loaded, or null.
+ * @returns {HTMLElement} span
+ */
+export function sparkCell(symbol, series, range, failed) {
+  const points = series ? series.points.map(p => ({t: msOf(p.t), c: p.c})) : [];
+  const g = sparkline(points, {width: SPARK_W, height: SPARK_H, baseline: range === '1D' && series ? series.prevClose : null});
+  if(!g) {
+    const reason = failed || (series ? 'no prices yet' : 'not loaded');
+    return h('span', {class: 'spark-cell'}, h('span', {class: 'spark-none muted small'}, `${DASH} chart: ${reason}`));
+  }
+  const words = `${RANGE_WORDS[range] || range}${range === '1D' && !isNum(series.prevClose) ? ' (from the open)' : ''}`;
+  const change = pct(g.changePct);
+  const svg = s(
+    'svg',
+    {
+      'class': ['spark', g.direction],
+      'viewBox': `0 0 ${SPARK_W} ${SPARK_H}`,
+      'width': SPARK_W,
+      'height': SPARK_H,
+      'role': 'img',
+      'aria-label': `${symbol} ${words}: ${change}`,
+    },
+    g.baselineY === null ? null : s('line', {class: 'spark-base', x1: 0, x2: SPARK_W, y1: g.baselineY, y2: g.baselineY}),
+    s('polyline', {class: 'spark-line', points: g.points}),
+    s('circle', {class: 'spark-end', cx: g.end.x, cy: g.end.y, r: '2.2'}),
+  );
+  return h(
+    'span',
+    {class: 'spark-cell'},
+    svg,
+    h('span', {'class': ['spark-chg', 'num', g.direction], 'aria-hidden': 'true'}, `${range} ${change}`),
+  );
+}
+
+/**
+ * @description The text of a quote's day change: "+$5.20 +1.20%", or a dash and why.
+ * @param {Object|null} q Quote.
+ * @returns {string} text
+ */
+function changeText(q) {
+  if(!q || !isNum(q.price)) {
+    return `${DASH} no quote`;
+  }
+  if(!isNum(q.dayChangeUsd)) {
+    return `${DASH} no previous close`;
+  }
+  return `${money(q.dayChangeUsd, {sign: true})} ${pct(q.dayChangePct)}`;
+}
+
+/**
+ * @description Whether a quote is stale: the server fell back to cached quotes, or (while the session is open) its trade
+ * is over 15 minutes old.
+ * @param {Object|null} q Quote.
+ * @param { {stale: boolean, open: boolean, now: number} } o The response's stale flag, whether the session is open, now.
+ * @returns {boolean} whether it is
+ */
+function quoteStale(q, {stale, open, now}) {
+  if(!q || !isNum(q.price)) {
+    return false;
+  }
+  return stale || (open && now - msOf(q.t) > QUOTE_OLD_MS);
+}
+
+/**
+ * @description Writes a quote into its price and change elements (all of a symbol's, wherever they are).
+ * @param {Element} price Price element (data-q-price).
+ * @param {Element} chg Change element (data-q-chg) or null.
+ * @param {Object|null} q Quote.
+ * @param {boolean} stale Whether to mark it stale.
+ */
+function writeQuote(price, chg, q, stale) {
+  const known = q && isNum(q.price);
+  price.dataset.price = known ? String(q.price) : '';
+  replace(
+    price,
+    stale ? h('span', {'class': 'q-stale', 'aria-hidden': 'true'}, '⚠ ') : null,
+    known ? money(q.price) : DASH,
+    stale ? h('span', {class: 'visually-hidden'}, ' (stale)') : null,
+  );
+  price.classList.toggle('is-stale', stale);
+  if(chg) {
+    chg.textContent = changeText(q);
+    chg.className = ['q-chg', 'num', known ? trend(q.dayChangeUsd) : 'none'].join(' ');
+  }
+}
+
+/**
+ * @description A quote's price and day change, updatable in place by applyQuotes().
+ * @param {string} symbol Symbol.
+ * @param {Object|null} q Quote.
+ * @param { {stale: boolean, open: boolean, now: number} } o As quoteStale().
+ * @returns { {price: HTMLElement, chg: HTMLElement} } elements
+ */
+export function quoteFigures(symbol, q, o) {
+  const price = h('span', {'class': 'q-price num', 'data-q-price': symbol});
+  const chg = h('span', {'class': 'q-chg num', 'data-q-chg': symbol});
+  writeQuote(price, chg, q, quoteStale(q, o));
+  return {price, chg};
+}
+
+/**
+ * @description Writes a new /v1/quotes body into every price and change on the screen.
+ * @param {Element} root The screen.
+ * @param {Object} body /v1/quotes body.
+ * @param { {open: boolean, now: number} } o Whether the session is open, now.
+ */
+export function applyQuotes(root, body, {open, now}) {
+  const bySymbol = new Map(body.quotes.map(q => [q.symbol, q]));
+  for(const price of root.querySelectorAll('[data-q-price]')) {
+    const sym = price.dataset.qPrice;
+    const q = bySymbol.get(sym) || null;
+    const chg = [...price.parentElement.querySelectorAll('[data-q-chg]')].find(c => c.dataset.qChg === sym) || null;
+    writeQuote(price, chg, q, quoteStale(q, {stale: body.stale === true, open, now}));
+  }
+}
+
+/**
+ * @description Briefly highlights every price that changed since it was last seen (up or down, also said by the change
+ * text beside it), and remembers the prices. With reduced motion the highlight is static (see app.css).
+ * @param {Element} root The screen.
+ * @param {Map<string, number>} seen Symbol -> last price seen.
+ */
+export function flashChanged(root, seen) {
+  const now = new Map();
+  for(const el of root.querySelectorAll('[data-q-price]')) {
+    const p = Number(el.dataset.price);
+    if(el.dataset.price && Number.isFinite(p)) {
+      const before = seen.get(el.dataset.qPrice);
+      if(before !== undefined && before !== p) {
+        el.classList.remove('q-flash-up', 'q-flash-down');
+        el.classList.add(p > before ? 'q-flash-up' : 'q-flash-down');
+        setTimeout(() => el.classList.remove('q-flash-up', 'q-flash-down'), FLASH_MS);
+      }
+      now.set(el.dataset.qPrice, p);
+    }
+  }
+  for(const [k, v] of now) {
+    seen.set(k, v);
+  }
+}
+
+/**
+ * @description An empty slot for the live-price line, filled by fillLive().
+ * @returns {HTMLElement} span
+ */
+export const liveSlot = () => h('span', {'class': 'live', 'data-live': '', 'role': 'status'});
+
+/**
+ * @description Writes the live-price line into every slot on the screen: a dot and "Live", "Closed · last price 16:00",
+ * "Stale · prices as of 11:58" or "Prices unavailable".
+ * @param {Element} root The screen.
+ * @param { {quotes: Object|null, open: boolean, polling: boolean} } o As lib/time.js liveStatus().
+ */
+export function fillLive(root, o) {
+  const st = liveStatus(o);
+  for(const slot of root.querySelectorAll('[data-live]')) {
+    if(slot.dataset.text !== st.text) {
+      slot.dataset.text = st.text;
+      slot.className = `live is-${st.kind}`;
+      replace(slot, h('span', {'class': 'live-dot', 'aria-hidden': 'true'}), st.kind === 'stale' ? '⚠ ' : null, st.text);
+    }
+  }
+}
+
+/**
+ * @description A holding's price line: its sparkline (a month, or today's session) with the change, and the live price
+ * with today's change.
+ * @param {string} symbol Symbol.
+ * @param {Object} r Results (quotes, sparks).
+ * @param {Object} o quoteFigures() options.
+ * @param {string} range 1D or 1M.
+ * @returns {HTMLElement} div
+ */
+export function priceLine(symbol, r, o, range) {
+  const {price, chg} = quoteFigures(symbol, quoteOf(r.quotes, symbol), o);
+  const failed = r.sparks && !r.sparks.ok ? r.sparks.error || 'no answer' : null;
+  return h('div', {class: 'qline'}, sparkCell(symbol, seriesOf(r.sparks, symbol), range, failed), h('span', {class: 'q-fig'}, price, chg));
+}
+
+/**
+ * @description The quoteFigures() options of a screen: stale quotes, whether the session is open, now.
+ * @param {Object} r Results (quotes).
+ * @param {Object|null} day Today's sessions body.
+ * @param {number} now Now.
+ * @returns { {stale: boolean, open: boolean, now: number} } options
+ */
+export const quoteOpts = (r, day, now) => ({
+  stale: Boolean(r.quotes && r.quotes.ok && r.quotes.body.stale),
+  open: marketOpen(now, day),
+  now,
+});

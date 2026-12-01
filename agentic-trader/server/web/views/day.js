@@ -1,14 +1,16 @@
 /*
- * Day trader: the sleeve, whether it may buy, its holdings with their deadlines, today's trades, today's planning
- * sessions and the last trading day's. Reads /v1/day/overview, /v1/day/holdings, /v1/day/trades, /v1/day/sessions
- * (today's, then the previous trading day's) and /v1/status for the banner.
+ * Day trader: the sleeve, whether it may buy, its holdings with today's sparkline, their live price and deadlines,
+ * today's trades, today's planning sessions and the last trading day's. Reads /v1/day/overview, /v1/day/holdings,
+ * /v1/day/trades, /v1/day/sessions (today's, then the previous trading day's), /v1/status for the banner, the holdings'
+ * 1D sparklines, and the quotes of every holding of both agents (swing's holdings only for that set of symbols: one set
+ * for every screen, so they share the server's copy).
  */
 
 import {h} from '{{asset:dom.js}}';
 import {heldFor, isNum, money, plural, qty} from '{{asset:lib/format.js}}';
 import {clock, closeLabel, countdown, monthName, sessionReason, shortDate, tradingDayLabel, when} from '{{asset:lib/time.js}}';
 import {rangeBar} from '{{asset:lib/bars.js}}';
-import {card, chip, errorCard, heading, rangeTrack, signedMoney, signedPct, why} from '{{asset:ui.js}}';
+import {card, chip, errorCard, heading, liveSlot, priceLine, quoteOpts, quotesPath, rangeTrack, signedMoney, signedPct, why} from '{{asset:ui.js}}';
 
 const HORIZON = Object.freeze({same_day: 'Same day', two_day: 'Two day'});
 const EXIT_REASON = Object.freeze({
@@ -134,9 +136,10 @@ function flagLines(p, nextRunAt) {
  * @param {Object} p Day holding.
  * @param {number} now Now.
  * @param {string|null} nextRunAt Next run.
+ * @param { {r: Object, o: Object} } prices Results (quotes, sparks) and quoteFigures() options.
  * @returns {HTMLElement} li
  */
-function holdingRow(p, now, nextRunAt) {
+function holdingRow(p, now, nextRunAt, prices) {
   const bar = rangeBar({stop: p.stop, target: p.target, price: p.price, avgCost: p.avgCost});
   return h('li', null, h(
     'a',
@@ -153,10 +156,11 @@ function holdingRow(p, now, nextRunAt) {
       ),
       h('span', {class: 'pl'}, signedMoney(p.unrealizedUsd), h('span', {class: 'sep'}, ' · '), signedPct(p.unrealizedPct)),
     ),
+    priceLine(p.symbol, prices.r, prices.o, '1D'),
     h(
       'div',
       {class: 'l2'},
-      h('span', {class: 'num'}, `${qty(p.qty)} sh @ ${money(p.avgCost)} · now ${money(p.price)}`),
+      h('span', {class: 'num'}, `${qty(p.qty)} sh @ ${money(p.avgCost)}`),
       h('span', {class: 'num'}, money(p.valueUsd)),
     ),
     bar ? h('div', {class: 'range'}, rangeTrack(bar)) : null,
@@ -351,16 +355,36 @@ export default {
     holdings: '/v1/day/holdings',
     trades: '/v1/day/trades',
     sessions: '/v1/day/sessions',
+    swingHoldings: '/v1/holdings',
   }),
   /**
-   * @description The previous trading day's sessions, once today's say which day that is.
+   * @description The previous trading day's sessions, once today's say which day that is; the quotes of every holding of
+   * both agents; the holdings' sparklines of today.
    * @param {Object} r Results.
    * @returns {Object} more requests
    */
   follow(r) {
+    const more = {};
     const prev = r.sessions.ok ? r.sessions.body.previousTradingDay : null;
-    return prev && /^\d{4}-\d{2}-\d{2}$/.test(prev) ? {previous: `/v1/day/sessions?date=${prev}`} : {};
+    if(prev && /^\d{4}-\d{2}-\d{2}$/.test(prev)) {
+      more.previous = `/v1/day/sessions?date=${prev}`;
+    }
+    const quotes = quotesPath(r.swingHoldings, r.holdings);
+    const own = r.holdings.ok ? r.holdings.body.positions.map(p => p.symbol) : [];
+    if(quotes) {
+      more.quotes = quotes;
+    }
+    if(own.length) {
+      more.sparks = `/v1/sparklines?symbols=${own.join(',')}&range=1D`;
+    }
+    return more;
   },
+  /**
+   * @description The prices this screen polls, and today's calendar for whether the session is open.
+   * @param {Object} r Results.
+   * @returns { {path: string|null, day: Object|null} } live prices
+   */
+  live: r => ({path: quotesPath(r.swingHoldings, r.holdings), day: r.sessions.ok ? r.sessions.body : null}),
   banner: alert => alert.agent === 'day',
   alertTotal: st => st.agents.day.alerts,
   stripAgent: true,
@@ -382,10 +406,14 @@ export default {
     }
     if(r.holdings.ok) {
       const hd = r.holdings.body;
-      out.push(heading(`Holdings · ${hd.positions.length}`, 'soonest deadline first'));
+      const prices = {r, o: quoteOpts(r, r.sessions.ok ? r.sessions.body : null, ctx.now)};
+      out.push(heading(`Holdings · ${hd.positions.length}`, hd.positions.length ? liveSlot() : 'soonest deadline first'));
       out.push(card('list holds', hd.positions.length
-        ? h('ul', {class: 'plain'}, hd.positions.map(p => holdingRow(p, ctx.now, hd.nextRunAt)))
+        ? h('ul', {class: 'plain'}, hd.positions.map(p => holdingRow(p, ctx.now, hd.nextRunAt, prices)))
         : h('p', {class: 'empty'}, 'Nothing held.'), why(hd.unknownReason, hd.factsUnknownReason)));
+      if(hd.positions.length) {
+        out.push(h('p', {class: 'note'}, 'Soonest deadline first · line = today in 5-minute closes, dashes = previous close'));
+      }
     } else {
       out.push(heading('Holdings'), errorCard('the holdings', r.holdings, ctx.retry));
     }

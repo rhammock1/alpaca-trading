@@ -20,7 +20,7 @@ const DECLARED = require('./web-fields.json');
 
 /**
  * @description The sample's fake Alpaca, with NVDA bars too (MSFT's, scaled to NVDA's price), so the day holding has a
- * chart.
+ * chart. Multi-symbol requests (sparklines) are the sample's own.
  * @returns {Object} client
  */
 function alpacaWithNvdaBars() {
@@ -30,7 +30,7 @@ function alpacaWithNvdaBars() {
   return {
     ...client,
     getBars: async (symbols, opts) => {
-      if(!symbols.includes('NVDA')) {
+      if(symbols.length !== 1 || symbols[0] !== 'NVDA') {
         return client.getBars(symbols, opts);
       }
       const {MSFT = []} = await client.getBars(['MSFT'], opts);
@@ -86,12 +86,13 @@ const TRACE = `
  * error, page error and CSP violation collected.
  * @param {Object} browser Playwright browser.
  * @param {string[]} problems Collected problems.
+ * @param {number} [at] The page's clock (default: the sample's, 30 s on).
  * @returns {Promise<{context: Object, page: Object}>} page
  */
-async function phonePage(browser, problems) {
+async function phonePage(browser, problems, at = NOW.getTime() + 30e3) {
   const context = await browser.newContext({viewport: {width: 390, height: 844}, deviceScaleFactor: 2, colorScheme: 'light'});
   const page = await context.newPage();
-  await page.clock.install({time: new Date(NOW.getTime() + 30e3)});
+  await page.clock.install({time: new Date(at)});
   await page.addInitScript(TRACE);
   page.on('console', (msg) => {
     // A 401 before sign-in and for the wrong token is the app working as designed.
@@ -158,6 +159,137 @@ async function collectReads(page, fields, problems) {
 }
 
 /**
+ * @description Asserts, collecting a problem when it does not hold.
+ * @param {string[]} problems Collected problems.
+ * @param {boolean} ok Condition.
+ * @param {string} what What should hold.
+ */
+const expect = (problems, ok, what) => {
+  if(!ok) {
+    problems.push(`expected: ${what}`);
+  }
+};
+
+/**
+ * @description The Overview's ticker strip: every holding of both agents, a link each, sideways scroll and no motion of
+ * its own; the quotes polled every 15 s while the session is open (Live), a changed price highlighted.
+ * @param {Object} page Page.
+ * @param {string[]} problems Collected problems.
+ * @param {Function} shot Screenshot.
+ * @returns {Promise<void>}
+ */
+async function checkTicker(page, problems, shot) {
+  const ticks = page.locator('.ticker .tick');
+  expect(problems, await ticks.count() === 9, `the strip: 5 swing and 4 day holdings, got ${await ticks.count()}`);
+  const hrefs = await ticks.evaluateAll(as => as.map(a => a.getAttribute('href')));
+  expect(problems, hrefs.includes('#/holding/swing/MSFT') && hrefs.includes('#/holding/day/KO'), `the strip links each holding: ${hrefs}`);
+  const first = await ticks.first().textContent();
+  expect(problems, /XLE.*S.*Swing.*\$89\.10.*−\$1\.10 −1\.22%/.test(first), `a tick says symbol, agent, price, change: ${first}`);
+  const list = await page.locator('.ticker-list').evaluate(el => ({overflow: getComputedStyle(el).overflowX, wider: el.scrollWidth > el.clientWidth, anim: getComputedStyle(el).animationName}));
+  expect(problems, list.overflow === 'auto' && list.wider && list.anim === 'none', `the strip scrolls sideways, still: ${JSON.stringify(list)}`);
+  expect(problems, (await page.locator('.ticker [data-live]').textContent()).includes('Live'), 'Live while polling an open session');
+  // A poll every 15 s; a changed price is highlighted (the change text says which way).
+  let polls = 0;
+  const onRequest = (req) => {
+    if(req.url().includes('/v1/quotes?')) {
+      polls += 1;
+    }
+  };
+  page.on('request', onRequest);
+  await page.route('**/v1/quotes?*', async (route) => {
+    const res = await route.fetch();
+    const b = await res.json();
+    const q = b.quotes.find(x => x.symbol === 'XLE');
+    q.price = 89.6;
+    q.dayChangeUsd = -0.6;
+    q.dayChangePct = -0.67;
+    await route.fulfill({response: res, json: b});
+  });
+  await page.clock.runFor(15e3);
+  await page.waitForFunction(() => document.querySelector('.ticker [data-q-price="XLE"]').textContent.includes('89.60'));
+  expect(problems, polls === 1, `one quotes poll in 15 s, got ${polls}`);
+  const flashed = await page.locator('.ticker [data-q-price="XLE"]').first().evaluate(el => ({cls: el.className, anim: getComputedStyle(el).animationName}));
+  expect(problems, /q-flash-up/.test(flashed.cls) && flashed.anim === 'q-flash-up', `the changed price is highlighted: ${JSON.stringify(flashed)}`);
+  await shot('03b-overview-price-changed');
+  await page.emulateMedia({reducedMotion: 'reduce'});
+  const still = await page.locator('.ticker [data-q-price="XLE"]').first().evaluate(el => getComputedStyle(el).animationName);
+  expect(problems, still === 'none', `with reduced motion the highlight does not animate: ${still}`);
+  await page.emulateMedia({reducedMotion: 'no-preference'});
+  await page.unroute('**/v1/quotes?*');
+  await page.clock.runFor(15e3);
+  expect(problems, polls === 2, `a poll every 15 s, got ${polls} in 30 s`);
+  // A hidden page does not poll.
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'visibilityState', {value: 'hidden', configurable: true});
+  });
+  await page.clock.runFor(45e3);
+  expect(problems, polls === 2, `no polls while hidden, got ${polls - 2}`);
+  await page.evaluate(() => {
+    delete document.visibilityState;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  page.off('request', onRequest);
+}
+
+/**
+ * @description A holding's chart in each range: the buttons (44 px, aria-pressed, focus kept), the bars of that range,
+ * axis labels (times for 1D and 1W, dates for 1M and 3M, months for 1Y), and the range kept for that agent.
+ * @param {Object} page Page.
+ * @param {string[]} problems Collected problems.
+ * @param {Function} shot Screenshot.
+ * @param {string} agent Agent.
+ * @param {string} symbol Symbol.
+ * @returns {Promise<void>}
+ */
+async function checkRanges(page, problems, shot, agent, symbol) {
+  const labels = {
+    '1D': /^\d{1,2}:\d{2}$/,
+    '1W': /^(Mon|Tue|Wed|Thu|Fri) \d{1,2}:\d{2}$/,
+    '1M': /^[A-Z][a-z]{2} \d{1,2}$/,
+    '3M': /^[A-Z][a-z]{2} \d{1,2}$/,
+    '1Y': /^[A-Z][a-z]{2} \d{4}$/,
+  };
+  const sizes = await page.locator('.seg-b').evaluateAll(bs => bs.map(b => b.getBoundingClientRect().height));
+  expect(problems, sizes.length === 5 && sizes.every(x => x >= 44), `five range buttons, 44 px high: ${sizes}`);
+  for(const range of ['1D', '1W', '1M', '3M', '1Y']) {
+    const button = page.locator(`.seg-b[data-range="${range}"]`);
+    // eslint-disable-next-line no-await-in-loop
+    await button.focus();
+    // eslint-disable-next-line no-await-in-loop
+    await page.keyboard.press('Enter');
+    // eslint-disable-next-line no-await-in-loop
+    await page.waitForFunction((r) => {
+      const b = document.querySelector(`.seg-b[data-range="${r}"]`);
+      return b && b.getAttribute('aria-pressed') === 'true' && !document.querySelector('.chart-card.is-loading')
+        && document.activeElement === b;
+    }, range);
+    // eslint-disable-next-line no-await-in-loop
+    const axis = await page.locator('.chart .axis').allTextContents();
+    const ticks = axis.filter(a => !/^sell from/.test(a));
+    expect(problems, ticks.length >= 2 && ticks.every(a => labels[range].test(a)), `${agent} ${symbol} ${range} axis: ${ticks}`);
+    // eslint-disable-next-line no-await-in-loop
+    const name = await page.locator('.seg-b[aria-pressed="true"]').getAttribute('aria-label');
+    expect(problems, name === {'1D': '1 day', '1W': '1 week', '1M': '1 month', '3M': '3 months', '1Y': '1 year'}[range], `the pressed button's name: ${name}`);
+    // eslint-disable-next-line no-await-in-loop
+    await shot(`11-holding-${agent}-${symbol}-${range}`);
+  }
+  expect(problems, await page.locator('.chart .mark-buy, .chart .mark-refused').count() > 0, `${agent} ${symbol} 1Y: its buys are marked`);
+  // Kept for the agent's other holdings while the page is open; back to the default for the next checks.
+  const other = agent === 'day' ? 'KO' : 'COST';
+  await page.evaluate((h) => {
+    window.location.hash = h;
+  }, `#/holding/${agent}/${other}`);
+  await page.waitForSelector('.detail-title');
+  await page.waitForFunction(() => document.querySelector('.seg-b[aria-pressed="true"]'));
+  const kept = await page.locator('.seg-b[aria-pressed="true"]').getAttribute('data-range');
+  expect(problems, kept === '1Y', `${agent}: the last range is kept for its other holdings, got ${kept}`);
+  const back = agent === 'day' ? '1D' : '1M';
+  await page.locator(`.seg-b[data-range="${back}"]`).click();
+  await page.waitForFunction(r => document.querySelector(`.seg-b[data-range="${r}"]`).getAttribute('aria-pressed') === 'true'
+    && !document.querySelector('.chart-card.is-loading'), back);
+}
+
+/**
  * @description Pass 1: both agents with alerts; every screen, light and dark, then the server goes away.
  * @param {Object} browser Browser.
  * @param {Object} env {outDir, problems, shots, fields}.
@@ -176,15 +308,27 @@ async function passAll(browser, {outDir, problems, shots, fields}) {
     await shot('02-login-wrong-token');
     await signIn(TOKEN);
     await page.waitForSelector('.agent');
+    await page.waitForSelector('.ticker [data-live].is-live');
     await shot('03-overview');
     await shot('03-overview-full', {fullPage: true});
+    await checkTicker(page, problems, shot);
     await page.emulateMedia({colorScheme: 'dark'});
     await shot('04-overview-dark');
     await page.emulateMedia({colorScheme: 'light'});
     await go('#/swing', '.hold');
+    await page.waitForSelector('.hold .spark');
+    expect(problems, await page.locator('.holds .spark').count() === 5, 'swing: a sparkline in each of the 5 rows');
+    expect(problems, await page.locator('.holds .spark-base').count() === 0, 'swing (1M): no previous-close baseline');
+    expect(problems, /^1M [+−]\d/.test(await page.locator('.holds .spark-chg').first().textContent()), 'swing: a 1M change label with its sign');
     await shot('05-swing');
     await shot('05-swing-full', {fullPage: true});
+    await page.emulateMedia({colorScheme: 'dark'});
+    await shot('05b-swing-dark');
+    await page.emulateMedia({colorScheme: 'light'});
     await go('#/day', '.sess');
+    await page.waitForSelector('.hold .spark');
+    expect(problems, await page.locator('.holds .spark-base').count() === 4, 'day (1D): the previous close as a baseline in each row');
+    expect(problems, /^1D [+−]\d/.test(await page.locator('.holds .spark-chg').first().textContent()), 'day: a 1D change label with its sign');
     await shot('06-day');
     await page.evaluate(() => window.scrollTo(0, 1100));
     await shot('07-day-scrolled');
@@ -218,6 +362,128 @@ async function passAll(browser, {outDir, problems, shots, fields}) {
     // The browser logs the refused fetches themselves; those are expected here.
     for(let i = problems.length - 1; i >= 0; i--) {
       if(/ERR_CONNECTION_REFUSED|Failed to load resource: net::/.test(problems[i])) {
+        problems.splice(i, 1);
+      }
+    }
+  } catch(err) {
+    await page.screenshot({path: path.join(outDir, 'failure.png')}).catch(() => {});
+    throw err;
+  } finally {
+    await context.close();
+    await sample.close().catch(() => {});
+    fs.rmSync(sample.dirs.root, {recursive: true, force: true});
+  }
+}
+
+/**
+ * @description Pass 5: a holding's chart in every range, on a sample of its own (the server's clock stands still, so its
+ *   Alpaca budget of 20 calls a minute would otherwise run out over all the passes' charts).
+ * @param {Object} browser Browser.
+ * @param {Object} env {outDir, problems, shots, fields}.
+ * @param {string} agent Agent.
+ * @param {string} symbol Symbol.
+ * @returns {Promise<void>}
+ */
+async function passRanges(browser, {outDir, problems, shots, fields}, agent, symbol) {
+  const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
+  const {context, page} = await phonePage(browser, problems);
+  const {shot, signIn} = helpers(page, outDir, shots);
+  try {
+    // Straight to the holding (back there after the sign-in), so the Overview's reads do not spend the budget.
+    await page.goto(`${sample.base}/#/holding/${agent}/${symbol}`);
+    await page.waitForSelector('form.login-form');
+    await signIn(TOKEN);
+    await page.waitForSelector('.chart');
+    await checkRanges(page, problems, shot, agent, symbol);
+    if(agent === 'swing') {
+      await page.evaluate((h) => {
+        window.location.hash = h;
+      }, `#/holding/${agent}/${symbol}`);
+      await page.waitForSelector('.chart');
+      await page.emulateMedia({colorScheme: 'dark'});
+      await page.locator('.seg-b[data-range="3M"]').click();
+      await page.waitForFunction(() => document.querySelector('.seg-b[data-range="3M"]').getAttribute('aria-pressed') === 'true'
+        && !document.querySelector('.chart-card.is-loading'));
+      await shot(`11-holding-${agent}-${symbol}-3M-dark`);
+    }
+    await collectReads(page, fields, problems);
+  } catch(err) {
+    await page.screenshot({path: path.join(outDir, 'failure.png')}).catch(() => {});
+    throw err;
+  } finally {
+    await context.close();
+    await sample.close().catch(() => {});
+    fs.rmSync(sample.dirs.root, {recursive: true, force: true});
+  }
+}
+
+/**
+ * @description Pass 6: the session closed (17:30 ET): no polling, "Closed · last price"; then the server falls back to
+ * cached quotes: "Stale · prices as of", and each price is marked.
+ * @param {Object} browser Browser.
+ * @param {Object} env {outDir, problems, shots, fields}.
+ * @returns {Promise<void>}
+ */
+async function passClosedAndStale(browser, {outDir, problems, shots, fields}) {
+  const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
+  const {context, page} = await phonePage(browser, problems, Date.parse('2026-12-02T22:30:00Z'));
+  const {shot, go, signIn} = helpers(page, outDir, shots);
+  try {
+    await page.goto(`${sample.base}/`);
+    await page.waitForSelector('form.login-form');
+    await signIn(TOKEN);
+    await page.waitForSelector('.ticker [data-live].is-closed');
+    const closed = await page.locator('.ticker [data-live]').textContent();
+    expect(problems, /Closed · last price 10:46/.test(closed), `closed: ${closed}`);
+    let polls = 0;
+    page.on('request', (req) => {
+      if(req.url().includes('/v1/quotes?')) {
+        polls += 1;
+      }
+    });
+    await page.clock.runFor(45e3);
+    expect(problems, polls === 0, `no polling while closed (only the 60 s refresh), got ${polls} in 45 s`);
+    await page.clock.runFor(20e3);
+    await page.waitForTimeout(500);
+    expect(problems, polls === 1, `the quotes once with the 60 s refresh, got ${polls}`);
+    await shot('30-overview-closed');
+    await go('#/swing', '.hold .spark');
+    expect(problems, /Closed/.test(await page.locator('.sec [data-live]').textContent()), 'swing: closed');
+    await shot('31-swing-closed');
+    // The server fell back to cached quotes.
+    const asStale = async (route) => {
+      const res = await route.fetch();
+      const b = await res.json();
+      b.stale = true;
+      b.staleAsOf = '2026-12-02T15:44:00.000Z';
+      await route.fulfill({response: res, json: b});
+    };
+    await page.route('**/v1/quotes?*', asStale);
+    await go('#/overview', '.agent');
+    await page.waitForSelector('.ticker [data-live].is-stale');
+    const stale = await page.locator('.ticker [data-live]').textContent();
+    expect(problems, /Stale · prices as of 10:44/.test(stale), `stale: ${stale}`);
+    expect(problems, await page.locator('.ticker .q-price.is-stale').count() === 9, 'every price marked stale');
+    expect(problems, /Stale/.test(await page.locator('#updated').textContent()), 'the header says stale');
+    await shot('32-overview-stale-quotes');
+    await go('#/day', '.hold .spark');
+    expect(problems, await page.locator('.holds .q-price.is-stale').count() === 4, 'day rows: prices marked stale');
+    await shot('33-day-stale-quotes');
+    await page.unroute('**/v1/quotes?*');
+    // Quotes and sparklines unavailable: dashes with the reason.
+    await page.route('**/v1/quotes?*', r => r.fulfill({status: 503, contentType: 'application/json', body: '{"error":"market data unavailable"}'}));
+    await page.route('**/v1/sparklines?*', r => r.fulfill({status: 503, contentType: 'application/json', body: '{"error":"busy"}'}));
+    await go('#/swing', '.hold');
+    await page.waitForSelector('.spark-none');
+    const row = await page.locator('.hold').first().textContent();
+    expect(problems, /— chart: busy/.test(row) && /— no quote/.test(row), `no prices: dashes with the reason: ${row}`);
+    expect(problems, /Prices unavailable/.test(await page.locator('.sec [data-live]').textContent()), 'swing: prices unavailable');
+    await shot('34-swing-no-prices');
+    await page.unroute('**/v1/quotes?*');
+    await page.unroute('**/v1/sparklines?*');
+    await collectReads(page, fields, problems);
+    for(let i = problems.length - 1; i >= 0; i--) {
+      if(/Failed to load resource: the server responded with a status of 503/.test(problems[i])) {
         problems.splice(i, 1);
       }
     }
@@ -288,17 +554,6 @@ async function passHalt(browser, {outDir, problems, shots, fields}) {
   }
 }
 
-/**
- * @description Asserts, collecting a problem when it does not hold.
- * @param {string[]} problems Collected problems.
- * @param {boolean} ok Condition.
- * @param {string} what What should hold.
- */
-const expect = (problems, ok, what) => {
-  if(!ok) {
-    problems.push(`expected: ${what}`);
-  }
-};
 
 /**
  * @description Pass 4 (the reviewer's probes): /v1/status failing (500, 429, dropped) keeps the alerts, marked, and says
@@ -437,6 +692,9 @@ async function main(outDir) {
     await passUnknown(browser, env);
     await passHalt(browser, env);
     await passProbes(browser, env);
+    await passRanges(browser, env, 'day', 'NVDA');
+    await passRanges(browser, env, 'swing', 'MSFT');
+    await passClosedAndStale(browser, env);
   } catch(err) {
     console.error(`PROBLEMS SO FAR:\n${env.problems.join('\n')}`);
     throw err;

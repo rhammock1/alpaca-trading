@@ -370,3 +370,80 @@ export function refreshStep({visible, now, lastLoadAt, interval}) {
   const left = lastLoadAt + interval - now;
   return left <= 0 ? {load: true} : {waitMs: left};
 }
+
+/**
+ * @description Whether the regular session is open now: 9:30 ET to the close. With today's /v1/day/sessions (the day
+ * trader's calendar) a day without trading is closed and a half day closes early; without it (another day's, or none),
+ * a weekday from 9:30 to 16:00 ET (holidays then count as open, which only means the prices are polled for nothing).
+ * @param {number} nowMs Now.
+ * @param { {date: string, tradingDay: boolean|null, close: string|null}|null } day Today's sessions response, or null.
+ * @returns {boolean} whether it is
+ */
+export function marketOpen(nowMs, day) {
+  const date = etDate(nowMs);
+  const known = day && day.date === date ? day : null;
+  if(known && known.tradingDay === false) {
+    return false;
+  }
+  const {weekday} = calendarOf(date);
+  if(!(known && known.tradingDay === true) && (weekday === 0 || weekday === 6)) {
+    return false;
+  }
+  const win = sessionWindow({date, close: known ? known.close : null});
+  return nowMs >= win.open && nowMs < win.close;
+}
+
+/**
+ * @description The chart's axis labels for a range: times for 1D (the open, 12:00 and 14:00 when they fit, the close)
+ * and 1W (weekday and time: "Wed 9:30"), dates for 1M and 3M ("Nov 17") and month and year for 1Y ("Dec 2025"). 1D
+ * labels the session window; the others the first, middle and last bar.
+ * @param {string} range 1D, 1W, 1M, 3M or 1Y.
+ * @param { {times?: number[], open?: number, close?: number} } o Bar times (ms, oldest first), or the 1D session window.
+ * @returns {Array<{t: number, label: string}>} ticks
+ */
+export function axisTicks(range, {times = [], open, close} = {}) {
+  if(range === '1D') {
+    const date = etDate(open);
+    const inner = [etWallToMs(date, '12:00'), etWallToMs(date, '14:00')]
+      .filter(t => t >= open + (30 * MINUTE) && t <= close - (30 * MINUTE));
+    return [open, ...inner, close].map(t => ({t, label: clock(t)}));
+  }
+  if(!times.length) {
+    return [];
+  }
+  const picks = [...new Set([times[0], times[Math.floor(times.length / 2)], times[times.length - 1]])];
+  const label = (t) => {
+    if(range === '1W') {
+      return `${WEEKDAYS[calendarOf(t).weekday]} ${clock(t)}`;
+    }
+    if(range === '1Y') {
+      const c = calendarOf(t);
+      return `${MONTHS[c.m - 1]} ${c.y}`;
+    }
+    return shortDate(t);
+  };
+  return picks.map(t => ({t, label: label(t)}));
+}
+
+/**
+ * @description What the live-price line says: "Prices unavailable" (no quotes), "Stale · prices as of 11:58" (the
+ * server fell back to cached quotes), "Live" (polling while the session is open), else "Closed · last price 16:00" (the
+ * newest trade among the quotes; "Open · last price ..." while the session is open but the screen does not poll).
+ * @param { {quotes: Object|null, open: boolean, polling: boolean} } o The last /v1/quotes body (null when it failed),
+ *   whether the session is open and whether the screen polls.
+ * @returns { {kind: 'live'|'paused'|'closed'|'stale'|'none', text: string} } status
+ */
+export function liveStatus({quotes, open, polling}) {
+  if(!quotes) {
+    return {kind: 'none', text: 'Prices unavailable'};
+  }
+  if(quotes.stale) {
+    return {kind: 'stale', text: `Stale · prices as of ${clock(quotes.staleAsOf)}`};
+  }
+  if(open && polling) {
+    return {kind: 'live', text: 'Live'};
+  }
+  const times = quotes.quotes.map(q => msOf(q.t)).filter(t => !Number.isNaN(t));
+  const word = open ? 'Open' : 'Closed';
+  return {kind: open ? 'paused' : 'closed', text: times.length ? `${word} · last price ${clock(Math.max(...times))}` : word};
+}

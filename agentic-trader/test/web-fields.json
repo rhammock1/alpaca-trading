@@ -18,7 +18,8 @@
     "bars[].t",
     "feed",
     "range",
-    "stale"
+    "stale",
+    "timeframe"
   ],
   "/v1/day/holdings": [
     "factsUnknownReason",
@@ -286,6 +287,25 @@
     "review.costUsd",
     "review.date",
     "state"
+  ],
+  "/v1/quotes": [
+    "quotes",
+    "quotes[].dayChangePct",
+    "quotes[].dayChangeUsd",
+    "quotes[].price",
+    "quotes[].symbol",
+    "quotes[].t",
+    "stale",
+    "staleAsOf"
+  ],
+  "/v1/sparklines": [
+    "series",
+    "series[].points",
+    "series[].points[].c",
+    "series[].points[].t",
+    "series[].prevClose",
+    "series[].symbol",
+    "stale"
   ],
   "/v1/status": [
     "agents",

@@ -291,3 +291,83 @@ test('time: the refresh loads when due, and otherwise waits for the rest of the 
   assert.deepEqual(step(false, 61e3), {}, 'a hidden page waits for becoming visible');
   assert.deepEqual(step(false, 1e3), {});
 });
+
+test('chart: a sparkline scales its closes with the baseline into the box, and says its change and direction', async () => {
+  const c = await load('chart.js');
+  const pts = [{t: 0, c: 100}, {t: 50, c: 102}, {t: 100, c: 101}];
+  const g = c.sparkline(pts, {width: 84, height: 28, pad: 2, baseline: 99});
+  assert.equal(g.changePct, 2.02, '101 against the previous close 99');
+  assert.equal(g.direction, 'up');
+  assert.equal(g.points.split(' ').length, 3);
+  assert.deepEqual(g.points.split(' ').map(p => Number(p.split(',')[0])), [2, 42, 82], 'x across the box');
+  const ys = g.points.split(' ').map(p => Number(p.split(',')[1]));
+  assert.ok(ys.every(y => y >= 2 && y <= 26), 'y inside the padding');
+  assert.ok(g.baselineY > Math.max(...ys), 'the previous close is under every close here, so drawn below them');
+  assert.deepEqual(g.end, {x: 82, y: ys[2]});
+  // Without a baseline: the change from the first close; a 1D sparkline over the whole session window.
+  const m = c.sparkline([{t: 10, c: 50}, {t: 20, c: 45}], {width: 84, height: 28, xDomain: [0, 100]});
+  assert.equal(m.changePct, -10);
+  assert.equal(m.direction, 'down');
+  assert.equal(m.baselineY, null);
+  assert.equal(Number(m.points.split(' ')[1].split(',')[0]), 18, 'the session so far fills a fifth of the box');
+  // Flat, one point, nothing, and nulls skipped; never NaN.
+  const flat = c.sparkline([{t: 1, c: 10}, {t: 2, c: 10}], {width: 84, height: 28});
+  assert.equal(flat.direction, 'flat');
+  assert.equal(flat.changePct, 0);
+  const one = c.sparkline([{t: 1, c: 10}, {t: 2, c: null}], {width: 84, height: 28, baseline: null});
+  assert.ok(!/NaN/.test(one.points) && one.points.split(' ').length === 1);
+  assert.equal(c.sparkline([], {width: 84, height: 28}), null);
+  assert.equal(c.sparkline([{t: 1, c: 5}], {width: 84, height: 28, baseline: 0}).changePct, null, 'no change from a zero');
+});
+
+test('format: one quote set for both agents, sorted and without duplicates', async () => {
+  const f = await load('format.js');
+  assert.deepEqual(f.symbolSet(['XLE', 'MSFT', 'NVDA'], ['NVDA', 'KO'], []), ['KO', 'MSFT', 'NVDA', 'XLE']);
+  assert.deepEqual(f.symbolSet([], [null, '']), []);
+});
+
+test('time: whether the session is open, by the day trader\'s calendar when it covers today', async () => {
+  const t = await load('time.js');
+  const at = iso => Date.parse(iso);
+  const today = {date: '2026-12-02', tradingDay: true, close: '2026-12-02T21:00:00.000Z'};
+  assert.equal(t.marketOpen(at('2026-12-02T15:47:00Z'), today), true, 'Wed 10:47 ET');
+  assert.equal(t.marketOpen(at('2026-12-02T14:29:00Z'), today), false, '9:29');
+  assert.equal(t.marketOpen(at('2026-12-02T14:30:00Z'), today), true, '9:30');
+  assert.equal(t.marketOpen(at('2026-12-02T21:00:00Z'), today), false, '16:00 is closed');
+  const half = {date: '2026-11-27', tradingDay: true, close: '2026-11-27T18:00:00.000Z'};
+  assert.equal(t.marketOpen(at('2026-11-27T18:30:00Z'), half), false, 'a half day closes at 13:00');
+  assert.equal(t.marketOpen(at('2026-11-26T16:00:00Z'), {date: '2026-11-26', tradingDay: false, close: null}), false, 'a holiday');
+  assert.equal(t.marketOpen(at('2026-11-26T16:00:00Z'), null), true, 'without the calendar a weekday counts');
+  assert.equal(t.marketOpen(at('2026-11-26T16:00:00Z'), today), true, 'another day\'s calendar is not used');
+  assert.equal(t.marketOpen(at('2026-12-05T16:00:00Z'), null), false, 'Saturday');
+  assert.equal(t.marketOpen(at('2026-12-02T22:30:00Z'), null), false, '17:30');
+});
+
+test('time: chart axis labels by range: times for 1D and 1W, dates for 1M and 3M, months for 1Y', async () => {
+  const t = await load('time.js');
+  const open = Date.parse('2026-12-02T14:30:00Z');
+  assert.deepEqual(t.axisTicks('1D', {open, close: Date.parse('2026-12-02T21:00:00Z')}).map(x => x.label), ['9:30', '12:00', '14:00', '16:00']);
+  assert.deepEqual(t.axisTicks('1D', {open: Date.parse('2026-11-27T14:30:00Z'), close: Date.parse('2026-11-27T18:00:00Z')})
+    .map(x => x.label), ['9:30', '12:00', '13:00'], 'a half day: 14:00 is past the close');
+  const week = ['2026-11-25T14:30:00Z', '2026-11-27T15:00:00Z', '2026-12-02T15:30:00Z'].map(Date.parse);
+  assert.deepEqual(t.axisTicks('1W', {times: week}).map(x => x.label), ['Wed 9:30', 'Fri 10:00', 'Wed 10:30']);
+  const days = ['2026-11-02T05:00:00Z', '2026-11-17T05:00:00Z', '2026-12-02T05:00:00Z'].map(Date.parse);
+  assert.deepEqual(t.axisTicks('1M', {times: days}).map(x => x.label), ['Nov 2', 'Nov 17', 'Dec 2']);
+  assert.deepEqual(t.axisTicks('3M', {times: days}).map(x => x.t), days);
+  const year = ['2025-12-01T05:00:00Z', '2026-06-01T04:00:00Z', '2026-12-02T05:00:00Z'].map(Date.parse);
+  assert.deepEqual(t.axisTicks('1Y', {times: year}).map(x => x.label), ['Dec 2025', 'Jun 2026', 'Dec 2026']);
+  assert.deepEqual(t.axisTicks('1M', {times: [days[0]]}).map(x => x.label), ['Nov 2'], 'one bar, one label');
+  assert.deepEqual(t.axisTicks('1Y', {times: []}), []);
+});
+
+test('time: the live-price line says Live, Open, Closed with the last price, Stale or unavailable', async () => {
+  const t = await load('time.js');
+  const quotes = {stale: false, quotes: [{t: '2026-12-02T20:59:58Z'}, {t: null}, {t: '2026-12-02T20:15:00Z'}]};
+  assert.deepEqual(t.liveStatus({quotes, open: true, polling: true}), {kind: 'live', text: 'Live'});
+  assert.deepEqual(t.liveStatus({quotes, open: false, polling: false}), {kind: 'closed', text: 'Closed · last price 15:59'});
+  assert.deepEqual(t.liveStatus({quotes, open: true, polling: false}), {kind: 'paused', text: 'Open · last price 15:59'});
+  assert.deepEqual(t.liveStatus({quotes: {stale: false, quotes: [{t: null}]}, open: false, polling: false}), {kind: 'closed', text: 'Closed'});
+  const stale = {stale: true, staleAsOf: '2026-12-02T16:58:00Z', quotes: []};
+  assert.deepEqual(t.liveStatus({quotes: stale, open: true, polling: true}), {kind: 'stale', text: 'Stale · prices as of 11:58'});
+  assert.deepEqual(t.liveStatus({quotes: null, open: true, polling: true}), {kind: 'none', text: 'Prices unavailable'});
+});

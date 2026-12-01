@@ -1,15 +1,16 @@
 /*
  * The web app: a read-only, phone-first view of the two paper-trading agents. Hash routes (#/overview, #/swing, #/day,
  * #/holding/<agent>/<SYMBOL>, #/activity[/<filter>], #/login); any 401 from the API leads to the sign-in. Each screen's
- * data is fetched again every 60 s while the page is visible. Nothing here can trade, cancel or change anything: the
- * only POSTs are sign-in and sign-out.
+ * data is fetched again every 60 s while the page is visible; a screen with prices (view.live) also polls their quotes
+ * every 15 s while it is visible and the session is open. Nothing here can trade, cancel or change anything: the only
+ * POSTs are sign-in and sign-out.
  */
 
 import {h, replace} from '{{asset:dom.js}}';
 import {get, signOut} from '{{asset:api.js}}';
-import {clock, isStale, refreshStep, updatedLabel} from '{{asset:lib/time.js}}';
+import {clock, isStale, marketOpen, refreshStep, updatedLabel} from '{{asset:lib/time.js}}';
 import {bannerState} from '{{asset:lib/alerts.js}}';
-import {alertBanner, card} from '{{asset:ui.js}}';
+import {alertBanner, applyQuotes, card, fillLive, flashChanged} from '{{asset:ui.js}}';
 import overview from '{{asset:views/overview.js}}';
 import swing from '{{asset:views/swing.js}}';
 import day from '{{asset:views/day.js}}';
@@ -18,6 +19,7 @@ import activity from '{{asset:views/activity.js}}';
 import {renderLogin} from '{{asset:views/login.js}}';
 
 const REFRESH_MS = 60e3;
+const QUOTES_POLL_MS = 15e3;
 const LABEL_TICK_MS = 30e3;
 const ICON_URL = '{{asset:icon.svg}}';
 
@@ -44,6 +46,12 @@ const state = {
   // When the oldest cached Alpaca value a stale response fell back to was fetched (its staleAsOf), or null.
   pricesAsOf: null,
   afterLogin: '#/overview',
+  // The screen's live prices (view.live()): {path, day}, the last quotes body (null when they failed), and the prices
+  // last seen, to highlight a change.
+  live: null,
+  quotes: null,
+  seenPrices: new Map(),
+  polling: false,
 };
 
 /**
@@ -219,16 +227,21 @@ async function doSignOut() {
 
 /**
  * @description Loads and renders the current route.
- * @param { {quiet: boolean} } opts quiet: a refresh (keep the scroll position and focus, no loading state).
+ * @param { {quiet: boolean, focus?: string} } opts quiet: a refresh (keep the scroll position and focus, no loading
+ *   state); focus: a selector of what to focus afterwards (a refresh replaces the screen).
  * @returns {Promise<void>}
  */
-async function load({quiet}) {
+async function load({quiet, focus = null}) {
   const route = parseRoute(window.location.hash);
   state.route = route;
   const seq = ++state.seq;
   const reload = () => load({quiet: false});
   clearTimeout(state.refreshTimer);
   state.refreshTimer = null;
+  if(!quiet) {
+    state.live = null;
+    state.seenPrices.clear();
+  }
   if(!route.view) {
     showLogin(reload);
     return;
@@ -296,7 +309,8 @@ async function load({quiet}) {
     : null;
   const banner = bs ? alertBanner(bs, {stripAgent: view.stripAgent === true, retry: reload}) : null;
   const {scrollY} = window;
-  const ctx = {now: Date.now(), params, retry: reload, signOut: doSignOut};
+  const refresh = ({focus: sel = null} = {}) => load({quiet: true, focus: sel});
+  const ctx = {now: Date.now(), params, retry: reload, refresh, signOut: doSignOut};
   let nodes;
   try {
     nodes = view.render(results, ctx);
@@ -316,8 +330,14 @@ async function load({quiet}) {
   }
   replace(els.view, nodes);
   updateLabel();
+  // eslint-disable-next-line no-use-before-define
+  startLive(view, results, params);
   if(quiet) {
     window.scrollTo(0, scrollY);
+    const target = focus ? els.view.querySelector(focus) : null;
+    if(target) {
+      target.focus({preventScroll: true});
+    }
   } else {
     window.scrollTo(0, 0);
     const heading = document.querySelector('#top h1, #view h1');
@@ -325,6 +345,65 @@ async function load({quiet}) {
       heading.focus({preventScroll: true});
     }
   }
+}
+
+/**
+ * @description Whether the screen polls its quotes now: it has prices, the page is visible and the session is open.
+ * @returns {boolean} whether it does
+ */
+function pollingNow() {
+  return Boolean(state.live) && document.visibilityState === 'visible' && marketOpen(Date.now(), state.live.day);
+}
+
+/**
+ * @description Writes the live-price line (Live, Closed, Stale) of the screen.
+ */
+function showLive() {
+  state.polling = pollingNow();
+  const open = Boolean(state.live) && marketOpen(Date.now(), state.live.day);
+  fillLive(els.view, {quotes: state.quotes, open, polling: state.polling});
+}
+
+/**
+ * @description After a load: takes the screen's prices (view.live) and highlights the ones that changed since last seen.
+ * @param {Object} view View.
+ * @param {Object} results Results.
+ * @param {Object} params Params.
+ */
+function startLive(view, results, params) {
+  state.live = view.live ? view.live(results, params) : null;
+  state.quotes = state.live && results.quotes && results.quotes.ok ? results.quotes.body : null;
+  if(!state.live) {
+    return;
+  }
+  flashChanged(els.view, state.seenPrices);
+  showLive();
+}
+
+/**
+ * @description Every 15 s: polls the screen's quotes when it polls (pollingNow), and writes them in place.
+ * @returns {Promise<void>}
+ */
+async function pollQuotes() {
+  showLive();
+  if(!state.polling || !state.live.path) {
+    return;
+  }
+  const {seq} = state;
+  const r = await get(state.live.path);
+  if(seq !== state.seq || !state.live) {
+    return;
+  }
+  if(r.status === 401) {
+    toLogin();
+    return;
+  }
+  if(r.ok) {
+    state.quotes = r.body;
+    applyQuotes(els.view, r.body, {open: marketOpen(Date.now(), state.live.day), now: Date.now()});
+    flashChanged(els.view, state.seenPrices);
+  }
+  showLive();
 }
 
 /**
@@ -359,6 +438,10 @@ function scheduleRefresh() {
 }
 
 window.addEventListener('hashchange', () => load({quiet: false}));
-document.addEventListener('visibilitychange', maybeRefresh);
+document.addEventListener('visibilitychange', () => {
+  maybeRefresh();
+  showLive();
+});
+setInterval(pollQuotes, QUOTES_POLL_MS);
 setInterval(updateLabel, LABEL_TICK_MS);
 load({quiet: false});

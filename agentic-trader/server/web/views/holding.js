@@ -1,13 +1,14 @@
 /*
- * One holding of one agent: price, chart (with its cost, stop and target, fills and refused sells), the figures, why
- * Claude bought it, its sources and its orders. Day: /v1/day/symbols/:symbol and today's 5-minute bars; swing:
- * /v1/symbols/:symbol and a month of daily bars.
+ * One holding of one agent: price, chart (with its cost, stop and target, fills and refused sells, in a range of 1D, 1W,
+ * 1M, 3M or 1Y), the figures, why Claude bought it, its sources and its orders. Day: /v1/day/symbols/:symbol; swing:
+ * /v1/symbols/:symbol; both /v1/bars/:symbol in the chart's range (by default today's 5-minute bars for the day trader and
+ * a month of daily bars for swing; the last range chosen is kept per agent while the page is open, never stored).
  */
 
 import {h, s} from '{{asset:dom.js}}';
 import {conf, hostOf, isNum, money, qty, safeUrl, sourceChip} from '{{asset:lib/format.js}}';
-import {clock, countdown, etDate, etWallToMs, msOf, sessionWindow, shortDate, when} from '{{asset:lib/time.js}}';
-import {groupMarkers, layout, polyline, within} from '{{asset:lib/chart.js}}';
+import {axisTicks, clock, countdown, etDate, etWallToMs, msOf, sessionWindow, shortDate, when} from '{{asset:lib/time.js}}';
+import {groupMarkers, layout, polyline} from '{{asset:lib/chart.js}}';
 import {card, chevron, chip, errorCard, heading, pill, signedMoney, signedPct, why} from '{{asset:ui.js}}';
 
 export const SYMBOL_RE = /^[A-Z]{1,5}(\.[A-Z])?$/;
@@ -18,6 +19,11 @@ const H = 186;
 const PAD = Object.freeze({l: 8, r: 10, t: 16, b: 22});
 const HALF_HOUR = 30 * 60e3;
 const LEVEL_KEY = Object.freeze({target: 'target', cost: 'average cost', stop: 'stop'});
+const RANGES = Object.freeze(['1D', '1W', '1M', '3M', '1Y']);
+const RANGE_WORDS = Object.freeze({'1D': '1 day', '1W': '1 week', '1M': '1 month', '3M': '3 months', '1Y': '1 year'});
+const RANGE_CAPTION = Object.freeze({'1W': '1 week, 30-min', '1M': '1 month, daily', '3M': '3 months, daily', '1Y': '1 year, daily'});
+// The chart's range last chosen for each agent's holdings, while the page is open (memory only).
+const lastRange = {day: '1D', swing: '1M'};
 
 /**
  * @description The level lines (target, cost, stop) with labels that do not overlap.
@@ -76,7 +82,8 @@ function closeNear(bars, t) {
 
 /**
  * @description The price chart.
- * @param {Object} o {symbol, bars (t in ms), xDomain, ticks [{t, label}], levels, buys, sells, refused, sellFrom, caption}
+ * @param {Object} o {symbol, bars (t in ms), xDomain, ticks [{t, label}], levels, buys, sells, refused, sellFrom, caption,
+ *   control (the range buttons)}
  * @returns {HTMLElement} card
  */
 function priceChart(o) {
@@ -116,7 +123,10 @@ function priceChart(o) {
         {class: 'mark-refused'},
         s('line', {x1: x - 3.5, y1: y - 3.5, x2: x + 3.5, y2: y + 3.5}),
         s('line', {x1: x + 3.5, y1: y - 3.5, x2: x - 3.5, y2: y + 3.5}),
-        g.count > 1 ? s('text', {x: x + 6, y: y + 4}, `${g.count}×`) : null,
+        // The count beside the cross, on its left near the right edge so it is not cut off.
+        g.count > 1 ? s('text', x > W - PAD.r - 24
+          ? {'x': x - 6, 'y': y + 4, 'text-anchor': 'end'}
+          : {x: x + 6, y: y + 4}, `${g.count}×`) : null,
       );
     }),
     o.ticks.map((tk, i) => s('text', {
@@ -126,7 +136,7 @@ function priceChart(o) {
       'text-anchor': ['start', 'end'][[0, o.ticks.length - 1].indexOf(i)] || 'middle',
     }, tk.label)),
   );
-  return card('chart-card', svg, h(
+  return card('chart-card', o.control, svg, h(
     'ul',
     {class: 'legend'},
     h('li', null, h('span', {'class': 'key-line', 'aria-hidden': 'true'}), o.caption),
@@ -139,20 +149,56 @@ function priceChart(o) {
 }
 
 /**
- * @description The chart, or why there is none.
- * @param {Object} r Results.
- * @param {Object} o {agent, symbol, position, plan, detail, now}
- * @param {Function} retry Retry.
- * @returns {HTMLElement} card
+ * @description The range buttons (a segmented control): one press loads the chart in that range, and is remembered for
+ * this agent's holdings while the page is open. Buttons with aria-pressed, 44 px high, in the tab order.
+ * @param {string} agent Agent.
+ * @param {string} current The range shown.
+ * @param {Function} refresh ctx.refresh.
+ * @returns {HTMLElement} group
  */
-function chartPart(r, o, retry) {
+function rangeControl(agent, current, refresh) {
+  const choose = (range, button) => {
+    if(range === lastRange[agent] && range === current) {
+      return;
+    }
+    lastRange[agent] = range;
+    for(const b of button.parentElement.querySelectorAll('button')) {
+      b.setAttribute('aria-pressed', String(b === button));
+    }
+    button.closest('.card').classList.add('is-loading');
+    refresh({focus: `.seg button[data-range="${range}"]`});
+  };
+  return h(
+    'div',
+    {'class': 'seg', 'role': 'group', 'aria-label': 'Chart range'},
+    RANGES.map(range => h('button', {
+      'type': 'button',
+      'class': 'seg-b',
+      'data-range': range,
+      'aria-pressed': String(range === current),
+      'aria-label': RANGE_WORDS[range],
+      'onclick': e => choose(range, e.currentTarget),
+    }, range)),
+  );
+}
+
+/**
+ * @description The chart, or why there is none, under the range buttons.
+ * @param {Object} r Results.
+ * @param {Object} o {agent, symbol, position, plan, detail, now, range}
+ * @param {Object} ctx {retry, refresh}.
+ * @returns {HTMLElement|HTMLElement[]} card (or the buttons' card and an error card)
+ */
+function chartPart(r, o, ctx) {
+  const control = rangeControl(o.agent, o.range, ctx.refresh);
   if(!r.bars.ok) {
-    return errorCard('the prices', r.bars, retry);
+    return [card('chart-card', control), errorCard(`the prices (${RANGE_WORDS[o.range]})`, r.bars, ctx.retry)];
   }
   const b = r.bars.body;
+  const {range} = b;
   let bars = b.bars.map(x => ({t: Date.parse(x.t), c: x.c})).filter(x => isNum(x.t) && isNum(x.c));
   if(!bars.length) {
-    return card('pad', h('p', {class: 'muted'}, 'No prices yet.'));
+    return card('pad chart-card', control, h('p', {class: 'muted'}, `No prices in this range (${RANGE_WORDS[range]}).`));
   }
   const stop = o.agent === 'day' ? o.position && o.position.stop : o.plan && o.plan.exitPlan && o.plan.exitPlan.stop;
   const target = o.agent === 'day' ? o.position && o.position.target : o.plan && o.plan.exitPlan && o.plan.exitPlan.target;
@@ -164,46 +210,53 @@ function chartPart(r, o, retry) {
   let xDomain;
   let ticks;
   let sellFrom = null;
-  let closeAssumed = false;
   const feed = `${b.feed === 'sip' ? 'SIP' : 'IEX'}${b.stale ? ', stale' : ''}`;
   let caption;
-  if(b.range === '1D') {
+  // A fill or refused sell is drawn on its bar: daily bars start at ET midnight, 30-minute bars on the half hour.
+  const daily = b.timeframe === '1Day';
+  const place = (t) => {
+    if(daily) {
+      return etWallToMs(etDate(t), '00:00');
+    }
+    return range === '1W' ? t - (t % HALF_HOUR) : t;
+  };
+  if(range === '1D') {
     const date = etDate(bars[bars.length - 1].t);
-    const sf = o.position && msOf(o.position.sellFrom);
+    const sf = o.agent === 'day' && o.position ? msOf(o.position.sellFrom) : null;
     // The session's close as the API gives it (a half day closes early); 16:00 only when it cannot say.
     const day = r.session && r.session.ok && r.session.body.date === date ? r.session.body : null;
-    closeAssumed = !day || !day.close;
+    const closeAssumed = !day || !day.close;
     const win = sessionWindow({date, close: day ? day.close : null});
     xDomain = [win.open, win.close];
     bars = bars.filter(x => x.t >= win.open && x.t <= win.close);
-    ticks = [win.open, ...within([etWallToMs(date, '12:00'), etWallToMs(date, '14:00')], [win.open + HALF_HOUR, win.close - HALF_HOUR]), win.close]
-      .map(t => ({t, label: clock(t)}));
+    ticks = axisTicks('1D', {open: win.open, close: win.close});
     sellFrom = sf && etDate(sf) === date ? sf : null;
     caption = `${date === etDate(o.now) ? 'today' : shortDate(date)}, 5-min, ${feed}${closeAssumed ? ', close assumed 16:00' : ''}`;
   } else {
     xDomain = [bars[0].t, bars[bars.length - 1].t];
-    const mid = bars[Math.floor(bars.length / 2)].t;
-    ticks = [xDomain[0], mid, xDomain[1]].map(t => ({t, label: shortDate(etDate(t))}));
-    caption = `1 month, daily, ${feed}`;
+    ticks = axisTicks(range, {times: bars.map(x => x.t)});
+    caption = `${RANGE_CAPTION[range] || range}, ${feed}`;
   }
   if(!bars.length) {
-    return card('pad', h('p', {class: 'muted'}, 'No prices of the session yet.'));
+    return card('pad chart-card', control, h('p', {class: 'muted'}, 'No prices of the session yet.'));
   }
+  // After the last bar (still in the range, which runs to now): on the last bar.
+  const at = t => (range === '1D' ? t : Math.min(place(t), xDomain[1]));
   const marks = {buys: [], sells: [], refused: []};
   if(o.agent === 'day') {
     for(const od of o.detail.orders) {
       if((od.status === 'filled' || od.status === 'partially_filled') && od.filledAt) {
-        marks[od.side === 'buy' ? 'buys' : 'sells'].push({t: Date.parse(od.filledAt), price: od.filledAvgPrice});
+        marks[od.side === 'buy' ? 'buys' : 'sells'].push({t: at(Date.parse(od.filledAt)), price: od.filledAvgPrice});
       } else if(od.status === 'refused' && od.side === 'sell') {
-        marks.refused.push({t: Date.parse(od.submittedAt)});
+        marks.refused.push({t: at(Date.parse(od.submittedAt))});
       }
     }
   } else {
     for(const f of o.detail.fills) {
-      marks[f.side === 'buy' ? 'buys' : 'sells'].push({t: Date.parse(f.time), price: f.price});
+      marks[f.side === 'buy' ? 'buys' : 'sells'].push({t: at(Date.parse(f.time)), price: f.price});
     }
   }
-  return priceChart({symbol: o.symbol, bars, xDomain, ticks, levels, sellFrom, caption, ...marks});
+  return priceChart({symbol: o.symbol, bars, xDomain, ticks, levels, sellFrom, caption, control, ...marks});
 }
 
 /**
@@ -358,17 +411,16 @@ export default {
   requests: params => ({
     status: '/v1/status',
     detail: params.agent === 'day' ? `/v1/day/symbols/${params.symbol}` : `/v1/symbols/${params.symbol}`,
-    bars: `/v1/bars/${params.symbol}?range=${params.agent === 'day' ? '1D' : '1M'}`,
+    bars: `/v1/bars/${params.symbol}?range=${lastRange[params.agent]}`,
   }),
   /**
-   * @description For a day holding, the trading day of its bars, for the session's close.
+   * @description In the 1D range, the trading day of its bars, for the session's close.
    * @param {Object} r Results.
-   * @param {Object} params Params.
    * @returns {Object} more requests
    */
-  follow(r, params) {
+  follow(r) {
     const bars = r.bars.ok && Array.isArray(r.bars.body.bars) ? r.bars.body.bars : [];
-    if(params.agent !== 'day' || !bars.length) {
+    if(!r.bars.ok || r.bars.body.range !== '1D' || !bars.length) {
       return {};
     }
     const date = etDate(bars[bars.length - 1].t);
@@ -412,7 +464,7 @@ export default {
         ) : null,
       ),
       agent === 'day' && p && !statusAlerts.length ? exitWarning(p, d, ctx.now) : null,
-      chartPart(r, {agent, symbol, position: p, plan, detail: d, now: ctx.now}, ctx.retry),
+      chartPart(r, {agent, symbol, position: p, plan, detail: d, now: ctx.now, range: lastRange[agent]}, ctx),
       p ? factsCard({agent, position: p, plan, detail: d, now: ctx.now}) : card('pad', h('p', {class: 'muted'}, `${AGENT_NAME[agent]} holds no ${symbol} now.`)),
       why(d.unknownReason, agent === 'day' ? d.nextRunUnknownReason : null),
     ];
