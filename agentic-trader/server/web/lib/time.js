@@ -429,14 +429,15 @@ export function axisTicks(range, {times = [], open, close} = {}) {
  * @description What the live-price line says: "Prices unavailable" (no quotes), "Stale · prices as of 11:58" (the
  * server fell back to cached quotes: its time; or the last polls failed or are late: the time of the last good one),
  * "Stale · last trade 10:46" (open, but every quote's trade is over 15 minutes old), "Live" (polling while the session is
- * open and quotes arrive), else "Closed · last price 16:00" (the newest trade among
+ * open and quotes arrive), "Quiet · last trade 10:40" (regular hours on a weekday by the clock, but without today's
+ * calendar and no holding traded for 15 minutes: maybe a holiday), else "Closed · last price 16:00" (the newest trade among
  * the quotes; "Open · last price ..." while the session is open but the screen does not poll).
  * @param { {quotes: Object|null, open: boolean, polling: boolean, liveStale?: {asOf: string}|null} } o The last
  *   /v1/quotes body (null when none came), whether the session is open, whether the screen polls, whether (since
- *   when) the polls stopped bringing quotes, and now.
- * @returns { {kind: 'live'|'paused'|'closed'|'stale'|'none', text: string} } status
+ *   when) the polls stopped bringing quotes, quiet (marketOpen() by the clock but not liveOpen()), and now.
+ * @returns { {kind: 'live'|'paused'|'quiet'|'closed'|'stale'|'none', text: string} } status
  */
-export function liveStatus({quotes, open, polling, liveStale = null, now = Date.now()}) {
+export function liveStatus({quotes, open, polling, liveStale = null, quiet = false, now = Date.now()}) {
   if(!quotes) {
     return {kind: 'none', text: 'Prices unavailable'};
   }
@@ -452,6 +453,9 @@ export function liveStatus({quotes, open, polling, liveStale = null, now = Date.
   }
   if(open && polling) {
     return {kind: 'live', text: 'Live'};
+  }
+  if(quiet && times.length) {
+    return {kind: 'quiet', text: `Quiet · last trade ${clock(Math.max(...times))}`};
   }
   const word = open ? 'Open' : 'Closed';
   return {kind: open ? 'paused' : 'closed', text: times.length ? `${word} · last price ${clock(Math.max(...times))}` : word};

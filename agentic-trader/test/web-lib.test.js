@@ -427,3 +427,23 @@ test('time: without today\'s calendar, a weekday whose every quote is over 15 mi
   assert.equal(t.liveOpen(now, known, old), true, 'the calendar says trading: open, and the old quotes are stale');
   assert.equal(t.liveOpen(Date.parse('2026-11-28T16:00:00Z'), null, fresh), false, 'Saturday');
 });
+
+test('time: a quiet weekday without the calendar says Quiet, and a half day is never Live after its close (fix round 2)', async () => {
+  const t = await load('time.js');
+  const quotes = {stale: false, quotes: [{t: '2026-11-26T15:40:00Z'}]};
+  const now = Date.parse('2026-11-26T16:00:00Z'); // 11:00 ET, no trade for 20 minutes, no calendar
+  assert.deepEqual(t.liveStatus({quotes, open: false, quiet: true, polling: false, now}), {kind: 'quiet', text: 'Quiet · last trade 10:40'});
+  assert.equal(t.liveOpen(now, null, quotes), false, 'not polled');
+  // A known half day: closed after 13:00 whatever the quotes.
+  const half = {date: '2026-11-27', tradingDay: true, close: '2026-11-27T18:00:00.000Z'};
+  const after = Date.parse('2026-11-27T18:30:00Z');
+  const fresh = {stale: false, quotes: [{t: '2026-11-27T18:25:00Z'}]};
+  assert.equal(t.liveOpen(after, half, fresh), false);
+  assert.equal(t.liveStatus({quotes: fresh, open: false, polling: false, now: after}).kind, 'closed');
+  // Without the calendar, after 13:00 on that half day with every quote older than 15 minutes: Quiet, not Live.
+  const old = {stale: false, quotes: [{t: '2026-11-27T17:59:00Z'}]};
+  assert.equal(t.liveOpen(after, null, old), false);
+  assert.equal(t.liveStatus({quotes: old, open: false, quiet: true, polling: false, now: after}).text, 'Quiet · last trade 12:59');
+  // Open by the calendar but no trade for 15 minutes: Stale, never Live.
+  assert.equal(t.liveStatus({quotes: old, open: true, polling: true, now: Date.parse('2026-11-27T18:20:00Z')}).kind, 'stale');
+});

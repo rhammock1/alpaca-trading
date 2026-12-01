@@ -699,7 +699,8 @@ Every screen loads again once a minute while it is visible. Prices on the Overvi
 every 15 s while the screen is visible and the session is open ("Live"); a row's price, gain, value and stop/target ring
 follow the quote, and only rows that changed are redrawn. Otherwise the line says "Closed · last price 16:00"; "Stale ·
 prices as of ..." when the server fell back to cached quotes or the polls stopped bringing quotes; "Stale · last trade
-..." when no holding traded for 15 minutes. A day's sparkline ends at the live price, over the quote's previous close. A
+..." when no holding traded for 15 minutes ("Quiet · last trade ..." on a weekday the day trader's calendar does not
+cover: maybe a holiday). A focused or tapped row keeps its link while its figures change. A day's sparkline ends at the live price, over the quote's previous close. A
 changed price is highlighted briefly (without motion when the phone asks for reduced motion). The server caches quotes
 10 s and makes at most 20 Alpaca requests a minute for every screen together (each page of bars counts).
 

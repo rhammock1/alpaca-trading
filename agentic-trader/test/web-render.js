@@ -284,6 +284,60 @@ async function checkSwingLive(page, problems, shot) {
 }
 
 /**
+ * @description Day rows while polling: a focused row link keeps focus across polls and minute ticks (its countdown and
+ * price change under it), and a tap while a poll is on its way still opens the holding.
+ * @param {Object} page Page.
+ * @param {string[]} problems Collected problems.
+ * @returns {Promise<void>}
+ */
+async function checkRowFocus(page, problems) {
+  await page.route('**/v1/quotes?*', async (route) => {
+    const res = await route.fetch();
+    const b = await res.json();
+    for(const q of b.quotes) {
+      q.price = Math.round((q.price + 0.11) * 100) / 100;
+    }
+    await route.fulfill({response: res, json: b});
+  });
+  await page.locator('[data-live-row="day:KO"] a.hold').focus();
+  await page.evaluate(() => {
+    document.activeElement.keptLink = true;
+  });
+  const countdown = await page.locator('[data-live-row="day:KO"] .clock').textContent();
+  await page.clock.runFor(45e3); // three polls, and the countdown's minute turns (before the 60 s reload)
+  await page.waitForTimeout(300);
+  const focus = await page.evaluate(() => ({href: document.activeElement.getAttribute('href'), same: document.activeElement.keptLink === true}));
+  expect(problems, focus.href === '#/holding/day/KO' && focus.same, `focus stays on the row link across polls: ${JSON.stringify(focus)}`);
+  const changed = await page.locator('[data-live-row="day:KO"] .q-price').textContent();
+  expect(problems, !/72\.30/.test(changed), `the focused row's price was updated in place: ${changed}`);
+  const ticked = await page.locator('[data-live-row="day:KO"] .clock').textContent();
+  expect(problems, ticked !== countdown, `its countdown was updated in place: ${countdown} -> ${ticked}`);
+  // The minute's reload rebuilds the screen: focus goes back to the same row's link.
+  await page.clock.runFor(20e3);
+  await page.waitForTimeout(500);
+  const reloaded = await page.evaluate(() => document.activeElement.getAttribute('href'));
+  expect(problems, reloaded === '#/holding/day/KO', `after the 60 s reload the row link has focus again: ${reloaded}`);
+  // A tap while a poll is on its way (the answer held back) opens the holding.
+  await page.unroute('**/v1/quotes?*');
+  let release;
+  const held = new Promise((resolve) => {
+    release = resolve;
+  });
+  await page.route('**/v1/quotes?*', async (route) => {
+    await held;
+    await route.continue();
+  });
+  await page.clock.runFor(15e3);
+  await page.locator('[data-live-row="day:KO"] a.hold').click();
+  release();
+  await page.waitForFunction(() => window.location.hash === '#/holding/day/KO');
+  await page.waitForSelector('.detail-title');
+  await page.unroute('**/v1/quotes?*');
+  await page.goBack();
+  await page.waitForSelector('.hold .spark');
+}
+
+/**
  * @description A holding's chart in each range: the buttons (44 px, aria-pressed, focus kept), the bars of that range,
  * axis labels (times for 1D and 1W, dates for 1M and 3M, months for 1Y), and the range kept for that agent.
  * @param {Object} page Page.
@@ -590,7 +644,7 @@ async function passClosedAndStale(browser, {outDir, problems, shots, fields}) {
 }
 
 /**
- * @description Pass 7: the polls succeed but no holding has traded for 16 minutes: every price marked stale, and the line
+ * @description Pass 7: Day rows keep focus and taps across polls; then the polls succeed but no holding has traded for 16 minutes: every price marked stale, and the line
  * says the last trade instead of Live (checked each tick, without a new load).
  * @param {Object} browser Browser.
  * @param {Object} env {outDir, problems, shots}.
@@ -599,18 +653,37 @@ async function passClosedAndStale(browser, {outDir, problems, shots, fields}) {
 async function passOldTrades(browser, {outDir, problems, shots}) {
   const sample = await startSample({day: true, prepare: withAlerts, alpaca: alpacaWithNvdaBars()});
   const {context, page} = await phonePage(browser, problems);
-  const {shot, signIn} = helpers(page, outDir, shots);
+  const {shot, go, signIn} = helpers(page, outDir, shots);
   try {
     await page.goto(`${sample.base}/`);
     await page.waitForSelector('form.login-form');
     await signIn(TOKEN);
     await page.waitForSelector('.ticker [data-live].is-live');
+    // On a sample of its own: the passes' server clock stands still, so its Alpaca budget does not come back.
+    await go('#/day', '.hold .spark');
+    await checkRowFocus(page, problems);
+    await go('#/overview', '.ticker [data-live].is-live');
     await page.clock.runFor(16 * 60e3);
     await page.waitForSelector('.ticker [data-live].is-stale');
     const quiet = await page.locator('.ticker [data-live]').textContent();
     expect(problems, /Stale · last trade 10:46/.test(quiet), `no trade in 16 minutes: ${quiet}`);
     expect(problems, await page.locator('.ticker .q-price.is-stale').count() === 9, 'old trades: every price marked stale');
     await shot('35-overview-no-trade-16-min');
+    // Without today's calendar the same quiet weekday says Quiet (maybe a holiday), and nothing is polled.
+    await page.route('**/v1/day/sessions', async (route) => {
+      const res = await route.fetch();
+      const b = await res.json();
+      b.tradingDay = null;
+      b.close = null;
+      await route.fulfill({response: res, json: b});
+    });
+    await go('#/activity', '.feed');
+    await go('#/overview', '.ticker [data-live].is-quiet');
+    const quietText = await page.locator('.ticker [data-live]').textContent();
+    expect(problems, quietText.trim() === 'Quiet · last trade 10:46', `no calendar, no trade in 15 minutes: ${quietText}`);
+    expect(problems, await page.locator('.ticker .q-price.is-stale').count() === 0, 'Quiet: prices not marked stale');
+    await shot('36-overview-quiet-no-calendar');
+    await page.unroute('**/v1/day/sessions');
   } catch(err) {
     await page.screenshot({path: path.join(outDir, 'failure.png')}).catch(() => {});
     throw err;

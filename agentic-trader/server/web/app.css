@@ -1531,6 +1531,10 @@ ul.plain {
   background: var(--green);
 }
 
+.live.is-quiet {
+  color: var(--muted);
+}
+
 .live.is-stale,
 .live.is-none {
   color: var(--amber);

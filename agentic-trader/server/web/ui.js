@@ -388,11 +388,47 @@ export function priceLine(symbol, r, o, range) {
 }
 
 /**
- * @description Puts a screen's live rows in place: each `[data-live-row]` element whose new version differs (another
- * price, change, figure, mark or label) is replaced; an unchanged one is left as it is.
+ * @description Brings an element in line with its new version without replacing it: its attributes, then its children,
+ * keeping (and doing the same inside) every child that is or holds a link or button, so focus and a tap in progress stay
+ * where they are; any other child that differs is replaced.
+ * @param {Element} el The element on screen.
+ * @param {Element} next Its new version.
+ */
+function patchInPlace(el, next) {
+  for(const name of el.getAttributeNames().filter(n => !next.hasAttribute(n))) {
+    el.removeAttribute(name);
+  }
+  for(const name of next.getAttributeNames().filter(n => el.getAttribute(n) !== next.getAttribute(n))) {
+    el.setAttribute(name, next.getAttribute(name));
+  }
+  const now = [...el.childNodes];
+  const want = [...next.childNodes];
+  if(now.length !== want.length) {
+    el.replaceChildren(...want);
+    return;
+  }
+  now.forEach((child, k) => {
+    const other = want[k];
+    if(child.isEqualNode(other)) {
+      return;
+    }
+    const holdsControl = child.nodeType === 1 && child.nodeName === other.nodeName
+      && (child.matches('a, button') || child.querySelector('a, button'));
+    if(holdsControl) {
+      patchInPlace(child, other);
+    } else {
+      child.replaceWith(other);
+    }
+  });
+}
+
+/**
+ * @description Brings a screen's live rows up to date: each `[data-live-row]` element whose new version differs (a price,
+ * a figure, a stale mark, a countdown) is patched in place (its link stays the same element); an unchanged one is left
+ * as it is.
  * @param {Element} root The screen.
  * @param {Array<Array>} parts [key, element] of every live row, built from the latest results.
- * @returns {number} how many rows were replaced
+ * @returns {number} how many rows changed
  */
 export function patchLiveRows(root, parts) {
   const fresh = new Map(parts);
@@ -400,7 +436,7 @@ export function patchLiveRows(root, parts) {
   for(const el of root.querySelectorAll('[data-live-row]')) {
     const next = fresh.get(el.dataset.liveRow);
     if(next && !next.isEqualNode(el)) {
-      el.replaceWith(next);
+      patchInPlace(el, next);
       n += 1;
     }
   }

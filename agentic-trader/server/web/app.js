@@ -8,7 +8,7 @@
 
 import {h, replace} from '{{asset:dom.js}}';
 import {get, signOut} from '{{asset:api.js}}';
-import {clock, isStale, liveOpen, refreshStep, updatedLabel} from '{{asset:lib/time.js}}';
+import {clock, isStale, liveOpen, marketOpen, refreshStep, updatedLabel} from '{{asset:lib/time.js}}';
 import {bannerState} from '{{asset:lib/alerts.js}}';
 import {alertBanner, card, fillLive, flashChanged, patchLiveRows} from '{{asset:ui.js}}';
 import overview from '{{asset:views/overview.js}}';
@@ -313,6 +313,8 @@ async function load({quiet, focus = null}) {
     : null;
   const banner = bs ? alertBanner(bs, {stripAgent: view.stripAgent === true, retry: reload}) : null;
   const {scrollY} = window;
+  // A refresh rebuilds the screen: the link that had focus gets it back (the same href).
+  const active = quiet && els.view.contains(document.activeElement) ? document.activeElement.getAttribute('href') : null;
   const refresh = ({focus: sel = null} = {}) => load({quiet: true, focus: sel});
   const ctx = {now: Date.now(), params, retry: reload, refresh, signOut: doSignOut};
   let nodes;
@@ -338,7 +340,8 @@ async function load({quiet, focus = null}) {
   startLive(view, results, params);
   if(quiet) {
     window.scrollTo(0, scrollY);
-    const target = focus ? els.view.querySelector(focus) : null;
+    const target = focus ? els.view.querySelector(focus)
+      : [...els.view.querySelectorAll('a[href]')].find(a => active && a.getAttribute('href') === active);
     if(target) {
       target.focus({preventScroll: true});
     }
@@ -396,7 +399,9 @@ function liveStaleNow(now) {
 function showLive(now) {
   state.polling = pollingNow();
   const liveStale = state.results ? state.results.liveStale || null : null;
-  fillLive(els.view, {quotes: quotesBody(), open: openNow(now), polling: state.polling, liveStale, now});
+  const open = openNow(now);
+  const quiet = Boolean(state.live) && !open && marketOpen(now, state.live.day);
+  fillLive(els.view, {quotes: quotesBody(), open, quiet, polling: state.polling, liveStale, now});
 }
 
 /**
