@@ -823,7 +823,7 @@ SIP request, it's repeated once on IEX and `feedFallback` is `true`.
 
 ## `GET /v1/quotes?symbols=A,B`
 
-`symbols` is a comma-separated list of 1 to 30 symbols, each matching `SYMBOL_RE`, with no spaces. Duplicates are
+`symbols` is a comma-separated list of 1 to 40 symbols, each matching `SYMBOL_RE`, with no spaces. Duplicates are
 dropped; the order is kept. Anything else is 400. The data is Alpaca snapshots; the feed follows the same rule as bars.
 
 | Field | Meaning |
@@ -838,16 +838,17 @@ dropped; the order is kept. Anything else is 400. The data is Alpaca snapshots; 
 A symbol Alpaca has no snapshot for gets `null` for every number and for `t`.
 
 Cached 10 s per symbol set (in any order). The web app asks for one set, every holding of both agents (sorted), on each
-screen that shows prices, and polls it every 15 s while a screen is visible and the market is open: at most one call in
+screen that shows prices (6 swing and 25 day holdings and SPY fit one set; past 40 it asks in sorted chunks of 40, each a
+request of its own, and merges them), and polls it every 15 s while a screen is visible and the market is open: at most one call in
 10 s, 4 to 6 a minute of the 20.
 
 ## `GET /v1/sparklines?symbols=A,B&range=1D|1M`
 
-Small close-price series for the holding rows. `symbols` as for quotes (1 to 30, `SYMBOL_RE`, duplicates dropped, order
+Small close-price series for the holding rows. `symbols` as for quotes (1 to 40, `SYMBOL_RE`, duplicates dropped, order
 kept; anything else is 400). `range` is `1D` (the default) or `1M`; anything else, an empty one included, is 400. Every
 symbol comes from **one** multi-symbol Alpaca bars request, with the feed, fallback and stale rules of
 [bars](#get-v1barssymbolrange1d1w1m3m1y). Alpaca pages a large answer by 10,000 bars; each page is a request of the
-budget (as is the IEX retry). 1D asks for one day only, at most 193 bars a symbol, so 30 symbols are one page; 1M is 22
+budget (as is the IEX retry). 1D asks for one day only, at most 193 bars a symbol, so 40 symbols are one page (7,720 bars); 1M is 22
 or so a symbol. Cached per range and symbol set (in any order): 2 min for 1D, 1 h for 1M.
 
 | Field | Meaning |

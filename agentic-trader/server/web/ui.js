@@ -281,7 +281,8 @@ function withLivePoint(series, range, q) {
 export function sparkCell(symbol, series, range, {failed, quote, now}) {
   const points = series ? withLivePoint(series, range, quote) : [];
   // The quote's previous close is the baseline of the day the quote is from (not of an earlier day's bars).
-  const sameDay = range === '1D' && quote && series && series.date === etDate(msOf(quote.t));
+  const quoteDay = quote ? etDate(msOf(quote.t)) : null;
+  const sameDay = range === '1D' && quoteDay !== null && series && series.date === quoteDay;
   const baseline = sameDay ? quote.prevClose : null;
   const g = sparkline(points, {width: SPARK_W, height: SPARK_H, baseline});
   if(!g) {

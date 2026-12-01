@@ -1,17 +1,17 @@
 /*
- * Requests of more than 30 symbols (the server's most for /v1/quotes and /v1/sparklines): the app can hold 6 swing and
- * 25 day holdings, plus SPY. Such a request goes in chunks of at most 30, each its own request (the server counts each
+ * Requests of more than 40 symbols (the server's most for /v1/quotes and /v1/sparklines; a full strip, 6 swing and 25
+ * day holdings plus SPY, is one request). Such a request goes in chunks of at most 40, each its own request (the server counts each
  * against its Alpaca budget and caches each symbol set for its own time), and the answers are merged back into one.
  * Pure, no imports (unit-tested in Node by test/web-lib.test.js).
  */
 
-export const MAX_SYMBOLS = 30;
+export const MAX_SYMBOLS = 40;
 
 const SPLIT = /^\/v1\/(quotes|sparklines)\?/;
 
 /**
- * @description The paths to request for one path: itself, or for quotes and sparklines of more than 30 symbols, one per
- *   chunk of at most 30, the symbols sorted (the same set always makes the same chunks) and the other parameters kept.
+ * @description The paths to request for one path: itself, or for quotes and sparklines of more than 40 symbols, one per
+ *   chunk of at most 40, the symbols sorted (the same set always makes the same chunks) and the other parameters kept.
  * @param {string|null} path API path.
  * @returns {Array<string|null>} paths
  */

@@ -1,8 +1,8 @@
 /*
- * GET /v1/sparklines?symbols=A,B (at most 30)&range=1D|1M: small close-price series for the holding rows. See server/API.md.
+ * GET /v1/sparklines?symbols=A,B (at most 40)&range=1D|1M: small close-price series for the holding rows. See server/API.md.
  *
  *   1D  5-minute closes of the window's last day from 04:00 ET (today, or the last weekday when closed): the session
- *       /v1/bars 1D shows, in one page of bars for 30 symbols (at most 193 bars each)
+ *       /v1/bars 1D shows, in one page of bars for 40 symbols (at most 193 bars each)
  *   1M  daily closes over 31 calendar days
  *
  * Every symbol comes from ONE multi-symbol Alpaca bars request (each further page, and the IEX retry, takes one more slot

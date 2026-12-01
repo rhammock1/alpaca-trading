@@ -1,5 +1,5 @@
 /*
- * GET /v1/quotes?symbols=A,B (at most 30): latest price and day change from Alpaca snapshots. See server/API.md.
+ * GET /v1/quotes?symbols=A,B (at most 40): latest price and day change from Alpaca snapshots. See server/API.md.
  * Cached 10 s per symbol set (a screen polls every 15 s while the market is open); stale and 503 behaviour as for bars.
  */
 
@@ -10,7 +10,8 @@ const {cents, pct, numOrNull} = require('../state-read');
 const {chooseFeed, withFeed, unavailable} = require('../market-feed');
 
 const QUOTES_TTL_MS = 10e3;
-const MAX_SYMBOLS = 30;
+// A full strip (6 swing, 25 day holdings and SPY) is one Alpaca snapshots call.
+const MAX_SYMBOLS = 40;
 
 /**
  * @description Finite number or null, treating null/undefined as missing.
@@ -56,7 +57,7 @@ function quoteFor(symbol, snap) {
 }
 
 /**
- * @description Parses and validates `symbols`: comma-separated, 1-30 distinct, each matching SYMBOL_RE.
+ * @description Parses and validates `symbols`: comma-separated, 1-40 distinct, each matching SYMBOL_RE.
  * @param {(string|null)} raw
  * @returns {string[]} symbols in request order, duplicates removed
  */

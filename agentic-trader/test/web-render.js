@@ -5,7 +5,8 @@
  * It fails on any console error, page error or CSP violation, and records every response field the app reads. It runs
  * in WebKit (the engine of iPhone Safari; `npx playwright install webkit` in PLAYWRIGHT_DIR), or in Chromium with
  * BROWSER=chromium, as a phone (touch, mobile viewport, 3x); at every screenshot it also checks that nothing makes the
- * page wider than the screen, at 390x844 and at 375x667 (Safari would zoom the whole page out).
+ * page wider than the screen, at 390x844, 375x667, 320x568 and 260x560 (a large text size; Safari would zoom the whole
+ * page out).
  *
  *   PLAYWRIGHT_DIR=<folder with node_modules/playwright> node agentic-trader/test/web-render.js <screenshot dir>
  *
@@ -98,10 +99,15 @@ const expect = (problems, ok, what) => {
 
 const PHONE_VIEW = Object.freeze({width: 390, height: 844});
 const PHONE = Object.freeze({viewport: PHONE_VIEW, deviceScaleFactor: 3, isMobile: true, hasTouch: true});
+// A company name of one unbroken word, longer than any phone is wide.
+const LONG_NAME = `Supercalifragilistic${'expialidocious'.repeat(4)}Holdings`;
+
 // What WebKit logs when the page's CSP refuses the stylesheet Playwright injects for a screenshot.
 const SHOT_CSP = new RegExp('^console error: (Refused to apply a stylesheet because its hash, its nonce, or '
   + '\'unsafe-inline\' does not|CSP violation: style-src-elem inline$)');
-const SIZES = Object.freeze([{width: 390, height: 844}, {width: 375, height: 667}]);
+const SIZES = Object.freeze([
+  {width: 390, height: 844}, {width: 375, height: 667}, {width: 320, height: 568}, {width: 260, height: 560},
+]);
 
 /**
  * @description Checks, at each phone size, that the page is no wider than the screen: the document's scroll width
@@ -133,7 +139,16 @@ async function checkFits(page, problems, name) {
       const wide = [...document.body.querySelectorAll('*')].filter((el) => {
         const r = el.getBoundingClientRect();
         // Inside a sideways scroller only what escapes it counts: absolute or fixed boxes placed by an outer box.
-        return r.width && r.right > w + 0.5 && (!scroller(el) || /absolute|fixed/.test(getComputedStyle(el).position));
+        if(!r.width || r.right <= w + 0.5) {
+          return false;
+        }
+        const sc = scroller(el);
+        if(!sc) {
+          return true;
+        }
+        // An absolute or fixed box is clipped only when its containing block is inside the scroller.
+        const cb = el.offsetParent;
+        return /absolute|fixed/.test(getComputedStyle(el).position) && !(cb && (cb === sc || sc.contains(cb)));
       }).slice(0, 4).map(el => `${el.tagName.toLowerCase()}.${[...el.classList].join('.')} ${Math.round(el.getBoundingClientRect().right)}`);
       return {scrollWidth: de.scrollWidth, innerWidth: window.innerWidth, wide};
     }, size.width);
@@ -816,10 +831,11 @@ async function passHalt(browser, {outDir, problems, shots, fields}) {
 
 /**
  * @description Pass 6: more holdings than the app can need (9 swing, two of them also held by the day trader, and 25 day:
- * 32 symbols, over the server's 30 a request, as 6 swing, 25 day and SPY would be), the longest symbols among them, on a sample of its own (Alpaca's budget): quotes and
- * sparklines go in chunks of at most 30 and are merged (real prices still shown); the strip scrolls inside its own box and
- * no screen is wider than the phone, light and dark; day holdings with a missing or odd time say a dash and why, and the
- * Day screen still shows.
+ * 32 symbols, as 6 swing, 25 day and SPY would be), the longest symbols among them, on a sample of its own (Alpaca's
+ * budget): the quotes are one request (the server takes 40; more would go in chunks, merged), real prices still shown;
+ * the strip scrolls inside its own box and no screen is wider than the phone, light and dark; day holdings with a missing
+ * or odd time say a dash and why, and the Day screen still shows; company names of one long word stay in their rows (the
+ * holding screen's is in pass 4's hostile data).
  * @param {Object} browser Browser.
  * @param {Object} env {outDir, problems, shots}.
  * @returns {Promise<void>}
@@ -840,6 +856,9 @@ async function passManyHoldings(browser, {outDir, problems, shots}) {
     const n = Math.max(0, upTo - b.positions.length);
     const extra = Array.from({length: n}, (_, i) => {
       const p = {...b.positions[i % b.positions.length], symbol: `${prefix}${String.fromCharCode(65 + i)}WXY${i % 3 ? '' : '.B'}`};
+      if(i % 2) {
+        p.name = LONG_NAME;
+      }
       if(odd && i < ODD.length) {
         p.sellFrom = ODD[i];
         p.boughtAt = ODD[(i + 3) % ODD.length];
@@ -865,8 +884,8 @@ async function passManyHoldings(browser, {outDir, problems, shots}) {
     await page.waitForSelector('.agent');
     await page.waitForFunction(() => document.querySelectorAll('.ticker .tick').length === 34);
     await page.waitForFunction(() => /\$/.test(document.querySelector('.ticker [data-q-price="XLE"]').textContent));
-    expect(problems, quoteSets.length > 0 && quoteSets.every(([, n]) => n <= 30), `many holdings: every request of at most 30 symbols: ${JSON.stringify(quoteSets)}`);
-    expect(problems, quoteSets.filter(([k]) => k === 'quotes').map(([, n]) => n).join(',') === '30,2', `many holdings: 32 quotes in a chunk of 30 and one of 2: ${JSON.stringify(quoteSets)}`);
+    expect(problems, quoteSets.length > 0 && quoteSets.every(([, n]) => n <= 40), `many holdings: every request of at most 40 symbols: ${JSON.stringify(quoteSets)}`);
+    expect(problems, quoteSets.filter(([k]) => k === 'quotes').map(([, n]) => n).join(',') === '32', `many holdings: 32 quotes in one request: ${JSON.stringify(quoteSets)}`);
     const list = await page.locator('.ticker-list').evaluate(el => ({w: el.clientWidth, sw: el.scrollWidth}));
     expect(problems, list.sw > list.w && list.w <= 375, `many holdings: the strip scrolls inside its box: ${JSON.stringify(list)}`);
     await shot('40-overview-many-holdings');
@@ -888,7 +907,7 @@ async function passManyHoldings(browser, {outDir, problems, shots}) {
     const unknown = clocks.filter(t => /Sell from — · time unknown/.test(t)).length;
     expect(problems, unknown === 6, `many holdings: each missing or unreadable sell-from time is a dash and why (6): ${unknown}`);
     expect(problems, clocks.every(t => !/null|undefined|NaN|Invalid/.test(t)), `many holdings: no null, NaN or Invalid in the deadlines: ${clocks.join(' | ')}`);
-    expect(problems, quoteSets.length > 0 && quoteSets.every(([, n]) => n <= 30), `many holdings (day): every request of at most 30 symbols: ${JSON.stringify(quoteSets)}`);
+    expect(problems, quoteSets.length > 0 && quoteSets.every(([, n]) => n <= 40), `many holdings (day): every request of at most 40 symbols: ${JSON.stringify(quoteSets)}`);
     expect(problems, /\$/.test(await page.locator('.holds [data-q-price="KO"]').first().textContent()), 'many holdings (day): a real holding still has its price');
     await shot('42-day-many-holdings');
     await shot('42b-day-many-holdings-full', {fullPage: true});
@@ -954,7 +973,7 @@ async function passProbes(browser, {outDir, problems, shots}) {
     await page.route('**/v1/day/symbols/NVDA', async (route) => {
       const res = await route.fetch();
       const b = await res.json();
-      b.name = x;
+      b.name = `${x} ${LONG_NAME}`;
       b.plan.thesis = `${x}"><script>alert(2)</script>`;
       b.plan.sources = [
         {type: 'news', title: x, url: ['java', 'script:alert(3)'].join('')},

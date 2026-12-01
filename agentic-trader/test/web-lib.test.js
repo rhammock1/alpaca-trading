@@ -1,6 +1,6 @@
 /*
  * The web app's pure helpers (server/web/lib/*): money and percent with their sign, ET times and countdowns, half-day
- * aware labels, stop/target bar positions, chart scaling and the chunks of a request of more than 30 symbols. They are ES modules without imports, so Node loads them from
+ * aware labels, stop/target bar positions, chart scaling and the chunks of a request of more than 40 symbols. They are ES modules without imports, so Node loads them from
  * their text as they are served.
  */
 const test = require('node:test');
@@ -184,24 +184,25 @@ test('time: a missing, unparseable or out-of-range time is a dash or null, never
   assert.equal(t.when('2026-11-30T20:30:00Z', NOON), 'today 15:30');
 });
 
-test('batch: quotes and sparklines of more than 30 symbols go in sorted chunks of at most 30, merged back', async () => {
+test('batch: quotes and sparklines of more than 40 symbols go in sorted chunks of at most 40, merged back', async () => {
   const b = await load('batch.js');
   const syms = n => Array.from({length: n}, (_, i) => `S${String.fromCharCode(65 + Math.floor(i / 26))}${String.fromCharCode(65 + (i % 26))}`);
-  // 6 swing + 25 day + SPY: 32 symbols, the most the app can need.
-  const all = syms(32);
+  // 6 swing + 25 day + SPY is 32 symbols, one request; past the server's 40, chunks.
+  assert.deepEqual(b.chunkPaths(`/v1/quotes?symbols=${syms(32).join(',')}`), [`/v1/quotes?symbols=${syms(32).join(',')}`]);
+  const all = syms(42);
   const q = `/v1/quotes?symbols=${[...all].reverse().join(',')}`;
   const paths = b.chunkPaths(q);
   assert.equal(paths.length, 2);
-  assert.deepEqual(paths, [`/v1/quotes?symbols=${all.slice(0, 30).join(',')}`, `/v1/quotes?symbols=${all.slice(30).join(',')}`], 'sorted, so the same set always makes the same chunks (the server caches each)');
+  assert.deepEqual(paths, [`/v1/quotes?symbols=${all.slice(0, 40).join(',')}`, `/v1/quotes?symbols=${all.slice(40).join(',')}`], 'sorted, so the same set always makes the same chunks (the server caches each)');
   const s = b.chunkPaths(`/v1/sparklines?symbols=${all.join(',')}&range=1D`);
-  assert.deepEqual(s, [`/v1/sparklines?symbols=${all.slice(0, 30).join(',')}&range=1D`, `/v1/sparklines?symbols=${all.slice(30).join(',')}&range=1D`]);
-  assert.equal(b.chunkPaths(`/v1/sparklines?range=1M&symbols=${all.join(',')}`)[1], `/v1/sparklines?range=1M&symbols=${all.slice(30).join(',')}`);
+  assert.deepEqual(s, [`/v1/sparklines?symbols=${all.slice(0, 40).join(',')}&range=1D`, `/v1/sparklines?symbols=${all.slice(40).join(',')}&range=1D`]);
+  assert.equal(b.chunkPaths(`/v1/sparklines?range=1M&symbols=${all.join(',')}`)[1], `/v1/sparklines?range=1M&symbols=${all.slice(40).join(',')}`);
   // 30 or fewer, other paths, duplicates: untouched.
-  assert.deepEqual(b.chunkPaths(`/v1/quotes?symbols=${all.slice(0, 30).join(',')}`), [`/v1/quotes?symbols=${all.slice(0, 30).join(',')}`]);
-  assert.deepEqual(b.chunkPaths(`/v1/quotes?symbols=${[...all.slice(0, 30), ...all.slice(0, 5)].join(',')}`).length, 1);
+  assert.deepEqual(b.chunkPaths(`/v1/quotes?symbols=${all.slice(0, 40).join(',')}`), [`/v1/quotes?symbols=${all.slice(0, 40).join(',')}`]);
+  assert.deepEqual(b.chunkPaths(`/v1/quotes?symbols=${[...all.slice(0, 40), ...all.slice(0, 5)].join(',')}`).length, 1);
   assert.deepEqual(b.chunkPaths('/v1/status'), ['/v1/status']);
   assert.deepEqual(b.chunkPaths(null), [null]);
-  assert.equal(b.MAX_SYMBOLS, 30);
+  assert.equal(b.MAX_SYMBOLS, 40);
 
   const ok = body => ({ok: true, status: 200, body, network: false, error: null, retryAfterS: null});
   const m = b.mergeChunks(q, [ok({stale: false, quotes: [{symbol: 'SAA'}]}), ok({stale: false, quotes: [{symbol: 'SBE'}]})]);

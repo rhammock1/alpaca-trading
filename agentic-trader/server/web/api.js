@@ -46,7 +46,7 @@ async function getOne(path) {
 }
 
 /**
- * @description GETs one API path; quotes and sparklines of more than 30 symbols (the server's most) in chunks of 30, each
+ * @description GETs one API path; quotes and sparklines of more than 40 symbols (the server's most) in chunks of 40, each
  *   its own request, merged into one result (lib/batch.js).
  * @param {string} path e.g. /v1/status.
  * @returns {Promise<{ok: boolean, status: number, body: *, network: boolean, error: string|null, retryAfterS: number|null}>}

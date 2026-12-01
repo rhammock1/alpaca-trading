@@ -554,6 +554,13 @@ ul.plain {
   gap: 10px;
 }
 
+/* On a narrow screen (or with a large text size) the two agents' cards go one under the other, figures whole. */
+@media (max-width: 340px) {
+  .duo {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
 .agent {
   display: block;
   padding: 13px 12px;
@@ -609,13 +616,14 @@ ul.plain {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  max-width: 100%;
   font-size: 12.5px;
   font-weight: 600;
   padding: 3px 8px;
   border-radius: 999px;
   background: var(--green-bg);
   color: var(--green);
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 .pill.warn {
@@ -639,6 +647,7 @@ ul.plain {
 }
 
 .pill .dot {
+  flex: 0 0 auto;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -982,7 +991,14 @@ ul.plain {
   margin: 0;
 }
 
+/* A company name of one long word wraps rather than widening the page. */
+.detail-head .left {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .detail-head .right {
+  flex: 0 0 auto;
   text-align: right;
 }
 

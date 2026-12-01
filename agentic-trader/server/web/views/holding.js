@@ -250,8 +250,8 @@ function chartPart(r, o, ctx) {
     xDomain = [win.open, win.close];
     bars = bars.filter(x => x.t >= win.open && x.t <= win.close);
     ticks = axisTicks('1D', {open: win.open, close: win.close});
-    sellFrom = sf && etDate(sf) === date ? sf : null;
-    caption = `${date === etDate(o.now) ? 'today' : shortDate(date)}, 5-min, ${feed}${closeAssumed ? ', close assumed 16:00' : ''}`;
+    sellFrom = sf && date !== null && etDate(sf) === date ? sf : null;
+    caption = `${date !== null && date === etDate(o.now) ? 'today' : shortDate(date)}, 5-min, ${feed}${closeAssumed ? ', close assumed 16:00' : ''}`;
   } else {
     ticks = axisTicks(range, {times});
     if(range === '1W') {
@@ -476,7 +476,7 @@ export default {
         {class: 'detail-head'},
         h(
           'div',
-          null,
+          {class: 'left'},
           h('h1', {class: 'detail-title', tabindex: '-1'}, symbol, agent === 'day' && p ? chip(HORIZON[p.horizon] || p.horizon) : null),
           h('div', {class: 'muted small'}, `${d.name || symbol} · ${p ? 'held by' : 'not held by'} ${AGENT_NAME[agent]}`),
         ),

@@ -295,16 +295,16 @@ test('symbol validation', async () => {
       assert.deepEqual(r.body, {error: 'bad_request'});
     }
     assert.equal((await req('/v1/bars/BRK.B?range=1M')).status, 200);
-    const thirtyOne = Array.from({length: 31}, (_, i) => `A${String.fromCharCode(65 + (i % 26))}${i > 25 ? 'Z' : ''}`);
-    assert.equal(new Set(thirtyOne).size, 31);
-    for(const q of ['', '?symbols=', '?symbols=MSFT,', '?symbols=msft', '?symbols=MSFT,BAD!', `?symbols=${thirtyOne.join(',')}`]) {
+    const fortyOne = Array.from({length: 41}, (_, i) => `A${String.fromCharCode(65 + (i % 26))}${i > 25 ? 'Z' : ''}`);
+    assert.equal(new Set(fortyOne).size, 41);
+    for(const q of ['', '?symbols=', '?symbols=MSFT,', '?symbols=msft', '?symbols=MSFT,BAD!', `?symbols=${fortyOne.join(',')}`]) {
       const r = await req(`/v1/quotes${q}`);
       assert.equal(r.status, 400, q);
     }
     const n = fake.calls.length;
-    const ok = await req(`/v1/quotes?symbols=${thirtyOne.slice(0, 30).join(',')}`);
+    const ok = await req(`/v1/quotes?symbols=${fortyOne.slice(0, 40).join(',')}`);
     assert.equal(ok.status, 200);
-    assert.equal(ok.body.quotes.length, 30);
+    assert.equal(ok.body.quotes.length, 40, 'a full strip (6 swing, 25 day, SPY) and room to spare in one call');
     const dup = await req('/v1/quotes?symbols=MSFT,MSFT,SPY');
     assert.deepEqual(dup.body.quotes.map(q => q.symbol), ['MSFT', 'SPY'], 'duplicates collapse, order kept');
     assert.equal(fake.calls.length, n + 2);
@@ -389,7 +389,7 @@ test('sparklines: one multi-symbol bars request; 1D is today\'s bars from 04:00 
     assert.equal(r.status, 200, r.text);
     const calls = fake.calls.filter(c => c.method === 'getBars');
     assert.equal(calls.length, 1, 'one Alpaca request for every symbol');
-    // From 04:00 ET of the window's last day (09:00Z in EST), not six days back: 30 symbols fit one page of 10,000.
+    // From 04:00 ET of the window's last day (09:00Z in EST), not six days back: 40 symbols fit one page of 10,000.
     assert.deepEqual(calls[0], {
       method: 'getBars',
       symbols: ['MSFT', 'NVDA', 'ZZZ'],
@@ -441,8 +441,8 @@ test('sparklines: 1M is a month of daily closes, without a previous close', asyn
 test('sparklines: symbols and range are validated; duplicates collapse, order kept', async () => {
   await withMarket({}, async ({req, fake}) => {
     fake.state.bars = sparkBars;
-    const thirtyOne = Array.from({length: 31}, (_, i) => `A${String.fromCharCode(65 + (i % 26))}${i > 25 ? 'Z' : ''}`);
-    const bad = ['', '?symbols=', '?symbols=MSFT,', '?symbols=msft', '?symbols=MSFT,BAD!', `?symbols=${thirtyOne.join(',')}`,
+    const fortyOne = Array.from({length: 41}, (_, i) => `A${String.fromCharCode(65 + (i % 26))}${i > 25 ? 'Z' : ''}`);
+    const bad = ['', '?symbols=', '?symbols=MSFT,', '?symbols=msft', '?symbols=MSFT,BAD!', `?symbols=${fortyOne.join(',')}`,
       '?symbols=MSFT&range=1W', '?symbols=MSFT&range=1d', '?symbols=MSFT&range=', '?symbols=MS%20FT'];
     for(const q of bad) {
       const r = await req(`/v1/sparklines${q}`);
@@ -454,7 +454,7 @@ test('sparklines: symbols and range are validated; duplicates collapse, order ke
     assert.equal(r.body.range, '1D', 'range defaults to 1D');
     assert.deepEqual(r.body.series.map(x => x.symbol), ['NVDA', 'MSFT']);
     assert.deepEqual(fake.calls.at(-1).symbols, ['NVDA', 'MSFT']);
-    assert.equal((await req(`/v1/sparklines?symbols=${thirtyOne.slice(0, 30).join(',')}&range=1M`)).body.series.length, 30);
+    assert.equal((await req(`/v1/sparklines?symbols=${fortyOne.slice(0, 40).join(',')}&range=1M`)).body.series.length, 40);
   });
 });
 
@@ -605,16 +605,16 @@ function fullDayBars(opts) {
   return out;
 }
 
-test('sparklines: 30 symbols of a full extended-hours day are one HTTP request (Alpaca pages 10,000 bars)', async () => {
+test('sparklines: 40 symbols of a full extended-hours day are one HTTP request (Alpaca pages 10,000 bars)', async () => {
   const clock = {t: Date.parse('2026-12-05T15:00:00Z')}; // Saturday: Friday's whole day, 04:00-20:00 ET
   const m = await startHttpMarket(fullDayBars, clock);
   try {
-    const thirty = Array.from({length: 30}, (_, i) => `A${String.fromCharCode(65 + (i % 26))}${i > 25 ? 'Z' : ''}`);
-    const r = await m.req(`/v1/sparklines?symbols=${thirty.join(',')}&range=1D`);
+    const forty = Array.from({length: 40}, (_, i) => `A${String.fromCharCode(65 + (i % 26))}${i > 25 ? 'Z' : ''}`);
+    const r = await m.req(`/v1/sparklines?symbols=${forty.join(',')}&range=1D`);
     assert.equal(r.status, 200);
     assert.equal(r.body.series[0].points.length, 193, '04:00 to 20:00 inclusive, every 5 minutes');
     assert.equal(m.requests.length, 1, 'one page');
-    const month = await m.req(`/v1/sparklines?symbols=${thirty.join(',')}&range=1M`);
+    const month = await m.req(`/v1/sparklines?symbols=${forty.join(',')}&range=1M`);
     assert.equal(month.status, 200);
     assert.equal(m.requests.length, 2);
   } finally {
