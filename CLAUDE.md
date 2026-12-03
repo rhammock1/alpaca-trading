@@ -88,8 +88,9 @@ See `agentic-trader/README.md`. Invariants to preserve when editing:
   and no `POST` besides `/v1/devices`, `/v1/session` and `/v1/session/logout`. Every request but health, sign-in and the
   static files needs the token (Bearer) or the session cookie (`HttpOnly; SameSite=Strict`, an HMAC derived from the token).
   Keep the CSP and security headers on every response, no inline scripts or styles, static files only from the startup
-  allowlist (never a path joined from the URL), the `Host` allowlist (the bind address and port only), and the bind to
-  `server.bindAddress` (WireGuard) only. Account equity, cash and buying power never appear (except swing's existing
+  allowlist (never a path joined from the URL), the `Host` allowlist (only the bind IPs and `server.hostNames`, each with the
+  port), and the bind to the explicit IPs in `server.bindAddresses`: the Mac's WireGuard IP 10.0.0.100 and home-LAN IP
+  192.168.1.208, never 0.0.0.0. Phones use `http://trader.home.arpa:8787`; Honeybee's split DNS gives the right IP. Account equity, cash and buying power never appear (except swing's existing
   `paperAccountEquity`); every body goes through `redact()`.
 - The trader acts on a sleeve, not the account. Buys are capped by sleeve cash (`src/sleeve.js`, min with settled cash), and
   `sleeveStartingCapitalUsd` lives in `risk-limits.json`. Never send account equity or cash to Claude or to the gate's
