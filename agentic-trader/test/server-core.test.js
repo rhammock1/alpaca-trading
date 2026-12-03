@@ -496,6 +496,26 @@ test('several bind addresses: none owned yet means every one waits, and close() 
   assert.equal(journal.events.length, n);
 });
 
+test('close() during an in-flight listen leaves no listener open', async () => {
+  const journal = fakeJournal();
+  const handle = await startServer({
+    bindAddresses: ['127.0.0.1', '::1'],
+    port: 0,
+    allowLoopback: true,
+    app: noApp,
+    listInterfaces: lister(['127.0.0.1', '::1']),
+    journal,
+  });
+  await handle.close(); // listen() was called but 'listening' has not fired yet
+  await new Promise((resolve) => {
+    setTimeout(resolve, 30);
+  });
+  for(const l of handle.listeners) {
+    assert.equal(l.address(), null, l.bindAddress);
+  }
+  assert.equal(journal.events.filter(e => e.event === 'server_listening').length, 0);
+});
+
 test('loadServerConfig: bindAddresses and hostNames, or the old single bindAddress', () => {
   const dir = tmp();
   const load = (server) => {

@@ -718,7 +718,10 @@ agent's figures never include swing's or the owner's shares, and swing's never t
   rate limits. An address that isn't up (WireGuard down, the Mac away from home) is logged (then once an hour) and
   retried every 30 s on its own: the other addresses keep serving, and the missing one starts listening again when it
   comes back. Plain HTTP: WireGuard encrypts the VPN path; on the home LAN it travels over the home Wi-Fi as plain HTTP
-  (anyone on that network can reach the port, but still needs the token).
+  (anyone on that network can reach the port, but still needs the token). Give the Mac's LAN IP a DHCP reservation on
+  the home router so it never changes. The server only checks that the IP is on some interface, not which network: if
+  the Mac joins another network that hands it the same IP (e.g. another `192.168.1.x` Wi-Fi), the LAN listener binds
+  there too and anyone on that network can reach the port (the token is still required).
 - **One name, home and away.** `server.hostNames` lists DNS names (plain lower-case names such as `trader.home.arpa`; no
   wildcards, ports or IPs) that are also accepted. Honeybee's split DNS answers `trader.home.arpa` with the LAN IP
   (`192.168.1.208`) at home and the WireGuard IP (`10.0.0.100`) over the VPN, so `http://trader.home.arpa:8787/` works

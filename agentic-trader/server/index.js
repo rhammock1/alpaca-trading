@@ -74,10 +74,12 @@ function canonicalIp(addr) {
  */
 function validateBindAddress(addr, {allowLoopback = false} = {}) {
   if(typeof addr !== 'string' || !addr) {
-    throw new Error('refusing to bind: set server.bindAddress in agentic-trader/config.json to the Mac\'s WireGuard IP');
+    throw new Error('refusing to bind: set server.bindAddresses (or server.bindAddress) in agentic-trader/config.json '
+      + 'to the Mac\'s WireGuard (and home-LAN) IPs');
   }
   if(!net.isIP(addr)) {
-    throw new Error(`refusing to bind: server.bindAddress ${JSON.stringify(addr)} is not an IP address`);
+    throw new Error(`refusing to bind: ${JSON.stringify(addr)} in server.bindAddresses / server.bindAddress is not an IP `
+      + 'address');
   }
   if(/^::ffff:/i.test(addr) || /^(0{1,4}:){5}ffff:/i.test(addr)) {
     throw new Error(`refusing to bind to IPv4-mapped ${addr}: write the plain IPv4 address`);
@@ -220,6 +222,10 @@ async function startServer({
       };
       const onListening = () => {
         server.removeListener('error', onError);
+        if(closed) { // close() came while listen() was in flight: don't leave this listener open
+          server.close();
+          return;
+        }
         server.on('error', err => log.write('server_error', {bindAddress: addr, error: err}));
         log.write('server_listening', {bindAddress: addr, port: server.address().port});
         resolveReady();
