@@ -500,7 +500,11 @@ async function dayTrades(ctx, deps) {
   if(!hasStarted(deps.dirs.stateDir)) {
     return unknown(NOT_STARTED);
   }
-  const day = readDay({deps, today: etDate(now), alpacaPositions: [], openOrders: []});
+  const up = deps.upstream.session(ctx.now);
+  // Its open orders say which fills are missing (a resting buy is none); without Alpaca, as before and no booking.
+  const openOrders = await up.optional('open-orders', LIVE_TTL_MS, () => ctx.alpaca.getOpenOrders(), null);
+  const day = readDay({deps, today: etDate(now), alpacaPositions: [], openOrders: openOrders || []});
+  const read = openOrders ? day : {...day, openKnown: false};
   const trades = tradesOfBooks(day.books);
   if(trades === null) {
     return unknown(day.books.problem);
@@ -525,7 +529,7 @@ async function dayTrades(ctx, deps) {
         realizedUsd: cents(stats.realizedUsd),
       },
       unknownReason: gap,
-      booking: dayBooking({deps, day, today: etDate(now), now}).booking,
+      booking: dayBooking({deps, day: read, today: etDate(now), now}).booking,
     },
   };
 }

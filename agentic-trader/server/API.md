@@ -683,10 +683,14 @@ realized P&L, a day's trade summary from the day of the last sync on) are `null`
 
 <a id="fills-being-booked"></a>**Fills being booked** (both agents, `server/booking.js`). Every run syncs new fills into the ledger before it decides
 anything. Fills its ledger does not have yet are being booked when each came after the start of the agent's last finished
-run (an open order's last update, a sent order's sending, an order open at the last sync: that sync) and its runs come
-(one in the last two intervals of its window, 5 minutes for the day runner, 30 for swing's monitor; outside a window, by
-the last one that ended). Then `booking` is `{symbols, since (the earliest the fills can be from), expectedBy (a minute after
-the next run's estimated start, or null)}` on the overview, holdings and (the day trader's) trades; the figures that need
+run (an open order's last update, a sent order's sending, an order open at the last sync: that sync), none of them is one
+the last sync already knew had filled beyond the ledger (final then, or with more filled than the ledger has: older than
+that sync), and its runs come (one in the last two intervals of its window, 5 minutes for the day runner, 30 for swing's
+monitor; outside a window, and in the first two intervals of one before its first run, by the last one that ended). The
+agent's open orders must have been read (a resting buy that filled nothing is never booking); without them `booking` is
+`null` and no gap is reported. Then `booking` is `{symbols, since (the earliest the fills can be from), expectedBy (a minute
+after the start of the first run after the latest fill, or null; the app says "overdue since" once it has passed)}` on the
+overview, holdings and (the day trader's) trades; the figures that need
 them stay `null` with their reasons, but they stop no buys: `buys` judges the sleeve, the day P&L and the drawdown state
 as of the last run (the books without them), and swing's `status.sleeveStopsBuys` is `false`. Otherwise it is a real gap:
 `booking` is `null`, buys stop as for any unknown sleeve, and `/v1/status` has a `fills_not_booked` alert.

@@ -10,9 +10,9 @@
  * Reads only the agent's journal (through the journal-day cache). Nothing is written.
  */
 
-const {ET_TZ} = require('../src/time');
+const {ET_TZ, etDate} = require('../src/time');
 const {isRunnerJob} = require('./day-state');
-const {SCHEDULES, nextRunOf, staleness} = require('./run-times');
+const {SCHEDULES, nextRunOf, staleness, windowOf} = require('./run-times');
 const {journalDay, lastDays} = require('./state-read');
 
 const RUN_LOOKBACK_DAYS = 7;
@@ -43,6 +43,14 @@ const msOf = ts => (typeof ts === 'string' ? Date.parse(ts) : NaN);
  * @returns {string} text
  */
 const hhmm = ms => `${ET_TIME.format(new Date(ms))} ET`;
+
+/**
+ * @description "10:45 ET", with its ET date when that is not today: "2026-12-02 10:45 ET".
+ * @param {number} ms Instant.
+ * @param {string} today ET date.
+ * @returns {string} text
+ */
+const whenText = (ms, today) => (etDate(new Date(ms)) === today ? hhmm(ms) : `${etDate(new Date(ms))} ${hhmm(ms)}`);
 
 /**
  * @description What the journal of the last week says of an agent's scheduled runs (dry runs left out): when the last one
@@ -77,38 +85,58 @@ function runFacts(journals, logDir, today, agent) {
 }
 
 /**
+ * @description Whether an agent's runs come (run-times.js staleness, by the last finished run). In the first two intervals of
+ *   a window, before any run of it, by the window before: a gap left from the last session stays one.
+ * @param {Object} p {agent, endMs (the last finished run's end), now, rows}.
+ * @returns {boolean} whether they come
+ */
+function runsCome({agent, endMs, now, rows}) {
+  if(!Number.isFinite(endMs)) {
+    return false;
+  }
+  const s = staleness({agent, lastSeenMs: endMs, now, rows});
+  if(s.stale || !s.isOpen) {
+    return !s.stale;
+  }
+  const w = windowOf(SCHEDULES[agent], s.day, rows);
+  return !w || endMs >= w.openMs || !staleness({agent, lastSeenMs: endMs, now: new Date(w.openMs - 1), rows}).stale;
+}
+
+/**
  * @description Whether an agent's unbooked fills are being booked, or a real gap.
  * @param {Object} p {agent, read (readAgent's), journals, logDir, today, now, rows (the calendar's)}.
  * @returns {{state: ('none'|'booking'|'gap'), booking: (Object|null), reason: (string|null), since: (string|null)}} booking
- *   {symbols, since (the earliest fill can be from), expectedBy (a minute after the next run's start, or null)} only while
- *   they are being booked; reason and since only for a gap
+ *   {symbols, since (the earliest fill can be from), expectedBy (a minute after the start of the first run after the latest
+ *   fill, or null; it can pass while that run has not finished)} only while they are being booked; reason and since only for
+ *   a gap. state 'unknown' (no booking, no gap) when the agent's open orders were not read: a resting order would look
+ *   unbooked.
  */
 function bookingOf({agent, read, journals, logDir, today, now, rows}) {
   const orders = read.unbookedAt || [];
-  if(!orders.length) {
-    return {state: 'none', booking: null, reason: null, since: null};
+  if(!orders.length || !read.openKnown) {
+    return {state: orders.length ? 'unknown' : 'none', booking: null, reason: null, since: null};
   }
   const facts = runFacts(journals, logDir, today, agent);
   const endMs = msOf(facts.lastRunAt);
   const startMs = facts.lastRunStartMs;
-  const isComing = Number.isFinite(endMs) && !staleness({agent, lastSeenMs: endMs, now, rows}).stale;
+  const isComing = runsCome({agent, endMs, now, rows});
   const times = orders.map(o => o.atMs);
   const known = times.filter(Number.isFinite);
   const since = known.length ? new Date(Math.min(...known)).toISOString() : null;
-  const older = orders.filter(o => !(o.atMs > startMs)).map(o => o.symbol);
+  const older = orders.filter(o => o.isSeen || !(o.atMs > startMs)).map(o => o.symbol);
   if(isComing && !older.length) {
-    const next = nextRunOf({agent, phaseMs: facts.phaseMs, now, rows});
+    const next = nextRunOf({agent, phaseMs: facts.phaseMs, now: new Date(Math.max(...known)), rows});
     const expectedBy = next.at ? new Date(Date.parse(next.at) + BOOKED_WITHIN_MS).toISOString() : null;
     return {state: 'booking', booking: {symbols: read.unbooked, since, expectedBy}, reason: null, since: null};
   }
   let reason;
   if(!Number.isFinite(endMs)) {
     reason = 'no run has finished in the last week';
-  } else if(isComing) {
+  } else if(isComing || older.length) {
     reason = `fills of ${[...new Set(older)].sort().join(', ')} from before its last run are still not in its ledger after `
-      + `its run at ${hhmm(startMs)}`;
+      + `its run at ${whenText(startMs, today)}`;
   } else {
-    reason = `no run has finished since ${hhmm(endMs)}; one is due every ${SCHEDULES[agent].everyMs / 60e3} minutes`;
+    reason = `no run has finished since ${whenText(endMs, today)}; one is due every ${SCHEDULES[agent].everyMs / 60e3} minutes`;
   }
   return {state: 'gap', booking: null, reason, since};
 }

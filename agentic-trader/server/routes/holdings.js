@@ -64,8 +64,13 @@ async function holdings(ctx, {cache, journals, upstream, dayStateDir}) {
   const now = ctx.now();
   const today = etDate(now);
   const up = upstream.session(ctx.now);
-  const alpacaPositions = await up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions());
-  const read = readSwing({cache, journals, stateDir, logDir, today, alpacaPositions});
+  const [alpacaPositions, openOrders] = await Promise.all([
+    up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions()),
+    // Without them a resting buy would look like a fill not booked yet (server/booking.js).
+    up.optional('open-orders', LIVE_TTL_MS, () => alpaca.getOpenOrders(), null),
+  ]);
+  const open = openOrders || undefined;
+  const read = readSwing({cache, journals, stateDir, logDir, today, alpacaPositions, openOrders: open});
   const rows = dayStateDir ? readCalendar(cache, dayStateDir).rows : null;
   const {booking} = bookingOf({agent: 'swing', read, journals, logDir, today, now, rows});
   const {positions: posList, problem} = withBooking(read, booking, alpacaPositions);

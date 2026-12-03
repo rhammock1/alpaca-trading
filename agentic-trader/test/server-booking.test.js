@@ -144,3 +144,89 @@ test('with nothing unbooked, booking is null and nothing else changes', async ()
     assert.equal((await get('/v1/overview')).body.status.sleeveStopsBuys, false);
   });
 });
+
+/**
+ * @description alpacaWithMu, with more open orders.
+ * @param {Object[]} orders Orders to add.
+ * @returns {Object} client
+ */
+function alpacaWithOpen(orders) {
+  const client = alpacaWithMu();
+  return {...client, getOpenOrders: async () => [...await client.getOpenOrders(), ...orders.map(o => ({...o}))]};
+}
+
+const MU_ORDER = {symbol: 'MU', side: 'buy', qty: '1', limit_price: '101.3', status: 'new', filled_qty: '0'};
+const RESTING = [
+  {...MU_ORDER, id: 'od-mu', client_order_id: 'day-dp20261202154500-entry-1', submitted_at: '2026-12-02T15:46:00Z'},
+  {...MU_ORDER, id: 'o-mu', client_order_id: 'swg-mon20261202154650-entry-1', submitted_at: '2026-12-02T15:46:50Z'},
+];
+
+/**
+ * @description Sets the day agent's laggingOrders (what its last sync knew of its orders still open then).
+ * @param {Object} dirs Sample dirs.
+ * @param {Object[]} orders Orders.
+ */
+function dayLagging(dirs, orders) {
+  const file = path.join(dirs.day.stateDir, 'order-agent.json');
+  const sync = JSON.parse(fs.readFileSync(file, 'utf8'));
+  fs.writeFileSync(file, JSON.stringify({...sync, laggingOrders: orders}));
+}
+
+const LAGGING_MU = {id: 'od-mu', client_order_id: 'day-dr20261202154000-entry-3', symbol: 'MU', side: 'buy', qty: '2'};
+LAGGING_MU.submitted_at = '2026-12-02T15:40:01Z';
+
+test('a resting buy that has filled nothing is never booking, on any endpoint', async () => {
+  await withSample({prepare: withFreshFills, alpaca: alpacaWithOpen(RESTING)}, async ({get}) => {
+    for(const p of ['/v1/holdings', '/v1/overview', '/v1/day/holdings', '/v1/day/overview', '/v1/day/trades']) {
+      // eslint-disable-next-line no-await-in-loop
+      const b = (await get(p)).body;
+      assert.equal(b.booking, null, p);
+      if(b.positions && Array.isArray(b.positions)) {
+        assert.equal(b.positions.some(x => x.symbol === 'MU'), false, `${p}: no phantom MU`);
+      }
+    }
+    const h = (await get('/v1/holdings')).body;
+    assert.ok(h.positions.every(x => x.unrealizedUsd !== null), 'every swing holding keeps its P&L');
+    assert.equal((await get('/v1/day/trades')).body.unknownReason, null);
+  });
+});
+
+test('an order the last sync already saw filled beyond the ledger is a gap, though the sync was after the last run began', async () => {
+  // Open at the sync (15:45:02, in the 10:45 run) with 1 share filled, gone now: the fill is older than that run.
+  const prepare = dirs => dayLagging(dirs, [{...LAGGING_MU, filled_qty: '1', status: 'partially_filled'}]);
+  await withSample({prepare}, async ({get}) => {
+    const o = (await get('/v1/day/overview')).body;
+    assert.equal(o.booking, null);
+    assert.equal(o.buys.allowed, false);
+    const st = (await get('/v1/status')).body;
+    assert.ok(st.alerts.some(a => a.kind === 'fills_not_booked' && a.agent === 'day'), 'the gap is an alert');
+  });
+  // Nothing filled at the sync, gone now: it filled after the sync, and the next run books it.
+  const later = dirs => dayLagging(dirs, [{...LAGGING_MU, filled_qty: '0', status: 'new'}]);
+  await withSample({prepare: later}, async ({get}) => {
+    assert.deepEqual((await get('/v1/day/overview')).body.booking.symbols, ['MU']);
+  });
+});
+
+test('a partial fill the last sync saw stays a gap when the open order is updated later', async () => {
+  const prepare = dirs => dayLagging(dirs, [{...LAGGING_MU, filled_qty: '1', status: 'partially_filled'}]);
+  const open = [{...LAGGING_MU, filled_qty: '1.5', status: 'partially_filled', updated_at: '2026-12-02T15:46:30Z'}];
+  await withSample({prepare, alpaca: alpacaWithOpen(open)}, async ({get}) => {
+    assert.equal((await get('/v1/day/overview')).body.booking, null);
+  });
+});
+
+test('at the start of a window, a gap left from the last session stays a gap', async () => {
+  // 09:30 ET the next day: the day runner's window opened at 09:28; it last ran at 10:45 the day before.
+  const morning = new Date('2026-12-03T14:30:00.000Z');
+  await withSample({prepare: withFreshFills, now: () => morning}, async ({get}) => {
+    assert.equal((await get('/v1/day/overview')).body.booking, null);
+  });
+});
+
+test('expectedBy is the run after the fill, so it can pass', async () => {
+  const at = new Date('2026-12-02T15:52:00.000Z'); // the 10:50 run has not finished
+  await withSample({prepare: withFreshFills, now: () => at}, async ({get}) => {
+    assert.equal((await get('/v1/day/overview')).body.booking.expectedBy, '2026-12-02T15:51:00.000Z');
+  });
+});

@@ -56,9 +56,10 @@ function sleeveCard(ov) {
 /**
  * @description What stops or limits buying, in one card (kill switch, halts, buys this week, cash after the reserve).
  * @param {Object} ov /v1/overview.
+ * @param {number} now Now.
  * @returns {HTMLElement} card
  */
-function statusCard(ov) {
+function statusCard(ov, now) {
   const st = ov.status;
   let stop = null;
   if(st.killSwitch) {
@@ -77,7 +78,7 @@ function statusCard(ov) {
     'ok-line',
     h('span', {class: ['pill', stop ? 'bad' : 'ok']}, h('span', {'class': 'dot', 'aria-hidden': 'true'}), stop ? `Buys stopped: ${stop}` : 'No halts'),
     h('span', {class: 'muted'}, `${weekText} · ${free}`),
-    bookingNote(ov.booking),
+    bookingNote(ov.booking, now),
     why(week.unknownReason),
   );
 }
@@ -251,7 +252,7 @@ export default {
   render(r, ctx) {
     const out = [];
     if(r.overview.ok) {
-      out.push(sleeveCard(r.overview.body), statusCard(r.overview.body));
+      out.push(sleeveCard(r.overview.body), statusCard(r.overview.body, ctx.now));
     } else {
       out.push(errorCard('the swing sleeve', r.overview, ctx.retry));
     }

@@ -8,7 +8,7 @@ import {DASH, isNum, money, pct, symbolSet, trend, withoutAgent} from '{{asset:l
 import {percentOf} from '{{asset:lib/bars.js}}';
 import {sparkline} from '{{asset:lib/chart.js}}';
 import {alertHref, bySeverity} from '{{asset:lib/alerts.js}}';
-import {clock, etDate, failureReason, liveOpen, liveStatus, msOf, shortDate} from '{{asset:lib/time.js}}';
+import {bookingText, clock, etDate, failureReason, liveOpen, liveStatus, msOf, shortDate} from '{{asset:lib/time.js}}';
 
 /**
  * @description A signed dollar figure, coloured by its sign: "+$2.52".
@@ -82,17 +82,15 @@ export function why(...reasons) {
 }
 
 /**
- * @description The neutral note while an agent's new fills are being booked by its next run (the server's `booking`):
- * "Recording new trades: MU (normal; the next run books them by ~9:51)". Nothing when there is no booking.
+ * @description The note while an agent's new fills are being booked by its next run (lib/time.js bookingText): neutral, or
+ * amber once the time it was due has passed. Nothing when there is no booking.
  * @param {Object|null} b Booking {symbols, since, expectedBy}.
+ * @param {number} nowMs Now.
  * @returns {HTMLElement|null} p
  */
-export function bookingNote(b) {
-  if(!b || !Array.isArray(b.symbols) || !b.symbols.length) {
-    return null;
-  }
-  const by = Number.isFinite(msOf(b.expectedBy)) ? ` by ~${clock(b.expectedBy)}` : '';
-  return h('p', {class: 'booking', role: 'status'}, `Recording new trades: ${b.symbols.join(', ')} (normal; the next run books them${by})`);
+export function bookingNote(b, nowMs) {
+  const note = bookingText(b, nowMs);
+  return note ? h('p', {class: ['booking', note.overdue ? 'warn-text' : null], role: 'status'}, note.text) : null;
 }
 
 /**

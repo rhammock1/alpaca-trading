@@ -219,6 +219,29 @@ export function clockOrWhen(t, nowMs) {
 }
 
 /**
+ * @description The note while an agent's new fills are being booked by its next run (the server's `booking`): "Recording
+ * new trades: MU (normal; the next run books them by ~9:51)", with the day when that is not today ("by ~tomorrow 9:41");
+ * once that time has passed, "(overdue since ~9:51)".
+ * @param {Object|null} b Booking {symbols, since, expectedBy}.
+ * @param {number} nowMs Now.
+ * @returns {Object|null} note {text, overdue}; null without a booking
+ */
+export function bookingText(b, nowMs) {
+  if(!b || !Array.isArray(b.symbols) || !b.symbols.length) {
+    return null;
+  }
+  const head = `Recording new trades: ${b.symbols.join(', ')}`;
+  const ms = msOf(b.expectedBy);
+  if(Number.isNaN(ms)) {
+    return {text: `${head} (normal; the next run books them)`, overdue: false};
+  }
+  if(nowMs > ms) {
+    return {text: `${head} (overdue since ~${clockOrWhen(ms, nowMs)})`, overdue: true};
+  }
+  return {text: `${head} (normal; the next run books them by ~${clockOrWhen(ms, nowMs).replace(/^today /, '')})`, overdue: false};
+}
+
+/**
  * @description Why a request failed, in words: no answer, too many requests (with when it can try again, to the next whole
  *   minute, from the response's Retry-After), or what the server answered.
  * @param { {network: boolean, status: number, error: (string|null), retryAfterS?: (number|null)} } result api.get() result.

@@ -516,3 +516,22 @@ test('time: a quiet weekday without the calendar says Quiet, and a half day is n
   // Open by the calendar but no trade for 15 minutes: Stale, never Live.
   assert.equal(t.liveStatus({quotes: old, open: true, polling: true, now: Date.parse('2026-11-27T18:20:00Z')}).kind, 'stale');
 });
+
+test('time: the note while new fills are being booked: by when, with the day when not today; overdue once that has passed', async () => {
+  const t = await load('time.js');
+  const at = Date.parse('2026-12-02T15:47:30Z'); // Wednesday 10:47 ET
+  const b = {symbols: ['MU', 'KO'], since: '2026-12-02T15:46:00Z', expectedBy: '2026-12-02T15:51:00Z'};
+  assert.deepEqual(t.bookingText(b, at), {text: 'Recording new trades: MU, KO (normal; the next run books them by ~10:51)', overdue: false});
+  assert.deepEqual(t.bookingText(b, Date.parse('2026-12-02T15:52:00Z')), {text: 'Recording new trades: MU, KO (overdue since ~10:51)', overdue: true});
+  const overnight = {...b, expectedBy: '2026-12-03T14:41:00Z'};
+  assert.deepEqual(
+    t.bookingText(overnight, Date.parse('2026-12-02T21:00:00Z')),
+    {text: 'Recording new trades: MU, KO (normal; the next run books them by ~tomorrow 9:41)', overdue: false},
+  );
+  assert.deepEqual(
+    t.bookingText({...b, expectedBy: null}, at),
+    {text: 'Recording new trades: MU, KO (normal; the next run books them)', overdue: false},
+  );
+  assert.equal(t.bookingText(null, at), null);
+  assert.equal(t.bookingText({symbols: []}, at), null);
+});

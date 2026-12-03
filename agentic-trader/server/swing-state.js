@@ -266,10 +266,12 @@ const submittedSince = (journals, logDir, from, today, agentId = 'swing') => jou
  *   longer listed as open counts, unless the ledger has all of it. One in doubt (a possible double count), or settled as an
  *   adjustment's shares, does not.
  *   Each comes with the earliest its unbooked fill can be from: an open order's last update, a sent order's sending, an order
- *   that was open at the last sync that sync's time, one already final then its submission (NaN when not known).
+ *   that was open at the last sync that sync's time, one already final then its submission (NaN when not known); and isSeen:
+ *   the last sync already knew of a fill of it the ledger lacks (it was final then, or had filled more than the ledger has),
+ *   so the fill is older than that sync.
  * @param {Object} p {lines, doubles (the owner's decisions), open (the agent's open orders), sync (order-agent.json, or null),
  *   submitted (order_submitted records), today, agentId}.
- * @returns {{symbol: string, atMs: number}[]} orders
+ * @returns {{symbol: string, atMs: number, isSeen: boolean}[]} orders
  */
 function unbookedOrders({lines, doubles, open, sync, submitted, today, agentId = 'swing'}) {
   const isOther = (id, l) => doubles.some(d => d.type === 'different' && d.orderId === id && d.adjustmentId === l.id);
@@ -301,13 +303,24 @@ function unbookedOrders({lines, doubles, open, sync, submitted, today, agentId =
   const sent = submitted.filter(r => isLater(r) && !listed.has(r.orderId) && !knownIds.has(r.orderId)
     && isShort(r.orderId, String(r.qty)));
   const msOf = v => (typeof v === 'string' ? Date.parse(v) : NaN);
+  // What the last sync knew had filled beyond the ledger is older than that sync: its run should have booked it.
+  const sawShort = id => known.some((o) => {
+    const filled = unitsOrNull(o.filled_qty);
+    return o.id === id && filled !== null && filled > has(id);
+  });
   const timed = [
-    ...fromOpen.map(o => [o, msOf(o.updated_at)]),
-    ...gone.map(o => [o, FINAL_STATUSES.has(o.status) ? msOf(o.submitted_at) : lastSync]),
-    ...sent.map(r => [r, msOf(r.ts)]),
+    ...fromOpen.map(o => [o, msOf(o.updated_at), sawShort(o.id)]),
+    ...gone.map((o) => {
+      const isSeen = sawShort(o.id);
+      return [o, FINAL_STATUSES.has(o.status) || isSeen ? msOf(o.submitted_at) : lastSync, isSeen];
+    }),
+    ...sent.map(r => [r, msOf(r.ts), false]),
   ];
-  return timed.filter(([x]) => !excused.has(x.orderId || x.id))
-    .map(([x, atMs]) => ({symbol: typeof x.symbol === 'string' ? x.symbol : 'an unknown symbol', atMs}));
+  return timed.filter(([x]) => !excused.has(x.orderId || x.id)).map(([x, atMs, isSeen]) => ({
+    symbol: typeof x.symbol === 'string' ? x.symbol : 'an unknown symbol',
+    atMs,
+    isSeen: isSeen || FINAL_STATUSES.has(x.status),
+  }));
 }
 
 /**
@@ -408,10 +421,11 @@ function readDoubles(stateDir) {
  * @returns {Object} {books, positions, problem (why the figures of the positions are unknown, or null), sleeve,
  *   unknownReason (why the sleeve is unknown, or null), disputed (symbol -> status of the agent's symbols, or null), heldBack
  *   (count, or null), open (the agent's open orders), unbooked (symbols whose fills the ledger does not have yet), unbookedAt
- *   (unbookedOrders' {symbol, atMs}), sleeveAsOfLastRun (the sleeve without those fills), lastSyncAt (of order-agent.json, or
+ *   (unbookedOrders'), openKnown (whether its open orders were read: without them a resting order is taken as
+ *   unbooked), sleeveAsOfLastRun (the sleeve without those fills), lastSyncAt (of order-agent.json, or
  *   null)}
  */
-function readAgent({agentId = 'swing', cache, journals, stateDir, logDir, today, alpacaPositions, openOrders = []}) {
+function readAgent({agentId = 'swing', cache, journals, stateDir, logDir, today, alpacaPositions, openOrders}) {
   const books = readBooks(cache, stateDir, agentId);
   const {ledger, shown} = ownPositions(books, alpacaPositions, today);
   const open = (Array.isArray(openOrders) ? openOrders : []).filter(o => isAgentOrder(o, agentId));
@@ -436,6 +450,7 @@ function readAgent({agentId = 'swing', cache, journals, stateDir, logDir, today,
     open,
     unbooked,
     unbookedAt,
+    openKnown: Array.isArray(openOrders),
     sleeveAsOfLastRun: asOfLastRun,
     lastSyncAt: sync && typeof sync.lastSyncAt === 'string' ? sync.lastSyncAt : null,
   };

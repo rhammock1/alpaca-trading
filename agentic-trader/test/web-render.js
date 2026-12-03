@@ -1050,11 +1050,17 @@ async function passProbes(browser, {outDir, problems, shots}) {
  * @returns {Promise<void>}
  */
 async function passBooking(browser, {outDir, problems, shots, fields}) {
-  for(const [state, prepare] of [['booking', withFreshFills], ['gap', withOldFills]]) {
+  // overdue: 10:52 ET, the 10:50 run has not finished; the note says the time has passed.
+  const overdueAt = NOW.getTime() + 5 * 60e3;
+  const states = [
+    ['booking', withFreshFills, NOW.getTime()], ['gap', withOldFills, NOW.getTime()], ['overdue', withFreshFills, overdueAt],
+  ];
+  for(const [state, prepare, at] of states) {
+    const alpaca = alpacaWithMu(alpacaWithNvdaBars());
     // eslint-disable-next-line no-await-in-loop
-    const sample = await startSample({day: true, prepare, alpaca: alpacaWithMu(alpacaWithNvdaBars())});
+    const sample = await startSample({day: true, prepare, alpaca, now: () => new Date(at)});
     // eslint-disable-next-line no-await-in-loop
-    const {context, page} = await phonePage(browser, problems);
+    const {context, page} = await phonePage(browser, problems, at + 30e3);
     const {shot, go, signIn} = helpers(page, outDir, shots, problems);
     const textOf = async sel => (await page.locator(sel).count() ? page.locator(sel).first().textContent() : '');
     try {
@@ -1071,7 +1077,12 @@ async function passBooking(browser, {outDir, problems, shots, fields}) {
         expect(problems, !/Buys stopped/.test(buys), `day booking: buys are not reported stopped (got "${buys}")`);
         expect(problems, await page.locator('#view .ok-line .pill.bad').count() === 0, 'day booking: no red pill');
         expect(problems, /booking…/.test(mu) && /Cost booking…/.test(mu) && /\$101\.50/.test(mu), `day booking: MU's row shows its price, cost and P&L booking… (got "${mu}")`);
+        expect(problems, await page.locator('#view .ok-line .why').count() === 0, `day booking: no grey repeat under the note (got "${buys}")`);
         await shot('50-day-booking', {fullPage: true});
+      } else if(state === 'overdue') {
+        expect(problems, buys.includes('Recording new trades: MU (overdue since ~10:51)'), `day overdue: the note says so (got "${buys}")`);
+        expect(problems, await page.locator('#view .ok-line .booking.warn-text').count() === 1, 'day overdue: the note in amber');
+        await shot('54-day-booking-overdue');
       } else {
         expect(problems, /Buys stopped/.test(buys), `day gap: buys stopped (got "${buys}")`);
         expect(problems, await page.locator('#view .ok-line .pill.bad').count() === 1, 'day gap: the red pill');
@@ -1087,6 +1098,8 @@ async function passBooking(browser, {outDir, problems, shots, fields}) {
         expect(problems, !/Buys stopped/.test(status), `swing booking: buys are not reported stopped (got "${status}")`);
         expect(problems, /booking…/.test(swMu) && /Cost booking…/.test(swMu), `swing booking: MU's row (got "${swMu}")`);
         await shot('52-swing-booking', {fullPage: true});
+      } else if(state === 'overdue') {
+        expect(problems, status.includes('Recording new trades: MU (normal; the next run books them by ~11:17)'), `swing at 10:52: still on time (got "${status}")`);
       } else {
         expect(problems, /Buys stopped: sleeve unknown/.test(status), `swing gap: buys stopped (got "${status}")`);
         expect(problems, await page.locator('#view .booking').count() === 0, 'swing gap: no booking note');

@@ -58,9 +58,10 @@ function sleeveCard(ov) {
 /**
  * @description Whether the day trader may buy, and today's loss against its stop.
  * @param {Object} ov /v1/day/overview (started).
+ * @param {number} now Now.
  * @returns {HTMLElement} card
  */
-function buysCard(ov) {
+function buysCard(ov, now) {
   const b = ov.buys;
   const loss = b.dailyLoss;
   const lossText = isNum(loss.usedUsd) ? `loss today ${money(loss.usedUsd)} of ${money(loss.limitUsd, {whole: true})} stop` : null;
@@ -74,9 +75,10 @@ function buysCard(ov) {
     ),
     lossText ? h('span', {class: 'muted num'}, lossText) : null,
     b.allowed ? null : h('p', {class: 'reasons'}, b.reasons.join('; ')),
-    bookingNote(ov.booking),
+    bookingNote(ov.booking, now),
     b.disputedSymbols && b.disputedSymbols.length ? h('p', {class: 'reasons'}, `Disputed: ${b.disputedSymbols.join(', ')}`) : null,
-    why(loss.unknownReason),
+    // While new fills are being booked, the note says why the loss is unknown.
+    ov.booking ? null : why(loss.unknownReason),
   );
 }
 
@@ -434,7 +436,7 @@ export default {
     if(!ov) {
       out.push(errorCard('the day sleeve', r.overview, ctx.retry));
     } else if(ov.started) {
-      out.push(sleeveCard(ov), buysCard(ov));
+      out.push(sleeveCard(ov), buysCard(ov, ctx.now));
     } else {
       out.push(card('pad', h('p', null, h('strong', null, 'The day trader has not started.')), h('p', {class: 'muted'}, ov.unknownReason)));
     }
