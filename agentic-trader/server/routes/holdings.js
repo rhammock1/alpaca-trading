@@ -6,7 +6,9 @@
 const {etDate} = require('../../src/time');
 const {numOrNull, readPlan, entryFor, readCikMap} = require('../state-read');
 const {sourceView, headlinesFor, positionView, namesFor} = require('../state-read');
-const {readSwing} = require('../swing-state');
+const {bookingOf} = require('../booking');
+const {readCalendar} = require('../day-state');
+const {readSwing, withBooking} = require('../swing-state');
 const {LIVE_TTL_MS} = require('../upstream');
 
 const QUOTE_TTL_MS = 30e3;
@@ -54,16 +56,19 @@ function rowPlan(e, srcCtx) {
 /**
  * @description Handler.
  * @param {Object} ctx Request context.
- * @param {Object} deps {cache, journals, upstream}
+ * @param {Object} deps {cache, journals, upstream, dayStateDir (its calendar says when swing's runs come)}
  * @returns {Promise<{status: number, body: Object}>}
  */
-async function holdings(ctx, {cache, journals, upstream}) {
+async function holdings(ctx, {cache, journals, upstream, dayStateDir}) {
   const {stateDir, logDir, alpaca} = ctx;
   const now = ctx.now();
   const today = etDate(now);
   const up = upstream.session(ctx.now);
   const alpacaPositions = await up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions());
-  const {positions: posList, problem} = readSwing({cache, journals, stateDir, logDir, today, alpacaPositions});
+  const read = readSwing({cache, journals, stateDir, logDir, today, alpacaPositions});
+  const rows = dayStateDir ? readCalendar(cache, dayStateDir).rows : null;
+  const {booking} = bookingOf({agent: 'swing', read, journals, logDir, today, now, rows});
+  const {positions: posList, problem} = withBooking(read, booking, alpacaPositions);
   const {plan} = readPlan(cache, stateDir);
   const held = new Set(posList.map(p => p.symbol));
   const pendingEntries = (plan ? plan.entries : []).filter(e => e.status === 'active' && (e.action === 'buy'
@@ -79,7 +84,7 @@ async function holdings(ctx, {cache, journals, upstream}) {
       : null,
     Promise.all(entries.map(e => headlinesFor(up, alpaca, e))),
   ]);
-  const rows = posList.map((p, i) => {
+  const list = posList.map((p, i) => {
     const view = positionView(p, names[p.symbol]);
     const e = entries[i];
     return {
@@ -88,7 +93,7 @@ async function holdings(ctx, {cache, journals, upstream}) {
       range: rangeOf(view.price, e && e.exitPlan),
     };
   });
-  rows.sort((a, b) => {
+  list.sort((a, b) => {
     const x = a.unrealizedPct === null ? Infinity : a.unrealizedPct;
     const y = b.unrealizedPct === null ? Infinity : b.unrealizedPct;
     return x - y || a.symbol.localeCompare(b.symbol);
@@ -122,9 +127,10 @@ async function holdings(ctx, {cache, journals, upstream}) {
       stale: up.stale,
       ...up.staleFields(),
       sortedBy: 'unrealizedPct',
-      positions: rows,
+      positions: list,
       pending,
       unknownReason: problem,
+      booking,
     },
   };
 }

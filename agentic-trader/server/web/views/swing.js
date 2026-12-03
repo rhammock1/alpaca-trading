@@ -10,7 +10,8 @@ import {conf, isNum, money, plural, qty} from '{{asset:lib/format.js}}';
 import {shortDate} from '{{asset:lib/time.js}}';
 import {rangeBar} from '{{asset:lib/bars.js}}';
 import {
-  card, chevron, chip, errorCard, heading, liveFigures, liveSlot, priceLine, quoteOf, quoteOpts, quotesPath, rangeTrack,
+  bookingNote, card, chevron, chip, errorCard, heading, isBooking, liveFigures, liveSlot, priceLine, quoteOf, quoteOpts,
+  quotesPath, rangeTrack,
   signedMoney, signedPct, why,
 } from '{{asset:ui.js}}';
 
@@ -64,7 +65,7 @@ function statusCard(ov) {
     stop = 'kill switch on';
   } else if(st.halts.length) {
     stop = st.halts.map(x => `${x.kind.replace(/_/g, ' ')} halt`).join(', ');
-  } else if(ov.sleeve.state !== 'ok') {
+  } else if(st.sleeveStopsBuys) {
     stop = 'sleeve unknown';
   }
   const week = ov.buysThisWeek;
@@ -76,6 +77,7 @@ function statusCard(ov) {
     'ok-line',
     h('span', {class: ['pill', stop ? 'bad' : 'ok']}, h('span', {'class': 'dot', 'aria-hidden': 'true'}), stop ? `Buys stopped: ${stop}` : 'No halts'),
     h('span', {class: 'muted'}, `${weekText} · ${free}`),
+    bookingNote(ov.booking),
     why(week.unknownReason),
   );
 }
@@ -85,11 +87,13 @@ function statusCard(ov) {
  * @param {Object} p Holdings row.
  * @param {Object} r Results.
  * @param {Object} o quoteFigures() options.
+ * @param {Object|null} [booking] The holdings' booking: its symbols' cost and P&L say "booking…".
  * @returns {HTMLElement} link
  */
-function holdingRow(p, r, o) {
+function holdingRow(p, r, o, booking = null) {
   const plan = p.plan || {};
   const fig = liveFigures(p, quoteOf(r.quotes, p.symbol));
+  const isNew = isBooking(booking, p.symbol);
   const bar = rangeBar({stop: plan.stop, target: plan.target, price: fig.price, avgCost: p.avgCost});
   return h('li', {'data-live-row': `swing:${p.symbol}`}, h(
     'a',
@@ -98,14 +102,15 @@ function holdingRow(p, r, o) {
       'div',
       {class: 'l1'},
       h('span', null, h('span', {class: 'sym'}, p.symbol), p.name ? h('span', {class: 'nm'}, p.name) : null),
-      h('span', {class: 'pl'}, signedMoney(fig.unrealizedUsd), h('span', {class: 'sep'}, ' · '), signedPct(fig.unrealizedPct)),
+      isNew ? h('span', {class: 'pl muted'}, 'booking…')
+        : h('span', {class: 'pl'}, signedMoney(fig.unrealizedUsd), h('span', {class: 'sep'}, ' · '), signedPct(fig.unrealizedPct)),
     ),
     priceLine(p.symbol, r, o, '1M'),
     h(
       'div',
       {class: 'l2'},
-      h('span', {class: 'num'}, `${qty(p.qty)} sh @ ${money(p.avgCost)}`),
-      h('span', {class: 'num'}, money(fig.valueUsd)),
+      isNew ? h('span', {class: 'muted'}, 'Cost booking…') : h('span', {class: 'num'}, `${qty(p.qty)} sh @ ${money(p.avgCost)}`),
+      h('span', {class: 'num'}, isNew ? money(fig.price) : money(fig.valueUsd)),
     ),
     bar ? h(
       'div',
@@ -227,10 +232,11 @@ export default {
   live(r) {
     const day = r.session.ok ? r.session.body : null;
     const positions = r.holdings.ok ? r.holdings.body.positions : [];
+    const booking = r.holdings.ok ? r.holdings.body.booking : null;
     return {
       path: quotesPath(r.holdings, r.dayHoldings),
       day,
-      parts: (now, latest) => positions.map(p => [`swing:${p.symbol}`, holdingRow(p, latest, quoteOpts(latest, day, now))]),
+      parts: (now, latest) => positions.map(p => [`swing:${p.symbol}`, holdingRow(p, latest, quoteOpts(latest, day, now), booking)]),
     };
   },
   banner: alert => alert.agent === 'swing',
@@ -254,7 +260,7 @@ export default {
       const o = quoteOpts(r, r.session.ok ? r.session.body : null, ctx.now);
       out.push(heading(`Holdings · ${hd.positions.length}`, hd.positions.length ? liveSlot() : 'losers first'));
       out.push(card('list holds', hd.positions.length
-        ? h('ul', {class: 'plain'}, hd.positions.map(p => holdingRow(p, r, o)))
+        ? h('ul', {class: 'plain'}, hd.positions.map(p => holdingRow(p, r, o, hd.booking)))
         : h('p', {class: 'empty'}, 'Nothing held.'), why(hd.unknownReason)));
       if(hd.positions.length) {
         out.push(h('p', {class: 'note'}, 'Losers first · line = 1 month of daily closes · ring = price · tick = average cost'));

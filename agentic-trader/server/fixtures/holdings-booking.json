@@ -1,0 +1,270 @@
+{
+  "asOf": "2026-12-02T15:47:00.000Z",
+  "stale": false,
+  "sortedBy": "unrealizedPct",
+  "positions": [
+    {
+      "symbol": "XLE",
+      "name": "Energy Select Sector SPDR Fund",
+      "qty": 1.4703,
+      "avgCost": 93.13,
+      "price": 89.1,
+      "valueUsd": 131,
+      "costUsd": 136.93,
+      "unrealizedUsd": -5.93,
+      "unrealizedPct": -4.33,
+      "dayChangeUsd": -1.62,
+      "dayChangePct": -1.22,
+      "plan": {
+        "entryId": "rv20261129230400a1b2-3",
+        "action": "trim",
+        "origin": "review",
+        "stop": 86.1,
+        "target": 104,
+        "reviewBy": "2026-12-11",
+        "thesis": "Crude weakness; lower exposure and keep the stop at $86.10.",
+        "confidence": 0.6,
+        "sources": [
+          {
+            "id": "fred:DCOILWTICO@2026-11-27",
+            "type": "fred",
+            "label": "FRED DCOILWTICO (Nov 27)",
+            "title": null,
+            "url": "https://fred.stlouisfed.org/series/DCOILWTICO"
+          }
+        ]
+      },
+      "range": {
+        "stop": 86.1,
+        "target": 104,
+        "price": 89.1,
+        "position": 0.1676
+      }
+    },
+    {
+      "symbol": "COST",
+      "name": "Costco Wholesale Corporation Common Stock",
+      "qty": 0.195,
+      "avgCost": 931.2,
+      "price": 933.9,
+      "valueUsd": 182.11,
+      "costUsd": 181.58,
+      "unrealizedUsd": 0.53,
+      "unrealizedPct": 0.29,
+      "dayChangeUsd": 0.53,
+      "dayChangePct": -0.12,
+      "plan": {
+        "entryId": "rv20261129230400a1b2-1",
+        "action": "buy",
+        "origin": "review",
+        "stop": 868,
+        "target": 1040,
+        "reviewBy": "2026-12-18",
+        "thesis": "Membership-fee growth plus November comps (8-K).",
+        "confidence": 0.72,
+        "sources": [
+          {
+            "id": "edgar:0000909832-26-000101",
+            "type": "sec",
+            "label": "SEC filing 0000909832-26-000101",
+            "title": null,
+            "url": "https://www.sec.gov/Archives/edgar/data/909832/000090983226000101/0000909832-26-000101-index.htm"
+          }
+        ]
+      },
+      "range": {
+        "stop": 868,
+        "target": 1040,
+        "price": 933.9,
+        "position": 0.3831
+      }
+    },
+    {
+      "symbol": "SPY",
+      "name": "SPDR S&P 500 ETF Trust",
+      "qty": 0.36,
+      "avgCost": 599.5,
+      "price": 606.7,
+      "valueUsd": 218.41,
+      "costUsd": 215.82,
+      "unrealizedUsd": 2.59,
+      "unrealizedPct": 1.2,
+      "dayChangeUsd": 0.94,
+      "dayChangePct": 0.43,
+      "plan": {
+        "entryId": "rv20261129230400a1b2-5",
+        "action": "hold",
+        "origin": "review",
+        "stop": 588,
+        "target": 655,
+        "reviewBy": "2026-12-20",
+        "thesis": "Core market exposure.",
+        "confidence": 0.7,
+        "sources": [
+          {
+            "id": "fred:DGS10@2026-11-27",
+            "type": "fred",
+            "label": "FRED DGS10 (Nov 27)",
+            "title": null,
+            "url": "https://fred.stlouisfed.org/series/DGS10"
+          }
+        ]
+      },
+      "range": {
+        "stop": 588,
+        "target": 655,
+        "price": 606.7,
+        "position": 0.2791
+      }
+    },
+    {
+      "symbol": "MSFT",
+      "name": "Microsoft Corporation Common Stock",
+      "qty": 0.4012,
+      "avgCost": 420.05,
+      "price": 438.2,
+      "valueUsd": 175.81,
+      "costUsd": 168.52,
+      "unrealizedUsd": 7.28,
+      "unrealizedPct": 4.32,
+      "dayChangeUsd": 2.09,
+      "dayChangePct": 1.2,
+      "plan": {
+        "entryId": "rv20261129230400a1b2-4",
+        "action": "hold",
+        "origin": "review",
+        "stop": 396,
+        "target": 482,
+        "reviewBy": "2026-12-12",
+        "thesis": "Azure growth re-accelerated in the latest 10-Q, and gross margin held at 69% while capex rose. Price reclaimed its 50-day average on rising volume. Risk: AI capex guidance in the next 8-K.",
+        "confidence": 0.78,
+        "sources": [
+          {
+            "id": "edgar:0000950170-26-104512",
+            "type": "sec",
+            "label": "SEC filing 0000950170-26-104512",
+            "title": null,
+            "url": "https://www.sec.gov/Archives/edgar/data/789019/000095017026104512/0000950170-26-104512-index.htm"
+          },
+          {
+            "id": "https://www.reuters.com/technology/microsoft-cloud-revenue-beats-2026-10-29",
+            "type": "web",
+            "label": "reuters.com",
+            "title": null,
+            "url": "https://www.reuters.com/technology/microsoft-cloud-revenue-beats-2026-10-29"
+          },
+          {
+            "id": "edgar:facts:MSFT@2026-11-29",
+            "type": "sec",
+            "label": "SEC company facts (Nov 29)",
+            "title": null,
+            "url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000789019"
+          },
+          {
+            "id": "edgar:form4:MSFT@2026-11-29",
+            "type": "sec",
+            "label": "SEC insider trades, Form 4 (Nov 29)",
+            "title": null,
+            "url": "https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=0000789019&type=4"
+          },
+          {
+            "id": "fred:DGS10@2026-11-27",
+            "type": "fred",
+            "label": "FRED DGS10 (Nov 27)",
+            "title": null,
+            "url": "https://fred.stlouisfed.org/series/DGS10"
+          },
+          {
+            "id": "news:41234567",
+            "type": "news",
+            "label": "News",
+            "title": "Microsoft signs multi-year cloud deal",
+            "url": null
+          }
+        ]
+      },
+      "range": {
+        "stop": 396,
+        "target": 482,
+        "price": 438.2,
+        "position": 0.4907
+      }
+    },
+    {
+      "symbol": "NVDA",
+      "name": "NVIDIA Corporation Common Stock",
+      "qty": 1.09,
+      "avgCost": 182.4,
+      "price": 194.8,
+      "valueUsd": 212.33,
+      "costUsd": 198.82,
+      "unrealizedUsd": 13.52,
+      "unrealizedPct": 6.8,
+      "dayChangeUsd": 3.92,
+      "dayChangePct": 1.88,
+      "plan": {
+        "entryId": "ci20261202151500c3d4-1",
+        "action": "hold",
+        "origin": "checkin",
+        "stop": 168,
+        "target": 215,
+        "reviewBy": "2026-12-16",
+        "thesis": "New 8-K (results of operations) confirms data-center demand; raise the stop.",
+        "confidence": 0.7,
+        "sources": [
+          {
+            "id": "edgar:0001045810-26-000201",
+            "type": "sec",
+            "label": "SEC filing 0001045810-26-000201",
+            "title": null,
+            "url": "https://www.sec.gov/Archives/edgar/data/1045810/000104581026000201/0001045810-26-000201-index.htm"
+          }
+        ]
+      },
+      "range": {
+        "stop": 168,
+        "target": 215,
+        "price": 194.8,
+        "position": 0.5702
+      }
+    },
+    {
+      "symbol": "MU",
+      "name": null,
+      "qty": null,
+      "avgCost": null,
+      "price": 101.5,
+      "valueUsd": null,
+      "costUsd": null,
+      "unrealizedUsd": null,
+      "unrealizedPct": null,
+      "dayChangeUsd": null,
+      "dayChangePct": 1.1,
+      "plan": null,
+      "range": null
+    }
+  ],
+  "pending": [
+    {
+      "entryId": "rv20261129230400a1b2-2",
+      "symbol": "JPM",
+      "name": "JP Morgan Chase & Co. Common Stock",
+      "action": "buy",
+      "limitPrice": 245,
+      "validUntil": "2026-12-05",
+      "targetUsd": 232,
+      "price": 247.1,
+      "status": "waiting",
+      "confidence": 0.64,
+      "thesis": "Net interest income guide raised."
+    }
+  ],
+  "unknownReason": null,
+  "booking": {
+    "symbols": [
+      "MU"
+    ],
+    "since": "2026-12-02T15:46:50.000Z",
+    "expectedBy": "2026-12-02T16:17:40.000Z"
+  }
+}

@@ -170,5 +170,6 @@
   "unknownReason": null,
   "factsUnknownReason": null,
   "nextRunAt": "2026-12-02T15:50:00.000Z",
-  "nextRunUnknownReason": null
+  "nextRunUnknownReason": null,
+  "booking": null
 }

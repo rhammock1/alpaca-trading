@@ -12,16 +12,17 @@ const {num} = require('../../src/sleeve');
 const {sleeveDayPnl} = require('../../src/sleeve-close');
 const {etDate} = require('../../src/time');
 const {clientError} = require('../app');
+const {bookingOf} = require('../booking');
 const {orderKind, shortDate} = require('../activity-text');
 const {
-  NOT_STARTED, OVERDUE_MS, callsOf, callsOfDay, drawdownHalted, exitTrouble, factsOf, hasStarted, holdingsBySymbol,
+  NOT_STARTED, OVERDUE_MS, callsOf, callsOfDay, drawdownReason, exitTrouble, factsOf, hasStarted, holdingsBySymbol,
   isDust,
   journalCostUsd, lastRun, nextRun, nextSession, ordersOf, readCalendar, readDayConfig, readKept, readMarks,
   readOrderPlans, readSpend, sessionOfEntry, sessionRows,
 } = require('../day-state');
 const {cents, pct, numOrNull, addDays, journalDay, journalDaysSince, readHalts, readPlan} = require('../state-read');
 const {entryFor, entryView, headlinesFor, namesFor, positionView, readCikMap, readSleeveRecord} = require('../state-read');
-const {readAgent} = require('../swing-state');
+const {readAgent, withBooking} = require('../swing-state');
 const {LIVE_TTL_MS} = require('../upstream');
 const {rangeOf} = require('./holdings');
 const {recordedEquity, spySeries, traderSeries} = require('./overview');
@@ -77,6 +78,21 @@ const readDay = ({deps, today, alpacaPositions, openOrders}) => readAgent({
   today,
   alpacaPositions,
   openOrders,
+});
+
+/**
+ * @description Whether the day agent's unbooked fills are being booked by its next run, or a real gap (server/booking.js).
+ * @param {Object} p {deps, day (readDay's), today, now}.
+ * @returns {Object} bookingOf's result
+ */
+const dayBooking = ({deps, day, today, now}) => bookingOf({
+  agent: 'day',
+  read: day,
+  journals: deps.journals,
+  logDir: deps.dirs.logDir,
+  today,
+  now,
+  rows: readCalendar(deps.cache, deps.dirs.stateDir).rows,
 });
 
 /**
@@ -233,10 +249,16 @@ async function performance({up, alpaca, deps, record, sleeve, today}) {
  * @description What keeps the day agent from buying: its kill switches, today's daily-loss halt, the drawdown halt, a
  *   calendar not on record, an unknown sleeve; and how much of the daily loss limit is used.
  *   The gate's reasons (risk-gate.js buyHaltReasonsFor) that the files can say, erring toward "not allowed".
- * @param {Object} p {deps, limits, today, now, sleeve, dayPnl (sleeveDayPnl's), disputed, positions, unknownReason}.
+ *   While new fills are being booked (server/booking.js), the gate's run books them before it decides: its sleeve, day P&L
+ *   and drawdown are judged as of the last run then, and the fills stop nothing; dailyLoss's figures stay unknown.
+ * @param {Object} o {deps, limits, today, now, sleeve, dayPnl (sleeveDayPnl's), disputed, positions, unknownReason, asOf
+ *   ({sleeve, dayPnl, unknownReason} as of the last run, while fills are being booked; else null)}.
  * @returns {Object} buys block
  */
-function buysOf({deps, limits, today, now, sleeve, dayPnl, disputed, positions, unknownReason}) {
+function buysOf(o) {
+  const {deps, limits, today, now, disputed, positions, asOf} = o;
+  const {sleeve: sleeveNow, dayPnl: dayPnlNow, unknownReason: why} = o;
+  const {sleeve, dayPnl, unknownReason} = asOf || {sleeve: sleeveNow, dayPnl: dayPnlNow, unknownReason: why};
   const {cache, dirs, killSwitchPath} = deps;
   const {killSwitch, halts} = readHalts(cache, dirs.stateDir, today, killSwitchPath);
   const calendar = readCalendar(cache, dirs.stateDir);
@@ -244,8 +266,8 @@ function buysOf({deps, limits, today, now, sleeve, dayPnl, disputed, positions, 
   const pnlKnown = Number.isFinite(dayPnl.pnlUsd);
   const limit = limits ? numOrNull(limits.dailyLossLimitUsd) : null;
   const isAtLimit = pnlKnown && limit !== null && dayPnl.pnlUsd <= -limit && !halts.some(h => h.kind === 'daily_loss');
-  const isDrawdown = !!limits && !halts.some(h => h.kind === 'drawdown')
-    && drawdownHalted(cache, dirs.stateDir, sleeve.known ? sleeve.equityUsd : null, limits);
+  const drawdown = limits && !halts.some(h => h.kind === 'drawdown')
+    ? drawdownReason(cache, dirs.stateDir, sleeve.known ? sleeve.equityUsd : null, limits) : null;
   const close = isKnownDay ? closeOf(today, calendar.rows) : null;
   const beforeClose = limits ? limits.noNewBuysMinutesBeforeClose : null;
   const isLate = close !== null && beforeClose !== null && now < close && (close - now) / 60e3 < beforeClose;
@@ -254,7 +276,7 @@ function buysOf({deps, limits, today, now, sleeve, dayPnl, disputed, positions, 
     ...halts.map(h => h.reason),
     ...pnlKnown ? [] : [`day P&L unknown (${unknownReason || dayPnl.reason})`],
     ...isAtLimit ? [`daily loss limit reached (day P&L ${dayPnl.pnlUsd.toFixed(2)} <= -${limit})`] : [],
-    ...isDrawdown ? ['drawdown halt active (or drawdown state unknown)'] : [],
+    ...drawdown ? [drawdown] : [],
     ...isLate ? [`within ${beforeClose} minutes of the close`] : [],
     ...isKnownDay ? [] : ['the trading calendar for today is not on record'],
     ...sleeve.known ? [] : [`the sleeve is unknown: ${unknownReason}`],
@@ -268,10 +290,10 @@ function buysOf({deps, limits, today, now, sleeve, dayPnl, disputed, positions, 
     killSwitch,
     halts,
     dailyLoss: {
-      usedUsd: pnlKnown ? cents(Math.max(0, -dayPnl.pnlUsd)) : null,
+      usedUsd: Number.isFinite(dayPnlNow.pnlUsd) ? cents(Math.max(0, -dayPnlNow.pnlUsd)) : null,
       limitUsd: limit,
       halted: halts.some(h => h.kind === 'daily_loss') || isAtLimit,
-      unknownReason: pnlKnown ? null : unknownReason || dayPnl.reason,
+      unknownReason: Number.isFinite(dayPnlNow.pnlUsd) ? null : why || dayPnlNow.reason,
     },
     calendar: {known: isKnownDay, fetchedOn: calendar.fetchedOn},
     disputedSymbols: disputed && Object.keys(disputed).sort(),
@@ -294,6 +316,7 @@ const notStartedOverview = now => ({
   series: [],
   positions: null,
   buys: null,
+  booking: null,
   lastRun: null,
   nextSession: null,
   claude: null,
@@ -331,6 +354,13 @@ async function dayOverview(ctx, deps) {
   const dust = positions
     .filter(p => isDust(numOrNull(p.qty), {price: numOrNull(p.current_price), avg: numOrNull(p.avg_entry_price)}));
   const gap = gapOf(day);
+  const {booking} = dayBooking({deps, day, today, now});
+  const base = day.sleeveAsOfLastRun;
+  const asOf = booking ? {
+    sleeve: base,
+    dayPnl: sleeveDayPnl(dirs.stateDir, base, today),
+    unknownReason: base.known ? null : books.problem || base.reasons.join('; '),
+  } : null;
   const records = journalDay(journals, dirs.logDir, today);
   const marks = readMarks(cache, dirs.stateDir, today);
   const config = readDayConfig(cache, dirs.configPath);
@@ -367,7 +397,8 @@ async function dayOverview(ctx, deps) {
       max: limits ? numOrNull(limits.maxOpenPositions) : null,
       unknownReason: problem || (limits ? null : 'the day trader\'s risk limits cannot be read'),
     },
-    buys: buysOf({deps, limits, today, now, sleeve, dayPnl, disputed: day.disputed, positions, unknownReason}),
+    buys: buysOf({deps, limits, today, now, sleeve, dayPnl, disputed: day.disputed, positions, unknownReason, asOf}),
+    booking,
     lastRun: lastRun(journals, dirs.logDir, today),
     nextSession: nextSession(readCalendar(cache, dirs.stateDir).rows, now),
     claude: {
@@ -401,7 +432,7 @@ async function dayHoldings(ctx, deps) {
   const today = etDate(now);
   const base = {asOf: now.toISOString(), stale: false, sortedBy: 'sellFrom'};
   if(!hasStarted(deps.dirs.stateDir)) {
-    const none = {positions: [], unknownReason: NOT_STARTED, factsUnknownReason: null};
+    const none = {positions: [], unknownReason: NOT_STARTED, factsUnknownReason: null, booking: null};
     return {status: 200, body: {...base, ...none, nextRunAt: null, nextRunUnknownReason: NOT_STARTED}};
   }
   const {alpaca} = ctx;
@@ -410,7 +441,9 @@ async function dayHoldings(ctx, deps) {
     up.get('positions', LIVE_TTL_MS, () => alpaca.getPositions()),
     up.get('open-orders', LIVE_TTL_MS, () => alpaca.getOpenOrders()),
   ]);
-  const day = readDay({deps, today, alpacaPositions, openOrders});
+  const read = readDay({deps, today, alpacaPositions, openOrders});
+  const {booking} = dayBooking({deps, day: read, today, now});
+  const day = withBooking(read, booking, alpacaPositions);
   const names = await namesFor(up, alpaca, day.positions.map(p => p.symbol));
   const {rows, factsUnknownReason} = holdingRows({deps, day, names, now, today});
   const {rows: calendar} = readCalendar(deps.cache, deps.dirs.stateDir);
@@ -426,6 +459,7 @@ async function dayHoldings(ctx, deps) {
       factsUnknownReason,
       nextRunAt: run.at,
       nextRunUnknownReason: run.unknownReason,
+      booking,
     },
   };
 }
@@ -461,7 +495,7 @@ async function dayTrades(ctx, deps) {
   const empty = {lots: 0, finished: null, wins: null, losses: null, even: null, winRatePct: null, realizedUsd: null};
   const unknown = reason => ({
     status: 200,
-    body: {asOf: now.toISOString(), date, lots: [], summary: empty, unknownReason: reason},
+    body: {asOf: now.toISOString(), date, lots: [], summary: empty, unknownReason: reason, booking: null},
   });
   if(!hasStarted(deps.dirs.stateDir)) {
     return unknown(NOT_STARTED);
@@ -491,6 +525,7 @@ async function dayTrades(ctx, deps) {
         realizedUsd: cents(stats.realizedUsd),
       },
       unknownReason: gap,
+      booking: dayBooking({deps, day, today: etDate(now), now}).booking,
     },
   };
 }

@@ -28,7 +28,8 @@
  *                         later is on record (sleeve-close.json).
  *   day_pnl_unknown       from state: the agent has started and no previous close is on record.
  * The status route adds kill_switch_holding, agent_stale (in the window open now, or, outside one, the last that ended; see
- * server/run-times.js staleness) and books_unreadable (readAgent's books problem) (killSwitchAlert, staleAlert, booksAlert).
+ * server/run-times.js staleness), books_unreadable (readAgent's books problem) and fills_not_booked (server/booking.js's
+ * real gap) (killSwitchAlert, staleAlert, booksAlert, unbookedAlert).
  *
  * Not held: the agent's ledger has no shares of it (an unreadable ledger holds everything). Texts are redacted and clipped.
  */
@@ -526,6 +527,22 @@ const booksAlert = ({agent, problem}) => ({
   count: 1,
 });
 
+/**
+ * @description The alert for fills an agent's ledger still does not have when its last run should have booked them, or while
+ *   its runs have stopped (booking.js's real gap): its sleeve is unknown, so it buys nothing.
+ * @param {Object} p {agent, symbols, reason (bookingOf's), since (the earliest the fills can be from, or null)}.
+ * @returns {Object} alert
+ */
+const unbookedAlert = ({agent, symbols, reason, since}) => ({
+  agent,
+  severity: 'warning',
+  kind: 'fills_not_booked',
+  title: `${NAMES[agent]}: fills not in its books: ${symbols.join(', ')}`,
+  detail: `${say(reason, 'Fills are not in its ledger')}. No buys until they are booked; sells continue.`,
+  since: since || null,
+  count: 1,
+});
+
 module.exports = {
   agentAlerts,
   booksAlert,
@@ -537,4 +554,5 @@ module.exports = {
   previousTradingDay,
   recentDays,
   staleAlert,
+  unbookedAlert,
 };

@@ -11,7 +11,8 @@ import {heldFor, isNum, money, plural, qty} from '{{asset:lib/format.js}}';
 import {clock, closeLabel, countdown, monthName, msOf, sessionReason, shortDate, tradingDayLabel, when} from '{{asset:lib/time.js}}';
 import {rangeBar} from '{{asset:lib/bars.js}}';
 import {
-  card, chip, errorCard, heading, liveFigures, liveSlot, priceLine, quoteOf, quoteOpts, quotesPath, rangeTrack,
+  bookingNote, card, chip, errorCard, heading, isBooking, liveFigures, liveSlot, priceLine, quoteOf, quoteOpts,
+  quotesPath, rangeTrack,
   signedMoney, signedPct, why,
 } from '{{asset:ui.js}}';
 
@@ -73,6 +74,7 @@ function buysCard(ov) {
     ),
     lossText ? h('span', {class: 'muted num'}, lossText) : null,
     b.allowed ? null : h('p', {class: 'reasons'}, b.reasons.join('; ')),
+    bookingNote(ov.booking),
     b.disputedSymbols && b.disputedSymbols.length ? h('p', {class: 'reasons'}, `Disputed: ${b.disputedSymbols.join(', ')}`) : null,
     why(loss.unknownReason),
   );
@@ -115,9 +117,10 @@ function deadlineLine(p, now) {
  * @description The warning lines of a holding (below stop, exit failing or blocked, fills missing), in words.
  * @param {Object} p Day holding.
  * @param {string|null} nextRunAt When the runner tries again.
+ * @param {boolean} booking Its new fills are being booked (then they are not missing).
  * @returns {Array<HTMLElement>} lines
  */
-function flagLines(p, nextRunAt) {
+function flagLines(p, nextRunAt, booking) {
   const f = p.flags;
   const lines = [];
   if(f.exitFailing) {
@@ -138,7 +141,9 @@ function flagLines(p, nextRunAt) {
   if(f.exitResting) {
     lines.push(h('div', {class: 'flag muted'}, h('span', null, 'Sell order resting')));
   }
-  if(f.lagging) {
+  if(booking) {
+    lines.push(h('div', {class: 'flag muted'}, h('span', null, 'New trade: the next run records its cost')));
+  } else if(f.lagging) {
     lines.push(h('div', {class: 'flag warn-text'}, h('span', null, '! Fills may be missing from its books')));
   }
   return lines;
@@ -150,11 +155,15 @@ function flagLines(p, nextRunAt) {
  * @param {number} now Now.
  * @param {string|null} nextRunAt Next run.
  * @param { {r: Object, o: Object} } prices Results (quotes, sparks) and quoteFigures() options.
+ * @param {Object|null} [booking] The holdings' booking: its symbols' cost and P&L say "booking…".
  * @returns {HTMLElement} li
  */
-function holdingRow(p, now, nextRunAt, prices) {
+function holdingRow(p, now, nextRunAt, prices, booking = null) {
   const fig = liveFigures(p, quoteOf(prices.r.quotes, p.symbol));
-  const bar = rangeBar({stop: p.stop, target: p.target, price: fig.price, avgCost: p.avgCost});
+  const isNew = isBooking(booking, p.symbol);
+  // Not in its books yet: only the price is known.
+  const isUnbooked = isNew && !isNum(p.qty);
+  const bar = isUnbooked ? null : rangeBar({stop: p.stop, target: p.target, price: fig.price, avgCost: p.avgCost});
   return h('li', {'data-live-row': `day:${p.symbol}`}, h(
     'a',
     {class: 'hold', href: `#/holding/day/${p.symbol}`},
@@ -165,29 +174,30 @@ function holdingRow(p, now, nextRunAt, prices) {
         'span',
         null,
         h('span', {class: 'sym'}, p.symbol),
-        chip(HORIZON[p.horizon] || p.horizon, p.horizon === 'two_day' ? 'two' : null),
+        p.horizon ? chip(HORIZON[p.horizon] || p.horizon, p.horizon === 'two_day' ? 'two' : null) : null,
         p.flags.dust ? chip('dust') : null,
       ),
-      h('span', {class: 'pl'}, signedMoney(fig.unrealizedUsd), h('span', {class: 'sep'}, ' · '), signedPct(fig.unrealizedPct)),
+      isNew ? h('span', {class: 'pl muted'}, 'booking…')
+        : h('span', {class: 'pl'}, signedMoney(fig.unrealizedUsd), h('span', {class: 'sep'}, ' · '), signedPct(fig.unrealizedPct)),
     ),
     priceLine(p.symbol, prices.r, prices.o, '1D'),
     h(
       'div',
       {class: 'l2'},
-      h('span', {class: 'num'}, `${qty(p.qty)} sh @ ${money(p.avgCost)}`),
-      h('span', {class: 'num'}, money(fig.valueUsd)),
+      isNew ? h('span', {class: 'muted'}, 'Cost booking…') : h('span', {class: 'num'}, `${qty(p.qty)} sh @ ${money(p.avgCost)}`),
+      h('span', {class: 'num'}, isNew ? money(fig.price) : money(fig.valueUsd)),
     ),
     bar ? h('div', {class: 'range'}, rangeTrack(bar)) : null,
-    h(
+    isUnbooked ? null : h(
       'div',
       {class: 'rl'},
       h('span', null, 'Stop ', h('b', {class: 'num'}, money(p.stop))),
       bar ? h('span', {class: bar.belowStop ? 'down' : 'muted'}, bar.note) : null,
       h('span', null, 'Target ', h('b', {class: 'num'}, p.target === null ? 'none' : money(p.target))),
     ),
-    deadlineLine(p, now),
-    flagLines(p, nextRunAt),
-    p.factsRecorded ? null : h('div', {class: 'flag muted'}, 'No exit record: same day, stop 5% under cost'),
+    isUnbooked ? null : deadlineLine(p, now),
+    flagLines(p, nextRunAt, isNew),
+    p.factsRecorded || isUnbooked ? null : h('div', {class: 'flag muted'}, 'No exit record: same day, stop 5% under cost'),
   ));
 }
 
@@ -406,7 +416,7 @@ export default {
       path: quotesPath(r.swingHoldings, r.holdings),
       day,
       parts: (now, latest) => (hd ? hd.positions : [])
-        .map(p => [`day:${p.symbol}`, holdingRow(p, now, hd.nextRunAt, {r: latest, o: quoteOpts(latest, day, now)})]),
+        .map(p => [`day:${p.symbol}`, holdingRow(p, now, hd.nextRunAt, {r: latest, o: quoteOpts(latest, day, now)}, hd.booking)]),
     };
   },
   banner: alert => alert.agent === 'day',
@@ -433,7 +443,7 @@ export default {
       const prices = {r, o: quoteOpts(r, r.sessions.ok ? r.sessions.body : null, ctx.now)};
       out.push(heading(`Holdings · ${hd.positions.length}`, hd.positions.length ? liveSlot() : 'soonest deadline first'));
       out.push(card('list holds', hd.positions.length
-        ? h('ul', {class: 'plain'}, hd.positions.map(p => holdingRow(p, ctx.now, hd.nextRunAt, prices)))
+        ? h('ul', {class: 'plain'}, hd.positions.map(p => holdingRow(p, ctx.now, hd.nextRunAt, prices, hd.booking)))
         : h('p', {class: 'empty'}, 'Nothing held.'), why(hd.unknownReason, hd.factsUnknownReason)));
       if(hd.positions.length) {
         out.push(h('p', {class: 'note'}, 'Soonest deadline first · line = today in 5-minute closes, dashes = previous close'));

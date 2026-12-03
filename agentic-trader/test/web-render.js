@@ -16,7 +16,7 @@
 
 const fs = require('fs');
 const path = require('path');
-const {startSample, withAlerts, withDailyLossHalt, TOKEN} = require('./record-server-fixtures');
+const {startSample, withAlerts, withDailyLossHalt, withFreshFills, withOldFills, alpacaWithMu, TOKEN} = require('./record-server-fixtures');
 const {fakeAlpaca, NOW} = require('./server-state-fixture');
 const {endpointOf} = require('./web-fields-paths');
 
@@ -1042,6 +1042,73 @@ async function passProbes(browser, {outDir, problems, shots}) {
 }
 
 /**
+ * @description Pass 7: each agent bought MU a minute ago, after its last run (its next run books the fill), and then the same
+ * with a fill from before the last run that is still not booked (a real gap). Booking: the Day and Swing screens say so in a
+ * neutral note, not a red "Buys stopped", and MU's row shows its price with cost and P&L "booking…". A real gap: red, as before.
+ * @param {Object} browser Browser.
+ * @param {Object} env {outDir, problems, shots, fields}.
+ * @returns {Promise<void>}
+ */
+async function passBooking(browser, {outDir, problems, shots, fields}) {
+  for(const [state, prepare] of [['booking', withFreshFills], ['gap', withOldFills]]) {
+    // eslint-disable-next-line no-await-in-loop
+    const sample = await startSample({day: true, prepare, alpaca: alpacaWithMu(alpacaWithNvdaBars())});
+    // eslint-disable-next-line no-await-in-loop
+    const {context, page} = await phonePage(browser, problems);
+    const {shot, go, signIn} = helpers(page, outDir, shots, problems);
+    const textOf = async sel => (await page.locator(sel).count() ? page.locator(sel).first().textContent() : '');
+    try {
+      /* eslint-disable no-await-in-loop */
+      await page.goto(`${sample.base}/`);
+      await page.waitForSelector('form.login-form');
+      await signIn(TOKEN);
+      await page.waitForSelector('.agent');
+      await go('#/day', '.sess');
+      const buys = await textOf('#view .ok-line');
+      const mu = await textOf('#view [data-live-row="day:MU"]');
+      if(state === 'booking') {
+        expect(problems, buys.includes('Recording new trades: MU (normal; the next run books them by ~10:51)'), `day booking: the note (got "${buys}")`);
+        expect(problems, !/Buys stopped/.test(buys), `day booking: buys are not reported stopped (got "${buys}")`);
+        expect(problems, await page.locator('#view .ok-line .pill.bad').count() === 0, 'day booking: no red pill');
+        expect(problems, /booking…/.test(mu) && /Cost booking…/.test(mu) && /\$101\.50/.test(mu), `day booking: MU's row shows its price, cost and P&L booking… (got "${mu}")`);
+        await shot('50-day-booking', {fullPage: true});
+      } else {
+        expect(problems, /Buys stopped/.test(buys), `day gap: buys stopped (got "${buys}")`);
+        expect(problems, await page.locator('#view .ok-line .pill.bad').count() === 1, 'day gap: the red pill');
+        expect(problems, await page.locator('#view .booking').count() === 0, 'day gap: no booking note');
+        expect(problems, mu === '', 'day gap: no row for MU');
+        await shot('51-day-fills-gap', {fullPage: true});
+      }
+      await go('#/swing', '.hold');
+      const status = await textOf('#view .ok-line');
+      const swMu = await textOf('#view [data-live-row="swing:MU"]');
+      if(state === 'booking') {
+        expect(problems, status.includes('Recording new trades: MU (normal; the next run books them by ~11:17)'), `swing booking: the note (got "${status}")`);
+        expect(problems, !/Buys stopped/.test(status), `swing booking: buys are not reported stopped (got "${status}")`);
+        expect(problems, /booking…/.test(swMu) && /Cost booking…/.test(swMu), `swing booking: MU's row (got "${swMu}")`);
+        await shot('52-swing-booking', {fullPage: true});
+      } else {
+        expect(problems, /Buys stopped: sleeve unknown/.test(status), `swing gap: buys stopped (got "${status}")`);
+        expect(problems, await page.locator('#view .booking').count() === 0, 'swing gap: no booking note');
+        await shot('53-swing-fills-gap');
+      }
+      await collectReads(page, fields, problems);
+      /* eslint-enable no-await-in-loop */
+    } catch(err) {
+      // eslint-disable-next-line no-await-in-loop
+      await page.screenshot({path: path.join(outDir, 'failure.png')}).catch(() => {});
+      throw err;
+    } finally {
+      // eslint-disable-next-line no-await-in-loop
+      await context.close();
+      // eslint-disable-next-line no-await-in-loop
+      await sample.close().catch(() => {});
+      fs.rmSync(sample.dirs.root, {recursive: true, force: true});
+    }
+  }
+}
+
+/**
  * @description Runs the render check.
  * @param {string} outDir Screenshot folder.
  * @returns {Promise<void>}
@@ -1068,6 +1135,7 @@ async function main(outDir) {
     await passClosedAndStale(browser, env);
     await passOldTrades(browser, env);
     await passManyHoldings(browser, env);
+    await passBooking(browser, env);
   } catch(err) {
     console.error(`PROBLEMS SO FAR:\n${env.problems.join('\n')}`);
     throw err;

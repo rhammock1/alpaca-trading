@@ -368,35 +368,49 @@ function factsOf({h, avg, today, isUnread, rows, maxTradingDays, entries = [], k
 }
 
 /**
- * @description Whether buys are stopped by the drawdown state (cycle.js readDrawdownState): the halt file, or a high-water
- *   mark that cannot be read, or equity unknown against one, or equity at or under it by drawdownHaltPct.
+ * @description What the drawdown state says of buys (cycle.js readDrawdownState), in words: the halt file; a high-water mark
+ *   that cannot be read; equity unknown against one; equity at or under it by drawdownHaltPct. null: it does not stop them.
  * @param {Object} cache State cache.
  * @param {string} stateDir State directory.
  * @param {*} equity Sleeve equity (null: unknown).
  * @param {Object} limits Limits {drawdownHaltPct}.
- * @returns {boolean} whether they are
+ * @returns {string|null} reason
  */
-function drawdownHalted(cache, stateDir, equity, limits) {
+function drawdownReason(cache, stateDir, equity, limits) {
   if(fs.existsSync(path.join(stateDir, 'drawdown-halt.json'))) {
-    return true;
+    return 'drawdown halt active';
   }
   const {value, isMissing, isUnread} = readJson(cache, path.join(stateDir, 'equity-hwm.json'));
   if(isMissing) {
-    return false;
+    return null;
   }
   if(isUnread || value === null || value === undefined) {
-    return true;
+    return 'drawdown state unknown (equity-hwm.json cannot be read)';
   }
   const {hwm} = value;
   let eq = NaN;
   if(typeof equity === 'number' || (typeof equity === 'string' && equity.trim() !== '')) {
     eq = Number(equity);
   }
-  if(!Number.isFinite(hwm) || hwm <= 0 || !Number.isFinite(eq)) {
-    return true;
+  if(!Number.isFinite(hwm) || hwm <= 0) {
+    return 'drawdown state unknown (equity-hwm.json has no usable high-water mark)';
   }
-  return eq <= hwm * (1 - limits.drawdownHaltPct);
+  if(!Number.isFinite(eq)) {
+    return 'drawdown state unknown (the sleeve\'s equity is unknown)';
+  }
+  const pct = Math.round(limits.drawdownHaltPct * 1000) / 10;
+  return eq <= hwm * (1 - limits.drawdownHaltPct) ? `drawdown halt: equity is ${pct}% or more under its high-water mark` : null;
 }
+
+/**
+ * @description Whether buys are stopped by the drawdown state (cycle.js readDrawdownState). See drawdownReason.
+ * @param {Object} cache State cache.
+ * @param {string} stateDir State directory.
+ * @param {*} equity Sleeve equity (null: unknown).
+ * @param {Object} limits Limits {drawdownHaltPct}.
+ * @returns {boolean} whether they are
+ */
+const drawdownHalted = (cache, stateDir, equity, limits) => drawdownReason(cache, stateDir, equity, limits) !== null;
 
 /**
  * @description The day agent's holdings with their facts, by symbol.
@@ -746,6 +760,7 @@ module.exports = {
   configCaps,
   defaultFacts,
   drawdownHalted,
+  drawdownReason,
   exitTrouble,
   factsNow,
   factsOf,

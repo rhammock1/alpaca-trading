@@ -9,6 +9,7 @@
   "series": [],
   "positions": null,
   "buys": null,
+  "booking": null,
   "lastRun": null,
   "nextSession": null,
   "claude": null

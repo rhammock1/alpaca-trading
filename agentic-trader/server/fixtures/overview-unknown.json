@@ -150,7 +150,8 @@
       "halted": null,
       "error": null,
       "submitted": 1
-    }
+    },
+    "sleeveStopsBuys": true
   },
   "invested": {
     "valueUsd": null,
@@ -183,5 +184,6 @@
   "killSwitches": {
     "swing": false,
     "day": false
-  }
+  },
+  "booking": null
 }

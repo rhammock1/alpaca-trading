@@ -82,6 +82,28 @@ export function why(...reasons) {
 }
 
 /**
+ * @description The neutral note while an agent's new fills are being booked by its next run (the server's `booking`):
+ * "Recording new trades: MU (normal; the next run books them by ~9:51)". Nothing when there is no booking.
+ * @param {Object|null} b Booking {symbols, since, expectedBy}.
+ * @returns {HTMLElement|null} p
+ */
+export function bookingNote(b) {
+  if(!b || !Array.isArray(b.symbols) || !b.symbols.length) {
+    return null;
+  }
+  const by = Number.isFinite(msOf(b.expectedBy)) ? ` by ~${clock(b.expectedBy)}` : '';
+  return h('p', {class: 'booking', role: 'status'}, `Recording new trades: ${b.symbols.join(', ')} (normal; the next run books them${by})`);
+}
+
+/**
+ * @description Whether a holding's symbol has fills being booked: its cost and P&L wait for the next run.
+ * @param {Object|null} b Booking.
+ * @param {string} symbol Symbol.
+ * @returns {boolean} whether it has
+ */
+export const isBooking = (b, symbol) => !!b && Array.isArray(b.symbols) && b.symbols.includes(symbol);
+
+/**
  * @description The stop-to-target bar: the track, the cost as a tick, the price as a ring (red at or under the stop).
  * Decorative: the numbers and the note beside it say the same in words.
  * @param {Object} bar lib/bars.js rangeBar().

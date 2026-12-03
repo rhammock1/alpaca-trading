@@ -51,5 +51,6 @@
     "winRatePct": 66.67,
     "realizedUsd": 0.9
   },
-  "unknownReason": null
+  "unknownReason": null,
+  "booking": null
 }

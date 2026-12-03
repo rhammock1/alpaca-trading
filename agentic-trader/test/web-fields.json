@@ -22,6 +22,8 @@
     "timeframe"
   ],
   "/v1/day/holdings": [
+    "booking",
+    "booking.symbols",
     "factsUnknownReason",
     "nextRunAt",
     "positions",
@@ -54,6 +56,9 @@
   ],
   "/v1/day/overview": [
     "asOf",
+    "booking",
+    "booking.expectedBy",
+    "booking.symbols",
     "buys",
     "buys.allowed",
     "buys.dailyLoss",
@@ -198,6 +203,8 @@
     "unknownReason"
   ],
   "/v1/holdings": [
+    "booking",
+    "booking.symbols",
     "pending",
     "pending[].action",
     "pending[].confidence",
@@ -223,6 +230,9 @@
   ],
   "/v1/overview": [
     "asOf",
+    "booking",
+    "booking.expectedBy",
+    "booking.symbols",
     "buysThisWeek",
     "buysThisWeek.cap",
     "buysThisWeek.count",
@@ -257,6 +267,7 @@
     "status.halts[].kind",
     "status.halts[].reason",
     "status.killSwitch",
+    "status.sleeveStopsBuys",
     "today",
     "today.changePct",
     "today.changeUsd",

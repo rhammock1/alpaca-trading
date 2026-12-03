@@ -12,68 +12,20 @@ const {etInstant} = require('../../src/market-calendar');
 const {sleeveDayPnl} = require('../../src/sleeve-close');
 const {etDate} = require('../../src/time');
 const {shortDate} = require('../activity-text');
-const {agentAlerts, booksAlert, killSwitchAlert, mostSevereFirst, noRunText, staleAlert} = require('../alerts');
-const {MIN_HOLDING_USD, NOT_STARTED, hasStarted, isDust, isRunnerJob, nextSession, readCalendar} = require('../day-state');
+const {agentAlerts, booksAlert, killSwitchAlert, mostSevereFirst, noRunText, staleAlert, unbookedAlert} = require('../alerts');
+const {bookingOf, runFacts} = require('../booking');
+const {MIN_HOLDING_USD, NOT_STARTED, hasStarted, isDust, nextSession, readCalendar} = require('../day-state');
 const {nextRunOf, SCHEDULES, staleness} = require('../run-times');
-const {addDays, cents, pct, journalDay, lastDays, numOrNull, readHalts, readPlan, readSleeveRecord} = require('../state-read');
+const {addDays, cents, pct, journalDay, numOrNull, readHalts, readPlan, readSleeveRecord} = require('../state-read');
 const {readAgent} = require('../swing-state');
 const {LIVE_TTL_MS} = require('../upstream');
 const {holdingRows, limitsOf} = require('./day');
 
 const MAX_ALERTS = 10;
-const RUN_LOOKBACK_DAYS = 7;
 const REVIEW_TIME = '18:00';
 // The first scheduled tick after 18:00 comes within 30 minutes.
 const REVIEW_GRACE_MS = 30 * 60e3;
 const SWING_NOT_STARTED = 'the swing trader has not started: it has no ledger or cost basis yet';
-// Journal events that mark a scheduled run's start and end, and others that show a run came (it found the lock taken).
-const RUN_EVENTS = Object.freeze({
-  swing: {start: r => r.event === 'monitor_start', end: r => r.event === 'monitor_end', seen: r => r.event === 'skip_locked'},
-  // The runner's (day-runner.js job 'run'), not a planning session's, the daily report's or a rehearsal's.
-  day: {
-    start: r => r.event === 'day_run_start' && isRunnerJob(r),
-    end: r => r.event === 'day_run_end' && isRunnerJob(r),
-    seen: r => r.event === 'day_run_skipped',
-  },
-});
-
-/**
- * @description An instant's ms, or NaN.
- * @param {*} ts ISO time.
- * @returns {number} ms
- */
-const msOf = ts => (typeof ts === 'string' ? Date.parse(ts) : NaN);
-
-/**
- * @description What the journal of the last week says of an agent's scheduled runs (dry runs left out): when the last one
- *   ended, when the run whose phase launchd keeps started, and the last sign of any.
- * @param {Object} journals Journal-day cache.
- * @param {string} logDir Journal directory.
- * @param {string} today ET date.
- * @param {string} agent Agent id.
- * @returns {{lastRunAt: (string|null), phaseMs: number, lastSeenMs: number}} facts; NaN when not known
- */
-function runFacts(journals, logDir, today, agent) {
-  const kinds = RUN_EVENTS[agent];
-  const all = lastDays(today, RUN_LOOKBACK_DAYS).reverse().flatMap(day => journalDay(journals, logDir, day));
-  const dry = new Set(all.filter(r => r.mode === 'dry-run').map(r => r.cycleId));
-  const records = all.filter(r => !dry.has(r.cycleId) && !Number.isNaN(msOf(r.ts)));
-  const last = test => records.filter(test).pop();
-  const end = last(kinds.end);
-  const start = last(kinds.start);
-  const seen = last(kinds.seen);
-  let phase = start;
-  if(end && !(start && msOf(start.ts) > msOf(end.ts))) {
-    phase = records.find(r => kinds.start(r) && r.cycleId === end.cycleId) || end;
-  }
-  const times = [end, start, seen].filter(Boolean).map(r => msOf(r.ts));
-  return {
-    lastRunAt: end ? end.ts : null,
-    phaseMs: phase ? msOf(phase.ts) : NaN,
-    lastSeenMs: times.length ? Math.max(...times) : NaN,
-  };
-}
-
 /**
  * @description Whether an agent's runs have stopped coming (run-times.js staleness). A started agent with no run on record in
  *   the last week is never taken as running.
@@ -339,6 +291,10 @@ async function status(ctx, {swing, day, upstream}) {
       }
       if(s.read.problem) {
         alerts.push(booksAlert({agent, problem: s.read.problem}));
+      }
+      const booking = positions === null ? null : bookingOf({agent, read: s.read, ...d, today, now, rows});
+      if(booking && booking.state === 'gap') {
+        alerts.push(unbookedAlert({agent, symbols: s.read.unbooked, reason: booking.reason, since: booking.since}));
       }
       const killAlert = killed && killSwitchAlert({
         agent,

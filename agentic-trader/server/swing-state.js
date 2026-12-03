@@ -173,6 +173,49 @@ function ownPosition({symbol, books, theirs, today}) {
 }
 
 /**
+ * @description A holding an agent has just bought and its ledger does not have yet: Alpaca's price, no figure of its own.
+ * @param {string} symbol Symbol.
+ * @param {*} alpacaPositions Alpaca's positions, untrusted.
+ * @returns {Object} position, in the shape of readAgent's
+ */
+function bookingPosition(symbol, alpacaPositions) {
+  const theirs = (Array.isArray(alpacaPositions) ? alpacaPositions : []).find(r => r && r.symbol === symbol) || {};
+  const price = priceOrNull(theirs.current_price);
+  return {
+    symbol,
+    side: 'long',
+    asset_class: 'us_equity',
+    current_price: price,
+    change_today: theirs.change_today,
+    qty: null,
+    avg_entry_price: null,
+    market_value: null,
+    cost_basis: null,
+    unrealized_pl: null,
+    unrealized_plpc: null,
+    unrealized_intraday_pl: null,
+  };
+}
+
+/**
+ * @description The positions to list: the ledger's, and, while new fills are being booked, the symbols they bought that the
+ *   ledger does not hold yet.
+ * @param {Object} day readAgent's.
+ * @param {Object|null} booking bookingOf's booking.
+ * @param {*} alpacaPositions Alpaca's positions.
+ * @returns {Object} readAgent's, with those positions
+ */
+function withBooking(day, booking, alpacaPositions) {
+  if(!booking) {
+    return day;
+  }
+  const held = new Set(day.positions.map(p => p.symbol));
+  const extra = booking.symbols.filter(symbol => !held.has(symbol) && symbol !== 'an unknown symbol')
+    .map(symbol => bookingPosition(symbol, alpacaPositions));
+  return extra.length ? {...day, positions: [...day.positions, ...extra]} : day;
+}
+
+/**
  * @description Swing's positions by its ledger, and as they may be shown: while the books have a problem, every symbol that
  *   the ledger or the cost basis has, without figures.
  * @param {Object} books From readBooks.
@@ -222,11 +265,13 @@ const submittedSince = (journals, logDir, from, today, agentId = 'swing') => jou
  *   their cost and proceeds are in no figure. An order that was open at the last sync, or was sent after it, and is no
  *   longer listed as open counts, unless the ledger has all of it. One in doubt (a possible double count), or settled as an
  *   adjustment's shares, does not.
+ *   Each comes with the earliest its unbooked fill can be from: an open order's last update, a sent order's sending, an order
+ *   that was open at the last sync that sync's time, one already final then its submission (NaN when not known).
  * @param {Object} p {lines, doubles (the owner's decisions), open (the agent's open orders), sync (order-agent.json, or null),
  *   submitted (order_submitted records), today, agentId}.
- * @returns {string[]} symbols
+ * @returns {{symbol: string, atMs: number}[]} orders
  */
-function unbookedSymbols({lines, doubles, open, sync, submitted, today, agentId = 'swing'}) {
+function unbookedOrders({lines, doubles, open, sync, submitted, today, agentId = 'swing'}) {
   const isOther = (id, l) => doubles.some(d => d.type === 'different' && d.orderId === id && d.adjustmentId === l.id);
   const excused = new Set(lines.flatMap(l => (l.notFor || []).filter(id => !isOther(id, l))));
   const units = new Map();
@@ -255,9 +300,22 @@ function unbookedSymbols({lines, doubles, open, sync, submitted, today, agentId 
   const isLater = r => (Number.isNaN(lastSync) ? etDate(new Date(r.ts)) === today : Date.parse(r.ts) > lastSync);
   const sent = submitted.filter(r => isLater(r) && !listed.has(r.orderId) && !knownIds.has(r.orderId)
     && isShort(r.orderId, String(r.qty)));
-  const symbols = [...fromOpen, ...gone, ...sent].filter(x => !excused.has(x.orderId || x.id)).map(x => (typeof x.symbol === 'string' ? x.symbol : 'an unknown symbol'));
-  return [...new Set(symbols)].sort();
+  const msOf = v => (typeof v === 'string' ? Date.parse(v) : NaN);
+  const timed = [
+    ...fromOpen.map(o => [o, msOf(o.updated_at)]),
+    ...gone.map(o => [o, FINAL_STATUSES.has(o.status) ? msOf(o.submitted_at) : lastSync]),
+    ...sent.map(r => [r, msOf(r.ts)]),
+  ];
+  return timed.filter(([x]) => !excused.has(x.orderId || x.id))
+    .map(([x, atMs]) => ({symbol: typeof x.symbol === 'string' ? x.symbol : 'an unknown symbol', atMs}));
 }
+
+/**
+ * @description The symbols of unbookedOrders, sorted.
+ * @param {Object[]} orders unbookedOrders's.
+ * @returns {string[]} symbols
+ */
+const symbolsOf = orders => [...new Set(orders.map(o => o.symbol))].sort();
 
 /**
  * @description What the last real run's account check found, among everybody's symbols.
@@ -303,19 +361,24 @@ function ourSymbols(cache, stateDir, agentId = 'swing') {
 }
 
 /**
- * @description An agent's sleeve, unknown (with the reasons) while the books have a problem or fills are not booked yet.
+ * @description An agent's sleeve, unknown (with the reasons) while the books have a problem or fills are not booked yet; and
+ *   the sleeve as of its last run (its books as they are, without the fills not booked yet).
  * @param {Object} p {books, positions (by the ledger), open, disputed, unbooked}.
- * @returns {Object} computeSleeve result
+ * @returns {{sleeve: Object, asOfLastRun: Object}} computeSleeve results
  */
 function sleeveOf({books, positions, open, disputed, unbooked}) {
   const sleeve = computeSleeve({sleeve: books.record, book: books.book, positions, openOrders: open, disputed});
   let {reasons} = sleeve;
   if(books.problem && (books.isPartial || !reasons.length)) {
     reasons = [books.problem];
-  } else if(unbooked.length) {
-    reasons = [...reasons, `fills not in the ledger yet: ${unbooked.join(', ')}`];
   }
-  return reasons.length ? {...sleeve, known: false, reasons, cashUsd: null, equityUsd: null} : sleeve;
+  const unknown = list => (list.length
+    ? {...sleeve, known: false, reasons: list, cashUsd: null, equityUsd: null} : sleeve);
+  const asOfLastRun = unknown(reasons);
+  if(!books.problem && unbooked.length) {
+    return {sleeve: unknown([...reasons, `fills not in the ledger yet: ${unbooked.join(', ')}`]), asOfLastRun};
+  }
+  return {sleeve: asOfLastRun, asOfLastRun};
 }
 
 /**
@@ -344,8 +407,9 @@ function readDoubles(stateDir) {
  * @param {*} [p.openOrders] Alpaca's open orders. Without them only the positions are usable.
  * @returns {Object} {books, positions, problem (why the figures of the positions are unknown, or null), sleeve,
  *   unknownReason (why the sleeve is unknown, or null), disputed (symbol -> status of the agent's symbols, or null), heldBack
- *   (count, or null), open (the agent's open orders), unbooked (symbols whose fills the ledger does not have yet), lastSyncAt (of
- *   order-agent.json, or null)}
+ *   (count, or null), open (the agent's open orders), unbooked (symbols whose fills the ledger does not have yet), unbookedAt
+ *   (unbookedOrders' {symbol, atMs}), sleeveAsOfLastRun (the sleeve without those fills), lastSyncAt (of order-agent.json, or
+ *   null)}
  */
 function readAgent({agentId = 'swing', cache, journals, stateDir, logDir, today, alpacaPositions, openOrders = []}) {
   const books = readBooks(cache, stateDir, agentId);
@@ -354,12 +418,13 @@ function readAgent({agentId = 'swing', cache, journals, stateDir, logDir, today,
   const sync = readSyncState(cache, stateDir);
   const submitted = submittedSince(journals, logDir, lastDays(today, RUN_LOOKBACK_DAYS).pop(), today, agentId);
   const doubles = readDoubles(stateDir);
-  const unbooked = books.problem ? []
-    : unbookedSymbols({lines: books.lines, doubles, open, sync, submitted, today, agentId});
+  const unbookedAt = books.problem ? []
+    : unbookedOrders({lines: books.lines, doubles, open, sync, submitted, today, agentId});
+  const unbooked = symbolsOf(unbookedAt);
   const all = lastDisputes(journals, logDir, today);
   const ours = swingSymbols(books, readPlan(cache, stateDir).plan);
   const disputed = all && Object.fromEntries(Object.entries(all).filter(([symbol]) => ours.has(symbol)));
-  const sleeve = sleeveOf({books, positions: ledger, open, disputed: disputed || {}, unbooked});
+  const {sleeve, asOfLastRun} = sleeveOf({books, positions: ledger, open, disputed: disputed || {}, unbooked});
   return {
     books,
     positions: shown,
@@ -370,6 +435,8 @@ function readAgent({agentId = 'swing', cache, journals, stateDir, logDir, today,
     heldBack: sync && Array.isArray(sync.heldBack) ? sync.heldBack.length : null,
     open,
     unbooked,
+    unbookedAt,
+    sleeveAsOfLastRun: asOfLastRun,
     lastSyncAt: sync && typeof sync.lastSyncAt === 'string' ? sync.lastSyncAt : null,
   };
 }
@@ -404,4 +471,4 @@ function buysThisWeek({books, journals, stateDir, dayStateDir, logDir, weekStart
   return {count: symbols.length, symbols, unknownReason: null};
 }
 
-module.exports = {readAgent, readSwing, buysThisWeek, ourSymbols, isAgentOrder, isSwingOrder};
+module.exports = {readAgent, withBooking, readSwing, buysThisWeek, ourSymbols, isAgentOrder, isSwingOrder};

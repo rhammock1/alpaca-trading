@@ -12,6 +12,8 @@ const {readCloses, sleeveDayPnl} = require('../../src/sleeve-close');
 const {etDate} = require('../../src/time');
 const {cents, pct, numOrNull, weekStartDate} = require('../state-read');
 const {readBaseline, readSleeveRecord, readHalts, lastMonitorRun, readSpend} = require('../state-read');
+const {bookingOf} = require('../booking');
+const {readCalendar} = require('../day-state');
 const {readSwing, buysThisWeek} = require('../swing-state');
 const {LIVE_TTL_MS} = require('../upstream');
 
@@ -197,6 +199,9 @@ async function overview(ctx, {cache, journals, upstream, killSwitchPath, dayKill
   const weekStart = weekStartDate(today);
   const week = buysThisWeek({books, journals, stateDir, dayStateDir, logDir, weekStart, today});
   const isValued = !problem && positions.every(p => p.market_value !== null);
+  // The day runner's calendar says when swing's runs come too (server/run-times.js).
+  const rows = dayStateDir ? readCalendar(cache, dayStateDir).rows : null;
+  const {booking} = bookingOf({agent: 'swing', read: swing, journals, logDir, today, now, rows});
   const investedUsd = isValued ? cents(sleeve.marketValueUsd) : null;
   const body = {
     asOf: now.toISOString(),
@@ -224,6 +229,8 @@ async function overview(ctx, {cache, journals, upstream, killSwitchPath, dayKill
       killSwitch,
       halts,
       lastMonitorRun: lastMonitorRun(journals, logDir, today),
+      // An unknown sleeve stops buys, unless all it lacks are fills its next run books before it decides.
+      sleeveStopsBuys: !sleeve.known && !(booking && swing.sleeveAsOfLastRun.known),
     },
     invested: {
       valueUsd: investedUsd,
@@ -252,6 +259,7 @@ async function overview(ctx, {cache, journals, upstream, killSwitchPath, dayKill
       swing: activeKillSwitch(killSwitchPath) !== null,
       day: activeKillSwitch(dayKillSwitchPath) !== null,
     },
+    booking,
   };
   body.stale = up.stale;
   Object.assign(body, up.staleFields());

@@ -13,7 +13,7 @@ const {createApp} = require('../server/app');
 const {createStateRoutes, createMarketRoutes} = require('../server/routes');
 const {createUpstream} = require('../server/upstream');
 const {makeDayLimits, makeLimits} = require('./helpers');
-const {NOW, fakeAlpaca, writeDayState, writeSampleState, sampleConfig} = require('./server-state-fixture');
+const {NOW, alpacaPosition, fakeAlpaca, writeDayState, writeSampleState, sampleConfig} = require('./server-state-fixture');
 
 const FIXTURE_DIR = path.join(__dirname, '..', 'server', 'fixtures');
 const TOKEN = 'fixture-token-0123456789abcdef0123456789abcdef';
@@ -128,6 +128,68 @@ function withDailyLossHalt(dirs) {
   );
 }
 
+/**
+ * @description Each agent bought MU a minute ago, after its last finished run (day-overview-booking and the others named
+ *   -booking): the day trader's planning session at 10:46:00 ET (its runner last ran at 10:45), swing at 10:46:50 (its
+ *   monitor ended at 10:46:40). Neither fill is in a ledger yet; each agent's next run books it.
+ * @param {Object} dirs Sample dirs.
+ */
+function withFreshFills(dirs) {
+  const line = r => `${JSON.stringify(r)}\n`;
+  fs.appendFileSync(path.join(dirs.day.logDir, '2026-12-02.jsonl'), line({
+    ts: '2026-12-02T15:46:00.000Z',
+    cycleId: 'dp20261202154500',
+    event: 'order_submitted',
+    orderId: 'od-mu',
+    clientOrderId: 'day-dp20261202154500-entry-1',
+    symbol: 'MU',
+    side: 'buy',
+    qty: '1',
+    limitPrice: '101.3',
+    type: 'limit',
+    status: 'accepted',
+  }));
+  fs.appendFileSync(path.join(dirs.logDir, '2026-12-02.jsonl'), line({
+    ts: '2026-12-02T15:46:50.000Z',
+    cycleId: 'mon20261202154650',
+    event: 'order_submitted',
+    orderId: 'o-mu',
+    clientOrderId: 'swg-mon20261202154650-entry-1',
+    symbol: 'MU',
+    side: 'buy',
+    qty: '1',
+    limitPrice: '101.3',
+    type: 'limit',
+    status: 'accepted',
+  }));
+}
+
+/**
+ * @description Each agent's last sync knew of a filled buy of MU from before its last finished run that its ledger still
+ *   does not have: a real gap.
+ * @param {Object} dirs Sample dirs.
+ */
+function withOldFills(dirs) {
+  const lag = (stateDir, order) => {
+    const file = path.join(stateDir, 'order-agent.json');
+    const sync = JSON.parse(fs.readFileSync(file, 'utf8'));
+    sync.laggingOrders = [{symbol: 'MU', side: 'buy', qty: '1', filled_qty: '1', status: 'filled', ...order}];
+    fs.writeFileSync(file, JSON.stringify(sync));
+  };
+  lag(dirs.day.stateDir, {id: 'od-mu', client_order_id: 'day-dr20261202154000-entry-3', submitted_at: '2026-12-02T15:40:01Z'});
+  lag(dirs.stateDir, {id: 'o-mu', client_order_id: 'swg-mon20261202151500-entry-2', submitted_at: '2026-12-02T15:15:01Z'});
+}
+
+/**
+ * @description A fake Alpaca whose account also holds MU (what the agents bought in withFreshFills).
+ * @param {Object} [client] The client to add it to (the day sample's by default).
+ * @returns {Object} client
+ */
+function alpacaWithMu(client = fakeAlpaca({day: true}).client) {
+  const mu = alpacaPosition({symbol: 'MU', qty: 2, avg: 101.2, price: 101.5, lastday: 100.4});
+  return {...client, getPositions: async () => [...await client.getPositions(), mu]};
+}
+
 // Every holding of both agents in the sample, as the web app asks for their quotes (sorted, so every screen shares one).
 const BOTH_AGENTS_SYMBOLS = 'COST,KO,MSFT,NVDA,SPY,XLE,XLV';
 
@@ -198,6 +260,10 @@ const RECORDINGS = Object.freeze([
   {name: 'activity-day', variant: 'ok', day: true, path: '/v1/activity?days=7&agent=day'},
   {name: 'activity-all', variant: 'ok', day: true, path: '/v1/activity?days=7&agent=all'},
   {name: 'activity-all-alerts', variant: 'ok', day: true, path: '/v1/activity?days=7&agent=all&kind=alerts'},
+  {name: 'overview-booking', variant: 'ok', day: true, path: '/v1/overview', prepare: withFreshFills, mu: true},
+  {name: 'holdings-booking', variant: 'ok', day: true, path: '/v1/holdings', prepare: withFreshFills, mu: true},
+  {name: 'day-overview-booking', variant: 'ok', day: true, path: '/v1/day/overview', prepare: withFreshFills, mu: true},
+  {name: 'day-holdings-booking', variant: 'ok', day: true, path: '/v1/day/holdings', prepare: withFreshFills, mu: true},
 ]);
 
 /**
@@ -212,8 +278,9 @@ async function recordFixtures() {
       out[r.name] = await recordStale(r);
       continue; // eslint-disable-line no-continue
     }
+    const alpaca = r.mu ? alpacaWithMu() : undefined;
     // eslint-disable-next-line no-await-in-loop
-    const s = await startSample({variant: r.variant, day: r.day === true, prepare: r.prepare});
+    const s = await startSample({variant: r.variant, day: r.day === true, prepare: r.prepare, alpaca});
     try {
       // eslint-disable-next-line no-await-in-loop
       const res = await s.get(r.path);
@@ -255,6 +322,9 @@ module.exports = {
   startSample,
   withAlerts,
   withDailyLossHalt,
+  withFreshFills,
+  withOldFills,
+  alpacaWithMu,
   fixtureText,
   FIXTURE_DIR,
   RECORDINGS,

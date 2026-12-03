@@ -33,7 +33,7 @@ const loadDayLimits = () => loadLimits({agent: getAgent('day')}).limits;
  * @description Builds the state route handlers.
  * @param {Object} [opts] upstream: the Alpaca cache, shared with createMarketRoutes (startServer passes one to both; default:
  *   a new one). For tests: killSwitchPath and dayKillSwitchPath (a path or a list; default: each agent's, the shared
- *   one included); the day agent's dayStateDir (for swing's overview only its record of cancelled buys is read), dayLogDir,
+ *   one included); the day agent's dayStateDir (for swing's overview and holdings only its record of cancelled buys and its calendar are read), dayLogDir,
  *   dayReportsDir and dayConfigPath (default: its profile's); dayLimits (its limits, or a function that loads them).
  * @returns {Object<string, Function>} handlers keyed by route name
  */

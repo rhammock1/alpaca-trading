@@ -758,6 +758,7 @@ ul.plain {
 }
 
 .ok-line .reasons,
+.ok-line .booking,
 .ok-line .why {
   flex-basis: 100%;
   margin: 0;
@@ -766,6 +767,10 @@ ul.plain {
 
 .ok-line .reasons {
   color: var(--red);
+}
+
+.ok-line .booking {
+  color: var(--muted);
 }
 
 .hold {
