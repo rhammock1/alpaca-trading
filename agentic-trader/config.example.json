@@ -38,7 +38,9 @@
     ]
   },
   "server": {
-    "bindAddress": "10.0.0.X",
+    "_comment": "bindAddresses: the Mac's WireGuard IP and (optional) home-LAN IP, one listener each. hostNames: DNS names for them, also allowed as Host. The old single \"bindAddress\" string still works.",
+    "bindAddresses": ["10.0.0.X", "192.168.1.X"],
+    "hostNames": ["trader.home.arpa"],
     "port": 8787
   }
 }

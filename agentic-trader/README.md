@@ -675,8 +675,8 @@ buys is sold only by runs.
 ## App
 
 `node agentic-trader/cli.js serve` is the app server: a read-only web app for the phone, and the JSON API under it, on
-the Mac's WireGuard address. Open it in the phone's browser (with WireGuard on), sign in once with the app token, and add
-it to the home screen. The API contract is [`server/API.md`](server/API.md).
+the Mac's WireGuard address and (optionally) its home-LAN address. Open `http://trader.home.arpa:8787/` in the phone's
+browser (at home on Wi-Fi, or anywhere with WireGuard on), sign in once with the app token, and add it to the home screen. The API contract is [`server/API.md`](server/API.md).
 
 What it shows (paper only; every figure from the agent's own files and Alpaca's prices):
 
@@ -712,10 +712,19 @@ agent's figures never include swing's or the owner's shares, and swing's never t
   trading, planning or report code, `history/` or `pg`, and it never writes or locks anything under an agent's `state/`,
   `logs/` or `reports/` (tests enforce all of this). Its only writes are its own journal (`logs/app-server/`) and the APNs
   devices file that `notify` reads (`~/.config/notify/apns-devices.json`), when the old iOS app registers for push.
-- **Network.** It binds only to `server.bindAddress` (the Mac's WireGuard IP) and `server.port` (default 8787) from
-  `config.json`, and refuses `0.0.0.0`, `::` and loopback. If the address isn't up yet, it logs that (then once an
-  hour) and retries every 30 s. Plain HTTP; WireGuard encrypts the traffic. A request whose `Host` is not exactly that
-  address and port is refused (421), so open it by its IP, never by a name.
+- **Network.** It binds only to the IPs in `server.bindAddresses` (the Mac's WireGuard IP and, optionally, its home-LAN
+  IP; the older single `server.bindAddress` string still works) on `server.port` (default 8787) from `config.json`, and
+  refuses `0.0.0.0`, `::`, host names and loopback. Each address gets its own listener, sharing one app and one set of
+  rate limits. An address that isn't up (WireGuard down, the Mac away from home) is logged (then once an hour) and
+  retried every 30 s on its own: the other addresses keep serving, and the missing one starts listening again when it
+  comes back. Plain HTTP: WireGuard encrypts the VPN path; on the home LAN it travels over the home Wi-Fi as plain HTTP
+  (anyone on that network can reach the port, but still needs the token).
+- **One name, home and away.** `server.hostNames` lists DNS names (plain lower-case names such as `trader.home.arpa`; no
+  wildcards, ports or IPs) that are also accepted. Honeybee's split DNS answers `trader.home.arpa` with the LAN IP
+  (`192.168.1.208`) at home and the WireGuard IP (`10.0.0.100`) over the VPN, so `http://trader.home.arpa:8787/` works
+  in both places. A request whose `Host` is not exactly one of the bind IPs or host names with the port is refused
+  (421); a sign-in's `Origin` must be `http://` plus one of those same hosts (403 otherwise). That shuts out DNS
+  rebinding: any other name pointing at the Mac is refused.
 - **Sign-in.** The phone's browser posts the token once (`POST /v1/session`); the server answers with a cookie
   (`HttpOnly; SameSite=Strict`, 30 days, renewed while in use in its last 10 days) holding an HMAC derived from the
   token. Nothing is stored on the server: a restart keeps you signed in, and a new token signs every browser out. Wrong
@@ -734,11 +743,13 @@ agent's figures never include swing's or the owner's shares, and swing's never t
    openssl rand -hex 32 | pbcopy
    security add-generic-password -U -a "$USER" -s trader-app-token -w   # -w last: prompts; paste twice
    ```
-2. **The address.** In `agentic-trader/config.json`, set `server.bindAddress` to the Mac's WireGuard address (e.g.
-   `10.0.0.100`) and `server.port` (e.g. `8787`):
+2. **The addresses.** In `agentic-trader/config.json`, set `server.bindAddresses` to the Mac's WireGuard address and
+   home-LAN address, `server.hostNames` to the name Honeybee's DNS gives them, and `server.port`:
    ```json
-   "server": {"bindAddress": "10.0.0.100", "port": 8787}
+   "server": {"bindAddresses": ["10.0.0.100", "192.168.1.208"], "hostNames": ["trader.home.arpa"], "port": 8787}
    ```
+   The LAN address must be stable (a DHCP reservation for the Mac), or the listener waits for an address that never
+   comes. `{"bindAddress": "10.0.0.100", "port": 8787}` (WireGuard only, by IP) still works.
 3. **The service.** Copy and load the plist (it isn't loaded for you):
    ```sh
    cp agentic-trader/launchd/com.alpaca-trading.agentic-trader.app-server.plist ~/Library/LaunchAgents/
@@ -746,24 +757,26 @@ agent's figures never include swing's or the owner's shares, and swing's never t
    ```
    It starts at login and restarts if it exits. If it was already loaded (for the iOS app), restart it to serve the new
    code: `launchctl kickstart -k gui/$(id -u)/com.alpaca-trading.agentic-trader.app-server`. Check it with
-   `curl http://10.0.0.100:8787/v1/health` (your address and port). Startup refusals go to
+   `curl http://trader.home.arpa:8787/v1/health` (or by IP: `http://10.0.0.100:8787/v1/health`). Startup refusals go to
    `logs/launchd-app-server.err.log`; the server's own events go to `logs/app-server/`. To stop it:
    `launchctl bootout gui/$(id -u)/com.alpaca-trading.agentic-trader.app-server`.
-4. **The phone.** With WireGuard on, open `http://<address>:<port>/` (e.g. `http://10.0.0.100:8787/`) in Safari and paste
+4. **The phone.** At home, or anywhere with WireGuard on, open `http://trader.home.arpa:8787/` in Safari and paste
    the token (get it on the Mac with `security find-generic-password -s trader-app-token -w`). Then Share → **Add to Home
    Screen**. The home-screen app keeps its own cookies apart from Safari's, so it may ask for the token again the first
    time it opens (and after 30 days unused): paste it there too.
 
 Notes:
 
-- **Cookies are not port-scoped.** A browser sends the session cookie to every port of the bind address. Don't run other
-  services you open in a browser on that address.
+- **Cookies are not port-scoped.** A browser sends the session cookie to every port of the host it was set for. Don't run
+  other services you open in a browser on the bind addresses or `trader.home.arpa`.
+- **Cookies follow the name.** A sign-in at `http://trader.home.arpa:8787/` and one at `http://10.0.0.100:8787/` are
+  separate cookies; use the name everywhere so one sign-in works at home and away.
 - **Signing out doesn't revoke.** "Sign out of this browser" only deletes that browser's cookie; a copied cookie stays
   valid until it expires. To cut off every browser (a lost phone), rotate the token: repeat step 1 (with `-U` it
   replaces the old one) and restart the service.
 - **The iOS app is superseded.** The code stays in `ios/SwingTrader/` and the server still answers it (Bearer token,
   swing only, push through `notify`'s `apns` channel, APNs key in the Keychain service `apns-auth-key`). Its base URL
-  must be the exact `http://<address>:<port>`, or the Host check refuses it. See
+  must be the exact `http://<bind IP or host name>:<port>`, or the Host check refuses it. See
   [`ios/SwingTrader/README.md`](../ios/SwingTrader/README.md).
 - `npm run agent:test` covers the server and the web app's helpers; `test/web-render.js` (not in the suite) drives the
   pages in a headless browser over sample state.

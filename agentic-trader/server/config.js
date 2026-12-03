@@ -1,8 +1,10 @@
 /*
  * App-server settings and secrets.
  *
- * - bindAddress / port come from the `server` block of the gitignored agentic-trader/config.json (owner-set
- *   WireGuard IP). config.example.json carries placeholders only.
+ * - The bind address(es), host names and port come from the `server` block of the gitignored agentic-trader/config.json
+ *   (owner-set): `bindAddress` (one IP, the original form) or `bindAddresses` (several, e.g. the WireGuard IP and the
+ *   home-LAN IP), `hostNames` (DNS names also allowed as Host, e.g. trader.home.arpa) and `port`. Only the shapes are
+ *   checked here; server/index.js and server/app.js validate the values. config.example.json carries placeholders only.
  * - The bearer token comes from the login Keychain (service "trader-app-token"). It is never placed in process.env
  *   and is registered for redaction so it can never be journaled or sent back in a response.
  */
@@ -20,7 +22,8 @@ const MIN_TOKEN_LENGTH = 32;
  * @description Reads the `server` block from config.json.
  * @param {Object} [opts]
  * @param {string} [opts.configPath] config.json location (tests).
- * @returns {{bindAddress: (string|null), port: number}}
+ * @returns {{bindAddress: (string|null), bindAddresses: Array<*>, hostNames: Array<*>, port: number}} bindAddress is the
+ *   first of bindAddresses (or null), kept for older callers.
  */
 function loadServerConfig({configPath = AGENT_CONFIG_PATH} = {}) {
   const cfg = JSON.parse(fs.readFileSync(configPath, 'utf8'));
@@ -29,7 +32,24 @@ function loadServerConfig({configPath = AGENT_CONFIG_PATH} = {}) {
   if(!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`server.port in config.json must be an integer 1-65535 (got ${JSON.stringify(server.port)})`);
   }
-  return {bindAddress: typeof server.bindAddress === 'string' ? server.bindAddress : null, port};
+  if(server.bindAddress !== undefined && server.bindAddresses !== undefined) {
+    throw new Error('config.json server block: set server.bindAddresses or server.bindAddress, not both');
+  }
+  let bindAddresses = [];
+  if(server.bindAddresses !== undefined) {
+    if(!Array.isArray(server.bindAddresses)) {
+      throw new Error('server.bindAddresses in config.json must be an array of IP addresses');
+    }
+    bindAddresses = server.bindAddresses.slice();
+  } else if(typeof server.bindAddress === 'string') {
+    bindAddresses = [server.bindAddress];
+  }
+  const hostNames = server.hostNames === undefined ? [] : server.hostNames;
+  if(!Array.isArray(hostNames)) {
+    throw new Error('server.hostNames in config.json must be an array of DNS names');
+  }
+  const bindAddress = bindAddresses.length ? bindAddresses[0] : null;
+  return {bindAddress, bindAddresses, hostNames: hostNames.slice(), port};
 }
 
 /**

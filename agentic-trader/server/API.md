@@ -72,9 +72,10 @@ disagree.
 - **Auth.** Every `/v1/*` request needs `Authorization: Bearer <token>` or a valid browser session cookie (see
   [Browser sign-in](#browser-sign-in)). `POST /v1/devices` takes the Bearer header only. The exceptions are
   `GET /v1/health`, the sign-in routes and the [static files](#static-files).
-- **Host.** Every request (health included) must carry exactly `Host: <server.bindAddress>:<server.port>` (no port
-  when it is 80; an IPv6 address in brackets), else 421 `{"error": "misdirected"}`. This shuts out DNS rebinding: the
-  app is reached by its WireGuard IP only, never by a name.
+- **Host.** Every request (health included) must carry exactly `Host: <a bind address>:<server.port>` (each of
+  `server.bindAddresses`, or `server.bindAddress`; an IPv6 address in brackets) or `Host: <a server.hostNames
+  entry>:<server.port>` (e.g. `trader.home.arpa:8787`); no port when it is 80. Anything else is 421
+  `{"error": "misdirected"}`. This shuts out DNS rebinding: only the configured IPs and names are answered.
 - **Methods.** `GET` and `HEAD` for every read and the static files; `POST` only on `/v1/devices`, `/v1/session` and
   `/v1/session/logout`. Anything else is 405 with an `Allow` header.
 - **Headers.** Every response (JSON, static files, errors, health) carries
@@ -87,7 +88,7 @@ disagree.
   - `400 bad_request`: a bad symbol, `days`, `kind`, `range` or `symbols`, or a bad device registration.
   - `401 unauthorized`.
   - `403 forbidden`: a sign-in or logout from another origin.
-  - `421 misdirected`: a `Host` header other than the server's address and port.
+  - `421 misdirected`: a `Host` header other than one of the server's addresses or host names with its port.
   - `404 not_found`.
   - `405 method_not_allowed`.
   - `415 unsupported_media_type`: a sign-in or logout that is not `application/json`.
@@ -904,7 +905,7 @@ For the web app. The server speaks plain HTTP over WireGuard, so the cookie is n
   `Set-Cookie` as at sign-in), so a phone in use stays signed in.
 - `POST /v1/session/logout` with `Content-Type: application/json`: 204 and
   `Set-Cookie: trader_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict`. No auth needed.
-- Both refuse (403) an `Origin` header other than the server's own (`http://<bindAddress>:<port>`, as for Host) and a
+- Both refuse (403) an `Origin` header other than the server's own (`http://` plus any host the Host check allows) and a
   `Sec-Fetch-Site` other than `same-origin`; requests without either (not a browser) pass. With `SameSite=Strict` and the
   JSON content type this is defence in depth against cross-site requests.
 - The cookie value is `v1.<expiry, epoch seconds>.<base64url HMAC-SHA256(key, "web-session|v1|" + expiry)>`, with

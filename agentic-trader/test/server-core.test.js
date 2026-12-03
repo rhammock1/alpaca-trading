@@ -8,7 +8,8 @@ const path = require('path');
 const {spawnSync} = require('child_process');
 const {createApp} = require('../server/app');
 const {makeLimits} = require('./helpers');
-const {startServer, validateBindAddress, addressIsOwned} = require('../server/index');
+const {startServer, validateBindAddress, validateBindAddresses, addressIsOwned} = require('../server/index');
+const {loadServerConfig} = require('../server/config');
 const {createAlpacaRead, PAPER_TRADING_BASE_URL, MARKET_DATA_BASE_URL} = require('../server/alpaca-read');
 const {registerSecret} = require('../src/journal');
 const {main} = require('../cli');
@@ -327,7 +328,9 @@ test('loopback only with --allow-loopback-for-test', async () => {
   }
   await assert.rejects(main(['review', '--allow-loopback-for-test']), /serve/);
   const cfg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'config.example.json'), 'utf8'));
-  assert.deepEqual(cfg.server, {bindAddress: '10.0.0.X', port: 8787});
+  const {_comment: serverComment, ...serverCfg} = cfg.server;
+  assert.equal(typeof serverComment, 'string');
+  assert.deepEqual(serverCfg, {bindAddresses: ['10.0.0.X', '192.168.1.X'], hostNames: ['trader.home.arpa'], port: 8787});
   const plist = fs.readFileSync(path.join(
     __dirname,
     '..',
@@ -402,6 +405,116 @@ test('close() while waiting stops the retries', async () => {
     setTimeout(resolve, 40);
   });
   assert.equal(journal.events.length, n);
+});
+
+test('several bind addresses: each gets a listener; a bad, empty or repeated list is refused', async () => {
+  assert.deepEqual(validateBindAddresses(['10.0.0.100', '192.168.1.208']), ['10.0.0.100', '192.168.1.208']);
+  for(const list of [[], undefined, '10.0.0.100', ['10.0.0.100', '0.0.0.0'], ['10.0.0.100', 'trader.home.arpa'],
+    ['10.0.0.100', '10.0.0.100'], ['10.0.0.100', ''], ['10.0.0.100', '127.0.0.1']]) {
+    assert.throws(() => validateBindAddresses(list), /bind/i, JSON.stringify(list));
+    await assert.rejects(
+      startServer({bindAddresses: list, port: 0, app: noApp, listInterfaces: lister([]), journal: fakeJournal()}),
+      /bind/i,
+      JSON.stringify(list),
+    );
+  }
+  const handle = await startServer({
+    bindAddresses: ['127.0.0.1', '::1'],
+    port: 0,
+    allowLoopback: true,
+    app: (req, res) => res.end('both'),
+    listInterfaces: lister(['127.0.0.1', '::1']),
+    journal: fakeJournal(),
+  });
+  try {
+    await Promise.all(handle.listeners.map(l => l.ready));
+    assert.deepEqual(handle.listeners.map(l => l.bindAddress), ['127.0.0.1', '::1']);
+    const [v4, v6] = handle.listeners.map(l => l.address());
+    assert.equal(await (await fetch(`http://127.0.0.1:${v4.port}/`)).text(), 'both');
+    assert.equal(await (await fetch(`http://[::1]:${v6.port}/`)).text(), 'both');
+    assert.deepEqual(handle.address(), v4, 'address() is the first listener\'s');
+  } finally {
+    await handle.close();
+  }
+  for(const l of handle.listeners) {
+    assert.equal(l.address(), null, 'close() closes every listener');
+  }
+});
+
+test('several bind addresses: a missing one waits on its own and comes back; the others serve meanwhile', async () => {
+  let owned = ['127.0.0.1'];
+  const journal = fakeJournal();
+  const handle = await startServer({
+    bindAddresses: ['::1', '127.0.0.1'],
+    port: 0,
+    allowLoopback: true,
+    retryMs: 15,
+    app: (req, res) => res.end('up'),
+    listInterfaces: () => lister(owned)(),
+    journal,
+  });
+  try {
+    await handle.ready; // the first listener up, whichever it is
+    const [v6, v4] = handle.listeners;
+    await v4.ready;
+    assert.equal(v6.address(), null, 'the missing address is not listening');
+    assert.deepEqual(handle.address(), v4.address(), 'address() skips a listener that is not up');
+    assert.equal(await (await fetch(`http://127.0.0.1:${v4.address().port}/`)).text(), 'up');
+    await new Promise((resolve) => {
+      setTimeout(resolve, 60);
+    });
+    const waits = journal.events.filter(e => e.event === 'server_bind_waiting');
+    assert.ok(waits.length >= 1);
+    assert.ok(waits.every(e => e.bindAddress === '::1'), 'only the missing address waits');
+    assert.deepEqual(journal.events.filter(e => e.event === 'server_listening').map(e => e.bindAddress), ['127.0.0.1']);
+    owned = ['127.0.0.1', '::1']; // back home
+    await v6.ready;
+    assert.equal(await (await fetch(`http://[::1]:${v6.address().port}/`)).text(), 'up');
+    assert.deepEqual(
+      journal.events.filter(e => e.event === 'server_listening').map(e => e.bindAddress).sort(),
+      ['127.0.0.1', '::1'],
+    );
+  } finally {
+    await handle.close();
+  }
+});
+
+test('several bind addresses: none owned yet means every one waits, and close() stops them all', async () => {
+  const journal = fakeJournal();
+  const handle = await startServer({bindAddresses: ['127.0.0.1', '::1'], port: 0, allowLoopback: true, retryMs: 10, app: noApp, listInterfaces: lister([]), journal});
+  await new Promise((resolve) => {
+    setTimeout(resolve, 30);
+  });
+  assert.equal(handle.address(), null);
+  const waiting = new Set(journal.events.filter(e => e.event === 'server_bind_waiting').map(e => e.bindAddress));
+  assert.deepEqual([...waiting].sort(), ['127.0.0.1', '::1']);
+  await handle.close();
+  const n = journal.events.length;
+  await new Promise((resolve) => {
+    setTimeout(resolve, 40);
+  });
+  assert.equal(journal.events.length, n);
+});
+
+test('loadServerConfig: bindAddresses and hostNames, or the old single bindAddress', () => {
+  const dir = tmp();
+  const load = (server) => {
+    const p = path.join(dir, `c${Math.random()}.json`);
+    fs.writeFileSync(p, JSON.stringify({server}));
+    return loadServerConfig({configPath: p});
+  };
+  assert.deepEqual(
+    load({bindAddress: '10.0.0.100', port: 8787}),
+    {bindAddress: '10.0.0.100', bindAddresses: ['10.0.0.100'], hostNames: [], port: 8787},
+  );
+  assert.deepEqual(
+    load({bindAddresses: ['10.0.0.100', '192.168.1.208'], hostNames: ['trader.home.arpa'], port: 8787}),
+    {bindAddress: '10.0.0.100', bindAddresses: ['10.0.0.100', '192.168.1.208'], hostNames: ['trader.home.arpa'], port: 8787},
+  );
+  assert.deepEqual(load({}), {bindAddress: null, bindAddresses: [], hostNames: [], port: 8787});
+  assert.throws(() => load({bindAddress: '10.0.0.100', bindAddresses: ['10.0.0.100']}), /not both/);
+  assert.throws(() => load({bindAddresses: '10.0.0.100'}), /array/);
+  assert.throws(() => load({bindAddresses: ['10.0.0.100'], hostNames: 'trader.home.arpa'}), /array/);
 });
 
 test('bind addresses are canonical; ownership compares normalised forms', () => {

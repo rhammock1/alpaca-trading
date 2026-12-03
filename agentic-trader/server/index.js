@@ -1,11 +1,14 @@
 /*
  * App-server entry point (read-only, PAPER only). Started by `node agentic-trader/cli.js serve`.
  *
- * - Binds only to server.bindAddress from config.json (the Mac's WireGuard IP). 0.0.0.0, :: and host names are
- *   refused. Loopback is refused unless `serve --allow-loopback-for-test` is given (local checks only; never in
- *   config or the launchd plist).
- * - If the address is not on any interface yet (WireGuard down), it journals and retries every 30 s instead of
- *   exiting, so launchd does not crash-loop.
+ * - Binds only to server.bindAddresses (or the single server.bindAddress) from config.json: the Mac's WireGuard IP
+ *   and, optionally, its home-LAN IP. 0.0.0.0, :: and host names are refused. Loopback is refused unless
+ *   `serve --allow-loopback-for-test` is given (local checks only; never in config or the launchd plist).
+ * - Each address gets its own listener (all sharing one app, so one set of rate limits). An address that is not on any
+ *   interface (WireGuard down, the Mac away from home) is journaled and retried every 30 s, on its own: the others
+ *   listen meanwhile, and it comes back when the address does. Nothing exits, so launchd does not crash-loop.
+ * - server.hostNames (e.g. trader.home.arpa) are added to the Host / Origin allowlist (server/app.js); they never
+ *   decide where the server binds.
  * - Refuses to start without the Keychain token (trader-app-token) or Alpaca paper credentials.
  * - Must never load src/broker.js (guarded by test/server-core.test.js).
  */
@@ -20,7 +23,7 @@ const {loadAlpacaPaperCredentials} = require('../src/credentials');
 const {loadLimits} = require('../src/limits');
 const {STATE_DIR, LOG_DIR, REPORT_DIR, AGENT_CONFIG_PATH} = require('../src/paths');
 const {loadServerConfig, loadServerToken, TOKEN_KEYCHAIN_SERVICE, MIN_TOKEN_LENGTH} = require('./config');
-const {createApp} = require('./app');
+const {createApp, validateHostName} = require('./app');
 const {createAlpacaRead} = require('./alpaca-read');
 const {createStateRoutes, createMarketRoutes} = require('./routes');
 const {createUpstream} = require('./upstream');
@@ -92,6 +95,28 @@ function validateBindAddress(addr, {allowLoopback = false} = {}) {
 }
 
 /**
+ * @description Validates every configured bind address (validateBindAddress); refuses an empty list and duplicates.
+ * @param {*} addrs Array of addresses.
+ * @param {{allowLoopback?: boolean}} [opts]
+ * @returns {string[]} the addresses
+ */
+function validateBindAddresses(addrs, opts = {}) {
+  if(!Array.isArray(addrs) || addrs.length === 0) {
+    throw new Error('refusing to bind: set server.bindAddresses in agentic-trader/config.json to the Mac\'s WireGuard '
+      + '(and home-LAN) IPs');
+  }
+  const seen = new Set();
+  for(const addr of addrs) {
+    validateBindAddress(addr, opts);
+    if(seen.has(addr)) {
+      throw new Error(`refusing to bind: ${addr} is listed twice in server.bindAddresses`);
+    }
+    seen.add(addr);
+  }
+  return addrs.slice();
+}
+
+/**
  * @description True if some local interface carries `addr`.
  * @param {string} addr
  * @param {Function} listInterfaces os.networkInterfaces-compatible.
@@ -108,102 +133,131 @@ function addressIsOwned(addr, listInterfaces) {
 }
 
 /**
- * @description Starts the HTTP server on bindAddress:port once that address exists on an interface. Resolves at once
- *   with a handle; `ready` resolves when listening. Bind problems after validation are journaled and retried.
+ * @description Starts one HTTP listener per bind address, each on its own once that address exists on an interface.
+ *   Resolves at once with a handle; `ready` resolves when the first listener is listening. Bind problems after
+ *   validation are journaled and retried per address, so a missing address never holds up the others.
  * @param {Object} opts
- * @param {string} opts.bindAddress
+ * @param {string} [opts.bindAddress] One address (the original form).
+ * @param {string[]} [opts.bindAddresses] Or several; takes precedence over bindAddress.
+ * @param {string[]} [opts.hostNames] DNS names also allowed as Host / Origin (server/app.js validateHostName).
  * @param {number} opts.port
  * @param {boolean} [opts.allowLoopback] Only from `serve --allow-loopback-for-test`.
- * @param {import('http').RequestListener} [opts.app] Listener; otherwise createApp(deps) is called.
+ * @param {import('http').RequestListener} [opts.app] Listener; otherwise createApp(deps) is called (once, shared).
  * @param {Function} [opts.listInterfaces] Defaults to os.networkInterfaces.
  * @param {number} [opts.retryMs] Defaults to 30 s.
  * @param {number} [opts.waitLogEveryMs] How often a wait is journaled after the first: every this many ms of retries
- *   (by the retry count; default 1 h).
+ *   (by the retry count; default 1 h), per address.
  * @param {Object} [opts.journal] {write(event, data)}.
  * @param {string|string[]} [opts.killSwitchPath] Kill switch path(s) for the state routes (tests only).
- * @returns {Promise<{ready: Promise<void>, address: Function, close: Function}>}
+ * @returns {Promise<{ready: Promise<void>, address: Function, listeners: Object[], close: Function}>} address() is the
+ *   first listening listener's address (in configured order) or null; listeners[i] has {bindAddress, ready, address()}.
  */
 async function startServer({
-  bindAddress, port, allowLoopback = false, app, journal, killSwitchPath,
+  bindAddress, bindAddresses, hostNames = [], port, allowLoopback = false, app, journal, killSwitchPath,
   listInterfaces = os.networkInterfaces, retryMs = BIND_RETRY_MS, waitLogEveryMs = BIND_WAIT_LOG_EVERY_MS, ...deps
 }) {
-  validateBindAddress(bindAddress, {allowLoopback});
+  const addrs = validateBindAddresses(bindAddresses === undefined ? [bindAddress] : bindAddresses, {allowLoopback});
+  if(!Array.isArray(hostNames)) {
+    throw new Error('server.hostNames must be an array of DNS names');
+  }
+  hostNames.forEach(validateHostName);
   const log = journal || new Journal({cycleId: 'app-server', dir: path.join(deps.logDir || LOG_DIR, 'app-server'), echo: true});
   // One Alpaca read cache for every route group.
   const upstream = createUpstream();
   const stateRoutes = createStateRoutes(killSwitchPath ? {killSwitchPath, upstream} : {upstream});
   const routes = {...stateRoutes, ...createMarketRoutes({upstream}), ...deps.routes};
-  const server = http.createServer(app || createApp({...deps, bindAddress, port, routes, journal: log}));
-  server.requestTimeout = 15e3;
-  server.headersTimeout = 10e3;
-  server.keepAliveTimeout = 5e3;
-  let timer = null;
-  let closed = false;
-  let attempts = 0;
+  // One app for every listener: one set of rate limiters and one Host allowlist.
+  const listener = app || createApp({...deps, bindAddresses: addrs, hostNames, port, routes, journal: log});
   const logEvery = Math.max(1, Math.round(waitLogEveryMs / retryMs));
-  let resolveReady;
-  const ready = new Promise((resolve) => {
-    resolveReady = resolve;
-  });
+  let closed = false;
 
   /**
-   * @description Schedules another bind attempt.
-   * @param {string} reason
+   * @description One listener on `addr`, waiting and retrying on its own until the address exists and listen works.
+   * @param {string} addr
+   * @returns {{bindAddress: string, ready: Promise<void>, address: Function, close: Function}}
    */
-  function retry(reason) {
-    attempts += 1;
-    if(attempts === 1 || (attempts - 1) % logEvery === 0) {
-      log.write('server_bind_waiting', {bindAddress, port, reason, retryInS: retryMs / 1000, attempts});
-    }
-    timer = setTimeout(attempt, retryMs); // eslint-disable-line no-use-before-define
-  }
+  function startListener(addr) {
+    const server = http.createServer(listener);
+    server.requestTimeout = 15e3;
+    server.headersTimeout = 10e3;
+    server.keepAliveTimeout = 5e3;
+    let timer = null;
+    let attempts = 0;
+    let resolveReady;
+    const ready = new Promise((resolve) => {
+      resolveReady = resolve;
+    });
 
-  /**
-   * @description One bind attempt.
-   */
-  function attempt() {
-    timer = null;
-    if(closed) {
-      return;
-    }
-    if(!addressIsOwned(bindAddress, listInterfaces)) {
-      retry('address not on any interface yet');
-      return;
-    }
-    const onError = (err) => {
-      server.removeListener('listening', onListening); // eslint-disable-line no-use-before-define
-      if(!closed) {
-        retry(`listen failed: ${err.code || err.message}`);
+    /**
+     * @description Schedules another bind attempt.
+     * @param {string} reason
+     */
+    function retry(reason) {
+      attempts += 1;
+      if(attempts === 1 || (attempts - 1) % logEvery === 0) {
+        log.write('server_bind_waiting', {bindAddress: addr, port, reason, retryInS: retryMs / 1000, attempts});
       }
-    };
-    const onListening = () => {
-      server.removeListener('error', onError);
-      server.on('error', err => log.write('server_error', {error: err}));
-      log.write('server_listening', {bindAddress, port: server.address().port});
-      resolveReady();
-    };
-    server.once('error', onError);
-    server.once('listening', onListening);
-    server.listen(port, bindAddress);
-  }
+      timer = setTimeout(attempt, retryMs); // eslint-disable-line no-use-before-define
+    }
 
-  attempt();
-  return {
-    ready,
-    address: () => (server.listening ? server.address() : null),
-    close: () => new Promise((resolve) => {
-      closed = true;
-      if(timer) {
-        clearTimeout(timer);
-        timer = null;
-      }
-      if(!server.listening) {
-        resolve();
+    /**
+     * @description One bind attempt.
+     */
+    function attempt() {
+      timer = null;
+      if(closed) {
         return;
       }
-      server.close(() => resolve());
-      server.closeAllConnections();
-    }),
+      if(!addressIsOwned(addr, listInterfaces)) {
+        retry('address not on any interface yet');
+        return;
+      }
+      const onError = (err) => {
+        server.removeListener('listening', onListening); // eslint-disable-line no-use-before-define
+        if(!closed) {
+          retry(`listen failed: ${err.code || err.message}`);
+        }
+      };
+      const onListening = () => {
+        server.removeListener('error', onError);
+        server.on('error', err => log.write('server_error', {bindAddress: addr, error: err}));
+        log.write('server_listening', {bindAddress: addr, port: server.address().port});
+        resolveReady();
+      };
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(port, addr);
+    }
+
+    attempt();
+    return {
+      bindAddress: addr,
+      ready,
+      address: () => (server.listening ? server.address() : null),
+      close: () => new Promise((resolve) => {
+        if(timer) {
+          clearTimeout(timer);
+          timer = null;
+        }
+        if(!server.listening) {
+          resolve();
+          return;
+        }
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
+    };
+  }
+
+  const listeners = addrs.map(startListener);
+  return {
+    ready: Promise.race(listeners.map(l => l.ready)),
+    address: () => listeners.map(l => l.address()).find(a => a !== null) || null,
+    listeners: listeners.map(({bindAddress: b, ready, address}) => ({bindAddress: b, ready, address})),
+    close: () => {
+      closed = true;
+      return Promise.all(listeners.map(l => l.close())).then(() => undefined);
+    },
   };
 }
 
@@ -213,8 +267,9 @@ async function startServer({
  * @returns {Promise<Object>} startServer handle
  */
 async function runServe({allowLoopback = false} = {}) {
-  const {bindAddress, port} = loadServerConfig();
-  validateBindAddress(bindAddress, {allowLoopback});
+  const {bindAddresses, hostNames, port} = loadServerConfig();
+  validateBindAddresses(bindAddresses, {allowLoopback});
+  hostNames.forEach(validateHostName);
   const token = loadServerToken();
   if(!token) {
     throw new Error(`refusing to start: no app token (at least ${MIN_TOKEN_LENGTH} characters) in Keychain service `
@@ -230,7 +285,8 @@ async function runServe({allowLoopback = false} = {}) {
   const config = JSON.parse(fs.readFileSync(AGENT_CONFIG_PATH, 'utf8'));
   const {limits} = loadLimits();
   const handle = await startServer({
-    bindAddress,
+    bindAddresses,
+    hostNames,
     port,
     allowLoopback,
     stateDir: STATE_DIR,
@@ -250,4 +306,13 @@ async function runServe({allowLoopback = false} = {}) {
   return handle;
 }
 
-module.exports = {startServer, validateBindAddress, addressIsOwned, canonicalIp, runServe, BIND_RETRY_MS, DEVICES_FILE};
+module.exports = {
+  startServer,
+  validateBindAddress,
+  validateBindAddresses,
+  addressIsOwned,
+  canonicalIp,
+  runServe,
+  BIND_RETRY_MS,
+  DEVICES_FILE,
+};

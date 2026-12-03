@@ -14,7 +14,7 @@ const {redactBody} = require('../server/redact');
 const {COOKIE_NAME, MAX_AGE_S, cookieKey, issueCookie, verifyCookie} = require('../server/web-session');
 const {sessionCookieOf, sessionCookiesOf} = require('../server/web-session');
 const {loadWebFiles} = require('../server/static-files');
-const {allowedHostOf} = require('../server/app');
+const {allowedHostOf, allowedHostsOf, validateHostName} = require('../server/app');
 const {startServer} = require('../server/index');
 const {makeLimits} = require('./helpers');
 const {fsWrites} = require('./server-fs-spy');
@@ -73,12 +73,12 @@ async function listen(overrides = {}) {
 /**
  * @description Sends one request with the path exactly as given (no client-side normalisation).
  * @param {number} port Server port.
- * @param {Object} opts {method, path, headers, body}.
+ * @param {Object} opts {method, path, headers, body, address (default 127.0.0.1)}.
  * @returns {Promise<{status: number, headers: Object, text: string, body: *}>} response
  */
-function raw(port, {method = 'GET', path: p = '/', headers = {}, body} = {}) {
+function raw(port, {method = 'GET', path: p = '/', headers = {}, body, address = '127.0.0.1'} = {}) {
   return new Promise((resolve, reject) => {
-    const req = http.request({host: '127.0.0.1', port, method, path: p, headers}, (res) => {
+    const req = http.request({host: address, port, method, path: p, headers}, (res) => {
       const chunks = [];
       res.on('data', c => chunks.push(c));
       res.on('end', () => {
@@ -891,6 +891,177 @@ test('Host: startServer on the loopback test path allows its own host and port',
     const r = await raw(port, {path: '/v1/plan', headers: {authorization: `Bearer ${TOKEN}`}});
     assert.equal(r.status, 200);
     assert.equal((await raw(port, {path: '/v1/health', headers: {host: `localhost:${port}`}})).status, 421);
+  } finally {
+    await handle.close();
+  }
+});
+
+// ---------------------------------------------------------------- several bind addresses and host names
+
+/**
+ * @description createApp() options for the host-name tests, on a fixed port 8787 (the test listens elsewhere).
+ * @param {Object} [overrides]
+ * @returns {Object} options
+ */
+const namedApp = (overrides = {}) => ({
+  stateDir: tmp(),
+  logDir: tmp(),
+  reportsDir: tmp(),
+  limits: makeLimits(),
+  config: {},
+  alpaca: {},
+  token: TOKEN,
+  journal: {write: () => {}},
+  sessionFailDelayMs: 0,
+  bindAddresses: ['10.0.0.100', '192.168.1.208'],
+  hostNames: ['trader.home.arpa'],
+  port: 8787,
+  ...overrides,
+});
+
+test('Host: every bind address and every host name with the port is allowed; nothing else', async () => {
+  assert.deepEqual(
+    [...allowedHostsOf(['10.0.0.100', 'fd00::5'], ['trader.home.arpa'], 8787)],
+    ['10.0.0.100:8787', '[fd00::5]:8787', 'trader.home.arpa:8787'],
+  );
+  assert.deepEqual([...allowedHostsOf(['10.0.0.100'], ['trader.home.arpa'], 80)], ['10.0.0.100', 'trader.home.arpa']);
+  const server = http.createServer(createApp(namedApp()));
+  await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const {port} = server.address();
+    for(const host of ['10.0.0.100:8787', '192.168.1.208:8787', 'trader.home.arpa:8787']) {
+      assert.equal((await raw(port, {path: '/v1/health', headers: {host}})).status, 200, host);
+      const r = await raw(port, {path: '/v1/plan', headers: {host, authorization: `Bearer ${TOKEN}`}});
+      assert.notEqual(r.status, 421, host);
+    }
+    for(const host of ['trader.home.arpa', 'trader.home.arpa:8788', 'TRADER.home.arpa:8787', 'trader.home.arpa.:8787',
+      'evil.trader.home.arpa:8787', 'trader.home.arpa.evil.example:8787', 'evil.example:8787', '10.0.0.101:8787',
+      `127.0.0.1:${port}`]) {
+      for(const [method, p] of [['GET', '/v1/health'], ['GET', '/'], ['POST', '/v1/session']]) {
+        const r = await raw(port, {
+          method,
+          path: p,
+          headers: {'host': host, 'content-type': 'application/json'},
+          body: method === 'POST' ? JSON.stringify({token: TOKEN}) : undefined,
+        });
+        assert.equal(r.status, 421, `${JSON.stringify(host)} ${p}`);
+        assert.deepEqual(r.body, {error: 'misdirected'});
+      }
+    }
+    // The single-address form still works alongside a host name.
+    const single = createApp(namedApp({bindAddresses: undefined, bindAddress: '10.0.0.100'}));
+    assert.equal(typeof single, 'function');
+  } finally {
+    server.close();
+  }
+});
+
+test('Origin: a sign-in from any allowed host\'s http origin passes; any other origin is 403', async () => {
+  const server = http.createServer(createApp(namedApp()));
+  await new Promise((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  try {
+    const {port} = server.address();
+    const post = (host, origin) => raw(port, {
+      method: 'POST',
+      path: '/v1/session',
+      headers: {'host': host, 'content-type': 'application/json', origin},
+      body: JSON.stringify({token: TOKEN}),
+    });
+    assert.equal((await post('trader.home.arpa:8787', 'http://trader.home.arpa:8787')).status, 204);
+    assert.equal((await post('10.0.0.100:8787', 'http://10.0.0.100:8787')).status, 204);
+    assert.equal((await post('192.168.1.208:8787', 'http://192.168.1.208:8787')).status, 204);
+    assert.equal((await post('trader.home.arpa:8787', 'http://10.0.0.100:8787')).status, 204, 'another of its own hosts');
+    for(const origin of ['https://trader.home.arpa:8787', 'http://trader.home.arpa', 'http://trader.home.arpa:8788',
+      'http://evil.trader.home.arpa:8787', 'http://TRADER.home.arpa:8787', 'http://trader.home.arpa:8787/', 'null',
+      'http://evil.example', `http://127.0.0.1:${port}`, 'trader.home.arpa:8787']) {
+      assert.equal((await post('trader.home.arpa:8787', origin)).status, 403, origin);
+    }
+    const crossSite = await raw(port, {
+      method: 'POST',
+      path: '/v1/session',
+      headers: {
+        'host': 'trader.home.arpa:8787',
+        'content-type': 'application/json',
+        'origin': 'http://trader.home.arpa:8787',
+        'sec-fetch-site': 'cross-site',
+      },
+      body: JSON.stringify({token: TOKEN}),
+    });
+    assert.equal(crossSite.status, 403);
+  } finally {
+    server.close();
+  }
+});
+
+test('host names: only plain lower-case DNS names; anything else is refused by createApp and startServer', async () => {
+  assert.equal(validateHostName('trader.home.arpa'), 'trader.home.arpa');
+  assert.equal(validateHostName('mac-1.home.arpa'), 'mac-1.home.arpa');
+  const bad = ['*.home.arpa', 'trader.home.arpa:8787', 'Trader.home.arpa', 'trader', 'trader.home.arpa.', '.home.arpa',
+    'trader..arpa', '-trader.home.arpa', 'trader-.home.arpa', 'trader_x.home.arpa', 'trader.home.arpa/x',
+    'http://trader.home.arpa', 'trader home.arpa', '10.0.0.5', '[::1]', 'fd00::5', 'trader.123', `${'a'.repeat(64)}.arpa`,
+    `${'a.'.repeat(127)}arpa`, '', 5, null, undefined, ['trader.home.arpa']];
+  for(const name of bad) {
+    assert.throws(() => validateHostName(name), /server\.hostNames/, JSON.stringify(name));
+    assert.throws(() => createApp(namedApp({hostNames: [name]})), /server\.hostNames/, JSON.stringify(name));
+    await assert.rejects(startServer({
+      bindAddress: '127.0.0.1',
+      hostNames: [name],
+      port: 0,
+      allowLoopback: true,
+      app: (req, res) => res.end(),
+      listInterfaces: () => ({}),
+      journal: {write: () => {}},
+    }), /server\.hostNames/, JSON.stringify(name));
+  }
+  assert.throws(() => createApp(namedApp({hostNames: 'trader.home.arpa'})), /hostNames/);
+  await assert.rejects(startServer({
+    bindAddress: '127.0.0.1',
+    hostNames: 'trader.home.arpa',
+    port: 0,
+    allowLoopback: true,
+    app: (req, res) => res.end(),
+    listInterfaces: () => ({}),
+    journal: {write: () => {}},
+  }), /hostNames/);
+  assert.throws(() => createApp(namedApp({bindAddresses: ['10.0.0.100', 'trader.home.arpa']})), /bind address/);
+  assert.throws(() => createApp(namedApp({bindAddresses: []})), /bind address/);
+});
+
+test('startServer: one app across listeners on every bind address, each answering every allowed host', async () => {
+  const dir = tmp();
+  const handle = await startServer({
+    bindAddresses: ['127.0.0.1', '::1'],
+    hostNames: ['trader.home.arpa'],
+    port: 0,
+    allowLoopback: true,
+    listInterfaces: () => ({lo0: [{address: '127.0.0.1'}, {address: '::1'}]}),
+    journal: {write: () => {}},
+    stateDir: dir,
+    logDir: dir,
+    reportsDir: dir,
+    limits: makeLimits(),
+    config: {},
+    alpaca: {},
+    token: TOKEN,
+    devicesFile: path.join(dir, 'devices.json'),
+    routes: {plan: () => ({body: {reached: true}})},
+  });
+  try {
+    await Promise.all(handle.listeners.map(l => l.ready));
+    const [v4, v6] = handle.listeners.map(l => l.address());
+    assert.equal(v4.address, '127.0.0.1');
+    assert.equal(v6.address, '::1');
+    const auth = {authorization: `Bearer ${TOKEN}`};
+    assert.equal((await raw(v4.port, {path: '/v1/plan', headers: auth})).status, 200);
+    assert.equal((await raw(v6.port, {address: '::1', path: '/v1/plan', headers: auth})).status, 200);
+    assert.equal((await raw(v4.port, {path: '/v1/plan', headers: {...auth, host: `trader.home.arpa:${v4.port}`}})).status, 200);
+    assert.equal((await raw(v6.port, {address: '::1', path: '/v1/plan', headers: {...auth, host: `[::1]:${v6.port}`}})).status, 200);
+    assert.equal((await raw(v6.port, {address: '::1', path: '/v1/plan', headers: {...auth, host: `trader.home.arpa:${v6.port}`}})).status, 200);
+    assert.equal((await raw(v4.port, {path: '/v1/health', headers: {host: `localhost:${v4.port}`}})).status, 421);
   } finally {
     await handle.close();
   }

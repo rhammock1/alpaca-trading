@@ -3,8 +3,9 @@
  * writes plan/ledger state or takes state/cycle.lock.
  *
  * Order, per request:
- *   0. a Host header other than exactly <bindAddress>:<port> (<bindAddress> on port 80; IPv6 in brackets) -> 421
- *      {error: "misdirected"}, health included (DNS rebinding)
+ *   0. a Host header other than exactly one of the allowed hosts -> 421 {error: "misdirected"}, health included (DNS
+ *      rebinding). Allowed: <bind address>:<port> for each bind address and <host name>:<port> for each configured
+ *      server.hostNames entry (without the port on 80; IPv6 in brackets)
  *   1. GET or HEAD /v1/health -> {ok: true}, no auth
  *   2. static files (server/static-files.js), no auth, their own 600 requests/minute per IP (-> 429): GET or HEAD / and
  *      /index.html -> the shell, /assets/<name> -> a file of the startup allowlist, looked up by the raw path; anything
@@ -12,7 +13,7 @@
  *   3. per-IP limits on every other request, before the routes so failed attempts count -> 429: 300 requests/minute for
  *      requests with the token (Bearer) or a valid session cookie, a separate 60/minute for all others (sign-in included)
  *   4. POST /v1/session {token} and POST /v1/session/logout (browser sign-in, server/web-session.js): an Origin other
- *      than http://<the allowed host>, or a cross-site Sec-Fetch-Site -> 403; not application/json -> 415; sign-in only:
+ *      than http://<one of the allowed hosts>, or a cross-site Sec-Fetch-Site -> 403; not application/json -> 415; sign-in only:
  *      10 attempts an hour per IP -> 429, a wrong token -> 401 after a fixed delay, else 204 and the cookie
  *   5. methods: GET and HEAD for reads; POST only on /v1/devices, /v1/session and /v1/session/logout; else 405
  *   6. Authorization: Bearer <token> (scheme case-insensitive), constant-time compare, or a valid session cookie
@@ -220,19 +221,62 @@ function allowedHostOf(bindAddress, port) {
 }
 
 /**
- * @description Whether a browser says the request comes from another site: an Origin other than the allowed one, or a
+ * @description Throws unless `name` is a plain lower-case DNS name the Host allowlist may carry: at least two labels of
+ *   a-z, 0-9 and inner hyphens (1-63 characters each, 253 in all), a top label that is not all digits, no wildcard,
+ *   port, trailing dot or IP address.
+ * @param {*} name A server.hostNames entry.
+ * @returns {string} the name
+ */
+function validateHostName(name) {
+  const bad = why => new Error(`refusing server.hostNames entry ${JSON.stringify(name)}: ${why}`);
+  if(typeof name !== 'string' || !name) {
+    throw bad('it must be a non-empty string');
+  }
+  if(net.isIP(name) || net.isIP(name.replace(/^\[|\]$/g, ''))) {
+    throw bad('it is an IP address (list bind addresses in server.bindAddresses)');
+  }
+  if(name.length > 253) {
+    throw bad('longer than 253 characters');
+  }
+  const labels = name.split('.');
+  if(labels.length < 2) {
+    throw bad('write a full DNS name such as trader.home.arpa');
+  }
+  if(!labels.every(l => /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(l))) {
+    throw bad('only lower-case letters, digits, inner hyphens and dots (no wildcard, port or trailing dot)');
+  }
+  if(/^[0-9]+$/.test(labels[labels.length - 1])) {
+    throw bad('the last label must not be all digits');
+  }
+  return name;
+}
+
+/**
+ * @description Every Host header the server answers: allowedHostOf() of each bind address and each host name.
+ * @param {string[]} bindAddresses IPs the server binds to.
+ * @param {string[]} hostNames DNS names that resolve to them.
+ * @param {number} port Their port.
+ * @returns {Set<string>} hosts
+ */
+function allowedHostsOf(bindAddresses, hostNames, port) {
+  const hostOf = name => (port === 80 ? name : `${name}:${port}`);
+  return new Set([...bindAddresses.map(a => allowedHostOf(a, port)), ...hostNames.map(hostOf)]);
+}
+
+/**
+ * @description Whether a browser says the request comes from another site: an Origin other than an allowed one, or a
  *   Sec-Fetch-Site other than same-origin. Requests without either (not a browser) pass.
  * @param {import('http').IncomingMessage} req
- * @param {string} allowedOrigin http://<allowed host>.
+ * @param {Set<string>} allowedHosts Hosts whose http://<host> origins are the server's own.
  * @returns {boolean}
  */
-function isCrossOrigin(req, allowedOrigin) {
+function isCrossOrigin(req, allowedHosts) {
   const {origin} = req.headers;
   const site = req.headers['sec-fetch-site'];
   if(site !== undefined && site !== 'same-origin') {
     return true;
   }
-  return origin !== undefined && origin !== allowedOrigin;
+  return origin !== undefined && !(origin.startsWith('http://') && allowedHosts.has(origin.slice('http://'.length)));
 }
 
 /**
@@ -321,7 +365,9 @@ function readJsonBody(req, {maxBytes = MAX_BODY_BYTES} = {}) {
  * @param {string} deps.devicesFile APNs devices file (the only file the server writes, Task 5).
  * @param {Object} [deps.journal] {write(event, data)}; defaults to a Journal in logDir/app-server.
  * @param {Object<string, Function>} [deps.routes] Handlers by route name, overriding the stubs.
- * @param {string} deps.bindAddress The IP the server binds to (for the Host allowlist).
+ * @param {string} [deps.bindAddress] The IP the server binds to (for the Host allowlist).
+ * @param {string[]} [deps.bindAddresses] Or every IP it binds to (one listener each, sharing this app).
+ * @param {string[]} [deps.hostNames] DNS names that resolve to those IPs, also allowed as Host (validateHostName).
  * @param {number} deps.port Its port; 0 (tests on an ephemeral port) means the port the request came in on.
  * @param {string} [deps.webDir] Static files (default server/web), listed and read once here.
  * @param {number} [deps.sessionFailDelayMs] How long a wrong sign-in takes (default 400 ms; tests).
@@ -334,10 +380,20 @@ function createApp(deps = {}) {
     throw new Error('createApp needs the app token');
   }
   assertLimitsOf(getAgent('swing'), limits);
-  const {bindAddress, port} = deps;
-  if(typeof bindAddress !== 'string' || !net.isIP(bindAddress)) {
+  const {port} = deps;
+  const bindAddresses = [
+    ...Array.isArray(deps.bindAddresses) ? deps.bindAddresses : [],
+    ...deps.bindAddress === undefined ? [] : [deps.bindAddress],
+  ];
+  if(!bindAddresses.length || !bindAddresses.every(a => typeof a === 'string' && net.isIP(a))) {
     throw new Error('createApp needs the bind address (an IP) for its Host allowlist');
   }
+  if(deps.hostNames !== undefined && !Array.isArray(deps.hostNames)) {
+    throw new Error('createApp: hostNames must be an array of DNS names');
+  }
+  const hostNames = (deps.hostNames || []).map(validateHostName);
+  // Port 0 (tests on an ephemeral port): the set is built per request from the port it came in on.
+  const fixedHosts = port ? allowedHostsOf(bindAddresses, hostNames, port) : null;
   if(!Number.isInteger(port) || port < 0 || port > 65535) {
     throw new Error('createApp needs the port (0-65535) for its Host allowlist');
   }
@@ -402,15 +458,15 @@ function createApp(deps = {}) {
    * @param {import('http').ServerResponse} res
    * @param {string} which 'signIn' or 'logout'.
    * @param {bigint} startedNs When the request came in (hrtime).
-   * @param {string} host The allowed host.
+   * @param {Set<string>} hosts The allowed hosts.
    * @returns {Promise<void>}
    */
-  async function session(req, res, which, startedNs, host) {
+  async function session(req, res, which, startedNs, hosts) {
     if(req.method !== 'POST') {
       sendJson(res, 405, {error: 'method_not_allowed'}, {allow: 'POST'});
       return;
     }
-    if(isCrossOrigin(req, `http://${host}`)) {
+    if(isCrossOrigin(req, hosts)) {
       req.resume();
       sendJson(res, 403, {error: 'forbidden'});
       return;
@@ -452,8 +508,8 @@ function createApp(deps = {}) {
    */
   async function handle(req, res) {
     const startedNs = process.hrtime.bigint();
-    const host = allowedHostOf(bindAddress, port || req.socket.localPort);
-    if(req.headers.host !== host) {
+    const hosts = fixedHosts || allowedHostsOf(bindAddresses, hostNames, req.socket.localPort);
+    if(typeof req.headers.host !== 'string' || !hosts.has(req.headers.host)) {
       req.resume();
       sendJson(res, 421, {error: 'misdirected'});
       return;
@@ -489,7 +545,7 @@ function createApp(deps = {}) {
       return;
     }
     if(Object.hasOwn(SESSION_ROUTES, pathname)) {
-      await session(req, res, SESSION_ROUTES[pathname], startedNs, host);
+      await session(req, res, SESSION_ROUTES[pathname], startedNs, hosts);
       return;
     }
     const candidates = routesForPath(pathname);
@@ -554,6 +610,8 @@ function createApp(deps = {}) {
 module.exports = {
   createApp,
   allowedHostOf,
+  allowedHostsOf,
+  validateHostName,
   readJsonBody,
   clientError,
   ROUTES,

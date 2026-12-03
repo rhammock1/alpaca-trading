@@ -55,7 +55,7 @@
  * resume          clear the drawdown buy halt and reset the equity high-water mark
  * ledger          the agents' books (src/ledger-cli.js; README "Ledger repair"). check is read-only and exits 1 when something is
  *                  wrong; migrate is dry without --apply; the others are for a terminal, and ask for a typed confirmation
- * serve           read-only app server for the iPhone app, bound to server.bindAddress (WireGuard) from config.json
+ * serve           read-only app server for the iPhone app, bound to server.bindAddresses from config.json
  *   --allow-loopback-for-test  permit a 127.0.0.1 bind for local checks (never in config or the launchd plist)
  * enforce-account  PAPER: set max_margin_multiplier=1 and no_shorting=true (safety-tightening only), then check
  */
