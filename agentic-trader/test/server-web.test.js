@@ -913,7 +913,7 @@ const namedApp = (overrides = {}) => ({
   token: TOKEN,
   journal: {write: () => {}},
   sessionFailDelayMs: 0,
-  bindAddresses: ['10.0.0.100', '192.168.1.208'],
+  bindAddresses: ['10.0.0.100', '192.168.1.44'],
   hostNames: ['trader.home.arpa'],
   port: 8787,
   ...overrides,
@@ -931,7 +931,7 @@ test('Host: every bind address and every host name with the port is allowed; not
   });
   try {
     const {port} = server.address();
-    for(const host of ['10.0.0.100:8787', '192.168.1.208:8787', 'trader.home.arpa:8787']) {
+    for(const host of ['10.0.0.100:8787', '192.168.1.44:8787', 'trader.home.arpa:8787']) {
       assert.equal((await raw(port, {path: '/v1/health', headers: {host}})).status, 200, host);
       const r = await raw(port, {path: '/v1/plan', headers: {host, authorization: `Bearer ${TOKEN}`}});
       assert.notEqual(r.status, 421, host);
@@ -973,7 +973,7 @@ test('Origin: a sign-in from any allowed host\'s http origin passes; any other o
     });
     assert.equal((await post('trader.home.arpa:8787', 'http://trader.home.arpa:8787')).status, 204);
     assert.equal((await post('10.0.0.100:8787', 'http://10.0.0.100:8787')).status, 204);
-    assert.equal((await post('192.168.1.208:8787', 'http://192.168.1.208:8787')).status, 204);
+    assert.equal((await post('192.168.1.44:8787', 'http://192.168.1.44:8787')).status, 204);
     assert.equal((await post('trader.home.arpa:8787', 'http://10.0.0.100:8787')).status, 204, 'another of its own hosts');
     for(const origin of ['https://trader.home.arpa:8787', 'http://trader.home.arpa', 'http://trader.home.arpa:8788',
       'http://evil.trader.home.arpa:8787', 'http://TRADER.home.arpa:8787', 'http://trader.home.arpa:8787/', 'null',

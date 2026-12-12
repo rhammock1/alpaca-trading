@@ -724,7 +724,7 @@ agent's figures never include swing's or the owner's shares, and swing's never t
   there too and anyone on that network can reach the port (the token is still required).
 - **One name, home and away.** `server.hostNames` lists DNS names (plain lower-case names such as `trader.home.arpa`; no
   wildcards, ports or IPs) that are also accepted. Honeybee's split DNS answers `trader.home.arpa` with the LAN IP
-  (`192.168.1.208`) at home and the WireGuard IP (`10.0.0.100`) over the VPN, so `http://trader.home.arpa:8787/` works
+  (`192.168.1.44`) at home and the WireGuard IP (`10.0.0.100`) over the VPN, so `http://trader.home.arpa:8787/` works
   in both places. A request whose `Host` is not exactly one of the bind IPs or host names with the port is refused
   (421); a sign-in's `Origin` must be `http://` plus one of those same hosts (403 otherwise). That shuts out DNS
   rebinding: any other name pointing at the Mac is refused.
@@ -749,7 +749,7 @@ agent's figures never include swing's or the owner's shares, and swing's never t
 2. **The addresses.** In `agentic-trader/config.json`, set `server.bindAddresses` to the Mac's WireGuard address and
    home-LAN address, `server.hostNames` to the name Honeybee's DNS gives them, and `server.port`:
    ```json
-   "server": {"bindAddresses": ["10.0.0.100", "192.168.1.208"], "hostNames": ["trader.home.arpa"], "port": 8787}
+   "server": {"bindAddresses": ["10.0.0.100", "192.168.1.44"], "hostNames": ["trader.home.arpa"], "port": 8787}
    ```
    The LAN address must be stable (a DHCP reservation for the Mac), or the listener waits for an address that never
    comes. `{"bindAddress": "10.0.0.100", "port": 8787}` (WireGuard only, by IP) still works.

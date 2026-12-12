@@ -408,7 +408,7 @@ test('close() while waiting stops the retries', async () => {
 });
 
 test('several bind addresses: each gets a listener; a bad, empty or repeated list is refused', async () => {
-  assert.deepEqual(validateBindAddresses(['10.0.0.100', '192.168.1.208']), ['10.0.0.100', '192.168.1.208']);
+  assert.deepEqual(validateBindAddresses(['10.0.0.100', '192.168.1.44']), ['10.0.0.100', '192.168.1.44']);
   for(const list of [[], undefined, '10.0.0.100', ['10.0.0.100', '0.0.0.0'], ['10.0.0.100', 'trader.home.arpa'],
     ['10.0.0.100', '10.0.0.100'], ['10.0.0.100', ''], ['10.0.0.100', '127.0.0.1']]) {
     assert.throws(() => validateBindAddresses(list), /bind/i, JSON.stringify(list));
@@ -528,8 +528,8 @@ test('loadServerConfig: bindAddresses and hostNames, or the old single bindAddre
     {bindAddress: '10.0.0.100', bindAddresses: ['10.0.0.100'], hostNames: [], port: 8787},
   );
   assert.deepEqual(
-    load({bindAddresses: ['10.0.0.100', '192.168.1.208'], hostNames: ['trader.home.arpa'], port: 8787}),
-    {bindAddress: '10.0.0.100', bindAddresses: ['10.0.0.100', '192.168.1.208'], hostNames: ['trader.home.arpa'], port: 8787},
+    load({bindAddresses: ['10.0.0.100', '192.168.1.44'], hostNames: ['trader.home.arpa'], port: 8787}),
+    {bindAddress: '10.0.0.100', bindAddresses: ['10.0.0.100', '192.168.1.44'], hostNames: ['trader.home.arpa'], port: 8787},
   );
   assert.deepEqual(load({}), {bindAddress: null, bindAddresses: [], hostNames: [], port: 8787});
   assert.throws(() => load({bindAddress: '10.0.0.100', bindAddresses: ['10.0.0.100']}), /not both/);
